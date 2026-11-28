@@ -336,7 +336,9 @@ abstract class MongoFailoverTest {
             }
         }, CONVERGENCE, Duration.ofMillis(500))).as("writing again").isTrue();
         await(() -> "after".equals(holder.getIfPresent("k")));
-        assertThat(writer.distributedPolicy().synchronizationState()).isEqualTo(SynchronizationState.SYNCHRONIZED);
+        // awaited, not asserted: the members rejoining can elect again after the first write succeeds, which
+        // interrupts the change feed once more for a moment (nightly 2026-11-28: lost and resumed within 30 ms)
+        await(() -> writer.distributedPolicy().synchronizationState() == SynchronizationState.SYNCHRONIZED);
     }
 
     @Test
@@ -385,7 +387,8 @@ abstract class MongoFailoverTest {
         writer.put("k", "after the resume");
         await(() -> holder.policy().getIfPresentQuietly("k") == null);
         assertThat(holder.getIfPresent("k")).isEqualTo("after the resume");
-        assertThat(writer.distributedPolicy().synchronizationState()).isEqualTo(SynchronizationState.SYNCHRONIZED);
+        // awaited, as in the test without a majority: an election after the restart interrupts the feed for a moment
+        await(() -> writer.distributedPolicy().synchronizationState() == SynchronizationState.SYNCHRONIZED);
 
         // and maintenance goes on: what is written now is pruned to the maximum again
         for (int index = 0; index < 30; index++) {
