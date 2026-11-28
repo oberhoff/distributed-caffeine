@@ -69,16 +69,15 @@ class ArchitectureTest {
         }
         assertThat(integrations).as("integration packages").isNotEmpty();
         for (Path directory : integrations) {
-            String integration = "integration\\." + directory.getFileName();
             try (Stream<Path> files = Files.list(directory)) {
                 for (Path file : files.toList()) {
                     for (String line : Files.readAllLines(file)) {
                         if (line.startsWith("import") && line.contains("io.github.oberhoff.distributedcaffeine.")) {
-                            // the root package without its Internal classes, hashers, serializers, its own package
+                            // the root package without its Internal classes, hashers, serializers, the integrations
+                            // (its own, and another's public classes: Spring Boot's provider binds Micrometer's)
                             assertThat(line).as(file.getFileName() + " imports outside the public API")
                                     .matches("import (static )?io\\.github\\.oberhoff\\.distributedcaffeine\\."
-                                            + "((?!Internal)[A-Z]\\w*|(hasher|serializer|" + integration
-                                            + ")\\.).*");
+                                            + "((?!Internal)[A-Z]\\w*|(hasher|serializer|integration\\.\\w+)\\.).*");
                         }
                     }
                 }

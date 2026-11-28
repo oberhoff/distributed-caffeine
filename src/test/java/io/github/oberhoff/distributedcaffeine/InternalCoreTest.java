@@ -20,6 +20,7 @@ import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import com.github.benmanes.caffeine.cache.CacheLoader;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Expiry;
+import com.github.benmanes.caffeine.cache.Policy;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Change;
@@ -1393,7 +1394,7 @@ public class InternalCoreTest {
     // lifecycle
 
     @Test
-    void after_close_every_operation_throws_and_the_adapter_can_be_used_again() {
+    void after_close_every_operation_but_the_reads_of_metrics_throws_and_the_adapter_can_be_used_again() {
         Adapter<String, String> adapter = adapter();
         DistributedCache<String, String> cache = DistributedCaffeine.newBuilder(adapter)
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
@@ -1410,7 +1411,16 @@ public class InternalCoreTest {
 
         assertThatThrownBy(() -> cache.getIfPresent("k")).isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> cache.put("k", "v")).isInstanceOf(IllegalStateException.class);
-        assertThatThrownBy(cache::estimatedSize).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(cache::asMap).isInstanceOf(IllegalStateException.class);
+        // the policy itself answers (below), its methods check
+        Policy<String, String> policy = cache.policy();
+        assertThatThrownBy(policy::eviction).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> policy.getIfPresentQuietly("k")).isInstanceOf(IllegalStateException.class);
+        // what metrics read on every scrape answers, as long as a registry holds the cache
+        assertThat(cache.estimatedSize()).isZero();
+        assertThat(cache.stats()).isNotNull();
+        assertThat(policy.isRecordingStats()).isFalse();
+        assertThat(cache.distributedStats()).isEqualTo(DistributedStats.empty());
         assertThat(cache.distributedPolicy().synchronizationState()).isEqualTo(SynchronizationState.CLOSED);
         DistributedCache<String, String> again = DistributedCaffeine.newBuilder(adapter)
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
