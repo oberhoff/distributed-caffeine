@@ -35,8 +35,8 @@ public enum SynchronizationState {
     DEGRADED,
 
     /**
-     * The cache instance was closed; every operation throws, except the synchronization state and the distributed
-     * stats.
+     * The cache instance was closed; every operation throws, except the reads that metrics use: the stats, the
+     * estimated size, whether stats are recorded, the synchronization state and the distributed stats.
      */
     CLOSED
 }

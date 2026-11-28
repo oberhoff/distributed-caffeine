@@ -147,8 +147,10 @@ public interface DistributedAsyncCache<K, V> extends AsyncCache<K, V>, AutoClose
 
     /**
      * Closes this cache instance and releases its connections to the store. The local copies are dropped without
-     * notifying the removal listener. Afterwards every operation throws {@link IllegalStateException}, except
-     * {@code distributedPolicy().synchronizationState()} and {@code synchronous().distributedStats()}. Idempotent.
+     * notifying the removal listener. Afterwards every operation throws {@link IllegalStateException}, except the
+     * reads that metrics use: {@code synchronous().stats()}, {@code synchronous().estimatedSize()},
+     * {@code synchronous().policy().isRecordingStats()}, {@code distributedPolicy().synchronizationState()} and
+     * {@code synchronous().distributedStats()}. Idempotent.
      */
     @Override
     void close();

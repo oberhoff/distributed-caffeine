@@ -102,7 +102,11 @@ read from `INFO`.
 
 * Eviction: The eviction policy must spare keys without a TTL. Azure's default, `volatile-lru`, does, as do Aiven's
   and Upstash's defaults (no eviction); Upstash's eviction, once switched on, may not.
-* Failovers: Where replication is asynchronous, as on Redis itself, a failover can lose confirmed writes; the instances notice and drop what they hold of them, which costs loads, never a wrong answer. MemoryDB
-  writes to a transaction log across availability zones and loses none.
+* Failovers: Where replication is asynchronous, as on Redis itself, a failover can lose confirmed writes; the
+  instances notice and drop what they hold of them, which costs loads, never a wrong answer. MemoryDB writes to a
+  transaction log across availability zones and loses none.
+* Reads across keyspaces: Redis Cloud, and Azure Managed Redis under its Enterprise cluster policy, refuse a command
+  across hash slots (`CROSSSLOT`) behind one endpoint, as a cluster does. A cache instance reads the changes of several
+  keyspaces in one command, so there it reads each keyspace's changes on its own.
 * Billing: Where every command is billed (Upstash pay-as-you-go), reading the changes costs a blocking read per
   keyspace and application instance about every second.

@@ -438,26 +438,7 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
 
 ### Features
 
-*Next:*
-- **a Micrometer integration** (noted 2026-11-20; one combined binder and moved to next, decided 2026-11-23) in
-  `...integration.micrometer`, `micrometer-core` optional: one call binding all of a cache's metrics,
-  `DistributedCaffeineMetrics.monitor(registry, cache, "products", tags)`, under one name and the same tags. The local
-  ones delegated to Micrometer's own `CaffeineCacheMetrics`, which works on the caches as they are (`DistributedCache`
-  is a Caffeine `Cache`, `DistributedAsyncCache` an `AsyncCache`): `cache.gets` (hit, miss), `cache.puts`,
-  `cache.evictions`, `cache.size`, the load timings, as plain Caffeine reports them with `recordStats`, so dashboards
-  built for Caffeine work unchanged and stay aligned with Micrometer. Beside them, with the same `cache` tag,
-  `distributedStats()` (store reads and writes, invalidations sent and received, interruptions) and the synchronization
-  state as a gauge (`cache.store.reads`, `cache.store.writes`, `cache.invalidations`, `cache.interruptions`,
-  `cache.synchronization.state`; names to be settled when built). Combined rather than a binder of the distributed
-  metrics only: one registration, which cannot be half forgotten, tags guaranteed to match, one concept (the cache's
-  metrics, whatever the level), and no code of ours for the local part. Micrometer serves Spring Boot, Quarkus,
-  Micronaut and plain applications alike: a runtime plug-in point, without build-time work or framework internals, so
-  the integration that reaches most users for the least code. For Spring Boot a thin `CacheMeterBinderProvider` beside
-  the manager: `DistributedCaffeineCacheManager` extends `CaffeineCacheManager`, so Boot's actuator binds the local
-  Caffeine metrics of its `CaffeineCache`s by itself; our provider hands out the combined binder for our caches and
-  comes before Boot's own (an `@Order`), so that each meter is bound once, from one place (a second binding of the
-  same meters is harmless in Micrometer, which returns the existing meter, but untidy). How Boot chooses among
-  providers is to be checked when built;
+*Next:* none decided.
 
 The change listener is parked, and the integrations per framework are built each when asked for (see "Integrations":
 documentation first, runtime plug-in points; Hibernate's `RegionFactory` the first candidate), listed below.
@@ -467,17 +448,32 @@ documentation first, runtime plug-in points; Hibernate's `RegionFactory` the fir
   for an application to keep something of its own in step. Designed as far as the messages allow; parked because the
   key a listener wants is not in the messages (they identify a key by its hash), and every way to get it adds a
   mechanism or a caveat. A real use case decides between hashes and keys when it comes;
-- **creation, update and keep for the maximum age per entry** (noted 2026-11-21, see "Maximum age per entry", levels
-  2 and 3): an expiry set at a key's creation and kept across its updates (Caffeine's `Expiry.creating`, JSR-107's
-  `CreatedExpiryPolicy`), separate creation and update ages; the likely trigger is a JCache provider meant to pass the
-  TCK. Built once and removed (the scratchpad patch `level3-store-expiry.patch`, to be kept outside the scratchpad);
-  additive to the API as it is. Until then the creation time in the value, carried by `compute`, covers it;
-- **A scan of all of a cache's rows** (noted 2026-11-20, from the JCache draft): a new SPI operation, paged, for every
-  adapter (a store reads rows by hash only today; the scan of polled stores covers a time window, and not every store
-  has one). For plain users an explicit operation beside the views, which stay local by decision (see "Conditional
-  `asMap()` methods": iterating L2 means millions of rows, not what a local view is for): the store's real size in the
-  inspection API, exporting a cache or warming up another, invalidating by a predicate, diagnostics. JCache's
-  `iterator()` and `removeAll()` would cover every entry with it, not only this instance's copies.
+- **creation, update and keep for the maximum age per entry** (noted 2026-11-21, see "Maximum age per entry", levels 2
+  and 3; a feature of its own since 2026-11-28): an expiry set at a key's creation and kept across its updates
+  (Caffeine's `Expiry.creating`, JSR-107's `CreatedExpiryPolicy`), and separate creation and update ages, held by the
+  store for every instance. For plain users: a lifetime from creation (a session or token ending a fixed time after it
+  was created, however often it is updated), Caffeine's creation semantics for the store's age and not only the copies,
+  and no more creation time kept in the value with `compute` (the pattern that covers it until then). Opt-in, apart from
+  `withMaximumAgePerEntry((key, value) -> age)`, which stays one write: the core does a read and a conditional write for
+  each write whose age depends on whether the entry exists, paid only by caches configured so (see "JCache provider",
+  "Keep on update", the planned path; a declarative form such as "creating", Caffeine's `currentDuration` only on a
+  concrete request). Level 3's keep decided by the store, built once and removed (the scratchpad patch `level3-store-
+  expiry.patch`, to be kept outside the scratchpad), is no longer the plan; its guarded form is the optimization
+  recorded there. Additive to the API as it is;
+- **A scan of all of a cache's rows** (noted 2026-11-20, from the JCache draft; a feature of its own): a new SPI
+  operation, paged, for every adapter (a store reads rows by hash only today; the scan of polled stores covers a time
+  window, and not every store has one, so each pages its own way). For plain users an explicit operation beside the
+  views, which stay local by decision (see "Conditional `asMap()` methods": iterating L2 means millions of rows, not
+  what a local view is for): the store's real size in the inspection API (`estimatedSize()` counts this instance's
+  copies), exporting a cache or warming up another, invalidating by a predicate (every entry of a tenant), diagnostics.
+  JCache's `iterator()` would cover every entry with it, and `removeAll()` (which removes every entry already) would
+  call the writer and fire events for every key, not only this instance's copies;
+- the two above, both on demand, are built when a plain user asks for one, or together with the JCache provider, which
+  needs both: built first, they leave the provider mostly a mapping (see "JCache provider", "Reachable, in parts"). With
+  both, listener events for other instances' changes stay the one functional gap to the near-cache JCache providers
+  (Redisson's local caching, Hazelcast's and Infinispan's near caches), none of which delivers them without loss either;
+  access expiry and statistics stay local as with theirs, and the differences left are of cost (two round trips for
+  entry processors and keep updates, a database round trip for a miss or write);
 - **a Quarkus extension** (see "Integrations", "Quarkus"): an artifact of its own, the one exception to the package
   rule, since a Quarkus extension has a runtime and a deployment module with build-time processing. First as a thin
   extension in JVM mode only, against Quarkus 4's build-time services (`CacheManagerInfo`); native images later, if at
@@ -2804,7 +2800,7 @@ Known deviations, each forced by the model:
   compute methods).
 - **Recursion across threads** cannot be detected (same as Caffeine).
 - **Writes are refused while the store is down** (see States and recovery); Caffeine never refuses a write.
-- **After `close()`** every operation throws; Caffeine has no `close()`.
+- **After `close()`** every operation throws, except the reads metrics use; Caffeine has no `close()`.
 - **`weakKeys()`, `weakValues()` and `softValues()` are rejected** (see the builder section).
 
 How each method behaves distributed: see "Reading and writing methods".
@@ -3320,6 +3316,12 @@ heartbeat and supervision bound what they would otherwise have to.
   last one closes them). It is idempotent; loads in flight are discarded.
 - After `close()` every operation throws `IllegalStateException`, including `asMap()` and its views: a closed cache
   that went on working locally would serve outdated values without any error.
+- Except the reads that metrics use (decided 2026-11-28, with the Micrometer integration): `stats()`,
+  `estimatedSize()`, `policy().isRecordingStats()` beside `synchronizationState()` and `distributedStats()`. A
+  registry keeps a cache's meters after it is closed (Spring drops and closes caches on `resetCaches` and
+  `removeCache` while Spring Boot's meters stay), and Micrometer's function counters pass a reader's exception on, so
+  one closed cache would fail every scrape of the registry. They read local state only and serve no value. `policy()`
+  itself answers, and each of its methods but `isRecordingStats()` checks.
 - Frameworks close it themselves (Spring calls `close()` on `AutoCloseable` beans; tests use try-with-resources).
 
 **No stop and restart.** Today's `stopSynchronization()` / `startSynchronization()` are dropped: a stopped cache
@@ -5501,7 +5503,8 @@ there, not only for Caffeine's API.
 - **Public API only:** an integration uses `DistributedCaffeine`, the `Distributed*` interfaces, hashers and
   serializers, never an `Internal*` class or the SPI. It stays thin, and could move to an artifact of its own
   without a change in the core. `ArchitectureTest` is extended to enforce it, as it does the adapters' boundary. One
-  exception, by reflection: the Spring manager reads and replaces the builder's hash provider (see "Spring" below).
+  exception, by reflection: the Spring manager reads and replaces the builder's hash provider (see "Spring" below). An
+  integration may use another's public classes (Spring Boot's provider binds `DistributedCaffeineMetrics`).
 - **A framework's quirks stay in its package:** the core knows no framework type. What a framework needs of the cache
   (Spring's `SimpleKey` as a key, its `NullValue` as a value) is handled in its integration.
 - **No mechanism of its own:** an integration adds no guarantee and no store access; it builds caches, registers
@@ -5611,13 +5614,56 @@ Redis and none of the other gains.
 it); `SimpleCacheManager` with hand-built caches as the documented way (no caches by name, nobody closes them);
 `SimpleKey` hashing in the core (a Spring type in the core).
 
-**Which framework through which integration** (checked 2026-11-18, their documentation):
+**Micrometer: `DistributedCaffeineMetrics`.**
+
+*Built 2026-11-28. Tested on Micrometer 1.18 and 1.14 (the binder; Spring Boot 3.4's), the provider on Spring Boot
+4.2.*
+
+One binder for all of a cache's metrics, in `...integration.micrometer`, `micrometer-core` optional:
+`DistributedCaffeineMetrics.monitor(registry, cache, "products", tags)`, shaped like Micrometer's
+`CaffeineCacheMetrics.monitor`, for `DistributedCache` and `DistributedAsyncCache` (its synchronous view).
+- **Combined, not a binder of the distributed metrics only** (decided 2026-11-23): one registration that cannot be
+  half forgotten, tags guaranteed to match, and no code of ours for the local part. The local part is Micrometer's
+  `CaffeineCacheMetrics` on the cache as it is (a `DistributedCache` is a Caffeine `Cache`), so dashboards built for
+  Caffeine work unchanged and follow Micrometer's changes.
+- **Names:** under `cache.`, as Micrometer's cache meters, with the tag `cache`. A tag where its values partition one
+  count that sums sensibly (`cache.store.gets` by `result`, `cache.messages` by `kind`, `cache.copies.dropped` by
+  `cause`, `cache.revalidations` by `result`, `cache.source.loads` and `cache.store.maintenance` by `kind`); a name of
+  its own otherwise. Store reads and writes are function timers (count and total time). `revalidatedCount` has no
+  meter, being the sum of its two tags. `DistributedCaffeineMetricsTest` checks that every count has a meter, so a new
+  counter in `DistributedStats` cannot be left out.
+- **The synchronization state** is a gauge per state (`state` tag, 1 for the current one), so an alert reads one series
+  (`state="degraded"`) and the states stay readable without a value mapping.
+- **Without `recordStats()`** only the state is bound, as Micrometer binds nothing of Caffeine's counts then (zeros
+  would read as idle). What Micrometer binds of its own then differs by its version (1.14 binds no `cache.size`).
+- **Reading:** every meter reads one `distributedStats()` snapshot (a sum of each counter), at a scrape's pace. The
+  meters hold the cache weakly (Micrometer's function meters), and the reads they use answer after `close()` (see
+  "Lifecycle: build, run, close").
+
+**Spring Boot: `DistributedCaffeineCacheMeterBinderProvider`**, in `...integration.spring`, a bean beside the manager.
+Spring Boot binds every cache of every `CacheManager` at startup through `CacheMetricsRegistrar`, which asks the
+`CacheMeterBinderProvider` beans in order and binds the first binder returned (checked on 4.2's classes); its own
+`CaffeineCacheMeterBinderProvider` binds any `CaffeineCache`, and so the manager's caches with the local metrics alone.
+Ours returns the combined binder for a `CaffeineCache` whose native cache is a `DistributedCache` (the synchronous
+view in async mode too), `null` for any other, and comes first (`Ordered.HIGHEST_PRECEDENCE`), so each meter is bound
+once, from one place; `DistributedCaffeineCacheMeterBinderProviderTest` runs Boot's auto-configuration with and
+without it. Spring Boot 4 only: the interface moved from `spring-boot-actuator`
+(`org.springframework.boot.actuate.metrics.cache`) to `spring-boot-cache` (`org.springframework.boot.cache.metrics`)
+in 4.0, and one class cannot implement both. A bean rather than an auto-configuration of ours (the user's decision,
+2026-11-28): the application decides whether its caches report the distributed metrics, as it declares the manager.
+The Spring 6.2 check by hand (`-Dspring.version=6.2.19`) leaves out the provider's test, as Spring Boot 4 needs
+Spring 7.
+
+**Which framework through which integration** (checked 2026-11-18, their documentation; EclipseLink and Cayenne
+added 2026-11-28 from knowledge, see below):
 
 | Framework                                   | How its caches plug in                                                                                                          | Served by                                                         |
 |---------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------|
 | Spring                                      | its `Cache` abstraction; `CaffeineCacheManager` builds Caffeine caches                                                          | `DistributedCaffeineCacheManager` (after 0.9.0)                   |
 | Micronaut                                   | `micronaut-cache-caffeine` builds caches from `micronaut.caches.<name>.*`; a backend is a set of `SyncCache` beans              | an integration of its own, once asked for (*on demand*)           |
 | Hibernate (second-level cache)              | `hibernate-jcache`, or a `RegionFactory` of its own                                                                             | a `RegionFactory`, once asked for (*on demand*)                   |
+| EclipseLink (shared cache)                  | no cache SPI and no JCache binding; `CacheInterceptor` around its identity maps, or its own cache coordination                  | a `CacheInterceptor`, on a concrete request only (*on demand*)    |
+| Apache Cayenne (query cache)                | its `QueryCache`, with a JCache implementation of its own; the object cache has no plug-in point                                | a JCache provider (*on demand*)                                   |
 | Jakarta EE                                  | no cache standard of its own; JCache with the JSR-107 annotations through CDI                                                   | none: only a JCache provider would serve it (*on demand*)         |
 | Quarkus                                     | `quarkus-cache` (Caffeine by default; Redis and Infinispan as extensions of their own)                                          | an extension of its own, an artifact apart (*on demand*)          |
 | Vert.x, Dropwizard, Ktor and the like       | no cache abstraction: the application uses a cache directly                                                                     | the plain API, a Caffeine `Cache`, already a drop-in              |
@@ -5633,6 +5679,43 @@ second-level cache, Spring and Micronaut call `get`, `put`, `remove` and `clear`
 neither iterate nor listen. So each gets a thin integration at its own plug-in point when asked for, as Spring has,
 promising what the library keeps; the JCache provider stays designed (below) and on demand, for a user asking for
 JCache itself. The cost: Jakarta EE, whose only cache standard is JCache, has no integration until then.
+
+**The other ORMs: EclipseLink and Apache Cayenne (noted 2026-11-28, from knowledge, to verify against their sources
+before building).** A Hibernate integration does not call for one per ORM: each is judged on its own and built on
+demand, and the three plug in differently.
+- **Hibernate** has an SPI made for third-party caches (`RegionFactory`), and caches entities disassembled (arrays of
+  plain values, associations as ids), a form made to be serialized, which is what a store holds. Its providers are
+  many: any JCache provider through `hibernate-jcache` (Ehcache 3, Hazelcast, Infinispan, Redisson, Coherence CE,
+  Caffeine's `jcache`, local only), and native ones from Infinispan (WildFly's default), Hazelcast, Redisson,
+  Coherence and Ignite (less active); Ehcache 2's left with Hibernate 6. A crowded field: ours would stand out by
+  Caffeine locally over the databases teams run already, with no cache cluster to operate.
+- **EclipseLink** has no SPI of that kind. Its one hook into the shared cache is `CacheInterceptor`
+  (`@CacheInterceptor`), wrapping its identity maps, and it fits a store poorly: the identity map holds `CacheKey`s with
+  the built entity objects (references to other cached entities, lazy-loading value holders, woven fields), so a store
+  would hold serialized live object graphs; `CacheKey` carries read and write locks taken while a transaction merges
+  into the shared cache, per JVM, which a store-backed cache cannot make cluster-wide; and its methods follow
+  EclipseLink's internals, documented mainly by the one product using them. That product is Oracle's TopLink Grid
+  (Coherence), commercial, and the only distributed shared cache for EclipseLink known; Hazelcast, Infinispan, Redisson
+  and Ehcache offer none. Everyone else uses EclipseLink's own cache coordination (invalidations or changes sent between
+  instances over JMS, RMI, JGroups since 2.6, Hazelcast on Payara; the last two less certain). Coordination with a
+  transport of ours (`TransportManager`) would use the library as a message channel, not as a cache: there is no public
+  message bus, the messages carry hashes only, and it would add a mechanism without the store's guarantees (see
+  "Positioning and the complexity budget"). So: possible through `CacheInterceptor`, at the cost of serializing live
+  entity graphs and an answer to the per-JVM locks; harder than Hibernate for less gain. On demand, for a concrete
+  request only.
+- **Apache Cayenne** has a query cache behind its `QueryCache` interface, with a JCache implementation of Cayenne's
+  own, and an object cache that is internal, kept in step across instances by its own event bridges (JMS, JGroups),
+  with no plug-in point. A JCache provider would serve the query cache with nothing Cayenne-specific.
+
+Through JCache: Hibernate (`hibernate-jcache`), Cayenne's query cache, Spring's `JCacheCacheManager`, Micronaut's
+JCache module and Jakarta EE applications would be served by one provider; EclipseLink not (its shared cache has no
+JCache binding, and JPA's `Cache` interface is a control API, evicting and asking, not a plug-in point), nor Quarkus
+(`quarkus-cache` does not use JCache). The JCache provider's costs stay as designed: events for this instance's own
+changes only, `iterator()` and `removeAll()` per instance without a store scan, access expiry and read statistics
+local, an explicit registration. For Hibernate the native `RegionFactory` stays the better way (access strategies
+mapped onto the cache's guarantees, none of JCache's per-instance parts in between). The order stays as decided:
+Hibernate first, natively, once asked for; a JCache provider once JCache itself is asked for, or users of Cayenne or
+Jakarta EE come; EclipseLink only on a concrete request, through `CacheInterceptor`.
 
 **Documentation first, integrations only at runtime plug-in points (decided 2026-11-23).** How heavy an integration
 gets depends on what the framework offers, not on the library. Every framework can already use the library as what
@@ -5699,6 +5782,23 @@ expiry is housekeeping the listener deliberately does not report. Only this inst
 `compute` deciding each operation knows key, value, old value and created vs. updated without any message. A provider
 with events for its own operations only is possible, as in-process implementations behave, but in a cluster users
 expect every instance's events, which this design cannot deliver cleanly.
+
+*Reachable, in parts (noted 2026-11-28):* the provider is on demand by decision, not blocked; what cannot be reached is
+JSR-107's full behaviour across instances, and only in parts:
+- across instances already: `get`, `put`, `remove`, `clear`, `removeAll()` (both `invalidateAll`, every entry on every
+  instance) and the atomic operations (`putIfAbsent`, `replace`, ...); expiry on creation and update through the
+  store's maximum age per entry (its creating variant on demand, see "Open work");
+- reachable with a store scan (a new SPI operation, on demand): `iterator()` over every entry, and the writer calls
+  (`CacheWriter.deleteAll(keys)`) and removed events of `removeAll()` for every key; without it, both for this
+  instance's copies only;
+- local only, as with every near cache: expiry on access (a read served from a copy reaches no store; shared, it
+  would cost a store write per read) and statistics;
+- not reachable cleanly: listener events for every instance's changes (above), the one part weaker than the near-cache
+  providers it would stand beside. None of them promises cluster-wide events without loss either (see "How others
+  deliver events").
+So a provider would stand at the level of Redisson's local caching and Hazelcast's and Infinispan's near caches, events
+the one weaker point and the consistency of the copies the stronger one. The TCK runs one instance and would hide the
+per-instance parts, not remove them, so they would be documented as such, not covered by a claim of compliance.
 
 **What:** a JSR-107 provider in `...integration.jcache` (`javax.cache:cache-api` 1.1, optional), for the frameworks that
 plug in caches through JCache: Hibernate's second-level cache (`hibernate-jcache`), Micronaut, and Spring on
@@ -5854,14 +5954,17 @@ cannot answer cheaply, or at all:
 - **Every key of the cache:** `iterator()` over all entries, and `removeAll()` without keys, which calls
   `CacheWriter.deleteAll(keys)` and fires a removed event per entry (unlike `clear()`, silent by definition), need the
   cache's keys; the SPI reads rows by hash only (the scan of polled stores covers a time window, and not every store has
-  one), and `asMap()` iterates this instance's copies. Decided for the first version: both cover this instance's copies,
-  a partial guarantee stated in the Javadoc (the TCK runs one instance and does not see it; Hibernate, Spring and
-  Micronaut do not iterate caches). Recorded as a candidate: a scan of all of a cache's rows, paged, for every adapter,
-  which would also give a complete `asMap()` view.
+  one), and `asMap()` iterates this instance's copies. Decided for the first version: `iterator()` covers this
+  instance's copies, and `removeAll()` removes every entry on every instance (`invalidateAll`) but calls the writer and
+  fires events for this instance's copies only, a partial guarantee stated in the Javadoc (the TCK runs one instance and
+  does not see it; Hibernate, Spring and Micronaut do not iterate caches). Recorded as a candidate: a scan of all of a
+  cache's rows, paged, for every adapter, which would also give a complete `asMap()` view.
 - **An expiry time per entry, kept across updates:** `CreatedExpiryPolicy` (an update does not extend it),
   `Duration.ZERO` at creation (not stored at all, checked by the TCK), and every policy treating creation and update
   apart; the store has one maximum age per cache, counted from the last write, so an instance reading a row later cannot
-  tell when the entry was created. Open, with a recommendation:
+  tell when the entry was created. Settled since: the field in the store is built as the maximum age per entry (0.10.0,
+  one age per write), and keeping it across updates is planned as a read and a conditional write ("Keep on update",
+  below). The choice as it was weighed:
   - **A field in the store (recommended):** a per-entry expiry time in every row, so that maintenance expires, deletes
     and announces each row at its own time (`EXPIRED` reaching the other instances and the change listener when due,
     rows not left until the maximum age) and reads filter expired rows in the store, as for the maximum age. Useful
@@ -5884,12 +5987,66 @@ Redisson's scripts do, so they read and write conditionally, two round trips (on
 does; Hazelcast takes one, running them on the owner. Access expiry stays per instance: extending it everywhere would
 take a write per read.
 
+**Keep on update (noted 2026-11-28): read and write conditionally, planned; a guarded keep in the store, the
+optimization.** JSR-107's `ExpiryPolicy` keeps an entry's expiry where `getExpiryForUpdate()` returns `null`:
+`CreatedExpiryPolicy`, `AccessedExpiryPolicy` and any custom policy doing so (`ModifiedExpiryPolicy`,
+`TouchedExpiryPolicy` and `EternalExpiryPolicy` need no keep). The TCK tests them, so a provider without them is no
+JCache implementation; skipping them with a refusal suits only a provider for frameworks, which the framework
+integrations serve better. The others keep it centrally: each entry carries an absolute expiry time, and an update
+replaces or leaves it (Caffeine's `Expirable`, Hazelcast's record on the owning member, Redisson's sorted set left alone
+by its Lua script, Ehcache 3's own `ExpiryPolicy`; from knowledge). Here the store holds that time already (the maximum
+age per entry), but a keep decided by the store failed on 2026-11-21 (see "Maximum age per entry", level 3): a write of
+a key not held here cannot know its copy's time, and a row an `invalidateAll` hid still holds its time, which an update
+would keep. The others have neither problem, as their central side decides and knows the time, and their `clear`
+deletes.
+- **Planned: a read, then a conditional write,** for every write whose expiry depends on whether the entry exists: where
+  the policy's `getExpiryForCreation()` and `getExpiryForUpdate()` differ (a keep, `null` on update, or two different
+  durations; both take no arguments, so the provider compares them once), and where a listener on this instance's
+  changes needs created against updated, whatever the policy. A write of a key not known to exist pays as well, as only
+  the read tells creation from update. The read shows whether the row is visible through the cut-off, its age and its
+  own maximum age; a hidden or missing row is a creation; the write sets the duration that applies, for a keep what is
+  left (the maximum age less the age, both on the store's clock, so no skew), explicitly and conditional on the version
+  read. Exact, the same on every store, no SPI change and no branch in the store: every write still sets its time, the
+  rule that keeps the maximum age per entry cheap (a store choosing between two durations by the row's state would meet
+  the hidden rows as a keep does). Two round trips (one with a trusted copy), paid only there, as `replace` and the
+  entry processors pay them; operations reading anyway (`getAndPut`, `replace`, `putIfAbsent`, the entry processors) pay
+  nothing extra. One write per `put`, as today, where creation and update agree and no listener asks:
+  `EternalExpiryPolicy`, `ModifiedExpiryPolicy`, `TouchedExpiryPolicy`, fixed durations, what the frameworks use. To
+  prove by a property test before relying on it: an `invalidateAll` or a write between the read and the write (the
+  version should catch both).
+- **The optimization, if that round trip is measured as a cost: a keep in the store, guarded by the cut-off the instance
+  knows.** The write carries the instance's cut-off, and the store keeps the row's time only for a row written after it,
+  else sets the creation duration: a comparison with a parameter on every store (SQL `CASE`, MongoDB's update pipeline,
+  the Lua script), no read of the control row. A key held here keeps its copy's time; a key not held installs no copy,
+  so the next read fetches the row's time. One round trip. Its races err early, never late: a newer `invalidateAll` not
+  yet known keeps an earlier time (a miss and a load); a held copy older than a rewrite elsewhere keeps its time until
+  that write's message or the row's expiry drops it, a new race to analyse. An SPI change for every adapter.
+  `currentDuration` (level 3's third problem) does not arise: JSR-107's policy never gets the current duration.
+- **Pruning changes neither.** Rows hidden by the cut-off are deleted in the background already (see "Rows hidden by the
+  cut-off: deleted silently"), so they exist until maintenance reaches them, and the guard stays needed; pruning only
+  makes the race rarer. A pruning inside the call, as the sweep before 2026-10-28, leaves them during the sweep (deleted
+  by key and version, so a keep landing meanwhile rewrites an old row with its old time and survives), unless writes
+  waited for it (a lock across instances), and brings back what the cut-off removed (an O(n) call in the caller's
+  thread, an event per row on MongoDB).
+- **Caffeine's `currentDuration` with the same mechanism (noted 2026-11-28):** a Caffeine-style `Expiry` for the store's
+  age, whose `expireAfterUpdate(key, value, currentTime, currentDuration)` returning `currentDuration` keeps, could be
+  fed the row's remaining time by the same read. Unlike JSR-107's `null`, it does not say when it is needed: the
+  function may return, halve or ignore it, so every update of such a cache needs the remaining time before the write (a
+  conditional write on a trusted copy's lifetime, a read and a conditional write for a key not held here), against the
+  rule that a `put` reads nothing extra (2026-10-28). Acceptable only opt-in and apart from
+  `withMaximumAgePerEntry((key, value) -> age)`, which stays as it is: (1) a variant taking such an `Expiry`, every
+  update of its caches paying; or (2) a declarative form without `currentDuration`, such as "creating" (a fixed time
+  from creation, not extended by updates), which names the keep as JSR-107's `null` does and covers the main use, at the
+  same cost per update. Both additive. Not now: it is the Open work item on creation, update and keep, on demand; built
+  with the JCache provider, the mechanism comes with it and (2) is then a small step for plain users; (1) only on a
+  concrete request.
+
 **So the extensions it would use are core features of their own** (see "Open work": "The write telling what it replaced"
 under Performance, "A scan of all of a cache's rows" under Features, and "Maximum age per entry", built in 0.10.0 with
-one age per write; its creation and update with keep are level 3 there), each judged and measured for every user, JCache becoming cheaper and more complete with them. Without any the
-provider still works: reads where the answers are needed, `iterator()` and `removeAll()` over this instance's copies,
-and expiry per entry where it differs from the store's maximum age (`CreatedExpiryPolicy`'s creation time kept across
-updates) held by this instance's copies only, as access expiry is; `Duration.ZERO` at creation needs nothing (the entry
+one age per write), each judged and measured for every user, JCache becoming cheaper and more complete with them.
+Without any the provider still works: reads where the answers are needed, `iterator()` over this instance's copies,
+`removeAll()` removing every entry on every instance but calling the writer and firing events for this instance's copies
+only, and keep on update by a read and a conditional write (above); `Duration.ZERO` at creation needs nothing (the entry
 is not written at all).
 
 **Acceptance: the JSR-107 TCK (decided 2026-11-20), as in Caffeine's build** (its `tckTest` suite unpacks the TCK test
@@ -7381,3 +7538,5 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
   write, `withMaximumAgePerEntry`); an SPI and layout change in 0.10.0;
 - **built 2026-11-24** (see "Catching up after a gap"): installing what a check read (noted 2026-11-12), on every
   read in every mode and in the background pass in `UPDATE` mode only;
+- **built 2026-11-28** (see "Integrations", "Micrometer"): the Micrometer integration, one combined binder
+  (`DistributedCaffeineMetrics`) and a Spring Boot provider beside the manager;

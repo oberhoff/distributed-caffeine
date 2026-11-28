@@ -80,3 +80,12 @@ endpoint; read replicas and reader endpoints take no writes. Where an endpoint i
 `networkaddress.cache.ttl` of 60 seconds or less in the JVM lets reconnecting reach the new primary in time. Polling
 costs one query per poll interval and application instance, also while nothing changes, which services billed per
 request count.
+
+By their documentation (not tested against them):
+
+* PlanetScale: With safe migrations on, tables are created through deploy requests only, so the cache cannot create its
+  table. Building fails with the DDL to run, which is then deployed like any other schema change.
+* ProxySQL: In front of MySQL or Aurora, a query reading a server variable ends multiplexing for its connection, which
+  then keeps a server connection of its own. The adapter reads two (`@@server_id`, `@@read_only`) when a cache is built,
+  so this concerns the connections used then.
+* Azure Database for MariaDB is being retired and is not supported.

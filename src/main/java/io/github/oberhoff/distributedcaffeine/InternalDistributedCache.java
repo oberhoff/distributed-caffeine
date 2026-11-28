@@ -93,15 +93,17 @@ class InternalDistributedCache<K, V> implements DistributedCache<K, V> {
         core.invalidateAll();
     }
 
+    // estimatedSize, stats and policy answer after close too: metrics read them on every scrape, and meters bound to a
+    // closed cache (Spring drops and closes caches while the registry keeps their meters) would otherwise fail the
+    // whole scrape, since Micrometer's function counters pass exceptions on. Each reads local state only
+
     @Override
     public long estimatedSize() {
-        core.checkOpen();
         return core.l1().synchronous().estimatedSize();
     }
 
     @Override
     public CacheStats stats() {
-        core.checkOpen();
         return core.l1().synchronous().stats();
     }
 
@@ -119,7 +121,7 @@ class InternalDistributedCache<K, V> implements DistributedCache<K, V> {
 
     @Override
     public Policy<K, V> policy() {
-        core.checkOpen();
+        // its methods check themselves, except isRecordingStats (see above)
         return policy;
     }
 

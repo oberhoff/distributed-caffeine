@@ -143,7 +143,8 @@ public interface DistributedCache<K, V> extends Cache<K, V>, AutoCloseable {
 
     /**
      * Closes this cache instance and releases its connections to the store. The local copies are dropped without
-     * notifying the removal listener. Afterwards every operation throws {@link IllegalStateException}, except
+     * notifying the removal listener. Afterwards every operation throws {@link IllegalStateException}, except the
+     * reads that metrics use: {@code stats()}, {@code estimatedSize()}, {@code policy().isRecordingStats()},
      * {@code distributedPolicy().synchronizationState()} and {@code distributedStats()}. Idempotent.
      */
     @Override

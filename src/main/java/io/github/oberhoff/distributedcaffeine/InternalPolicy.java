@@ -58,6 +58,7 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
         this.policy = core.l1().synchronous().policy();
     }
 
+    // answers after close, for metrics (InternalDistributedCache); every other method checks, directly or by wrap
     @Override
     public boolean isRecordingStats() {
         return policy.isRecordingStats();
@@ -85,6 +86,7 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
 
     @Override
     public Optional<Eviction<K, V>> eviction() {
+        core.checkOpen();
         return policy.eviction().map(EvictionView::new);
     }
 
@@ -93,6 +95,7 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
 
     @Override
     public Optional<FixedExpiration<K, V>> expireAfterAccess() {
+        core.checkOpen();
         InternalExpiry<K, V> emulated = emulated();
         if (emulated == null) {
             return policy.expireAfterAccess().map(FixedExpirationView::new);
@@ -103,6 +106,7 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
 
     @Override
     public Optional<FixedExpiration<K, V>> expireAfterWrite() {
+        core.checkOpen();
         InternalExpiry<K, V> emulated = emulated();
         return emulated == null ? policy.expireAfterWrite().map(FixedExpirationView::new)
                 : Optional.of(new EmulatedExpirationView(emulated, false));
@@ -110,6 +114,7 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
 
     @Override
     public Optional<VarExpiration<K, V>> expireVariably() {
+        core.checkOpen();
         return emulated() != null ? Optional.empty() : policy.expireVariably().map(VarExpirationView::new);
     }
 
@@ -121,6 +126,7 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
 
     @Override
     public Optional<FixedRefresh<K, V>> refreshAfterWrite() {
+        core.checkOpen();
         return policy.refreshAfterWrite().map(FixedRefreshView::new);
     }
 

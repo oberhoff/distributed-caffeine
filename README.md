@@ -284,8 +284,7 @@ Note: No mode creates a copy on an instance that doesn't hold the key yet; `UPDA
 
 Keys are identified across instances by a hash. Keys of type `String`, `Long`, `Integer` or `UUID`, and enum constants,
 have a built-in hash; other keys need one of the two ways below, or their first use fails with an
-`IllegalStateException`. The built-in hashes follow a format fixed for good (`Hasher.builtInHash`, recorded in each
-store as `xxh3-128/1`), so stored hashes stay the same across releases.
+`IllegalStateException`.
 
 If the key class cannot or should not be changed, a hash provider can be configured. The supplied hasher computes the
 hash from the values of the key.
@@ -310,6 +309,7 @@ public class Key implements Hashable {
         return hasher.get()
                 .putUUID(this.id)
                 .putLong(this.version)
+                ...
                 .getHash();
     }
 }
@@ -317,8 +317,7 @@ public class Key implements Hashable {
 
 Note: Hashing must be equivalent to key equality (`equals()`-semantics) and stable across instances, so all values
 relevant for key equality (and only those) should be put into the hasher. A hash provider takes precedence over
-`Hashable` and the built-in types; `hasher.putHash(Hasher.builtInHash(part))` puts a key's part of a built-in type as
-the cache hashes it.
+`Hashable` and the built-in types.
 
 #### Serialization
 
@@ -328,8 +327,8 @@ Keys and values are serialized for the store, as bytes, text or JSON:
   [Apache Fory](https://github.com/apache/fory). `JavaObjectSerializer` uses
   [Java Object Serialization](https://docs.oracle.com/en/java/javase/17/docs/specs/serialization/index.html).
 * **Text:** `StringSerializer.ofString()`, `ofLong()`, `ofInteger()` and `ofUUID()` store those types readably.
-* **JSON:** `JacksonSerializer` stores JSON as text or, on MongoDB and PostgreSQL, in the store's own JSON type, using
-  [Jackson](https://github.com/FasterXML/jackson).
+* **JSON:** `JacksonSerializer` stores JSON as text, using [Jackson](https://github.com/FasterXML/jackson). With
+  `storeAsNativeJson` set, it stores JSON in the store's own JSON type on MongoDB and PostgreSQL.
 
 A custom serializer implements `ByteArraySerializer`, `StringSerializer` or `JsonSerializer`, for bytes, text or JSON.
 
@@ -341,9 +340,9 @@ DistributedCache<Key, Value> cache = DistributedCaffeine.newBuilder(adapter)
         .build();
 ```
 
-Note: The byte serializers take the class to create from the stored bytes, so whoever can write to the store can choose
-it. If the store's access cannot be trusted, use `ForySerializer.allowing(...)` or `JavaObjectSerializer.allowing(...)`,
-which accept only the listed classes; the text and JSON serializers decode only into the type they were given.
+Note: The byte serializers create whatever classes the stored bytes name, so whoever can write to the store chooses
+them. If the store's access cannot be trusted, use `ForySerializer.allowing(...)` or
+`JavaObjectSerializer.allowing(...)`.
 
 #### Negative caching
 
@@ -406,12 +405,14 @@ distributed stats count these values as `storeHitCount`, and the calls to the so
 
 ### Integrations
 
-An integration makes a framework build its caches as distributed ones, so that code using the framework's caching
-stays as it is. The framework is an optional dependency, like the drivers (see [Requirements](#requirements)):
+An integration connects the caches to a framework. The Spring integration makes Spring build its caches as distributed
+ones, so that code using Spring's caching stays as it is. The Micrometer integration reports each cache's local and
+distributed metrics. The framework is an optional dependency, like the drivers (see [Requirements](#requirements)):
 
-| Framework | Integration                       | Details                                                                                                 |
-|-----------|-----------------------------------|---------------------------------------------------------------------------------------------------------|
-| Spring    | `DistributedCaffeineCacheManager` | [Spring integration](src/main/java/io/github/oberhoff/distributedcaffeine/integration/spring/README.md) |
+| Framework  | Integration                       | Details                                                                                                         |
+|------------|-----------------------------------|-----------------------------------------------------------------------------------------------------------------|
+| Spring     | `DistributedCaffeineCacheManager` | [Spring integration](src/main/java/io/github/oberhoff/distributedcaffeine/integration/spring/README.md)         |
+| Micrometer | `DistributedCaffeineMetrics`      | [Micrometer integration](src/main/java/io/github/oberhoff/distributedcaffeine/integration/micrometer/README.md) |
 
 ### Settings by goal
 
@@ -590,6 +591,8 @@ serves the value no longer after its maximum age, and every instance drops its c
   dependency like the drivers.
 * Only if `DistributedCaffeineCacheManager` is used: `org.springframework:spring-context-support` (6.2 or newer), an
   optional dependency like the drivers.
+* Only if `DistributedCaffeineMetrics` is used: `io.micrometer:micrometer-core` (1.14 or newer), an optional dependency
+  like the drivers; for its Spring Boot provider, `org.springframework.boot:spring-boot-cache` (4 or newer) as well.
 
 ## Installation
 
