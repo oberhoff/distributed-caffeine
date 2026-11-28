@@ -424,7 +424,7 @@ class DistributedCaffeineCacheManagerTest {
         manager.setCacheSpecification("maximumSize=5,recordStats");
 
         assertThat(nativeCache(manager, "before")).as("the cache built before, replaced").isNotSameAs(before);
-        assertThatThrownBy(before::policy).as("and closed").isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(before::asMap).as("and closed").isInstanceOf(IllegalStateException.class);
         for (String name : new String[]{"before", "after"}) {
             Cache<Object, Object> cache = nativeCache(manager, name);
             assertThat(cache.policy().eviction()).as(name).hasValueSatisfying(

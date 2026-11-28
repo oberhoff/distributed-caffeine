@@ -115,8 +115,27 @@ name, and the setters that rebuild the caches (`setAllowNullValues`, `setAsyncCa
 `setAsyncCacheLoader`). The manager closes each cache it built once Spring has let go of it, releasing its connections.
 A custom cache registered with `registerCustomCache(...)` stays the application's to close.
 
+## Metrics
+
+Spring Boot's cache metrics bind the manager's caches as Caffeine caches, with the local metrics only. The provider
+binds all of each cache's metrics instead, local and distributed, as the
+[Micrometer integration](../micrometer/README.md) does. It is declared as a bean beside the manager:
+
+```java
+@Bean
+DistributedCaffeineCacheMeterBinderProvider distributedCaffeineMetrics() {
+    return new DistributedCaffeineCacheMeterBinderProvider();
+}
+```
+
+It comes before Spring Boot's own provider for Caffeine and leaves every cache that is not distributed to it. The meters
+carry Spring Boot's tags (`name`, `cache.manager`) beside `cache`. As with Caffeine, the counts need `recordStats()` on
+the builders. Spring Boot binds the caches known at startup, so the caches to monitor are best fixed with
+`setCacheNames(...)`.
+
 ## Versions
 
 Spring Framework 6.2 or newer, that is Spring Boot 3.4 or newer (see
 [Requirements](../../../../../../../../../README.md#requirements)). The manager builds on `CaffeineCacheManager`'s
-protected methods for creating caches, which it overrides.
+protected methods for creating caches, which it overrides. The metrics provider needs Spring Boot 4
+(`org.springframework.boot:spring-boot-cache`) and `io.micrometer:micrometer-core`.

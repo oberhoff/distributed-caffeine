@@ -16,7 +16,9 @@
 
 /**
  * The Spring integration: {@link DistributedCaffeineCacheManager} in place of Spring's {@code CaffeineCacheManager}.
- * Requires {@code org.springframework:spring-context-support}.
+ * Requires {@code org.springframework:spring-context-support}. {@link DistributedCaffeineCacheMeterBinderProvider}
+ * binds the caches' metrics through Spring Boot's cache metrics, and requires
+ * {@code org.springframework.boot:spring-boot-cache} and {@code io.micrometer:micrometer-core} as well.
  *
  * @author Andreas Oberhoff
  * @see <a href="https://github.com/oberhoff/distributed-caffeine">Distributed Caffeine on GitHub</a>
