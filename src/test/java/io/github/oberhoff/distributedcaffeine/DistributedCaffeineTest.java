@@ -52,7 +52,7 @@ class DistributedCaffeineTest {
                 .withCaffeine(caffeine -> caffeine.expireAfterWrite(Duration.ofMinutes(1)))
                 .withStore(store -> store.withMaximumAge(Duration.ofHours(1)).withMaximumSize(100)
                         .withMaintenanceInterval(Duration.ofSeconds(30)).withHeartbeatInterval(Duration.ofSeconds(5))
-                        .withOperationTimeout(Duration.ofSeconds(3)))
+                        .withSizeCountInterval(Duration.ofSeconds(20)).withOperationTimeout(Duration.ofSeconds(3)))
                 .withDistributionMode(DistributionMode.UPDATE)
                 .withNegativeCaching(Duration.ofSeconds(10));
 
@@ -60,10 +60,28 @@ class DistributedCaffeineTest {
         assertThat(builder.store().maximumSize()).isEqualTo(100);
         assertThat(builder.store().maintenanceInterval()).isEqualTo(Duration.ofSeconds(30));
         assertThat(builder.store().heartbeatInterval()).isEqualTo(Duration.ofSeconds(5));
+        assertThat(builder.store().sizeCountInterval()).isEqualTo(Duration.ofSeconds(20));
+        assertThat(DistributedCaffeine.newBuilder(adapter).store().sizeCountInterval()).as("by default")
+                .isEqualTo(Duration.ofMinutes(1));
+        assertThatThrownBy(() -> builder.withStore(store -> store.withSizeCountInterval(Duration.ZERO)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("sizeCountInterval");
         assertThat(builder.store().operationTimeout()).isEqualTo(Duration.ofSeconds(3));
         assertThat(builder.distributionMode()).isEqualTo(DistributionMode.UPDATE);
         assertThat(builder.negativeCachingExpiry()).isEqualTo(Duration.ofSeconds(10));
         assertThat(builder.caffeine().toString()).contains("maximumSize=10");
+    }
+
+    @Test
+    void a_size_count_interval_not_longer_than_the_operation_timeout_is_refused_at_build() {
+        DistributedCaffeine<String, String> builder = DistributedCaffeine.newBuilder(adapter)
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withStore(store -> store.withMaximumAge(Duration.ofHours(1)).withMaximumSize(100)
+                        .withSizeCountInterval(Duration.ofSeconds(5)).withOperationTimeout(Duration.ofSeconds(5)));
+
+        assertThatThrownBy(builder::build).isInstanceOf(IllegalStateException.class)
+                .hasMessage("The size count interval PT5S must be longer than the operation timeout PT5S, or a count "
+                        + "that takes the timeout overlaps the next one");
     }
 
     @Test

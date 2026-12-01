@@ -120,6 +120,16 @@ public abstract class AbstractContractTest {
             return true;
         }
 
+        /**
+         * Whether a scan pages in an order that writes do not change, so that it returns every row once
+         * ({@link Store#scan}); otherwise a row rewritten during a scan may come again.
+         *
+         * @return whether a scan returns every row once
+         */
+        default boolean scansOnce() {
+            return true;
+        }
+
         @Override
         default void close() {
         }

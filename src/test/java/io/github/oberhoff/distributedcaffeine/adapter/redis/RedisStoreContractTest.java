@@ -66,6 +66,12 @@ abstract class RedisStoreContractTest extends StoreContractTest {
                 return true;
             }
 
+            // a scan pages by write time, so a row rewritten during it comes again (RedisStore#scan)
+            @Override
+            public boolean scansOnce() {
+                return false;
+            }
+
             @Override
             public Store openStoreOfAnotherCache() {
                 return other.createStore(TestStoreSettings.of(Format.BINARY, Format.BINARY));

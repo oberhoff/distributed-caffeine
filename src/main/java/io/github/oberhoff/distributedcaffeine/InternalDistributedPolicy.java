@@ -20,6 +20,8 @@ import org.jspecify.annotations.Nullable;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.stream.Stream;
 
 import static java.util.Objects.requireNonNull;
 
@@ -63,6 +65,21 @@ final class InternalDistributedPolicy<K, V> implements DistributedPolicy<K, V> {
         @Override
         public Map<K, StoredValue<V>> getAll(Iterable<? extends K> keys) {
             return core.getAllFromStore(keys);
+        }
+
+        @Override
+        public Stream<Map.Entry<K, StoredValue<V>>> entries() {
+            return core.entriesFromStore();
+        }
+
+        @Override
+        public OptionalLong estimatedSize() {
+            return core.estimatedStoreSize();
+        }
+
+        @Override
+        public long estimatedSizeNow() {
+            return core.estimatedStoreSizeNow();
         }
 
         @Override

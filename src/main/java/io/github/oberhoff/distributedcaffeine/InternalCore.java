@@ -26,6 +26,7 @@ import io.github.oberhoff.distributedcaffeine.spi.Change;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeFeed;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
+import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
 import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
@@ -38,16 +39,22 @@ import org.jspecify.annotations.Nullable;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.OptionalLong;
 import java.util.Set;
+import java.util.Spliterator;
+import java.util.Spliterators;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -63,7 +70,10 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
 import static java.util.Objects.requireNonNull;
@@ -137,6 +147,19 @@ final class InternalCore<K, V> {
     // the value of a backdated control row (backdatedBytes), telling it from a full invalidateAll's
     private static final String BACKDATED = "backdated";
     private static final int REVALIDATION_BATCH = 1_000;
+    // the reserved row of the store's size, shared by every instance (estimatedStoreSize); a custom hash cannot equal
+    // it (hashes are hex), and maintenance, scans and counts leave reserved rows alone
+    static final String SIZE_HASH = "#size";
+    // what the row of SIZE_HASH holds besides a count: -1 while an instance counts and none is known, and what sizeOf
+    // makes of anything else it cannot read
+    private static final long ROW_COUNTING = -1;
+    private static final long ROW_UNREADABLE = -2;
+    // the row's value: the count and its own age when written, in milliseconds, as a JSON array (valid in every format
+    // of values: bytes, text, JSON). Its own age, as the row's age is reset by every write, the claim before a count
+    // too (sizeStep): a count that then fails would otherwise pass as fresh
+    private static final Pattern SIZE_VALUE = Pattern.compile("\\[\\s*(-?\\d+)\\s*,\\s*(\\d+)\\s*]");
+    // the rows of one page of entriesFromStore (Store#scan): one short read each, documented as up to 1,000
+    private static final int SCAN_PAGE = 1_000;
     // no copy dropped by a revalidation pass without its check (see check)
     private static final int KEEP_ALL = Integer.MIN_VALUE;
     private static final long REVALIDATION_PAUSE_MILLIS = 10;
@@ -287,6 +310,19 @@ final class InternalCore<K, V> {
     private volatile long maximumSize;
     private final boolean sizeBounded;
     private final Duration maintenanceInterval;
+    // the floor of the shared size's counts: how old it may be before a call refreshes it (estimatedStoreSize)
+    private final Duration sizeCountInterval;
+    // the store's size as this instance last learned it (estimatedStoreSize); null while it learned none
+    private final AtomicReference<@Nullable KnownSize> storeSize = new AtomicReference<>();
+    // whether this instance's last refresh of the size, or its last count, failed: then no size is answered until one
+    // succeeds (estimatedStoreSize)
+    private final AtomicBoolean sizeFailed = new AtomicBoolean();
+    // whether a refresh of the size runs on this instance: one at a time
+    private final AtomicBoolean refreshing = new AtomicBoolean();
+    // the count running on this instance, if any, which every count meanwhile joins (countShared)
+    private final AtomicReference<@Nullable CompletableFuture<Long>> counting = new AtomicReference<>();
+    // when a failure of the size was last logged (warnSize), 0 if never
+    private final AtomicLong sizeWarned = new AtomicLong();
     // how long a row is spared from size pruning at least (see DistributedCaffeine#pruneGrace): so that a load's write
     // on "missing" does not apply over a newer row pruned while the load ran (unless the load took longer), and,
     // polled, a write is never deleted before a poll could see it
@@ -328,7 +364,8 @@ final class InternalCore<K, V> {
                  @Nullable Loaders<K, V> loaders,
                  DistributionMode distributionMode,
                  @Nullable Duration negativeCachingExpiry, long maximumSize, Duration maintenanceInterval,
-                 Duration pruneGrace, Duration heartbeatInterval, int loadAttempts, InternalStatsCounter stats,
+                 Duration sizeCountInterval, Duration pruneGrace, Duration heartbeatInterval,
+                 int loadAttempts, InternalStatsCounter stats,
                  Runnable onClose, @Nullable Connector connector, InternalEnvironment environment) {
         this.environment = requireNonNull(environment);
         this.name = requireNonNull(name);
@@ -369,6 +406,7 @@ final class InternalCore<K, V> {
         this.maximumSize = maximumSize;
         this.sizeBounded = maximumSize != StoreConfigurer.UNBOUNDED_SIZE;
         this.maintenanceInterval = requireNonNull(maintenanceInterval);
+        this.sizeCountInterval = requireNonNull(sizeCountInterval);
         this.pruneGrace = requireNonNull(pruneGrace);
         this.heartbeatInterval = requireNonNull(heartbeatInterval);
         // on the store executor and the environment's time, as the rest of the core: Caffeine's defaults (the common
@@ -744,6 +782,317 @@ final class InternalCore<K, V> {
             }
         }
         return result;
+    }
+
+    // the store's values, a page at a time as the stream is consumed (Store#scan): each page a read through the guard,
+    // so timed, counted, and refused while the store does not answer; nothing kept between pages but the cursor, so an
+    // unfinished stream holds nothing. Each page's rows are judged against the control row read with them (at one
+    // instant), as every read is: a row at least as old as it was written at or before the last invalidateAll. A row
+    // whose key or value this instance cannot read is skipped and counted, as a read treats an unreadable value
+    Stream<Map.Entry<K, StoredValue<V>>> entriesFromStore() {
+        checkOpen();
+        Iterator<Map.Entry<K, StoredValue<V>>> pages = new Iterator<>() {
+
+            private final ArrayDeque<Map.Entry<K, StoredValue<V>>> page = new ArrayDeque<>();
+            private @Nullable String cursor;
+            private boolean done;
+
+            @Override
+            public boolean hasNext() {
+                // a page may hold nothing to show (rows hidden or unreadable) while the scan goes on
+                while (page.isEmpty() && !done) {
+                    fetch();
+                }
+                return !page.isEmpty();
+            }
+
+            @Override
+            public Map.Entry<K, StoredValue<V>> next() {
+                if (!hasNext()) {
+                    throw new NoSuchElementException();
+                }
+                return page.removeFirst();
+            }
+
+            private void fetch() {
+                checkOpen();
+                String after = cursor;
+                ScanPage read = guard.read(() -> store.scan(after, SCAN_PAGE, maximumAge));
+                Row control = read.control();
+                for (Row row : read.rows()) {
+                    clock.observe(row.version());
+                    if (control != null && row.age().compareTo(control.age()) >= 0) {
+                        continue;
+                    }
+                    Map.Entry<K, StoredValue<V>> entry = entryOf(row);
+                    if (entry != null) {
+                        page.addLast(entry);
+                    }
+                }
+                cursor = read.next();
+                done = cursor == null;
+            }
+        };
+        return StreamSupport.stream(Spliterators.spliteratorUnknownSize(pages, Spliterator.NONNULL), false);
+    }
+
+    // the store's size, shared by every instance through a reserved row (SIZE_HASH), refreshed by the calls
+    // (VISION.md, "The store's estimated size"). The call answers from memory only: it never waits and never asks the
+    // store, as a scrape must not wait for it (other caches report no size where they cannot count cheaply, or a
+    // local one). Where the count it knows is older than the interval, it refreshes it in the background: from the
+    // shared row where another instance counted since, else by counting. So the callers set the pace, anywhere in the
+    // cluster, and the interval is only the floor: at most one count per interval for all instances together, and none
+    // while nobody calls. The answer is the count as of about the previous call; a caller that needs the count of now
+    // counts (estimatedStoreSizeNow), as MongoDB's countDocuments beside estimatedDocumentCount. None before the first
+    // count, and none while the last refresh failed, so that a store not answering shows as none, not as a count
+    // passing as current
+    OptionalLong estimatedStoreSize() {
+        checkOpen();
+        KnownSize known = storeSize.get();
+        boolean failed = sizeFailed.get();
+        if ((known == null || failed || environment.nanoTime() - known.countedAt() >= sizeCountInterval.toNanos())
+                && refreshing.compareAndSet(false, true)) {
+            onStoreExecutor(this::refreshSize);
+        }
+        return known != null && !failed ? OptionalLong.of(known.count()) : OptionalLong.empty();
+    }
+
+    // the store counted now on the caller's thread, joining any count running on this instance. The count is known
+    // here and written to the shared row, so that the other instances take it, unless an invalidateAll moved the epoch
+    // meanwhile, as the count may hold values it hid; the caller gets it either way, a count taken during its call.
+    // Where the write of the row fails, the count is still known here and returned. A count that fails fails the
+    // background answer too, as a failed refresh does
+    long estimatedStoreSizeNow() {
+        checkOpen();
+        int nowEpoch = epoch.get();
+        long counted;
+        try {
+            counted = countShared();
+        } catch (StoreException e) {
+            sizeFailed.set(true);
+            throw e;
+        }
+        if (counted(counted, nowEpoch)) {
+            try {
+                writeSize(counted, Duration.ZERO);
+            } catch (StoreException e) {
+                warnSize("could not be shared", e);
+            }
+        }
+        return counted;
+    }
+
+    // a full invalidateAll, here or heard of: 0 at once, counted at the next refresh, which finds the shared count from
+    // before the control row. The epoch moved before, so a refresh in flight does not overwrite it (learned)
+    private void sizeAfterFullInvalidateAll() {
+        setKnown(0, Duration.ZERO);
+    }
+
+    // one refresh of the size, started by a call; on the store executor. A failure (the store not answering, the count
+    // failing or outlasting the operation timeout) is logged and answers none until a refresh succeeds; the next call
+    // tries again
+    private void refreshSize() {
+        try {
+            if (!closed) {
+                sizeStep(epoch.get());
+            }
+        } catch (StoreException e) {
+            // logged first, so that whoever sees no size finds the reason logged already
+            warnSize("could not be refreshed", e);
+            sizeFailed.set(true);
+        } catch (RuntimeException e) {
+            // closed meanwhile
+            sizeFailed.set(true);
+        } finally {
+            refreshing.set(false);
+        }
+    }
+
+    // the row read with the control row by the store's clock, one key read, never as expired. The row's age decides
+    // who counts when, so that the interval is the same for all instances: an instance counts only where the row is
+    // older than the interval, and otherwise takes what another counted. The count's own age tells a count from a
+    // claim written back before one.
+    // - from before the last full invalidateAll: 0 as of the cut-off, counted at once (no count of what is there now)
+    // - fresh, holding a count younger than the interval by its own age: known
+    // - fresh, holding a claim (ROW_COUNTING, or a count older than the interval by its own age): counted elsewhere;
+    //   nothing learned, the next call reads again
+    // - stale, or from before a backdated invalidateAll (invalidateAllBeforeMark, invalidateAllOlderThan, which keep
+    //   the values written since: 0 would be far off, the old count is near): counted, its count kept as the claim
+    // - none (the first count of a cache), or unreadable: counted
+    // No claim by a conditional write: the row is written back before the count, with the count's own age kept, so
+    // that every instance reading it after that finds it fresh and leaves the count to this one. Two instances count
+    // together only if both read it stale within one round trip, which costs one count more and writes the same
+    // answer
+    private void sizeStep(int stepEpoch) {
+        Map<String, Row> read = guard.read(() -> store.read(List.of(SIZE_HASH, Store.CONTROL_HASH), Write.MAX_EXPIRY));
+        Row shared = read.get(SIZE_HASH);
+        Row control = read.get(Store.CONTROL_HASH);
+        if (shared == null) {
+            count(ROW_COUNTING, Duration.ZERO, stepEpoch);
+            return;
+        }
+        SharedSize held = sizeOf(shared);
+        boolean beforeCutoff = control != null && control.age().compareTo(shared.age()) <= 0;
+        if (control != null && beforeCutoff && isFull(control)) {
+            count(0, shown(control.age()), stepEpoch);
+            return;
+        }
+        if (!beforeCutoff && shown(shared.age()).compareTo(sizeCountInterval) < 0 && held.count() != ROW_UNREADABLE) {
+            if (held.count() >= 0 && held.age().compareTo(sizeCountInterval) < 0) {
+                learned(held.count(), held.age(), stepEpoch);
+            }
+            return;
+        }
+        if (held.count() >= 0) {
+            count(held.count(), held.age(), stepEpoch);
+        } else {
+            count(ROW_COUNTING, Duration.ZERO, stepEpoch);
+        }
+    }
+
+    // the row written back first (claim, with the count's own age) and the claimed count known meanwhile, then the
+    // count, tried once, known and written; an invalidateAll (or a gap) moving the epoch meanwhile drops it, as the
+    // count may hold values it hid, and the next call refreshes again. A count that fails leaves the row written back,
+    // which keeps the others from counting for an interval, after which one counts again: a count that keeps failing
+    // (a cache too large for the operation timeout) is tried once an interval. Where only the write of the count
+    // fails, it is still known here
+    private void count(long claim, Duration claimAge, int stepEpoch) {
+        writeSize(claim, claimAge);
+        if (epoch.get() != stepEpoch) {
+            return;
+        }
+        if (claim >= 0) {
+            setKnown(claim, claimAge);
+        }
+        long counted = countShared();
+        if (!counted(counted, stepEpoch)) {
+            return;
+        }
+        try {
+            writeSize(counted, Duration.ZERO);
+        } catch (StoreException e) {
+            warnSize("could not be shared", e);
+        }
+    }
+
+    // a count taken here: known, and the size answered again, unless the epoch moved since (learned)
+    private boolean counted(long size, int sizeEpoch) {
+        return learned(size, Duration.ZERO, sizeEpoch);
+    }
+
+    // a count learned, here or from the shared row: known, and the size answered again, unless the epoch moved since
+    // the read or count it comes from (an invalidateAll, whose 0 stays); whether it was taken
+    private boolean learned(long size, Duration age, int sizeEpoch) {
+        if (epoch.get() != sizeEpoch) {
+            return false;
+        }
+        setKnown(size, age);
+        sizeFailed.set(false);
+        return true;
+    }
+
+    // the more recent count wins: a row read after a count here may hold an older one (its write failed, say)
+    private void setKnown(long size, Duration age) {
+        KnownSize candidate = new KnownSize(size, environment.nanoTime() - age.toNanos());
+        storeSize.updateAndGet(current ->
+                current == null || candidate.countedAt() - current.countedAt() >= 0 ? candidate : current);
+    }
+
+    // a count, joining the one running on this instance if any: a refresh and estimatedStoreSizeNow, and any number
+    // of callers of it at once, cost one count; its failure reaches each of them
+    private long countShared() {
+        CompletableFuture<Long> mine = new CompletableFuture<>();
+        CompletableFuture<Long> running = counting.compareAndExchange(null, mine);
+        if (running != null) {
+            try {
+                return running.join();
+            } catch (CompletionException e) {
+                if (e.getCause() instanceof RuntimeException cause) {
+                    throw cause;
+                }
+                throw e;
+            }
+        }
+        try {
+            long counted = countStoreValues();
+            mine.complete(counted);
+            return counted;
+        } catch (RuntimeException e) {
+            mine.completeExceptionally(e);
+            throw e;
+        } finally {
+            counting.set(null);
+        }
+    }
+
+    // the store's count of values now (Store#countValues), tried once: a count outlasting the timeout outlasts it again
+    // at once
+    long countStoreValues() {
+        checkOpen();
+        return guard.readOnce(() -> store.countValues(maximumAge));
+    }
+
+    // a failure of the size logged, at most once per sizeCountInterval, naming the likely cause, since it is otherwise
+    // seen only as no size and storeFailureCount; the guard logs only where it opens
+    private void warnSize(String what, StoreException e) {
+        long now = environment.nanoTime();
+        long last = sizeWarned.get();
+        if ((last == 0 || now - last > sizeCountInterval.toNanos()) && sizeWarned.compareAndSet(last, now)) {
+            LOGGER.log(System.Logger.Level.WARNING, name + ": The store's size " + what + " (" + e.getMessage()
+                    + "); distributedPolicy().store().estimatedSize() answers none until a refresh succeeds. A cache "
+                    + "too large to count within the operation timeout needs a longer one "
+                    + "(StoreConfigurer#withOperationTimeout(Duration))");
+        }
+    }
+
+    // the count in the reserved row (or ROW_COUNTING) with its own age (SIZE_VALUE)
+    private void writeSize(long size, Duration age) {
+        Write write = Write.value(SIZE_HASH, controlBytes(keySerializer.format()),
+                ("[" + size + "," + age.toMillis() + "]").getBytes(StandardCharsets.UTF_8), clock.fresh());
+        advance(new LinkedHashMap<>(Map.of(SIZE_HASH, write)), false);
+    }
+
+    // the count a row of SIZE_HASH holds (or ROW_COUNTING, or ROW_UNREADABLE if it holds nothing this version can
+    // read), and its own age now: its age when written plus the row's
+    private static SharedSize sizeOf(Row row) {
+        byte[] value = row.value();
+        if (row.state() != State.VALUE || value == null) {
+            return new SharedSize(ROW_UNREADABLE, Duration.ZERO);
+        }
+        Matcher matcher = SIZE_VALUE.matcher(new String(value, StandardCharsets.UTF_8).trim());
+        try {
+            if (matcher.matches()) {
+                long size = Long.parseLong(matcher.group(1));
+                if (size >= 0 || size == ROW_COUNTING) {
+                    return new SharedSize(size, shown(row.age()).plusMillis(Long.parseLong(matcher.group(2))));
+                }
+            }
+        } catch (NumberFormatException e) {
+            // out of range: unreadable
+        }
+        return new SharedSize(ROW_UNREADABLE, Duration.ZERO);
+    }
+
+    // a count as the shared row holds it, with its own age at the read
+    private record SharedSize(long count, Duration age) {
+    }
+
+    // a count as this instance knows it, with when it was counted (System.nanoTime() of the environment)
+    private record KnownSize(long count, long countedAt) {
+    }
+
+    // a scanned row as an entry, or null if its key or value cannot be read here (counted as unreadable either way)
+    private Map.@Nullable Entry<K, StoredValue<V>> entryOf(Row row) {
+        K key;
+        try {
+            key = keySerializer.deserialize(row.key());
+        } catch (InternalSerializer.SerializationException e) {
+            stats.increment(Counter.UNREADABLE_ROW);
+            unreadable(e);
+            return null;
+        }
+        V value = deserializeOrNull(row);
+        return value == null ? null : Map.entry(key, new StoredValue<>(value, shown(row.age())));
     }
 
     // writes
@@ -1207,6 +1556,7 @@ final class InternalCore<K, V> {
             clearing.unlockExclusive();
             distrustWithinAllowance();
         }
+        sizeAfterFullInvalidateAll();
         // a put after this call returns must be written after the control row by the store's clock, also where that is
         // a wall clock stepping back a little or counting in milliseconds: waited out here, so that no put pays for it
         // (in nanoseconds: a clock counting in microseconds allows for less than a millisecond, which is still more
@@ -2374,8 +2724,12 @@ final class InternalCore<K, V> {
         return true;
     }
 
-    // a message of the heartbeat or of the control row, applied: false for a message of a key
+    // a message of the heartbeat or of the control row, applied, or of the shared size, ignored: false for a message
+    // of a key
     private boolean appliedAsSignal(Change message) {
+        if (SIZE_HASH.equals(message.hash())) {
+            return true;
+        }
         if (InternalHeartbeat.HASH.equals(message.hash())) {
             if (heartbeat != null) {
                 heartbeat.received(message.version());
@@ -2796,6 +3150,7 @@ final class InternalCore<K, V> {
         }
         if (dropBelow != KEEP_ALL && isFull(read.get(Store.CONTROL_HASH))) {
             dropOlder(dropBelow);
+            sizeAfterFullInvalidateAll();
             toCheck.values().removeIf(held -> {
                 InternalValue<V> value = completedValue(held);
                 return value != null && value.epoch() < dropBelow;

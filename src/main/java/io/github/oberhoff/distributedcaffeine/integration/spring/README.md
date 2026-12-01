@@ -129,9 +129,9 @@ DistributedCaffeineCacheMeterBinderProvider distributedCaffeineMetrics() {
 ```
 
 It comes before Spring Boot's own provider for Caffeine and leaves every cache that is not distributed to it. The meters
-carry Spring Boot's tags (`name`, `cache.manager`) beside `cache`. As with Caffeine, the counts need `recordStats()` on
-the builders. Spring Boot binds the caches known at startup, so the caches to monitor are best fixed with
-`setCacheNames(...)`.
+carry the tag `cache` with the cache's name, and Spring Boot's tags: `name`, the cache's name again, and
+`cache.manager`, the manager's bean name. As with Caffeine, the counts need `recordStats()` on the builders. Spring Boot
+binds the caches known at startup, so the caches to monitor are best fixed with `setCacheNames(...)`.
 
 ## Versions
 

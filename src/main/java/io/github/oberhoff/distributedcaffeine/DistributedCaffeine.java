@@ -443,6 +443,11 @@ public final class DistributedCaffeine<K, V> {
     // assigned, which Sonar does not take as non-null
     @SuppressWarnings({"java:S1181", "java:S4449"})
     private InternalCore<K, V> core(InternalCore.@Nullable Loaders<K, V> loaders) {
+        if (store().sizeCountInterval().compareTo(store().operationTimeout()) <= 0) {
+            throw new IllegalStateException("The size count interval " + store().sizeCountInterval() + " must be "
+                    + "longer than the operation timeout " + store().operationTimeout() + ", or a count that takes the "
+                    + "timeout overlaps the next one");
+        }
         InternalClaims.claim(adapter);
         Store created = null;
         try {
@@ -473,7 +478,8 @@ public final class DistributedCaffeine<K, V> {
                     valueSerializer, store().maximumAge(), forStoreOnly, store().maximumAgePerEntry(), executor,
                     caffeine.refreshAfterWrite(),
                     loaders, distributionMode(), negativeCachingExpiry, store().maximumSize(),
-                    store().maintenanceInterval(), pruneGrace(created instanceof InternalPollingStore),
+                    store().maintenanceInterval(), store().sizeCountInterval(),
+                    pruneGrace(created instanceof InternalPollingStore),
                     store().heartbeatInterval(), loadAttempts,
                     InternalStatsCounter.of(caffeine.isRecordingStats()),
                     () -> InternalClaims.release(adapter), connector, environment);

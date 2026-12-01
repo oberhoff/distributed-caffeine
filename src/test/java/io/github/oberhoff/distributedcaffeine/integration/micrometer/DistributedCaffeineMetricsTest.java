@@ -23,6 +23,7 @@ import io.github.oberhoff.distributedcaffeine.DistributedStats;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.micrometer.core.instrument.FunctionTimer;
+import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -35,6 +36,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.UnaryOperator;
@@ -137,7 +139,8 @@ class DistributedCaffeineMetricsTest {
 
         long meters = registry.getMeters().stream()
                 .map(meter -> meter.getId().getName())
-                .filter(name -> !LOCAL.contains(name) && !name.equals("cache.synchronization.state"))
+                .filter(name -> !LOCAL.contains(name) && !name.equals("cache.synchronization.state")
+                        && !name.equals("cache.store.size"))
                 .count();
         long counts = Arrays.stream(DistributedStats.class.getMethods())
                 .filter(method -> method.getReturnType() == long.class && method.getParameterCount() == 0)
@@ -147,7 +150,7 @@ class DistributedCaffeineMetricsTest {
     }
 
     @Test
-    void without_recorded_stats_binds_the_state_of_the_distributed_meters_only() {
+    void without_recorded_stats_binds_the_state_and_the_stores_size_of_the_distributed_meters_only() {
         DistributedCache<String, String> cache = track(builder(caffeine -> caffeine).build());
 
         DistributedCaffeineMetrics.monitor(registry, cache, "products");
@@ -155,7 +158,7 @@ class DistributedCaffeineMetricsTest {
         // Micrometer's own as it binds them for any Caffeine cache without stats, which differs by its version
         assertThat(registry.getMeters()).extracting(meter -> meter.getId().getName())
                 .filteredOn(name -> !LOCAL.contains(name))
-                .containsOnly("cache.synchronization.state");
+                .containsOnly("cache.synchronization.state", "cache.store.size");
     }
 
     @Test
@@ -188,5 +191,23 @@ class DistributedCaffeineMetricsTest {
 
         assertThat(count("cache.store.puts")).isEqualTo(1);
         assertThat(state("synchronized")).isEqualTo(1);
+    }
+
+    @Test
+    void the_stores_size_is_the_shared_count_none_at_first_and_none_once_closed() {
+        DistributedCache<String, String> cache = cache();
+        DistributedCache<String, String> other = cache();
+        cache.putAll(Map.of("a", "1", "b", "2"));
+        DistributedCaffeineMetrics.monitor(registry, cache, "products");
+        Gauge size = registry.get("cache.store.size").tags("cache", "products").gauge();
+
+        assertThat(size.value()).as("none at the first scrape, which never waits").isNaN();
+        await(() -> size.value() == 2);
+        other.put("c", "3");
+        assertThat(size.value()).as("the count shared for a minute").isEqualTo(2);
+        await(() -> other.distributedPolicy().store().estimatedSize().isPresent());
+        assertThat(other.distributedPolicy().store().estimatedSize()).as("the same on every instance").hasValue(2);
+        cache.close();
+        assertThat(size.value()).as("no count of a closed cache").isNaN();
     }
 }

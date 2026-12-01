@@ -199,6 +199,50 @@ final class RedisScripts {
             return out
             """);
 
+    // The count of values (Store#countValues): the sorted set of values (KEYS[1]) from the later of the control row's
+    // (KEYS[3]) write time and now less the maximum age (ARGV[1], microseconds), less the rows past their own expiry
+    // time (KEYS[2], scored by it). O(log n), an estimate: a row past its own expiry but older than the bound is
+    // subtracted though not counted. TIME, HGET and ZCOUNT only, which the documented ACL grants already
+    static final RedisScript COUNT = RedisScript.of("count", RedisScript.Reply.INTEGER, """
+            local t = redis.call('TIME')
+            local now = tonumber(t[1]) * 1000000 + tonumber(t[2])
+            local bound = now - tonumber(ARGV[1])
+            local control = redis.call('HGET', KEYS[3], 'w')
+            if control and tonumber(control) > bound then bound = tonumber(control) end
+            local values = redis.call('ZCOUNT', KEYS[1], '(' .. string.format('%.0f', bound), '+inf')
+            local past = redis.call('ZCOUNT', KEYS[2], '-inf', string.format('%.0f', now))
+            return math.max(0, values - past)
+            """);
+
+    // A page of a scan (Store#scan): the hashes of the sorted set of values (KEYS[1]) after the cursor, in its order
+    // (write time, then hash for equal ones), with their scores, flat (hash, score, ...). ARGV[1]: the cursor's score
+    // ('' for the first page), ARGV[2]: its hash, ARGV[3]: how many. The rows are read in a second script, which
+    // declares them (as maintenance does, see below). After a cursor: the hashes of its score that sort after its hash
+    // (the rows of one write share a score, so these are few), then the later scores. ZRANGEBYSCORE only, which the
+    // documented ACL grants already (no ZRANGE, ZRANK or ZSCORE). A row rewritten during a scan moves to a later
+    // score, so it can come again
+    static final RedisScript SCAN_PAGE = RedisScript.of("scan", RedisScript.Reply.ARRAY, """
+            local n = tonumber(ARGV[3])
+            if ARGV[1] == '' then
+              return redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', '+inf', 'WITHSCORES', 'LIMIT', 0, n)
+            end
+            local w, after = ARGV[1], ARGV[2]
+            local out = {}
+            for _, m in ipairs(redis.call('ZRANGEBYSCORE', KEYS[1], w, w)) do
+              if m > after and #out < 2 * n then
+                out[#out + 1] = m
+                out[#out + 1] = w
+              end
+            end
+            if #out < 2 * n then
+              for _, x in ipairs(redis.call('ZRANGEBYSCORE', KEYS[1], '(' .. w, '+inf', 'WITHSCORES', 'LIMIT', 0,
+                  n - #out / 2)) do
+                out[#out + 1] = x
+              end
+            end
+            return out
+            """);
+
     // the write time of the control row (KEYS[5]), below which every row is hidden ('-inf' where there is none), and
     // the lower bound of the rows it does not hide; shared by the maintenance scripts
     private static final String HIDDEN = """

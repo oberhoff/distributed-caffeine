@@ -42,12 +42,19 @@ The distributed metrics count from `distributedStats()`. Each meter's descriptio
 | `cache.negative.hits`, `cache.loads.uncached`, `cache.clock.ahead` |                                                                | as the distributed stats of the same names           |
 | `cache.store.maintenance`                                          | `kind`: `expired`, `pruned`                                    | values the instance's maintenance removed            |
 | `cache.synchronization.state`                                      | `state`: `synchronized`, `degraded`, `closed`                  | 1 for the current state, 0 for the others (gauges)   |
+| `cache.store.size`                                                 |                                                                | estimated number of values in the store (gauge)      |
 
 The counts are recorded only if the cache records stats (`recordStats()`), as with Caffeine. Without it, the distributed
-counts are not bound, only `cache.synchronization.state`, and Micrometer logs a warning about its own meters. Every meter
-carries the tag
+counts are not bound, only `cache.synchronization.state` and `cache.store.size`, and Micrometer logs a warning about its
+own meters. Every meter carries the tag
 `cache` with the cache's name. `cache.synchronization.state` serves alerts, for example on
 `cache.synchronization.state{state="degraded"} == 1`.
+
+`cache.store.size` is `store().estimatedSize()`. A scrape takes the last count from memory, so it never waits for the
+store, and refreshes it in the background for the next scrape. So a scrape reports the count as of about the previous
+one, and the store counts at most once per size count interval (`withSizeCountInterval`, a minute by default) for all
+instances together. The gauge reports NaN at the first scrape, while the last refresh failed because the store does not
+answer or the count fails (logged), and once the cache is closed.
 
 ## Lifecycle
 

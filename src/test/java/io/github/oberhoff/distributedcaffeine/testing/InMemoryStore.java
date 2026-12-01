@@ -21,10 +21,12 @@ import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeScan;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
+import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.VersionsResult;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
+import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -60,6 +62,18 @@ public final class InMemoryStore implements Store, ChangeFeed, ChangeScan {
     public VersionsResult readVersions(Collection<String> hashes, Duration maxAge) {
         checkOpen();
         return table.readVersions(requireNonNull(hashes), requireNonNull(maxAge));
+    }
+
+    @Override
+    public ScanPage scan(@Nullable String after, int limit, Duration maxAge) {
+        checkOpen();
+        return table.scan(after, limit, requireNonNull(maxAge));
+    }
+
+    @Override
+    public long countValues(Duration maxAge) {
+        checkOpen();
+        return table.countValues(requireNonNull(maxAge));
     }
 
     @Override

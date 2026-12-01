@@ -55,6 +55,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -796,6 +797,29 @@ public class InternalPropertyTest {
                     Duration.ofMillis(10)) : core.reservedKeys() == 0)) {
                 violations.add("leak: " + core.reservedKeys() + " keys still reserved with nothing running");
             }
+        }
+        // the scan of the store (entries) at rest: exactly what a read of each key finds, once each, the rows an
+        // invalidateAll hid, expired and invalidated ones left out alike
+        Map<String, String> read = new TreeMap<>();
+        for (int key = 0; key < KEYS; key++) {
+            StoredValue<String> stored = instances.get(0).distributedPolicy().store().get(key(key));
+            if (stored != null) {
+                read.put(key(key), stored.value());
+            }
+        }
+        List<Map.Entry<String, StoredValue<String>>> scanned =
+                instances.get(instances.size() - 1).distributedPolicy().store().entries().toList();
+        Map<String, String> scannedValues = new TreeMap<>();
+        scanned.forEach(entry -> scannedValues.put(entry.getKey(), entry.getValue().value()));
+        if (scanned.size() != scannedValues.size() || !scannedValues.equals(read)) {
+            violations.add("scan: entries() returns " + scanned.size() + " entries " + scannedValues
+                    + ", a read of each key " + read);
+        }
+        // the store's count as well (the one estimatedSize shares); an estimate only for values past their own maximum
+        // age (Redis's), so exact here but in the expiring variant
+        long counted = ((InternalDistributedCache<?, ?>) instances.get(0)).core.countStoreValues();
+        if (!expiring && counted != read.size()) {
+            violations.add("count: the store counts " + counted + ", a read of each key finds " + read.size());
         }
         for (int key = 0; key < KEYS; key++) {
             String k = key(key);

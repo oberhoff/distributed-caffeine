@@ -15,6 +15,8 @@
  */
 package io.github.oberhoff.distributedcaffeine.spi;
 
+import org.jspecify.annotations.Nullable;
+
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
@@ -110,6 +112,37 @@ public interface Store extends AutoCloseable {
      * @return the versions and ages of the value rows found, by hash
      */
     VersionsResult readVersions(Collection<String> hashes, Duration maxAge);
+
+    /**
+     * Reads one page of the cache's value rows: up to {@code limit} value rows younger than the maximum age and their
+     * own expiry, with key and value, after where the previous page ended, and the {@link #CONTROL_HASH control row},
+     * all with their ages measured at one instant, as for {@link #read}. Tombstones, expired rows and reserved rows are
+     * not returned; rows the control row hides are (the core decides). Paging is stateless: a page is one short call,
+     * and the cursor ({@link ScanPage#next()}), opaque to the core, is all that carries over, so a scan holds no
+     * connection, transaction or server cursor between pages and continues after a failed call. A page may hold fewer
+     * rows than the limit, none included, while the scan goes on; it is complete once a page has no next cursor.
+     * <p>
+     * Weakly consistent: a value row that exists for the whole scan is returned at least once, by a store paging in an
+     * order that writes do not change (by hash) exactly once; a row written, removed or expired during the scan may or
+     * may not be. Each row is as read on its page; the pages are no snapshot together. The order is the store's.
+     *
+     * @param after  the previous page's {@link ScanPage#next()}, or {@code null} for the first page
+     * @param limit  how many rows to return at most, positive
+     * @param maxAge the maximum age of a value row
+     * @return the page
+     */
+    ScanPage scan(@Nullable String after, int limit, Duration maxAge);
+
+    /**
+     * Counts the cache's values, without reading them: the value rows younger than the maximum age, not past their own
+     * expiry and written after the {@link #CONTROL_HASH control row}, as reads count them; reserved rows not. An
+     * estimate: a store may count, or leave out, a value row past its own expiry that maintenance has not marked yet,
+     * where counting it exactly would cost more than the count itself.
+     *
+     * @param maxAge the maximum age of a value row
+     * @return the number of values, an estimate
+     */
+    long countValues(Duration maxAge);
 
     /**
      * How far the store's clock may step back, or how coarse it counts (VISION.md, "{@code

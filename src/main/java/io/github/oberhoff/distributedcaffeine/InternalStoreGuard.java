@@ -46,7 +46,7 @@ final class InternalStoreGuard {
 
     // what a call does, which decides whether repeating it is safe
     enum Operation {
-        READ, WRITE, PUT
+        READ, READ_ONCE, WRITE, PUT
     }
 
     private final String name;
@@ -75,6 +75,13 @@ final class InternalStoreGuard {
         });
     }
 
+    // a read call tried once, whatever the failure: for a call that fails the same way when repeated at once, such as
+    // a count outlasting the timeout (InternalCore#countStoreValues); timed and counted as a read
+    <T> T readOnce(Supplier<T> call) {
+        return call(call, Operation.READ_ONCE, () -> {
+        });
+    }
+
     // a write call that may be repeated (conditional writes, invalidations), timed and counted
     <T> T write(Supplier<T> call) {
         return call(call, Operation.WRITE, () -> {
@@ -95,7 +102,7 @@ final class InternalStoreGuard {
 
     private <T> T call(Supplier<T> call, Operation operation, Runnable repeatingUnknown) {
         admit();
-        boolean write = operation != Operation.READ;
+        boolean write = write(operation);
         long start = environment.nanoTime();
         T result;
         try {
@@ -132,10 +139,10 @@ final class InternalStoreGuard {
             } catch (StoreException e) {
                 failure = e;
             } catch (RuntimeException e) {
-                failure = new Unexpected(e, operation != Operation.READ);
+                failure = new Unexpected(e, write(operation));
             }
-            unknown |= operation != Operation.READ && failure.isOutcomeUnknown();
-            boolean again = failure.isRetryable() && attempt < ATTEMPTS
+            unknown |= write(operation) && failure.isOutcomeUnknown();
+            boolean again = failure.isRetryable() && attempt < ATTEMPTS && operation != Operation.READ_ONCE
                     && !(operation == Operation.PUT && failure.isOutcomeUnknown());
             if (!again) {
                 throw given(failure, attempt, unknown);
@@ -145,6 +152,10 @@ final class InternalStoreGuard {
             }
             backoff(attempt, unknown);
         }
+    }
+
+    private static boolean write(Operation operation) {
+        return operation != Operation.READ && operation != Operation.READ_ONCE;
     }
 
     // the failure as the caller gets it: as it came after a single attempt, otherwise with the attempts made and

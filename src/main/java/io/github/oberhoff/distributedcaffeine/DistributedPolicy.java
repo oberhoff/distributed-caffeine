@@ -20,7 +20,10 @@ import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.stream.Stream;
 
 /**
  * The distributed side of a cache instance, as Caffeine's {@code policy()} is the local side: the instance's
@@ -58,7 +61,7 @@ public interface DistributedPolicy<K, V> {
     interface Store<K, V> {
 
         /**
-         * Reads the key's value from the store, bypassing this instance's copy and without keeping what it reads.
+         * Reads the key's value from the store, never from this instance's copy, and keeps nothing it reads.
          * Values older than the store's maximum age are not returned, nor values this instance cannot read (counted as
          * {@code unreadableRowCount}), which every read treats as missing.
          *
@@ -68,7 +71,7 @@ public interface DistributedPolicy<K, V> {
         @Nullable StoredValue<V> get(K key);
 
         /**
-         * Reads the keys' values from the store, bypassing this instance's copies and without keeping what it reads.
+         * Reads the keys' values from the store, never from this instance's copies, and keeps nothing it reads.
          * Values older than the store's maximum age are not returned, nor values this instance cannot read (counted as
          * {@code unreadableRowCount}), which every read treats as missing.
          *
@@ -76,6 +79,59 @@ public interface DistributedPolicy<K, V> {
          * @return the stored values found, by key
          */
         Map<K, StoredValue<V>> getAll(Iterable<? extends K> keys);
+
+        /**
+         * Reads every value the store holds for this cache as the stream is consumed, never from this instance's
+         * copies, and keeps nothing it reads. Values older than the store's maximum age are not returned, nor values
+         * this instance cannot read (counted as {@code unreadableRowCount}), which every read treats as missing.
+         * <p>
+         * Weakly consistent: a value stored while the stream runs is returned once, or at least once where the
+         * adapter's documentation says so (a key written again meanwhile can come again). A value written, invalidated
+         * or expired meanwhile may or may not be returned. The order is unspecified. The stream reads in pages, one
+         * short store call each, and holds nothing open, so it never needs closing, even when left unconsumed.
+         *
+         * @return the stored values, by key
+         * @throws StoreException while the stream is consumed, if the store does not answer
+         */
+        Stream<Entry<K, StoredValue<V>>> entries();
+
+        /**
+         * Returns the number of values the store holds for this cache, an estimate, as Caffeine's
+         * {@code estimatedSize()} counts this instance's copies. The call answers from memory and never waits, so it
+         * suits a metric. For the number now, use {@link #estimatedSizeNow()}.
+         * <p>
+         * Where the count is older than the size count interval
+         * ({@link StoreConfigurer#withSizeCountInterval(Duration)}), a call refreshes it in the background for the next
+         * call, from another instance's count or by counting. So the calls set the pace, and the store counts at most
+         * once per interval for all instances together, and not at all while nobody calls. The answer is the count as
+         * of about the previous call anywhere in the cluster. It is empty at the first call on this instance and while
+         * the last refresh failed (logged), never 0 for lack of a count. After an {@code invalidateAll()} it is 0 until
+         * the next count; after {@link #invalidateAllBeforeMark(Mark)} and {@link #invalidateAllOlderThan(Duration)},
+         * which keep the values written since, the last count.
+         * <p>
+         * Values older than the store's maximum age are not counted. A count is an estimate still: values written or
+         * removed while it runs may or may not be in it, and a value past its own maximum age
+         * ({@link #maximumAgePerEntry()}) may be counted until the store's maintenance expires it.
+         *
+         * @return the number of values, an estimate, or empty if this instance has no count yet or its last refresh
+         *         failed
+         * @throws IllegalStateException if the cache is closed
+         */
+        OptionalLong estimatedSize();
+
+        /**
+         * Counts the values the store holds for this cache now, on the calling thread, an estimate as
+         * {@link #estimatedSize()} answers it. For a caller that needs the number once, not for a metric: the store
+         * counts every value, for up to the operation timeout ({@link StoreConfigurer#withOperationTimeout(Duration)}).
+         * Calls at the same time on this instance share one count, also with a refresh of {@link #estimatedSize()},
+         * which then answers it, on the other instances from their next refresh.
+         *
+         * @return the number of values, an estimate
+         * @throws StoreException if the store does not answer, or the count does not finish within the operation
+         *                        timeout; {@link #estimatedSize()} then answers empty until a refresh succeeds
+         * @throws IllegalStateException if the cache is closed
+         */
+        long estimatedSizeNow();
 
         /**
          * Returns access to the store's maximum age as this instance applies it, if the cache was built with one

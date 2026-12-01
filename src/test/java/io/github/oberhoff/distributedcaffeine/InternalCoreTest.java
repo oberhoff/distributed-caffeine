@@ -35,6 +35,7 @@ import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
+import io.github.oberhoff.distributedcaffeine.testing.LogCapture;
 import io.github.oberhoff.distributedcaffeine.testing.ScanOnlyStore;
 import io.github.oberhoff.distributedcaffeine.testing.StorageOnlyStore;
 import org.jspecify.annotations.NullMarked;
@@ -50,11 +51,13 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -73,6 +76,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.stream.Stream;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
@@ -219,6 +223,459 @@ public class InternalCoreTest {
         assertThat(stored.age()).isLessThan(Duration.ofMinutes(1));
         writer.put("k", "w");
         await(() -> !"v".equals(reader.policy().getIfPresentQuietly("k")));
+    }
+
+    // the scan of the store (entries): every instance's values, read a page at a time, the copies left as they are
+
+    @Test
+    void entries_stream_every_instances_values_from_the_store_across_pages_without_keeping_them() {
+        DistributedCache<String, String> writer = builder(backend, LONG, 50_000).build();
+        DistributedCache<String, String> reader = builder(backend, LONG, 50_000).build();
+        closeables.add(writer);
+        closeables.add(reader);
+        Map<String, String> values = new LinkedHashMap<>();
+        for (int index = 0; index < 2_345; index++) {
+            values.put("k" + index, "v" + index);
+        }
+        writer.putAll(values);
+        writer.invalidate("k7");
+        values.remove("k7");
+
+        Map<String, String> scanned = new HashMap<>();
+        reader.distributedPolicy().store().entries().forEach(entry -> {
+            assertThat(scanned.put(entry.getKey(), entry.getValue().value())).as("once each").isNull();
+            assertThat(entry.getValue().age()).isLessThan(Duration.ofMinutes(1));
+        });
+
+        assertThat(scanned).isEqualTo(values);
+        assertThat(reader.estimatedSize()).as("nothing kept").isZero();
+        assertThat(reader.distributedPolicy().store().entries().filter(entry -> entry.getKey().endsWith("99")).count())
+                .as("filtered, as for invalidating by a predicate").isEqualTo(23);
+    }
+
+    @Test
+    void entries_leave_out_the_values_an_invalidateAll_hid() {
+        DistributedCache<String, String> cache = plain();
+        cache.putAll(Map.of("a", "1", "b", "2"));
+        cache.invalidateAll();
+        cache.put("c", "3");
+
+        assertThat(cache.distributedPolicy().store().entries().map(Map.Entry::getKey).toList()).containsExactly("c");
+    }
+
+    @Test
+    void entries_read_one_page_per_store_read_and_only_as_far_as_consumed() {
+        DistributedCache<String, String> cache = builder(backend, LONG, 50_000)
+                .withCaffeine(CaffeineConfigurer::recordStats).build();
+        closeables.add(cache);
+        Map<String, String> values = new LinkedHashMap<>();
+        for (int index = 0; index < 2_500; index++) {
+            values.put("k" + index, "v" + index);
+        }
+        cache.putAll(values);
+        long before = cache.distributedStats().storeReadCount();
+
+        assertThat(cache.distributedPolicy().store().entries().limit(10).count()).isEqualTo(10);
+        long one = cache.distributedStats().storeReadCount();
+        assertThat(cache.distributedPolicy().store().entries().count()).isEqualTo(2_500);
+
+        assertThat(one - before).as("a page of up to 1,000 for the first ten").isEqualTo(1);
+        assertThat(cache.distributedStats().storeReadCount() - one).as("three pages for all").isEqualTo(3);
+    }
+
+    @Test
+    void entries_skip_and_count_the_values_this_instance_cannot_read() {
+        // the row written raw beside the cache's: on a real database its formats would have to match the table's
+        Assumptions.assumeTrue(backend.inMemory() != null, "the raw row needs the in-memory store");
+        DistributedCache<String, Long> cache = DistributedCaffeine.<String, Long>newBuilder(backend::open)
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofLong()))
+                .withCaffeine(CaffeineConfigurer::recordStats)
+                .withStore(store -> store.withPollInterval(Duration.ofMillis(10)).withMaximumAge(LONG)
+                        .withMaximumSize(1_000))
+                .build();
+        closeables.add(cache);
+        cache.put("number", 42L);
+        // a value of another format, as an instance with other serializers would write it
+        store().write(List.of(Write.value(hash("text"), "text".getBytes(StandardCharsets.UTF_8),
+                "not a number".getBytes(StandardCharsets.UTF_8), new InternalVersion().fresh())));
+
+        assertThat(cache.distributedPolicy().store().entries().map(Map.Entry::getKey).toList())
+                .containsExactly("number");
+        assertThat(cache.distributedStats().unreadableRowCount()).isEqualTo(1);
+    }
+
+    private static long countNow(DistributedCache<String, String> cache) {
+        return ((InternalDistributedCache<String, String>) cache).core.countStoreValues();
+    }
+
+    @Test
+    void the_stores_count_counts_every_instances_values_but_the_hidden_ones() {
+        DistributedCache<String, String> writer = builder(backend, LONG, 50_000).build();
+        DistributedCache<String, String> reader = builder(backend, LONG, 50_000).build();
+        closeables.add(writer);
+        closeables.add(reader);
+        assertThat(countNow(reader)).isZero();
+        Map<String, String> values = new LinkedHashMap<>();
+        for (int index = 0; index < 1_500; index++) {
+            values.put("k" + index, "v" + index);
+        }
+        writer.putAll(values);
+        writer.invalidate("k7");
+
+        assertThat(countNow(reader)).isEqualTo(1_499).isEqualTo(reader.distributedPolicy().store().entries().count());
+        assertThat(reader.estimatedSize()).as("nothing kept").isZero();
+        writer.invalidateAll();
+        writer.put("after", "a");
+        assertThat(countNow(reader)).as("the values the invalidateAll hid not").isEqualTo(1);
+    }
+
+    private static OptionalLong size(DistributedCache<String, String> cache) {
+        return cache.distributedPolicy().store().estimatedSize();
+    }
+
+    private static boolean sizeIs(DistributedCache<String, String> cache, long expected) {
+        return size(cache).equals(OptionalLong.of(expected));
+    }
+
+    // the interval of the tests that wait for it, longer than their operation timeout, as the build checks
+    private static final Duration SIZE_INTERVAL = Duration.ofSeconds(2);
+    private static final Duration SIZE_TIMEOUT = Duration.ofSeconds(1);
+
+    @Test
+    void the_estimated_size_is_counted_at_the_first_call_and_shared_by_every_instance() {
+        DistributedCache<String, String> first = builder(backend, LONG, 1_000).build();
+        DistributedCache<String, String> second = builder(backend, LONG, 1_000).build();
+        closeables.add(first);
+        closeables.add(second);
+        first.putAll(Map.of("a", "1", "b", "2"));
+
+        // the first call never waits; nothing is known until the first refresh (a_first_count_that_fails_answers_empty
+        // sees that, here the count can be in before the next line looks)
+        size(first);
+        await(() -> sizeIs(first, 2));
+        second.put("c", "3");
+        size(second);
+        // the count of the first, read from the shared row: a count of its own would find 3
+        await(() -> size(second).isPresent());
+        assertThat(size(second)).hasValue(2);
+
+        first.invalidateAll();
+        assertThat(size(first)).as("0 at once where it was called").hasValue(0);
+        // on the other instance once it heard of it
+        await(() -> sizeIs(second, 0));
+    }
+
+    @Test
+    void the_estimated_size_now_counts_at_once_and_is_shared() {
+        DistributedCache<String, String> first = builder(backend, LONG, 1_000).build();
+        DistributedCache<String, String> second = builder(backend, LONG, 1_000).build();
+        closeables.add(first);
+        closeables.add(second);
+        first.putAll(Map.of("a", "1", "b", "2"));
+
+        assertThat(first.distributedPolicy().store().estimatedSizeNow()).isEqualTo(2);
+        assertThat(size(first)).as("known here at once, the first call too").hasValue(2);
+        second.put("c", "3");
+        // read from the shared row: a count of its own would find 3
+        await(() -> size(second).isPresent());
+        assertThat(size(second)).hasValue(2);
+        assertThat(second.distributedPolicy().store().estimatedSizeNow()).as("counted again, now").isEqualTo(3);
+    }
+
+    @Test
+    void calls_at_the_same_time_share_one_count() throws Exception {
+        AtomicInteger counts = new AtomicInteger();
+        CountDownLatch gate = new CountDownLatch(1);
+        DistributedCache<String, String> cache = counted(counts, new AtomicBoolean(), new AtomicBoolean(), gate);
+        cache.putAll(Map.of("a", "1", "b", "2"));
+        ExecutorService callers = Executors.newFixedThreadPool(3);
+        try {
+            List<Future<Long>> calls = new ArrayList<>();
+            for (int i = 0; i < 3; i++) {
+                calls.add(callers.submit(() -> cache.distributedPolicy().store().estimatedSizeNow()));
+            }
+            await(() -> counts.get() == 1);
+            pause(100); // the other calls arrive and join
+            gate.countDown();
+            for (Future<Long> call : calls) {
+                assertThat(call.get(20, TimeUnit.SECONDS)).isEqualTo(2);
+            }
+        } finally {
+            callers.shutdownNow();
+        }
+        assertThat(counts).as("one count for all").hasValue(1);
+    }
+
+    @Test
+    void the_estimated_size_now_throws_where_the_store_cannot_count() {
+        DistributedCache<String, String> cache = counted(new AtomicInteger(), new AtomicBoolean(true));
+        cache.put("a", "1");
+        DistributedPolicy.Store<String, String> store = cache.distributedPolicy().store();
+
+        assertThatThrownBy(store::estimatedSizeNow).isInstanceOf(StoreException.class);
+        assertThat(store.estimatedSize()).as("a failed count answers none, as a failed refresh").isEmpty();
+    }
+
+    // a cache whose store fails its counts while failingCounts is set and its reads while failingReads is, counting
+    // every count; its own table, no distribution
+    private DistributedCache<String, String> counted(AtomicInteger counts, AtomicBoolean failingCounts,
+                                                     AtomicBoolean failingReads) {
+        return counted(counts, failingCounts, failingReads, new CountDownLatch(0));
+    }
+
+    // as above, each count waiting for the gate to open
+    private DistributedCache<String, String> counted(AtomicInteger counts, AtomicBoolean failingCounts,
+                                                     AtomicBoolean failingReads, CountDownLatch gate) {
+        Adapter<String, String> adapter = settings -> new StorageOnlyStore(backend.open(settings)) {
+            @Override
+            public Map<String, Row> read(Collection<String> hashes, Duration maxAge) {
+                if (failingReads.get()) {
+                    throw new StoreException("unreachable", null, false, true);
+                }
+                return super.read(hashes, maxAge);
+            }
+
+            @Override
+            public long countValues(Duration maxAge) {
+                counts.incrementAndGet();
+                try {
+                    gate.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                if (failingCounts.get()) {
+                    throw new StoreException("timed out", null, false, true);
+                }
+                return super.countValues(maxAge);
+            }
+        };
+        DistributedCache<String, String> cache = DistributedCaffeine.newBuilder(adapter)
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withDistributionMode(DistributionMode.NONE)
+                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(1_000)
+                        .withSizeCountInterval(SIZE_INTERVAL).withOperationTimeout(SIZE_TIMEOUT))
+                .build();
+        closeables.add(cache);
+        return cache;
+    }
+
+    private DistributedCache<String, String> counted(AtomicInteger counts, AtomicBoolean failingCounts) {
+        return counted(counts, failingCounts, new AtomicBoolean());
+    }
+
+    @Test
+    void nothing_is_counted_where_nobody_asks_for_the_size() {
+        AtomicInteger counts = new AtomicInteger();
+        DistributedCache<String, String> cache = counted(counts, new AtomicBoolean());
+        cache.put("a", "1");
+        pause(SIZE_INTERVAL.toMillis() * 2);
+
+        assertThat(counts).hasValue(0);
+    }
+
+    @Test
+    void nothing_is_counted_between_calls_and_a_call_after_the_interval_gets_the_count_its_previous_call_started() {
+        AtomicInteger counts = new AtomicInteger();
+        DistributedCache<String, String> cache = counted(counts, new AtomicBoolean());
+        cache.put("a", "1");
+        size(cache);
+        await(() -> counts.get() == 1);
+        cache.put("b", "2");
+
+        pause(SIZE_INTERVAL.toMillis() * 2);
+        assertThat(counts).as("no call, no count").hasValue(1);
+        // a caller slower than the interval: the count as of its previous call, and a refresh for its next one
+        assertThat(size(cache)).hasValue(1);
+        await(() -> counts.get() == 2);
+        await(() -> sizeIs(cache, 2));
+    }
+
+    @Test
+    void callers_faster_than_the_interval_cause_one_count_per_interval() {
+        AtomicInteger counts = new AtomicInteger();
+        DistributedCache<String, String> cache = counted(counts, new AtomicBoolean());
+        cache.put("a", "1");
+        size(cache);
+        await(() -> sizeIs(cache, 1));
+        cache.put("b", "2");
+
+        // calls every few milliseconds, within the interval
+        long until = System.nanoTime() + SIZE_INTERVAL.toNanos() / 2;
+        while (System.nanoTime() < until) {
+            assertThat(size(cache)).as("the count within the interval").hasValue(1);
+            pause(10);
+        }
+        assertThat(counts).as("the interval is the floor").hasValue(1);
+        await(() -> sizeIs(cache, 2));
+        assertThat(counts).hasValue(2);
+    }
+
+    @Test
+    void a_refresh_that_fails_is_logged_and_answers_none_until_one_succeeds() {
+        AtomicInteger counts = new AtomicInteger();
+        AtomicBoolean failing = new AtomicBoolean();
+        DistributedCache<String, String> cache = counted(counts, failing);
+        cache.put("a", "1");
+        size(cache);
+        await(() -> sizeIs(cache, 1));
+        failing.set(true);
+        cache.put("b", "2");
+
+        try (LogCapture log = new LogCapture()) {
+            // the calls refresh once the count is older than the interval; the count fails
+            await(() -> size(cache).isEmpty());
+            assertThat(log.count("could not be refreshed")).isEqualTo(1);
+            assertThat(log.text()).contains("withOperationTimeout");
+        }
+        assertThat(size(cache)).as("not the last count, passing as current").isEmpty();
+        failing.set(false);
+        await(() -> sizeIs(cache, 2));
+    }
+
+    @Test
+    void a_first_count_that_fails_answers_empty_and_is_logged() {
+        AtomicInteger counts = new AtomicInteger();
+        AtomicBoolean failing = new AtomicBoolean(true);
+        DistributedCache<String, String> cache = counted(counts, failing);
+        cache.put("a", "1");
+
+        try (LogCapture log = new LogCapture()) {
+            assertThat(size(cache)).isEmpty();
+            await(() -> log.count("could not be refreshed") == 1);
+        }
+        assertThat(size(cache)).as("no count to answer with").isEmpty();
+        assertThat(counts).as("tried once an interval, not on every call").hasValue(1);
+        failing.set(false);
+        await(() -> sizeIs(cache, 1));
+    }
+
+    @Test
+    void the_estimated_size_is_none_while_the_store_does_not_answer_and_comes_back_by_itself() {
+        AtomicBoolean failingReads = new AtomicBoolean();
+        DistributedCache<String, String> cache = counted(new AtomicInteger(), new AtomicBoolean(), failingReads);
+        cache.put("a", "1");
+        size(cache);
+        await(() -> sizeIs(cache, 1));
+
+        failingReads.set(true);
+        pause(SIZE_INTERVAL.toMillis());
+        assertThat(size(cache)).as("the last count, until a refresh failed").hasValue(1);
+        await(() -> size(cache).isEmpty());
+        failingReads.set(false);
+        await(() -> sizeIs(cache, 1));
+    }
+
+    @Test
+    void an_invalidateAll_answers_zero_at_once_counts_nothing_itself_and_is_counted_at_the_next_refresh() {
+        AtomicInteger counts = new AtomicInteger();
+        DistributedCache<String, String> cache = counted(counts, new AtomicBoolean());
+        cache.putAll(Map.of("a", "1", "b", "2"));
+        size(cache);
+        await(() -> sizeIs(cache, 2));
+
+        cache.invalidateAll();
+        cache.put("c", "3");
+        assertThat(size(cache)).as("0 at once, not the size before").hasValue(0);
+        assertThat(counts).as("nothing counted by the invalidateAll").hasValue(1);
+        await(() -> sizeIs(cache, 1));
+    }
+
+    @Test
+    void a_backdated_invalidateAll_answers_the_last_count_not_zero_and_counts_again() {
+        AtomicInteger counts = new AtomicInteger();
+        DistributedCache<String, String> cache = counted(counts, new AtomicBoolean());
+        cache.putAll(Map.of("a", "1", "b", "2"));
+        size(cache);
+        await(() -> sizeIs(cache, 2));
+        pause(50); // the count written before the mark, beyond the store clock's allowance
+        DistributedPolicy.Mark mark = cache.distributedPolicy().store().mark();
+        cache.put("c", "3");
+
+        cache.distributedPolicy().store().invalidateAllBeforeMark(mark);
+
+        assertThat(size(cache)).as("the last count while the values written since stay, not 0").hasValue(2);
+        await(() -> sizeIs(cache, 1));
+    }
+
+    @Test
+    void the_estimated_size_is_unknown_until_counted_where_the_shared_count_cannot_be_read() {
+        Assumptions.assumeTrue(backend.inMemory() != null, "the raw row needs the in-memory store");
+        DistributedCache<String, String> cache = plain();
+        cache.putAll(Map.of("a", "1", "b", "2"));
+        store().write(List.of(Write.value(InternalCore.SIZE_HASH, new byte[0],
+                "not a number".getBytes(StandardCharsets.UTF_8), new InternalVersion().fresh())));
+
+        assertThat(size(cache)).isEmpty();
+        await(() -> sizeIs(cache, 2));
+    }
+
+    @Test
+    void a_shared_count_younger_than_the_interval_by_its_own_age_is_taken() {
+        Assumptions.assumeTrue(backend.inMemory() != null, "the raw row needs the in-memory store");
+        AtomicInteger counts = new AtomicInteger();
+        DistributedCache<String, String> cache = counted(counts, new AtomicBoolean());
+        cache.putAll(Map.of("a", "1", "b", "2"));
+        // as another instance writes its count, a second old
+        store().write(List.of(Write.value(InternalCore.SIZE_HASH, new byte[0],
+                "[5,1000]".getBytes(StandardCharsets.UTF_8), new InternalVersion().fresh())));
+
+        size(cache);
+        await(() -> sizeIs(cache, 5));
+        assertThat(counts).as("taken, not counted").hasValue(0);
+    }
+
+    @Test
+    void a_shared_count_written_back_fresh_but_old_by_its_own_age_is_a_claim_not_a_count() {
+        Assumptions.assumeTrue(backend.inMemory() != null, "the raw row needs the in-memory store");
+        AtomicInteger counts = new AtomicInteger();
+        DistributedCache<String, String> cache = counted(counts, new AtomicBoolean());
+        cache.putAll(Map.of("a", "1", "b", "2"));
+        // as an instance writes it back before its count, which then fails: the row fresh, the count 10 s old, more
+        // than the interval
+        store().write(List.of(Write.value(InternalCore.SIZE_HASH, new byte[0],
+                "[5,10000]".getBytes(StandardCharsets.UTF_8), new InternalVersion().fresh())));
+
+        assertThat(size(cache)).isEmpty();
+        pause(SIZE_TIMEOUT.toMillis() / 2);
+        assertThat(size(cache)).as("left to the instance that claimed it").isEmpty();
+        assertThat(counts).hasValue(0);
+        // counted here once the row turned stale, the old count never answered
+        await(() -> sizeIs(cache, 2));
+        assertThat(counts).hasValue(1);
+    }
+
+    @Test
+    void a_count_under_way_elsewhere_with_none_known_answers_empty_until_it_is_in() {
+        Assumptions.assumeTrue(backend.inMemory() != null, "the raw row needs the in-memory store");
+        AtomicInteger counts = new AtomicInteger();
+        DistributedCache<String, String> cache = counted(counts, new AtomicBoolean());
+        cache.putAll(Map.of("a", "1", "b", "2"));
+        // as another instance writes it before its count; that one never finishes here
+        store().write(List.of(Write.value(InternalCore.SIZE_HASH, new byte[0],
+                "[-1,0]".getBytes(StandardCharsets.UTF_8), new InternalVersion().fresh())));
+
+        assertThat(size(cache)).isEmpty();
+        pause(SIZE_TIMEOUT.toMillis() / 2);
+        assertThat(size(cache)).as("left to the other instance").isEmpty();
+        assertThat(counts).hasValue(0);
+        // counted here once the row turned stale
+        await(() -> sizeIs(cache, 2));
+    }
+
+    @Test
+    void entries_and_the_estimated_size_of_a_closed_cache_throw() {
+        DistributedCache<String, String> cache = plain();
+        cache.put("k", "v");
+        DistributedPolicy.Store<String, String> store = cache.distributedPolicy().store();
+        Stream<Map.Entry<String, StoredValue<String>>> entries = store.entries();
+        cache.close();
+
+        assertThatThrownBy(entries::count).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(store::entries).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(store::estimatedSize).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(store::estimatedSizeNow).isInstanceOf(IllegalStateException.class);
     }
 
     // the maximum age for the store only: a value expires in the store after the maximum age (short here), which

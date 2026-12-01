@@ -17,6 +17,7 @@ package io.github.oberhoff.distributedcaffeine.adapter.jdbc;
 
 import io.github.oberhoff.distributedcaffeine.spi.PrimitiveStore;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
+import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
 import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
@@ -70,6 +71,10 @@ import static java.util.Objects.requireNonNull;
 // the SQL runs against the user's database, unknown to the IDE; what is formatted into it are quoted names only
 @SuppressWarnings({"SqlNoDataSourceInspection", "java:S2077"})
 final class JdbcStore extends PrimitiveStore {
+
+    // the earliest time a DATETIME holds (MySQL's and MariaDB's range starts in the year 1000): the lower bound of a
+    // count whose maximum age reaches before it
+    private static final Instant EARLIEST_TIME = Instant.parse("1000-01-01T00:00:00Z");
 
     // the library's one logger, as the core's: the message names the adapter (README, "Deployment")
     private static final System.Logger LOGGER = System.getLogger("io.github.oberhoff.distributedcaffeine");
@@ -423,6 +428,118 @@ final class JdbcStore extends PrimitiveStore {
             }));
         }
         return rows;
+    }
+
+    // a page of the scan in one statement, its rows and the control row, so that every age is measured at the
+    // statement's time (UTC_TIMESTAMP(6) is fixed per statement): a range of the primary key (discriminator, id) after
+    // the cursor, ordered as the index is, so that InnoDB reads one contiguous stretch of the table and stops at the
+    // LIMIT (keyset paging: OFFSET would read every row before the page). Hashes are lowercase hex, which every
+    // collation orders alike; reserved rows and tombstones are filtered in the server, the ages here. Built from the
+    // hashes and a read of them by IN instead (PrimitiveStore's way), a page took 40 ms against 5 on PostgreSQL
+    // (JdbcScanExperimentTest)
+    @Override
+    public ScanPage scan(@Nullable String after, int limit, Duration maxAge) {
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit must be positive");
+        }
+        return run(Kind.READ, connection -> {
+            List<Row> read = new ArrayList<>(limit + 1);
+            Row control = null;
+            for (Row row : readPage(connection, after, limit + 1)) {
+                if (CONTROL_HASH.equals(row.hash())) {
+                    control = row;
+                } else {
+                    read.add(row);
+                }
+            }
+            String next = null;
+            if (read.size() > limit) {
+                read = read.subList(0, limit);
+                next = read.get(limit - 1).hash();
+            }
+            // as read reports it: a value past either maximum age is no value of the page, nor the control row's
+            List<Row> rows = read.stream().filter(row -> live(row, maxAge)).toList();
+            return new ScanPage(rows, control == null || control.state() != State.VALUE || live(control, maxAge)
+                    ? control : new Row(CONTROL_HASH, control.key(), null, State.EXPIRED, control.version(),
+                    control.age()), next);
+        });
+    }
+
+    // the statement of a page (scan): up to that many value rows after the cursor, and the control row
+    private List<Row> readPage(Connection connection, @Nullable String after, int rows) throws SQLException {
+        String select = "SELECT id, k, v, state, version, write_time, %s, expire_time FROM %s WHERE discriminator = ? "
+                .formatted(dialect.now, table);
+        String sql = "(" + select + "AND id > ? AND state = 'VALUE' AND id NOT LIKE '#%' ORDER BY discriminator, id "
+                + "LIMIT ?) UNION ALL (" + select + "AND id = ?)";
+        List<Row> read = new ArrayList<>(rows + 1);
+        try (PreparedStatement statement = prepare(connection, sql)) {
+            statement.setString(1, discriminator);
+            statement.setString(2, after == null ? "" : after);
+            statement.setInt(3, rows);
+            statement.setString(4, discriminator);
+            statement.setString(5, CONTROL_HASH);
+            try (ResultSet resultSet = statement.executeQuery()) {
+                while (resultSet.next()) {
+                    State state = State.valueOf(resultSet.getString(4));
+                    byte[] key = resultSet.getBytes(2);
+                    read.add(new Row(resultSet.getString(1), key == null ? new byte[0] : key,
+                            state == State.VALUE ? resultSet.getBytes(3) : null, state, resultSet.getLong(5),
+                            age(resultSet, 6, 7), expiresAfter(resultSet, 6, 8)));
+                }
+            }
+        }
+        return read;
+    }
+
+    // a value younger than the maximum age and its own, as PrimitiveStore#read counts it
+    private static boolean live(Row row, Duration maxAge) {
+        Duration own = row.expiresAfter();
+        return row.age().compareTo(maxAge) < 0 && (own == null || row.age().compareTo(own) < 0);
+    }
+
+    // the values counted in the server, nothing transferred, as a range of the index by write time: the server's time
+    // and the control row's write time read first (one statement), the lower bound the later of it and the time less
+    // the maximum age, computed here and clamped to the earliest DATETIME (a maximum age of centuries, the core's
+    // "never", would leave its range), then counted from the bound. With the age as TIMESTAMPDIFF and the control row
+    // as a subquery per row instead, nothing could use the index. Exact but for a write between the two statements
+    @Override
+    public long countValues(Duration maxAge) {
+        return run(Kind.READ, connection -> {
+            Instant now;
+            Instant bound = EARLIEST_TIME;
+            try (PreparedStatement statement = prepare(connection, ("SELECT %s, (SELECT write_time FROM %s WHERE "
+                    + "discriminator = ? AND id = ?)").formatted(dialect.now, table))) {
+                statement.setString(1, discriminator);
+                statement.setString(2, CONTROL_HASH);
+                try (ResultSet resultSet = statement.executeQuery()) {
+                    resultSet.next();
+                    now = dialect.time(resultSet, 1);
+                    if (resultSet.getObject(2) != null) {
+                        bound = dialect.time(resultSet, 2);
+                    }
+                }
+            }
+            Instant aged = now.minus(maxAge);
+            if (aged.isAfter(bound)) {
+                bound = aged;
+            }
+            try (PreparedStatement statement = prepare(connection, countSql())) {
+                statement.setString(1, discriminator);
+                statement.setObject(2, dialect.parameter(bound));
+                statement.setObject(3, dialect.parameter(now));
+                try (ResultSet resultSet = statement.executeQuery()) {
+                    resultSet.next();
+                    return resultSet.getLong(1);
+                }
+            }
+        });
+    }
+
+    // the count of countValues: binds the discriminator, the lower bound and the time now. Package-private for the
+    // experiment explaining its plan
+    String countSql() {
+        return ("SELECT COUNT(*) FROM %s WHERE discriminator = ? AND write_time > ? AND state = 'VALUE' "
+                + "AND id NOT LIKE '#%%' AND (expire_time IS NULL OR expire_time > ?)").formatted(table);
     }
 
     @Override

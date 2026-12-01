@@ -33,9 +33,11 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentMap;
@@ -132,6 +134,25 @@ class InternalAsyncTest {
 
     private static InternalCore<String, String> core(DistributedAsyncCache<String, String> cache) {
         return ((InternalDistributedAsyncCache<String, String>) cache).core;
+    }
+
+    // the store's view, as for a synchronous cache: the same distributed policy
+
+    @Test
+    void an_asynchronous_cache_streams_and_counts_the_stores_values() throws Exception {
+        DistributedAsyncCache<String, String> writer = cache();
+        DistributedAsyncCache<String, String> reader = cache();
+        writer.synchronous().put("a", "1");
+        writer.put("b", CompletableFuture.completedFuture("2"));
+        assertThat(get(writer.get("b", key -> "loaded"))).isEqualTo("2");
+
+        Map<String, String> scanned = new HashMap<>();
+        reader.distributedPolicy().store().entries()
+                .forEach(entry -> scanned.put(entry.getKey(), entry.getValue().value()));
+
+        assertThat(scanned).isEqualTo(Map.of("a", "1", "b", "2"));
+        await(() -> reader.distributedPolicy().store().estimatedSize().equals(OptionalLong.of(2)));
+        assertThat(reader.synchronous().estimatedSize()).as("nothing kept").isZero();
     }
 
     // the reservation registry: empty whenever nothing runs, or it would grow without bound

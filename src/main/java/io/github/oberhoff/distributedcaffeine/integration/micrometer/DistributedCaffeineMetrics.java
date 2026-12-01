@@ -29,6 +29,7 @@ import io.micrometer.core.instrument.binder.MeterBinder;
 import io.micrometer.core.instrument.binder.cache.CaffeineCacheMetrics;
 
 import java.util.Locale;
+import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
 import java.util.function.ToLongFunction;
 
@@ -77,9 +78,16 @@ import static java.util.Objects.requireNonNull;
  * Beside them, {@code cache.synchronization.state} is a gauge per state, tagged {@code state} {@code synchronized},
  * {@code degraded} or {@code closed}: 1 for the instance's current state ({@code synchronizationState()}), 0 for the
  * others.
+ * {@code cache.store.size} is the estimated number of values in the store ({@code store().estimatedSize()}). A scrape
+ * takes the last count from memory, so it never waits for the store, and refreshes it in the background for the next
+ * scrape. So a scrape reports the count as of about the previous one, and the store counts at most once per size count
+ * interval ({@code withSizeCountInterval}, a minute by default) for all instances together. It is NaN at the first
+ * scrape, while the last refresh failed because the store does not answer or the count fails (logged), and once the
+ * cache is closed.
  * <p>
  * As with Caffeine, the counts are recorded only if the cache records stats ({@code recordStats()}); otherwise the
- * distributed counts are not bound, only the synchronization state, and Micrometer logs a warning about its own meters.
+ * distributed counts are not bound, only the synchronization state and the store's size, and Micrometer logs a warning
+ * about its own meters.
  * Every meter carries the tag {@code cache} with the cache's name. The meters hold the cache weakly and keep answering
  * after it is closed, with its last counts. Requires {@code io.micrometer:micrometer-core}.
  *
@@ -187,6 +195,10 @@ public final class DistributedCaffeineMetrics implements MeterBinder {
                     .description("1 for the instance's current synchronization state, 0 for the others")
                     .register(registry);
         }
+        // a size, not a count of the stats: bound whether the cache records stats or not, as Caffeine's cache.size
+        Gauge.builder("cache.store.size", cache, DistributedCaffeineMetrics::storeSize).tags(all)
+                .description("The estimated number of values in the store, as of about the previous scrape")
+                .register(registry);
         // not recording, every count stays zero: left out, as Micrometer's Caffeine metrics leave theirs out
         if (!cache.policy().isRecordingStats()) {
             return;
@@ -262,6 +274,24 @@ public final class DistributedCaffeineMetrics implements MeterBinder {
         meters.counter("cache.store.maintenance", KIND, "pruned",
                 "Values this instance's maintenance removed to keep the store within its maximum size",
                 DistributedStats::maintenancePrunedCount);
+    }
+
+    // the store's size for cache.store.size, from memory: the count every instance shares, refreshed in the
+    // background by the calls (store().estimatedSize()), so a scrape never waits for the store. NaN while there is
+    // none (the first scrape, a failed refresh), and for a closed cache rather than an exception, which would fail the
+    // scrape of every meter
+    @SuppressWarnings("java:S1905") // the cast documents the long's possible precision loss, as java:S9395 asks
+    private static double storeSize(DistributedCache<?, ?> cache) {
+        if (cache.distributedPolicy().synchronizationState() == SynchronizationState.CLOSED) {
+            return Double.NaN;
+        }
+        try {
+            OptionalLong size = cache.distributedPolicy().store().estimatedSize();
+            // exact up to 2^53 values
+            return size.isPresent() ? (double) size.getAsLong() : Double.NaN;
+        } catch (IllegalStateException e) {
+            return Double.NaN; // closed meanwhile
+        }
     }
 
     // captures the cache's key and value types, which Micrometer's binder names

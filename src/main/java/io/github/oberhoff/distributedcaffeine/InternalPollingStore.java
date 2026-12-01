@@ -22,6 +22,7 @@ import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeScan;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
+import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
 import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
@@ -116,6 +117,16 @@ final class InternalPollingStore implements Store, ChangeFeed {
     }
 
     @Override
+    public ScanPage scan(@Nullable String after, int limit, Duration maxAge) {
+        return store.scan(after, limit, maxAge);
+    }
+
+    @Override
+    public long countValues(Duration maxAge) {
+        return store.countValues(maxAge);
+    }
+
+    @Override
     public int pruneToSize(long maxSize, Duration minAge, int limit) {
         return store.pruneToSize(maxSize, minAge, limit);
     }
@@ -186,7 +197,11 @@ final class InternalPollingStore implements Store, ChangeFeed {
         try {
             T result = write.get();
             if (environment.nanoTime() - start > overlap.toNanos()) {
-                touchLater(Duration.ZERO, () -> hashes); // returned: committed, but maybe after a poll's window
+                // returned: committed, but maybe after a poll's window. Touched before the write returns, as part of
+                // it, not in the background: an invalidateAll its caller issues afterwards then comes after the touch,
+                // which in the background could rewrite rows after it and bring them back (found on MariaDB and MySQL,
+                // a large putAll; see touchValues for one running concurrently)
+                touchNow(hashes);
             }
             return result;
         } catch (StoreException e) {
@@ -218,6 +233,15 @@ final class InternalPollingStore implements Store, ChangeFeed {
         }
     }
 
+    // best effort, as touchLater: a store not answering leaves the late write unannounced, as it would without the touch
+    private void touchNow(Set<String> hashes) {
+        try {
+            touch(hashes);
+        } catch (RuntimeException e) {
+            // the store does not answer: the late write stays unannounced, as it would without the touch
+        }
+    }
+
     private void touch(Set<String> hashes) {
         Set<String> values = new LinkedHashSet<>(hashes);
         values.remove(Store.CONTROL_HASH);
@@ -226,7 +250,14 @@ final class InternalPollingStore implements Store, ChangeFeed {
         }
     }
 
-    // value rows and tombstones as they are now; the control row is read only to leave the rows it hides alone
+    // value rows and tombstones as they are now; the control row is read only to leave the rows it hides alone.
+    // An invalidateAll landing between that read and the rewrite (here or on any instance) would otherwise let the
+    // rewrite give rows written before it a write time after it, and bring them back after invalidateAll returned
+    // (found by InternalCoreTest on MariaDB and MySQL, a large putAll touched while it ran). So the control row is read
+    // again after the rewrite, as a load checks the cut-off after its write: if it moved, every row the rewrite
+    // applied is invalidated, conditionally on the version it applied, so that a newer write meanwhile stays. Where
+    // the new cut-off is a backdated one, which may not have hidden the row, that costs a load of it, never a value
+    // that should be gone
     private void touchValues(Set<String> hashes) {
         List<String> toRead = new ArrayList<>(hashes);
         toRead.add(Store.CONTROL_HASH);
@@ -239,8 +270,24 @@ final class InternalPollingStore implements Store, ChangeFeed {
                 writes.add(rewrite(hash, row));
             }
         });
-        if (!writes.isEmpty()) {
-            store.write(writes);
+        if (writes.isEmpty()) {
+            return;
+        }
+        WriteResult result = store.write(writes);
+        Row after = store.read(List.of(Store.CONTROL_HASH), Duration.ofNanos(Long.MAX_VALUE))
+                .get(Store.CONTROL_HASH);
+        if (after == null || (control != null && after.version() == control.version())) {
+            return;
+        }
+        List<Write> undo = new ArrayList<>();
+        for (Write write : writes) {
+            if (!result.isRefused(write)) {
+                long applied = result.version(write);
+                undo.add(Write.tombstone(write.hash(), clock.next(applied)).ifVersion(applied));
+            }
+        }
+        if (!undo.isEmpty()) {
+            store.write(undo);
         }
     }
 

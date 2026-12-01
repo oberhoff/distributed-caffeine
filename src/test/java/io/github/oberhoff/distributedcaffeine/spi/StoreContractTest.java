@@ -18,14 +18,17 @@ package io.github.oberhoff.distributedcaffeine.spi;
 import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.IntSupplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -800,5 +803,188 @@ public abstract class StoreContractTest extends AbstractContractTest {
 
         assertThat(writer.read(List.of("value", "old", "young"), LONG).keySet())
                 .containsExactlyInAnyOrder("value", "young");
+    }
+
+    // contract point 7, the scan (Store#scan): every live value row, paged, weakly consistent
+
+    // every row of a scan to its end, each page checked against the limit
+    private static List<Row> scanAll(Store store, int limit, Duration maxAge) {
+        List<Row> rows = new ArrayList<>();
+        String cursor = null;
+        int pages = 0;
+        do {
+            ScanPage page = store.scan(cursor, limit, maxAge);
+            assertThat(page.rows()).as("page %d within the limit", pages).hasSizeLessThanOrEqualTo(limit);
+            rows.addAll(page.rows());
+            cursor = page.next();
+            pages++;
+            assertThat(pages).as("a scan comes to its end").isLessThan(10_000);
+        } while (cursor != null);
+        return rows;
+    }
+
+    private static List<String> hashes(List<Row> rows) {
+        return rows.stream().map(Row::hash).toList();
+    }
+
+    @Test
+    void contract7_scan_returns_every_live_value_row_once_with_key_and_value_in_pages() {
+        Store writer = open();
+        List<String> expected = IntStream.range(0, 25).mapToObj("s%02d"::formatted).toList();
+        writer.write(expected.stream().map(hash -> entry(hash, "v-" + hash)).toList());
+
+        for (int limit : new int[]{1, 7, 25, 100}) {
+            List<Row> rows = scanAll(open(), limit, LONG);
+            assertThat(hashes(rows)).as("limit " + limit).containsExactlyInAnyOrderElementsOf(expected);
+            for (Row row : rows) {
+                assertThat(row.state()).isEqualTo(State.VALUE);
+                assertThat(value(row)).isEqualTo("v-" + row.hash());
+                assertThat(row.key()).isEqualTo(("key-" + row.hash()).getBytes(StandardCharsets.UTF_8));
+            }
+        }
+    }
+
+    @Test
+    void contract7_scan_of_an_empty_cache_returns_one_empty_page() {
+        ScanPage page = open().scan(null, 10, LONG);
+
+        assertThat(page.rows()).isEmpty();
+        assertThat(page.next()).isNull();
+        assertThat(page.control()).isNull();
+    }
+
+    @Test
+    void contract7_scan_leaves_out_tombstones_expired_and_reserved_rows() {
+        Store writer = open();
+        writer.write(List.of(entry("old", "o"), entry("gone", "g"), entry("soon", "s").expiring(Duration.ofMillis(50))));
+        writer.write(List.of(Write.value("#reserved", new byte[0], new byte[0], nextVersion())));
+        // wide margins: "fresh" must stay younger than the maximum age through both scans, also on a loaded machine
+        pause(600);
+        writer.write(List.of(tombstone("gone"), entry("fresh", "f")));
+
+        assertThat(hashes(scanAll(writer, 2, Duration.ofMillis(500))))
+                .as("past the maximum age (old), past its own (soon), a tombstone, reserved: left out")
+                .containsExactlyInAnyOrder("fresh");
+        assertThat(hashes(scanAll(writer, 2, LONG))).as("the maximum age the scan is given")
+                .containsExactlyInAnyOrder("old", "fresh");
+
+        writer.expire(Duration.ofMillis(500), nextVersion(), ALL);
+        assertThat(hashes(scanAll(writer, 2, LONG))).as("an expired row left out").containsExactlyInAnyOrder("fresh");
+    }
+
+    @Test
+    void contract7_scan_returns_the_control_row_with_every_page_measured_at_its_instant() {
+        Store writer = open();
+        writer.write(List.of(entry("before", "b")));
+        pause(5);
+        long control = written(writer, control());
+        pause(5);
+        writer.write(List.of(entry("after", "a")));
+
+        ScanPage page = open().scan(null, 10, LONG);
+
+        assertThat(hashes(page.rows())).as("hidden rows too: the core decides")
+                .containsExactlyInAnyOrder("before", "after");
+        Row controlRow = page.control();
+        assertThat(controlRow).isNotNull();
+        assertThat(controlRow.version()).isEqualTo(control);
+        Map<String, Row> byHash = page.rows().stream().collect(Collectors.toMap(Row::hash, row -> row));
+        assertThat(byHash.get("before").age()).as("written before the control row: at least as old")
+                .isGreaterThanOrEqualTo(controlRow.age());
+        assertThat(byHash.get("after").age()).as("written after it: younger").isLessThan(controlRow.age());
+        assertThat(scanAll(open(), 1, LONG)).as("on every page, a page of one").hasSize(2);
+    }
+
+    @Test
+    void contract7_scan_continues_after_its_cursor_while_rows_change() {
+        Store writer = open();
+        List<String> stable = IntStream.range(0, 12).mapToObj("c%02d"::formatted).toList();
+        writer.write(stable.stream().map(hash -> entry(hash, "v")).toList());
+        writer.write(List.of(entry("removed", "r")));
+
+        Store scanner = open();
+        ScanPage first = scanner.scan(null, 4, LONG);
+        List<Row> rows = new ArrayList<>(first.rows());
+        // meanwhile: a row of the first page rewritten, one of the cache removed, one added
+        String rewritten = first.rows().get(0).hash();
+        writer.write(List.of(entry(rewritten, "again"), tombstone("removed"), entry("added", "a")));
+        String cursor = first.next();
+        while (cursor != null) {
+            ScanPage page = scanner.scan(cursor, 4, LONG);
+            rows.addAll(page.rows());
+            cursor = page.next();
+        }
+
+        List<String> seen = hashes(rows);
+        assertThat(seen).as("every row that stayed, whatever page it was on; one added or removed meanwhile may come "
+                + "or not; nothing else").containsAll(stable).isSubsetOf(
+                Stream.concat(stable.stream(), Stream.of("removed", "added"))
+                        .toList());
+        if (fixture.scansOnce()) {
+            assertThat(seen).as("once each, by an order that writes do not change").doesNotHaveDuplicates();
+        } else {
+            assertThat(seen.stream().filter(hash -> !hash.equals(rewritten)).toList())
+                    .as("only a row rewritten meanwhile may come twice").doesNotHaveDuplicates();
+        }
+    }
+
+    @Test
+    void contract6_a_scan_reads_only_its_own_caches_rows() {
+        Store ours = open();
+        Store theirs = openOther();
+        ours.write(List.of(entry("h1", "ours")));
+        theirs.write(List.of(entry("h1", "theirs"), entry("h2", "theirs"), control()));
+
+        ScanPage page = ours.scan(null, 10, LONG);
+
+        assertThat(hashes(page.rows())).containsExactly("h1");
+        assertThat(value(page.rows().get(0))).isEqualTo("ours");
+        assertThat(page.control()).as("not their control row").isNull();
+    }
+
+    // contract point 7, the count (Store#countValues): the values a read shows, counted in the store
+
+    @Test
+    void contract7_countValues_counts_the_values_a_read_shows() {
+        Store writer = open();
+        assertThat(writer.countValues(LONG)).as("an empty cache").isZero();
+        writer.write(List.of(entry("hidden", "h")));
+        pause(5);
+        writer.write(List.of(control()));
+        pause(5);
+        writer.write(List.of(entry("old", "o"), entry("gone", "g")));
+        writer.write(List.of(Write.value("#reserved", new byte[0], new byte[0], nextVersion())));
+        // wide margins, as for the scan above
+        pause(600);
+        writer.write(List.of(tombstone("gone"), entry("fresh", "f"), entry("lasting", "l").expiring(LONG)));
+
+        assertThat(writer.countValues(LONG)).as("not hidden, a tombstone or reserved").isEqualTo(3);
+        assertThat(open().countValues(Duration.ofMillis(500))).as("the maximum age it is given, on any instance")
+                .isEqualTo(2);
+        writer.expire(Duration.ofMillis(500), nextVersion(), ALL);
+        assertThat(writer.countValues(LONG)).as("an expired row not").isEqualTo(2);
+    }
+
+    @Test
+    void contract7_countValues_leaves_out_values_past_their_own_expiry_written_since_the_bound() {
+        Store writer = open();
+        writer.write(List.of(entry("soon", "s").expiring(Duration.ofMillis(50)), entry("later", "l")));
+        pause(60);
+
+        // past its own expiry, not yet marked by maintenance: the one case a store may estimate, but not this one, a
+        // value written within the maximum age the count is given
+        assertThat(writer.countValues(LONG)).isEqualTo(1);
+    }
+
+    @Test
+    void contract6_countValues_counts_only_its_own_caches_values() {
+        Store ours = open();
+        Store theirs = openOther();
+        ours.write(List.of(entry("h1", "ours")));
+        theirs.write(List.of(entry("h1", "theirs"), entry("h2", "theirs")));
+
+        assertThat(ours.countValues(LONG)).isEqualTo(1);
+        theirs.write(List.of(control()));
+        assertThat(ours.countValues(LONG)).as("not hidden by their control row").isEqualTo(1);
     }
 }

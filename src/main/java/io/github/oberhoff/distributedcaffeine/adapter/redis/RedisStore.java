@@ -19,6 +19,7 @@ import io.github.oberhoff.distributedcaffeine.spi.ChangeFeed;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
+import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
 import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
@@ -108,6 +109,62 @@ final class RedisStore implements Store, ChangeFeed {
                     expireTime == null ? null : Duration.ofNanos((expireTime - (Long) fields.get(3)) * 1_000)));
         });
         return rows;
+    }
+
+    // a page of the scan in two scripts, as maintenance (every script declares the keys it touches): the hashes from
+    // the sorted set of values by write time (RedisScripts#SCAN_PAGE), then those rows and the control row in one read,
+    // so that their ages compare; a row changed between the two is judged as read. Redis has no order of the rows by
+    // hash without a second sorted set, which every write would maintain: so a row rewritten during the scan comes
+    // again, at its new write time (at least once, Store#scan). The cursor is the last hash's score and the hash
+    @Override
+    public ScanPage scan(@Nullable String after, int limit, Duration maxAge) {
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit must be positive");
+        }
+        String score = "";
+        String from = "";
+        if (after != null) {
+            int separator = after.indexOf(' ');
+            score = after.substring(0, separator);
+            from = after.substring(separator + 1);
+        }
+        List<byte[]> arguments = List.of(text(score), text(from), number(limit + 1L));
+        List<?> out = list(run(false, () -> session.eval(RedisScripts.SCAN_PAGE, List.of(keys.values()), arguments)));
+        List<String> hashes = new ArrayList<>();
+        List<String> scores = new ArrayList<>();
+        for (int i = 0; i + 1 < out.size(); i += 2) {
+            String hash = new String((byte[]) requireNonNull(out.get(i)), StandardCharsets.UTF_8);
+            // reserved rows are in no sorted set; left out all the same, should one be
+            if (!hash.startsWith("#")) {
+                hashes.add(hash);
+                scores.add(score(requireNonNull(out.get(i + 1))));
+            }
+        }
+        String next = null;
+        if (hashes.size() > limit) {
+            hashes = hashes.subList(0, limit);
+            next = scores.get(limit - 1) + " " + hashes.get(limit - 1);
+        }
+        List<String> withControl = new ArrayList<>(hashes);
+        withControl.add(CONTROL_HASH);
+        Map<String, Row> read = read(withControl, maxAge);
+        List<Row> rows = new ArrayList<>(hashes.size());
+        for (String hash : hashes) {
+            Row row = read.get(hash);
+            if (row != null && row.state() == State.VALUE) {
+                rows.add(row);
+            }
+        }
+        return new ScanPage(rows, read.get(CONTROL_HASH), next);
+    }
+
+    // the values counted in one script from the sorted sets (RedisScripts#COUNT), nothing transferred: O(log n), an
+    // estimate where rows past their own expiry lie before the bound
+    @Override
+    public long countValues(Duration maxAge) {
+        Object count = run(false, () -> session.eval(RedisScripts.COUNT,
+                List.of(keys.values(), keys.expiring(), keys.control()), List.of(number(micros(maxAge)))));
+        return (Long) requireNonNull(count, "a script returned nil where it returns a number");
     }
 
     @Override
@@ -380,6 +437,13 @@ final class RedisStore implements Store, ChangeFeed {
             default -> throw new StoreException("A row has an unknown state: " + new String(code,
                     StandardCharsets.UTF_8), false);
         };
+    }
+
+    // a score from a script's ZRANGEBYSCORE ... WITHSCORES: a string from Redis, Valkey and Kvrocks, an integer from
+    // Dragonfly; write times are whole microseconds below 2^53, so both give the same digits
+    private static String score(Object score) {
+        return score instanceof Long number ? Long.toString(number)
+                : new String((byte[]) score, StandardCharsets.UTF_8);
     }
 
     private static byte[] text(String text) {

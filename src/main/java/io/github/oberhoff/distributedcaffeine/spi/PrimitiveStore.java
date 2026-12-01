@@ -306,6 +306,64 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
         return pruned;
     }
 
+    // the scan of all value rows, by hash: the hashes from the heads, then the rows with the control row in one read,
+    // so that their ages compare (contract point 2); a row changed between the two is judged as read
+
+    @Override
+    public ScanPage scan(@Nullable String after, int limit, Duration maxAge) {
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit must be positive");
+        }
+        List<String> hashes = new ArrayList<>(scanValueHashesAfter(after, limit + 1));
+        // one more than the limit tells whether another page follows, without a call that finds nothing
+        String next = null;
+        if (hashes.size() > limit) {
+            hashes = hashes.subList(0, limit);
+            next = hashes.get(limit - 1);
+        }
+        List<String> withControl = new ArrayList<>(hashes);
+        withControl.add(CONTROL_HASH);
+        Map<String, Row> read = read(withControl, maxAge);
+        List<Row> rows = new ArrayList<>(hashes.size());
+        for (String hash : hashes) {
+            Row row = read.get(hash);
+            if (row != null && row.state() == State.VALUE) {
+                rows.add(row);
+            }
+        }
+        return new ScanPage(rows, read.get(CONTROL_HASH), next);
+    }
+
+    // the count from the heads, every row's at one instant, judged as maintenance judges them: an adapter with an
+    // index by write time overrides it with a count in the store
+
+    @Override
+    public long countValues(Duration maxAge) {
+        List<Head> heads = scanRows();
+        Duration cutoff = cutoff(heads);
+        return heads.stream().filter(head -> head.state() == State.VALUE && maintained(head) && !hidden(head, cutoff)
+                && live(head.age(), head.expiresAfter(), maxAge)).count();
+    }
+
+    /**
+     * Returns the hashes of value rows after the given one, in the hashes' natural order, at most the given number;
+     * reserved rows are left out. As built here from {@link #scanRows()}, every row's head on every page: an adapter
+     * with an index by hash overrides it with a range read.
+     *
+     * @param after the hash the previous page ended with, or {@code null} for the first page
+     * @param limit how many hashes to return at most
+     * @return the hashes, in order
+     */
+    protected List<String> scanValueHashesAfter(@Nullable String after, int limit) {
+        return scanRows().stream()
+                .filter(head -> head.state() == State.VALUE && maintained(head)
+                        && (after == null || head.hash().compareTo(after) > 0))
+                .map(Head::hash)
+                .sorted()
+                .limit(limit)
+                .toList();
+    }
+
     // the scan the core polls: every row, reserved ones included (the control row's change is invalidateAll's)
 
     @Override

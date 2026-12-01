@@ -19,6 +19,7 @@ import io.github.oberhoff.distributedcaffeine.spi.ChangeFeed;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
+import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
 import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
@@ -178,6 +179,93 @@ final class PostgresStore implements Store, ChangeFeed {
             }
             return rows;
         });
+    }
+
+    // a page of value rows by id after the cursor (keyset paging, never OFFSET, which reads every row before the page),
+    // and the control row, in one statement so that every age is measured at its now(). The range follows the primary
+    // key (discriminator, id), ordered as the index is, so the plan is an index range stopped by the LIMIT; tombstones,
+    // expired and reserved rows are filtered there, in the server. One row more than the limit tells whether another
+    // page follows. No server cursor: it would hold a connection, a transaction and its snapshot (vacuum's horizon)
+    // across pages, and break behind a pooler in transaction mode
+    @Override
+    public ScanPage scan(@Nullable String after, int limit, Duration maxAge) {
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit must be positive");
+        }
+        String sql = scanSql();
+        return run(Kind.READ, connection -> {
+            List<Row> rows = new ArrayList<>();
+            Row control = null;
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setString(1, table.discriminator);
+                // every id is longer than the empty string, so it starts the first page
+                statement.setString(2, after == null ? "" : after);
+                statement.setLong(3, micros(maxAge));
+                statement.setInt(4, limit + 1);
+                // the control row's state as read reports it (expired past the maximum age)
+                statement.setLong(5, micros(maxAge));
+                statement.setString(6, table.discriminator);
+                try (ResultSet resultSet = statement.executeQuery()) {
+                    while (resultSet.next()) {
+                        Row row = row(resultSet);
+                        if (CONTROL_HASH.equals(row.hash())) {
+                            control = row;
+                        } else {
+                            rows.add(row);
+                        }
+                    }
+                }
+            }
+            String next = null;
+            if (rows.size() > limit) {
+                rows = rows.subList(0, limit);
+                next = rows.get(limit - 1).hash();
+            }
+            return new ScanPage(rows, control, next);
+        });
+    }
+
+    // the values counted in the server, nothing transferred: the cache's rows by the primary key's prefix (or the
+    // maintenance index by write time, as the planner chooses), each checked as a read would, the control row looked up
+    // once per row by its primary key. Exact; one statement, O(n) in the server
+    @Override
+    public long countValues(Duration maxAge) {
+        String sql = countSql();
+        return run(Kind.READ, connection -> {
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setString(1, table.discriminator);
+                statement.setLong(2, micros(maxAge));
+                statement.setString(3, table.discriminator);
+                try (ResultSet resultSet = statement.executeQuery()) {
+                    resultSet.next();
+                    return resultSet.getLong(1);
+                }
+            }
+        });
+    }
+
+    // the statement of a scan's page (scan); binds the discriminator, the cursor, the maximum age, the limit, the
+    // maximum age and the discriminator. Package-private for the experiment explaining its plan
+    String scanSql() {
+        return """
+                (SELECT r.id, r.key, r.value, r.state, r.version, %1$s, %2$s FROM %3$s AS r
+                    WHERE r.discriminator = ? AND r.id > ? AND r.state = 'VALUE' AND %4$s AND %5$s AND %6$s
+                    ORDER BY r.discriminator, r.id LIMIT ?)
+                UNION ALL
+                (SELECT r.id, r.key, r.value,
+                    CASE WHEN r.state = 'VALUE' AND NOT (%4$s AND %5$s) THEN 'EXPIRED' ELSE r.state END,
+                    r.version, %1$s, %2$s FROM %3$s AS r WHERE r.discriminator = ? AND r.id = '%7$s')"""
+                .formatted(ROW_AGE_MICROS, ROW_EXPIRES_AFTER_MICROS, t, ROW_YOUNGER, ROW_NOT_PAST, NOT_RESERVED,
+                        CONTROL_HASH);
+    }
+
+    // the statement of the count (countValues); binds the discriminator, the maximum age and the discriminator.
+    // Package-private for the experiment explaining its plan
+    String countSql() {
+        return """
+                SELECT count(*) FROM %s AS r
+                WHERE r.discriminator = ? AND r.state = 'VALUE' AND %s AND %s AND %s AND %s"""
+                .formatted(t, ROW_YOUNGER, ROW_NOT_PAST, NOT_RESERVED, notHidden());
     }
 
     // the row r is not hidden by the control row: written after it, or there is none (Store#CONTROL_HASH); binds the

@@ -43,6 +43,9 @@ import static java.util.Objects.requireNonNull;
  * needs. In a cluster, all caches of a keyspace live on one node, and each application instance reads their changes
  * over one connection; caches of different keyspaces spread over the nodes.
  * <p>
+ * {@code store().entries()} reads the values in the order they were written, so it returns a value at least once: a
+ * key written again while the stream runs can come again, with its new value.
+ * <p>
  * The cache's keys must not be evicted: set {@code maxmemory-policy} to {@code noeviction} or a {@code volatile-*}
  * policy (the keys have no TTL), and do not run Dragonfly with {@code --cache_mode}; an evicting server is logged as a
  * warning. Without persistence, a server restart loses the stored values; the caches notice and drop what they hold.

@@ -21,6 +21,7 @@ import io.github.oberhoff.distributedcaffeine.spi.Change;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.RecordingListener;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
+import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
@@ -41,6 +42,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
@@ -245,6 +247,40 @@ class InternalPollingTest {
         assertThat(read.get("h1").version()).as("not rewritten").isEqualTo(written);
         assertThat(read.get("h1").age()).as("hidden by the control row")
                 .isGreaterThanOrEqualTo(read.get(Store.CONTROL_HASH).age());
+    }
+
+    @Test
+    void a_row_touched_while_an_invalidate_all_lands_does_not_come_back() {
+        InMemoryStore other = track(database.openFeed("cache"));
+        AtomicBoolean invalidated = new AtomicBoolean();
+        Store slow = new io.github.oberhoff.distributedcaffeine.testing.StorageOnlyStore(track(database.openStore(
+                "cache"))) {
+            @Override
+            public WriteResult write(Collection<Write> writes) {
+                // the touch's write, conditional on what it read: the core's invalidateAll lands between its read,
+                // which found nothing hidden, and this write
+                if (writes.stream().noneMatch(Write::isAdvance) && invalidated.compareAndSet(false, true)) {
+                    other.write(List.of(Write.value(Store.CONTROL_HASH, new byte[0], new byte[0], 1L << 41)));
+                    pause(5);
+                }
+                WriteResult conflicts = super.write(writes);
+                if (writes.stream().allMatch(Write::isAdvance)) {
+                    pause(60); // the put, slower than the overlap, so that it is touched
+                }
+                return conflicts;
+            }
+        };
+        InternalPollingStore store = polling(slow, LONG);
+
+        put(store);
+        await(invalidated::get);
+        pause(200);
+
+        Map<String, Row> read = other.read(List.of("h1", Store.CONTROL_HASH), LONG);
+        Row row = read.get("h1");
+        assertThat(row.state() != State.VALUE || row.age().compareTo(read.get(Store.CONTROL_HASH).age()) >= 0)
+                .as("written before the invalidateAll, so missing after it: hidden or invalidated, not " + row)
+                .isTrue();
     }
 
     // polls failing

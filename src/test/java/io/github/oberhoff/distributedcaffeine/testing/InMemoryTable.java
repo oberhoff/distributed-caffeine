@@ -18,6 +18,7 @@ package io.github.oberhoff.distributedcaffeine.testing;
 import io.github.oberhoff.distributedcaffeine.spi.Change;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
+import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
 import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
@@ -126,6 +127,54 @@ final class InMemoryTable {
             }
         });
         return new VersionsResult(versions, ages);
+    }
+
+    // a page of the scan (Store#scan), by hash as the SQL stores page: the hashes of the live value rows after the
+    // cursor, one more than the limit to tell whether another page follows, then those rows and the control row as one
+    // read takes them (its faults, and on a profile without snapshot reads its steps between rows, included)
+    ScanPage scan(@Nullable String after, int limit, Duration maxAge) {
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit must be positive");
+        }
+        List<String> hashes;
+        synchronized (this) {
+            checkUp();
+            checkRead();
+            long now = database.nowMicros();
+            hashes = rows.entrySet().stream()
+                    .filter(entry -> !entry.getKey().startsWith("#") && entry.getValue().live(maxAge, now)
+                            && (after == null || entry.getKey().compareTo(after) > 0))
+                    .map(Map.Entry::getKey).sorted().limit(limit + 1L).toList();
+        }
+        String next = null;
+        if (hashes.size() > limit) {
+            hashes = hashes.subList(0, limit);
+            next = hashes.get(limit - 1);
+        }
+        List<String> withControl = new ArrayList<>(hashes);
+        withControl.add(Store.CONTROL_HASH);
+        Map<String, Row> read = read(withControl, maxAge);
+        List<Row> page = new ArrayList<>(hashes.size());
+        for (String hash : hashes) {
+            Row row = read.get(hash);
+            if (row != null && row.state() == State.VALUE) {
+                page.add(row);
+            }
+        }
+        return new ScanPage(page, read.get(Store.CONTROL_HASH), next);
+    }
+
+    // the count of values (Store#countValues), exact: every live value row written after the control row, as a read
+    // of each would show it
+    synchronized long countValues(Duration maxAge) {
+        checkUp();
+        checkRead();
+        long now = database.nowMicros();
+        StoredRow control = rows.get(Store.CONTROL_HASH);
+        return rows.entrySet().stream()
+                .filter(entry -> !entry.getKey().startsWith("#") && entry.getValue().live(maxAge, now)
+                        && (control == null || entry.getValue().writeTimeMicros > control.writeTimeMicros))
+                .count();
     }
 
     // the store's time (Store#time), as a read takes it: failed by the faults of reads

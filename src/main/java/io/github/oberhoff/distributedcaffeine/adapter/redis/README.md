@@ -62,6 +62,11 @@ A keyspace is a hash tag (`{dc:<keyspace>}`), so in a cluster all caches of a ke
 and each application instance reads their changes with one connection; caches of different keyspaces spread over the
 nodes. On a single server or behind Sentinel, all caches of a client share one connection for their changes.
 
+## Store contents
+
+`store().entries()` reads the values in the order they were written, so it returns a value at least once: a key written
+again while the stream runs can come again, with its new value.
+
 ## Memory and persistence
 
 The cache's keys must never be evicted under memory pressure: set `maxmemory-policy` to `noeviction` or a `volatile-*`

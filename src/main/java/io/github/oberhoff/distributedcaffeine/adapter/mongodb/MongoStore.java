@@ -37,6 +37,7 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoCursor;
 import com.mongodb.client.cursor.TimeoutMode;
+import com.mongodb.client.model.Aggregates;
 import com.mongodb.client.model.BulkWriteOptions;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.FindOneAndUpdateOptions;
@@ -50,6 +51,7 @@ import io.github.oberhoff.distributedcaffeine.spi.ChangeFeed;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
+import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
 import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
@@ -59,6 +61,7 @@ import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
 import org.bson.BsonArray;
 import org.bson.BsonDateTime;
 import org.bson.BsonDocument;
+import org.bson.BsonInt32;
 import org.bson.BsonInt64;
 import org.bson.BsonString;
 import org.bson.BsonTimestamp;
@@ -122,6 +125,10 @@ final class MongoStore implements Store, ChangeFeed {
     // date, so the field's absence is tested first
     private static final BsonDocument NOT_PAST = Document.parse("{$or: [{$eq: [{$ifNull: ['$expireTime', null]}, "
             + "null]}, {$gt: ['$expireTime', '$$NOW']}]}").toBsonDocument();
+    // the bounds of a scan's range of hashes: after every reserved one ('#' and ASCII letters, below U+FFFF in UTF-8,
+    // BSON's order of strings) and before every hex one, and after every hex one
+    private static final String FIRST_SCAN_BOUND = "#\uffff";
+    private static final String LAST_SCAN_BOUND = "\uffff";
     // its expiry from its write time, in milliseconds; null without one
     private static final BsonDocument EXPIRES_AFTER = Document.parse("{$subtract: ['$expireTime', '$writeTime']}")
             .toBsonDocument();
@@ -192,6 +199,90 @@ final class MongoStore implements Store, ChangeFeed {
             }
             return rows;
         });
+    }
+
+    // a page of value documents by _id after the cursor, and the control document, in one find, so that every age is
+    // measured at its $$NOW. The range is on _id ({d, h}, compared field by field), which the built-in _id index serves
+    // in order, stopped by the limit (keyset paging; skip would read every document before the page). The lower bound
+    // of the first page sorts after every reserved hash ('#' and a letter) and before every hex one; tombstones and
+    // expired documents are filtered in the server. The control document sorts first ('#' before hex digits) and is
+    // taken out; one document more than the limit tells whether another page follows. No cursor kept across pages: it
+    // would time out when idle and die with a failover
+    @Override
+    public ScanPage scan(@Nullable String after, int limit, Duration maxAge) {
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit must be positive");
+        }
+        return run(Kind.READ, session -> {
+            Bson filter = scanFilter(after, maxAge);
+            List<Row> rows = new ArrayList<>();
+            Row control = null;
+            for (BsonDocument document : find(session, filter, limit + 2).sort(Sorts.ascending("_id"))
+                    .limit(limit + 2).projection(projection(maxAge))) {
+                Row row = row(document);
+                if (CONTROL_HASH.equals(row.hash())) {
+                    control = row;
+                } else {
+                    rows.add(row);
+                }
+            }
+            String next = null;
+            if (rows.size() > limit) {
+                rows = rows.subList(0, limit);
+                next = rows.get(limit - 1).hash();
+            }
+            return new ScanPage(rows, control, next);
+        });
+    }
+
+    // the filter of a scan's page (scan): the page's range of value documents, or the control document. Package-private
+    // for the experiment explaining its plan
+    Bson scanFilter(@Nullable String after, Duration maxAge) {
+        Bson page = Filters.and(Filters.gt("_id", location.id(after == null ? FIRST_SCAN_BOUND : after)),
+                Filters.lt("_id", location.id(LAST_SCAN_BOUND)), Filters.eq(FIELD_STATE, State.VALUE.name()),
+                younger(maxAge), Filters.expr(NOT_PAST));
+        return Filters.or(page, Filters.eq("_id", location.id(CONTROL_HASH)));
+    }
+
+    // the values counted from the index alone, nothing transferred, no document fetched: one aggregation reads the
+    // server's time ($$NOW, on the schema marker, which every collection of the cache has) and the control document's
+    // write time; the count is then a plain range of the maintenance index (discriminator, state, write time, hash)
+    // above the later of the two bounds, every condition answered by the index, less the values past their own expiry
+    // (the partial index of expiry times, few documents). With the conditions as $expr on $$NOW instead, every
+    // document was fetched and evaluated: 1.0 to 1.5 s for 900,000 values (MongoScanExperimentTest). A write between
+    // the two reads may or may not count; no marker (the collection dropped) counts nothing
+    @Override
+    public long countValues(Duration maxAge) {
+        return run(Kind.READ, session -> {
+            BsonDateTime now = null;
+            long bound = Long.MIN_VALUE;
+            for (BsonDocument document : collection.aggregate(session, List.of(
+                    Aggregates.match(Filters.in("_id", List.of(new BsonString(MongoLocation.MARKER_ID),
+                            location.id(CONTROL_HASH)))),
+                    Aggregates.project(new BsonDocument("now", new BsonString(NOW))
+                            .append(FIELD_WRITE_TIME, new BsonInt32(1)))))) {
+                now = document.getDateTime("now");
+                BsonValue id = document.get("_id");
+                if (id != null && id.isDocument()) {
+                    bound = Math.max(bound, document.getDateTime(FIELD_WRITE_TIME).getValue());
+                }
+            }
+            if (now == null) {
+                return 0L;
+            }
+            bound = Math.max(bound, now.getValue() - maxAge.toMillis());
+            return collection.countDocuments(session, countedValues(bound))
+                    - collection.countDocuments(session, Filters.and(countedValues(bound),
+                    Filters.lte(FIELD_EXPIRE_TIME, now)));
+        });
+    }
+
+    // the value documents written after the bound (milliseconds of the server's clock), reserved ones left out: every
+    // condition on a field of the maintenance index. Package-private for the experiment explaining its plan
+    Bson countedValues(long bound) {
+        return Filters.and(Filters.eq(FIELD_DISCRIMINATOR, location.discriminator),
+                Filters.eq(FIELD_STATE, State.VALUE.name()), Filters.gt(FIELD_WRITE_TIME, new BsonDateTime(bound)),
+                Filters.gt(FIELD_HASH, FIRST_SCAN_BOUND));
     }
 
     @Override

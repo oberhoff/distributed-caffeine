@@ -36,6 +36,7 @@ import static java.util.Objects.requireNonNull;
 public final class StoreConfigurer<K, V> {
 
     static final Duration DEFAULT_MAINTENANCE_INTERVAL = Duration.ofMinutes(1);
+    static final Duration DEFAULT_SIZE_COUNT_INTERVAL = Duration.ofMinutes(1);
     static final Duration DEFAULT_HEARTBEAT_INTERVAL = Duration.ofSeconds(10);
     static final Duration DEFAULT_POLL_INTERVAL = Duration.ofSeconds(1);
     // the maximum age without one set, and the largest one taken (a larger one is lowered to it): the largest duration
@@ -51,6 +52,7 @@ public final class StoreConfigurer<K, V> {
     private Duration operationTimeout = StoreSettings.DEFAULT_OPERATION_TIMEOUT;
     private @Nullable Executor executor;
     private Duration maintenanceInterval = DEFAULT_MAINTENANCE_INTERVAL;
+    private Duration sizeCountInterval = DEFAULT_SIZE_COUNT_INTERVAL;
     private Duration heartbeatInterval = DEFAULT_HEARTBEAT_INTERVAL;
     private Duration pollInterval = DEFAULT_POLL_INTERVAL;
     private boolean failFast;
@@ -204,7 +206,9 @@ public final class StoreConfigurer<K, V> {
     /**
      * Sets the executor for the cache's blocking store calls, such as virtual threads on Java 21 or later. It must run
      * each task on another thread than the submitting one (not {@code Runnable::run}). Owned and closed by the caller.
-     * Optional: a pool of daemon threads by default.
+     * Optional: a pool of daemon threads by default. Once {@code distributedPolicy().store().estimatedSize()} was
+     * called, the count of the store's values runs on it too, one at a time, for up to the operation timeout
+     * ({@link #withOperationTimeout(Duration)}): an executor with very few threads waits for it meanwhile.
      *
      * @param executor the executor
      * @return this configurer
@@ -227,6 +231,24 @@ public final class StoreConfigurer<K, V> {
             throw new IllegalArgumentException("maintenanceInterval must be positive");
         }
         this.maintenanceInterval = maintenanceInterval;
+        return this;
+    }
+
+    /**
+     * Sets how often the store counts its values for {@code distributedPolicy().store().estimatedSize()} at most, for
+     * all instances together: a floor, as the calls set the pace, and nothing is counted while nobody calls. Longer
+     * than the operation timeout ({@link #withOperationTimeout(Duration)}), checked when the cache is built. Optional:
+     * 1 minute by default.
+     *
+     * @param sizeCountInterval the interval (positive)
+     * @return this configurer
+     */
+    public StoreConfigurer<K, V> withSizeCountInterval(Duration sizeCountInterval) {
+        requireNonNull(sizeCountInterval, "sizeCountInterval cannot be null");
+        if (sizeCountInterval.isNegative() || sizeCountInterval.isZero()) {
+            throw new IllegalArgumentException("sizeCountInterval must be positive");
+        }
+        this.sizeCountInterval = sizeCountInterval;
         return this;
     }
 
@@ -296,6 +318,10 @@ public final class StoreConfigurer<K, V> {
 
     Duration maintenanceInterval() {
         return maintenanceInterval;
+    }
+
+    Duration sizeCountInterval() {
+        return sizeCountInterval;
     }
 
     Duration heartbeatInterval() {

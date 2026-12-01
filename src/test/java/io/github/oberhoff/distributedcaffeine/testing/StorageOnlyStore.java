@@ -16,10 +16,12 @@
 package io.github.oberhoff.distributedcaffeine.testing;
 
 import io.github.oberhoff.distributedcaffeine.spi.Row;
+import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.VersionsResult;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
+import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -49,6 +51,16 @@ public class StorageOnlyStore implements Store {
     @Override
     public VersionsResult readVersions(Collection<String> hashes, Duration maxAge) {
         return delegate.readVersions(hashes, maxAge);
+    }
+
+    @Override
+    public ScanPage scan(@Nullable String after, int limit, Duration maxAge) {
+        return delegate.scan(after, limit, maxAge);
+    }
+
+    @Override
+    public long countValues(Duration maxAge) {
+        return delegate.countValues(maxAge);
     }
 
     @Override

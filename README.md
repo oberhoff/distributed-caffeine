@@ -256,12 +256,17 @@ Further settings, whose defaults suit most uses:
   the background (default: off). For applications that should not start while their store is out of reach, rather than
   run `DEGRADED` until it is reached (see [Failures](#failures) and the health checks under [Deployment](#deployment)).
 * `withMaintenanceInterval(...)`: how often values beyond the maximum age or size are removed (default: 1 minute).
+* `withSizeCountInterval(...)`: how often the store counts its values for `store().estimatedSize()` at most, for all
+  instances together (default: 1 minute). The calls set the pace, so nothing is counted while nobody calls. It must be
+  longer than the operation timeout.
 * `withPollInterval(...)`: how often an instance polls for changes (default: 1 second). Only for adapters that poll to
   support distribution (see [Adapters](#adapters)).
 * `withHeartbeatInterval(...)`: how often an instance checks that distribution still works (default: 10 seconds). A
   stop is noticed within about two intervals, after which the instance checks its copies against the store until
   distribution works again.
-* `withExecutor(...)`: where the blocking store calls run, never on the calling thread (default: daemon threads).
+* `withExecutor(...)`: where the blocking store calls run, never on the calling thread (default: daemon threads). Once
+  `store().estimatedSize()` was called, its refresh runs there too, one at a time, for up to the operation timeout, so
+  an executor with very few threads waits for it meanwhile.
 
 #### Distribution mode
 
@@ -378,9 +383,29 @@ local one: its synchronization state and its view of the store.
 
 #### Store contents
 
-`store().get(...)` and `store().getAll(...)` read the store directly, bypassing the instance's copies and keeping
-nothing they read: to see what the store holds, for example while diagnosing. Values older than the store's maximum
+`store().get(...)` and `store().getAll(...)` read the store directly, never the instance's copies, and keep nothing
+they read: to see what the store holds, for example while diagnosing. Values older than the store's maximum
 age are not returned, nor values the instance cannot read (counted as `unreadableRowCount`), as for every read.
+
+`store().entries()` reads every value the store holds for the cache as the stream is consumed, likewise never from the
+instance's copies, and keeps nothing. The stream is weakly consistent: a value stored while it runs is returned once,
+or at least once where the adapter's details say so (a key written again meanwhile can come again). A value written,
+invalidated or expired meanwhile may or may not be returned. The order is unspecified. The stream reads in pages, one
+short store call each, and holds nothing open, so it never needs closing, even when left unconsumed.
+
+`store().estimatedSize()` returns the number of values the store holds for the cache, an estimate, as Caffeine's
+`estimatedSize()` counts the instance's copies. It answers from memory and never waits, so it suits a metric. Where the
+count is older than the size count interval, a call refreshes it in the background for the next call, from another
+instance's count or by counting. So the calls set the pace, and the store counts at most once per interval for all
+instances together, and not at all while nobody calls. The answer is the count as of about the previous call anywhere in
+the cluster. It is empty at the first call and while the last refresh failed, such as while the store does not answer,
+and the failure is logged. Empty never means 0. After an `invalidateAll()` the answer is 0 until the next count. After
+`invalidateAllBeforeMark(...)` and `invalidateAllOlderThan(...)`, which keep the values written since, it is the last
+count until the next.
+
+`store().estimatedSizeNow()` counts the store now, on the calling thread, for a caller that needs the number once, not
+for a metric. It takes up to the operation timeout and throws a `StoreException` if the count fails. Its count is shared
+with `estimatedSize()` on every instance.
 
 `store().mark()` takes a mark of the store's time, and `store().invalidateAllBeforeMark(...)` then drops every value
 written before it, on every instance (with distribution), and keeps every value written since (the caches stay hot,

@@ -21,6 +21,7 @@ import io.github.oberhoff.distributedcaffeine.spi.ChangeFeed;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
+import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
@@ -118,6 +119,16 @@ final class InternalPendingStore implements Store, ChangeFeed {
     @Override
     public VersionsResult readVersions(Collection<String> hashes, Duration maxAge) {
         return store().readVersions(hashes, maxAge);
+    }
+
+    @Override
+    public ScanPage scan(@Nullable String after, int limit, Duration maxAge) {
+        return store().scan(after, limit, maxAge);
+    }
+
+    @Override
+    public long countValues(Duration maxAge) {
+        return store().countValues(maxAge);
     }
 
     @Override

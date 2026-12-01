@@ -35,8 +35,11 @@ import org.springframework.core.Ordered;
  * }
  * }</pre>
  * Without it, Spring Boot binds the local metrics only. It comes before Spring Boot's own provider for Caffeine, and
- * leaves every cache that is not distributed to it. Requires {@code org.springframework.boot:spring-boot-cache} (Spring
- * Boot 4) and {@code io.micrometer:micrometer-core}.
+ * leaves every cache that is not distributed to it. The meters carry the tag {@code cache} with the cache's name, and
+ * Spring Boot's tags: {@code name}, the cache's name again, and {@code cache.manager}, the manager's bean name. As with
+ * Caffeine, the counts need {@code recordStats()} on the builders. Spring Boot binds the caches known at startup, so
+ * the caches to monitor are best fixed with {@code setCacheNames(...)}. Requires
+ * {@code org.springframework.boot:spring-boot-cache} (Spring Boot 4) and {@code io.micrometer:micrometer-core}.
  *
  * @author Andreas Oberhoff
  */

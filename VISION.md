@@ -460,20 +460,13 @@ documentation first, runtime plug-in points; Hibernate's `RegionFactory` the fir
   concrete request). Level 3's keep decided by the store, built once and removed (the scratchpad patch `level3-store-
   expiry.patch`, to be kept outside the scratchpad), is no longer the plan; its guarded form is the optimization
   recorded there. Additive to the API as it is;
-- **A scan of all of a cache's rows** (noted 2026-11-20, from the JCache draft; a feature of its own): a new SPI
-  operation, paged, for every adapter (a store reads rows by hash only today; the scan of polled stores covers a time
-  window, and not every store has one, so each pages its own way). For plain users an explicit operation beside the
-  views, which stay local by decision (see "Conditional `asMap()` methods": iterating L2 means millions of rows, not
-  what a local view is for): the store's real size in the inspection API (`estimatedSize()` counts this instance's
-  copies), exporting a cache or warming up another, invalidating by a predicate (every entry of a tenant), diagnostics.
-  JCache's `iterator()` would cover every entry with it, and `removeAll()` (which removes every entry already) would
-  call the writer and fire events for every key, not only this instance's copies;
-- the two above, both on demand, are built when a plain user asks for one, or together with the JCache provider, which
-  needs both: built first, they leave the provider mostly a mapping (see "JCache provider", "Reachable, in parts"). With
-  both, listener events for other instances' changes stay the one functional gap to the near-cache JCache providers
-  (Redisson's local caching, Hazelcast's and Infinispan's near caches), none of which delivers them without loss either;
-  access expiry and statistics stay local as with theirs, and the differences left are of cost (two round trips for
-  entry processors and keep updates, a database round trip for a miss or write);
+- the item above stays on demand, built when a plain user asks for it or together with the JCache provider, which needs
+  it and the store scan (built 2026-11-28, see "Inspection API", "The store's entries"): built first, they leave the
+  provider mostly a mapping (see "JCache provider", "Reachable, in parts"). With both, listener events for other
+  instances' changes stay the one functional gap to the near-cache JCache providers (Redisson's local caching,
+  Hazelcast's and Infinispan's near caches), none of which delivers them without loss either; access expiry and
+  statistics stay local as with theirs, and the differences left are of cost (two round trips for entry processors and
+  keep updates, a database round trip for a miss or write);
 - **a Quarkus extension** (see "Integrations", "Quarkus"): an artifact of its own, the one exception to the package
   rule, since a Quarkus extension has a runtime and a deployment module with build-time processing. First as a thin
   extension in JVM mode only, against Quarkus 4's build-time services (`CacheManagerInfo`); native images later, if at
@@ -1573,6 +1566,20 @@ without values) but no `ChangeFeed`, and is one: the core chooses a native feed 
   expired row as a tombstone), not with an invalidation, so a slow put keeps its value; rows hidden by the cut-off
   are skipped (rewritten, they would come back). A slow expiry, which returns no keys, touches the expired rows a
   scan of its window finds.
+- **An `invalidateAll` landing during the touch** (found 2026-11-28 by `InternalCoreTest` on MariaDB and MySQL: a
+  `putAll` of 1,500 values, one row per transaction, was touched in the background while the test's `invalidateAll` ran,
+  and values came back after it returned): the touch reads, finds nothing hidden, and rewrites after the control row was
+  written, so the rows get a write time after the cut-off. Fixed in two parts. **The touch of a write that returned late
+  runs as part of that write, before it returns**, not in the background: an `invalidateAll` its caller issues
+  afterwards comes after the touch, so it cannot race (a slow write takes about twice as long, rare and the price of
+  correctness). **The touch checks the cut-off after its rewrite, as a load does**, for what remains (an `invalidateAll`
+  running concurrently with the write, here or on another instance, and the later touch of a write whose outcome was
+  unknown): if the control row moved, every row the rewrite applied is invalidated, conditionally on the version it
+  applied, so that a newer write meanwhile stays. The undo alone, the first fix, was not enough: on MySQL the rewrite of
+  1,500 rows takes seconds, all visible until it. Where the new cut-off is a backdated one that may not have hidden the
+  row, the undo costs a load of it, never a value that should be gone (the absolute write times the exact check would
+  need are not in the SPI, ages only). No SPI change. Reproduced first by
+  `InternalPollingTest#a_row_touched_while_an_invalidate_all_lands_does_not_come_back`.
 - **A failed poll reads from the same point next time;** only failures longer than the grace period of tombstones
   minus the overlap report a loss. `withPollInterval` (1 s by default) must be at most half the heartbeat interval,
   checked at build.
@@ -2913,6 +2920,233 @@ direct query of the instance (`synchronizationState()`) next to views per concer
 - No state, version or tombstones: those are internals and would become part of the contract.
 - Costs no new SPI method: `Store.read` plus deserialization.
 
+**The store's entries: a scan in pages (built 2026-11-28).** `store().entries()` streams every value the store holds for
+the cache, beside `get`/`getAll` and like them without filling L1, read a page of 1,000 at a time as the stream is
+consumed. One public method, not conveniences beside it (`size()`, `invalidateAll(predicate)`): the uses are a line on
+top of the stream (`entries().count()`, filtering keys for `invalidateAll(keys)`, export, warm-up, diagnostics), and
+each convenience would be API to keep. The local views stay local by decision (see "Conditional `asMap()` methods").
+- **The SPI:** `Store.scan(after, limit, maxAge)`, a `ScanPage` of rows, the control row measured at the same instant
+  (as `read` returns it), and an opaque cursor, `null` once done. Abstract, not a default: every store implements it
+  (0.x, SPI changes welcome). Live value rows only, filtered in the store: no tombstones, nothing past either maximum
+  age, no reserved rows; rows the control row hides are returned, and the core leaves them out, comparing ages within
+  the page as for every read. `PrimitiveStore` builds it from its head scan (`scanValueHashesAfter`, which an adapter
+  with an index by hash overrides) and one `readRows` of the page with the control row.
+- **Paging by key, never by offset or server cursor:** `OFFSET` reads every row before the page, so a whole scan is
+  quadratic; a server cursor (`DECLARE CURSOR`, JDBC streaming, a MongoDB cursor) holds a connection, a transaction and
+  on PostgreSQL its snapshot (vacuum's horizon) across pages, breaks behind a pooler in transaction mode, outlasts the
+  operation timeout, times out when idle (MongoDB) and dies with a failover. A keyset page is one short call that
+  resumes after a failure, at one round trip per 1,000 rows. PostgreSQL: one statement, the page by the primary key
+  `(discriminator, id)` ordered as the index (an index range stopped by `LIMIT`) and the control row by `UNION ALL`, so
+  both share `now()`. MariaDB/MySQL: one statement too, the page by the primary key (InnoDB's clustered order) and the
+  control row by `UNION ALL`, so both share the statement's `UTC_TIMESTAMP(6)`, the ages checked in Java; hashes are
+  lowercase hex, which every collation orders alike (built first from the hashes and a read of them by `IN`,
+  `PrimitiveStore`'s way: 40 ms a page, 16 ms in one statement). MongoDB: one `find` over an `_id` range of `{d, h}`
+  (the built- in index) or the control document, sorted by `_id`, the first bound after every reserved hash. One row
+  more than the limit tells whether another page follows.
+- **Tombstones are skipped in the store, not by an index of value rows:** a partial index (`WHERE state = 'VALUE'`,
+  PostgreSQL and MongoDB; none on MariaDB/MySQL) would cost every write a second index for a rare operation, and
+  tombstones live only for their grace period. Rows an `invalidateAll` hid are value rows until maintenance deletes
+  them, so scans after a large one return mostly empty pages until then.
+- **Redis: by write time, at least once.** Its rows have no order by hash; the sorted set of values is ordered by write
+  time (then hash), so a page is read from it after the cursor (the last write time and hash: the hashes of that write
+  time after it, then the later write times), in one script, then the rows and the control row in a second one, as
+  maintenance does (every script declares its keys). `ZRANGEBYSCORE` only, which the documented ACL grants already: a
+  first version with `ZRANGE`, `ZRANK` and `ZSCORE` failed every restricted user in the tests, and would have made users
+  with a least-privilege ACL change it. A row rewritten during the scan moves to a later score and comes again with its
+  new value. Exactly once would need a second sorted set by hash, a `ZADD` on every write for a rare operation: not
+  taken.
+- **Weakly consistent, stated so** (the full guarantee would need a snapshot across pages, a transaction or lock on
+  every store): a value stored for the whole scan is returned once, on Redis at least once; one written, invalidated or
+  expired meanwhile may or may not be; each value as read on its page; the order the store's. A row whose key or value
+  this instance cannot read is skipped and counted (`unreadableRowCount`). Each page goes through the guard (timed,
+  counted as a store read, refused while the store is out); a closed cache's stream throws.
+- **Tests:** the store contract on every store (`contract7_scan_...`, `contract6_a_scan_reads_only_its_own_caches_rows`:
+  once each in pages of 1 to 100, the exclusions, the control row on every page with ages that compare, paging on while
+  rows change, `scansOnce()` false for Redis); `InternalCoreTest` on every store (pages, nothing kept, the hidden rows,
+  one read per page and only as far as consumed, unreadable rows, a closed cache); the property test compares
+  `entries()` with a read of every key at each check, on every profile.
+- **Measured 2026-11-28** (`PostgresScanExperimentTest`, `MongoScanExperimentTest`, `JdbcScanExperimentTest` the next
+  day: a million rows, a tenth tombstones, containers on Docker Desktop on macOS, so relative rather than a baseline):
+  PostgreSQL 18 plans a page as an index scan of the primary key under the `LIMIT`, the control row by its key, 5.7 ms a
+  page at the start and in the middle alike; a whole scan of 900,000 values 4.2 s. MongoDB 9 and 4.4.0 plan it as a
+  `SORT_MERGE` of two `_id` index scans under the `LIMIT`, no blocking sort (the concern with `$or` and a sort), 1,113
+  keys and 2,115 documents examined for 1,002 returned, 5 to 6 ms a page; a whole scan 18 s (the transfer and the
+  projection per page).  MySQL 9 and MariaDB 13: a whole scan 37 s with the hashes and a read by `IN` per page, 14.6 s
+  in one statement per page.
+
+**The store's estimated size (built 2026-11-28, on the user's request the day it was noted).**
+`store().estimatedSize()`, Caffeine's name and meaning for the store, beside the local `cache.estimatedSize()`: without
+it the size is `entries().count()`, correct but transferring and deserializing every value to count it. One SPI
+operation, `Store.countValues(maxAge)`, counting in the store what a read would show: value rows younger than the
+maximum age, not past their own expiry, written after the control row, no reserved rows.
+- **Per store:** PostgreSQL one `COUNT(*)` over the cache's rows, each checked as a read would and the control row
+  looked up by its primary key, exact, O(n) in the server without transfer. MariaDB/MySQL: the server's time and the
+  control row's write time read first (one statement), the lower bound the later of it and the time less the maximum
+  age, computed in Java and clamped to the earliest `DATETIME` (year 1000: a maximum age of centuries, the core's
+  "never", leaves its range), then a `COUNT(*)` from the bound on the index by write time, exact but for a write between
+  the two. The first version, the age by `TIMESTAMPDIFF` and the control row as a subquery per row, could use no index
+  (built 2026-11-28, rewritten unmeasured the next day after the question whether the count was as fast as it could be;
+  the server still chooses a full scan where nearly every row counts, 270 to 310 ms for 900,000). MongoDB: one
+  aggregation reads the server's time (`$$NOW` on the schema marker, which every collection of the cache has) and the
+  control document's write time, then `countDocuments` counts a plain range of the maintenance index (discriminator,
+  state, write time above the later of the two bounds, hash past the reserved ones), less the values past their own
+  expiry (the partial index of expiry times): every condition answered by the index, no document fetched (an `IXSCAN`,
+  no `FETCH`). The first version, the conditions as `$expr` on `$$NOW`, fetched and evaluated every document (see the
+  measurements). Exact but for a write between the reads. Redis: one script (`TIME`, `HGET`, `ZCOUNT`, all in the
+  documented ACL), the sorted set of values from the later of the control row's write time and now less the maximum age,
+  less the rows past their own expiry from their sorted set; O(log n), an estimate, as a row past its own expiry older
+  than the bound is subtracted though not counted. `PrimitiveStore` counts from its head scan.
+- **An estimate by contract,** so that a store takes its cheap path: a value past its own maximum age may be counted, or
+  another left out, until maintenance expires it. No counting in ranges for now, one statement each; should a count over
+  millions outlast the operation timeout, it counts in ranges as maintenance batches ("Maintenance in paced batches").
+- **Measured 2026-11-28 and 2026-11-29** (the same experiments): PostgreSQL 18 counts 900,000 values in 56 ms (a
+  parallel sequential scan, the right plan when nearly every row counts); MySQL 9 in 310 ms and MariaDB 13 in 280 ms (a
+  full scan, chosen alike). MongoDB with the conditions as `$expr`: 1.0 s on 9 and 1.5 s on 4.4.0 (an `_id` index scan
+  with a fetch per document); with the index-only range: 88 ms on 9 and 300 ms on 4.4.0 (an `IXSCAN` of the maintenance
+  index, no `FETCH`). So the shared count pays off most on MongoDB and the SQL stores alike only at scale; against the
+  default operation timeout of 10 s, one count reaches it at about 30 million values on MongoDB 4.4.0 and about 100
+  million on MongoDB 9 here (PostgreSQL about 150 million): counting in ranges stays unbuilt until a cache that large
+  asks for it, and a count that fails is logged naming the timeout. **An index for the count on MariaDB/MySQL, measured
+  and declined** (2026-11-29, the user's question whether the full scans could be improved): with `(discriminator,
+  state, write_time)` and `(discriminator, expire_time)` added by hand, the count as it is got no faster (MariaDB 13 380
+  ms, MySQL 9 330 ms: the planner still scans the table), and split as MongoDB's (the value rows from the bound,
+  answered by the first index alone, `Using index`, less those past their own expiry by the second) MariaDB counted in
+  180 ms, MySQL in 310 ms as without. A gain of 1.5 times on one of the two does not pay for a schema change (two more
+  indexes every write maintains, 2.4 s to add them to a million rows, a migration of existing tables) for a count that
+  runs at most once an interval in the background; the scan of the table stays, about a third of a second per million
+  values.
+- **Shared by every instance, at most once per size count interval** (decided 2026-11-28: every instance's gauge would
+  otherwise count, N counts a minute on the SQL stores and MongoDB, where a count checks every value of the cache). The
+  count lives in a reserved row, `#size`, read with the control row by the store's clock in one key read. The row's age
+  decides, not a timer of the instance, so the interval is the same for all instances and a starting one counts nothing:
+  it reads what the others counted. Fresh (younger than the interval, written after the last `invalidateAll`), its count
+  is taken, if it is a count and not a claim (below). Stale, the instance writes it back at once with what it held, so
+  that every instance reading after it takes it as fresh and leaves the count to this one, then counts and writes the
+  count; the old count stays the answer meanwhile. No claim by a conditional write (the first design): two instances
+  count together only if both read it stale within one round trip, one count more with the same answer. Its messages are
+  ignored (the row, read on the calls, carries the rhythm, also in `NONE`), as the heartbeat's are handled apart;
+  maintenance, scans and counts leave reserved rows alone. The row holds the count and its own age when written, in
+  milliseconds, as a JSON array (`[count, age]`, valid in every value format); a reader adds the row's age. **The
+  count's own age** (found 2026-11-30, when the user saw that "younger than the interval" and "a count that failed"
+  collide): the claim before a count resets the row's age, so after a failed count the old count looked fresh to every
+  instance for another interval, and after repeated failures an hours-old count passed as current. The row's age decides
+  who counts when; the count's own age tells a count from a claim. The interval is `withSizeCountInterval` (configurable
+  since 2026-11-29 on the user's request; a minute by default, as the maintenance interval), checked at build to be
+  longer than the operation timeout, as a count taking the timeout would otherwise overlap the next one. A setting of
+  its own rather than the maintenance interval (weighed and declined): that one governs how promptly the store expires
+  and prunes, and shortening it for prompt expiry would make every instance count that often; the maintenance interval
+  is not public either. Each instance judges the shared row by its own setting, so instances set differently coexist.
+- **Refreshed by the calls, answered from memory** (decided 2026-12-01 after a series of the user's questions). The
+  call answers from memory only and never asks the store, so it never waits and never throws but on a closed cache.
+  Where the count it knows is older than the interval (or none is known, or the last refresh failed), it refreshes it
+  on the store executor, one refresh at a time per instance: it reads the row and takes the count another instance made
+  since, or counts where the row is stale. So the callers set the pace, on all instances together, and the interval is
+  only the floor: at most one count per interval for the cluster, and none while nobody calls, without a schedule, an
+  idle stop or a learned rhythm. The answer is the count as of about the previous call anywhere in the cluster: up to
+  about an interval old for a metric, as old as the gap for callers further apart; a caller that needs the count of now
+  counts (`estimatedSizeNow()`). It works the same in every distribution mode, `NONE` too, as the row carries the
+  rhythm, not the messages: an instance learns a count one of its own calls late, which a message would save, at the
+  price of a second path for some modes only. The way there, each step answering a question:
+  - **A read on the caller's thread** (the first built version) could make a scrape wait for a hanging store, three
+    attempts of up to the operation timeout each, and so fail the scrape of every meter. Another wait in its place, a
+    bound of a second on the first call, was declined by the user as a workaround: the first call can be the scrape.
+  - **The answer can be unknown** (the user's idea: unknown as NaN in the gauge, coming back by itself once the store
+    answers), so the return type is `OptionalLong`. With `long` the only honest answers without a count were a wait or
+    an exception, and 0 misleads. **One rule for it, the failure rule:** empty before this instance's first count and
+    while its last refresh failed (the store not answering, the count failing or outlasting the operation timeout, or
+    `estimatedSizeNow()` failing), until one succeeds. A failure is logged, at most once an interval, naming the
+    operation timeout. The rule holds no interval, so the interval stays a floor and nothing else: the earlier rule, a
+    count answered while under three intervals old, assumed a count every interval and gave callers further apart than
+    three intervals nothing but empty, though each of their calls renewed the count.
+  - **A schedule, declined** (built 2026-11-29 to 11-30, dropped 2026-12-01): a background count once an interval from
+    the first call on kept the count fresh without waiting, but counted for nobody once the callers stopped; every stop
+    rule needed an exception (a fixed window assumes the callers' rhythm, a learned rhythm needed a cap, a floor and a
+    reset). Of never waiting, a fresh count and no counting without callers, a design gets two: the schedule gave up the
+    third, the calls give up freshness (one call behind), `estimatedSizeNow()` gives up never waiting. For a metric,
+    one call behind is what a gauge shows anyway (the previous scrape's value). **A refresh planned just before the
+    expected next call** (weighed 2026-12-01: the last gap, minus the count's duration and a margin learned from the
+    jitter and duration peaks) would make a metric's count practically fresh, at three learned values, two decay rules
+    and a planned task for a fresher estimate on a dashboard where a minute's lag is invisible; declined under the
+    complexity budget, as was the middle way of refreshing at half the gap.
+  - **Two calls, one per caller** (decided 2026-11-30 after a series of the user's questions): `estimatedSize()` for
+    metrics, from memory, never waiting, and `estimatedSizeNow()` for a caller that needs the number once (an admin
+    endpoint, a CLI, a test), which counts on the caller's thread, up to the operation timeout, and throws
+    `StoreException`. As MongoDB's `estimatedDocumentCount` beside `countDocuments`, PostgreSQL's `reltuples` beside
+    `count(*)`. Both are estimates (a count is a snapshot while writes go on, and values past their own maximum age are
+    miscounted until maintenance), so both names say so; they differ in age and cost, and "Now" says the work is done in
+    the call. Calls at the same time on an instance share one count, also with a refresh (`countShared`), and the result
+    is known here at once and written to the shared row. Weighed and declined: one call returning a future
+    (`CompletableFuture<Long>`, completed while known, otherwise with the next count), as it needed two states and an
+    idiom (`thenApply(Long::doubleValue).getNow(Double.NaN)`) just to read it, and the user found its behaviour hard to
+    follow from the docs; a second method waiting up to a duration (`estimatedSize(Duration)`, which waits only while
+    nothing is known, not for a fresh count as its name suggests); a flag selecting the cached or the counted number
+    (two behaviours, blocking or not, and two return types behind one signature, Sonar's S2301); and a read of the row
+    at build (a store call for every cache, and still unknown where nobody counted).
+  - **Nothing counted unasked:** a cache whose size nobody asks for is never counted. A count costs, per cache and
+    interval for the whole cluster, 56 to 300 ms at 900,000 values on the SQL stores and MongoDB (an index entry per
+    value, about 3 s for 10 million on MySQL), next to nothing on Redis; counted at build for every cache, every user
+    would pay it unasked. `entries().count()` is no substitute for `estimatedSizeNow()`: it reads every row to find a
+    number held in one.
+  - **Skipping a count when nothing changed, declined** (noted 2026-11-29, the user's idea; dropped by the user
+    2026-12-01): before counting, index probes (a write, aging past the bound, expiry since the last count) would have
+    told whether the count could have changed. The gain is narrow: a single hit forces the full count, so a busy cache,
+    where the count costs most, always counts, and only a large cache standing still saves; with the calls setting the
+    pace, nothing is counted while nobody asks anyway. The cost: an SPI change, four implementations, no index on
+    `expire_time` on MariaDB/MySQL, and tests for every reason to count. Counting differences instead would drift, as a
+    write does not tell whether it replaced a value, a tombstone or nothing.
+  - **A claim is not a count:** the row written back before a count resets the row's age but keeps the count's own
+    age, so a reader of a fresh row takes its count only where the count's own age is under the interval too; else
+    (a claim, `[-1, 0]` while none is known, or an old count written back by a count that may yet fail) it is counted
+    elsewhere, nothing is learned, and the next call reads again. A count that fails leaves the row claimed, which keeps
+    the others from counting for an interval, after which one counts again: a count that keeps failing (a cache too
+    large for the timeout) is tried once an interval. A count is tried once (`InternalStoreGuard#readOnce`: one
+    outlasting the timeout outlasts it again at once).
+  - **After an `invalidateAll`, 0 at once:** on the invalidating instance when it returns, on the others when they hear
+    of it (the pass that tells the kind of the control row), then counted at the first refresh after the interval,
+    which finds the row from before the cut-off. An `invalidateAll` counts nothing itself (the user's question whether
+    its instance must count at once: it need not). A refresh or count in flight meanwhile is discarded, as the epoch
+    moved (a count may hold values the cut-off hid). **Not 0 after a backdated cut-off** (found 2026-11-29 when asked
+    whether a running cache drops to 0 without an `invalidateAll`): `invalidateAllBeforeMark` and
+    `invalidateAllOlderThan` keep the values written since and the cache hot, so the old count (too high by the values
+    hidden, near the truth) is answered until the next count; only a full `invalidateAll` answers 0.
+- **Compared:** the others split in two camps (from memory, 2026-11-29). Data APIs wait and throw: Redisson's
+  `RMap.size()`, Hazelcast's `IMap.size()`, Infinispan's `size()` (documented as expensive) ask the server on every
+  call. Metrics read memory or report nothing: Caffeine's `estimatedSize()`, Micrometer's Hazelcast binder (the local
+  member's owned entries), its JCache binder and Spring's Redis cache metrics (no size). Exporters that query on every
+  scrape cache an expensive result in the background. A store-wide size that never waits is ours alone; it follows the
+  metrics camp's pattern. Beyond caches (looked at 2026-11-30, partly from memory): a counter kept on every write
+  answers at once (Redis `DBSIZE`, MongoDB's `estimatedDocumentCount` from metadata), which a portable store cannot keep
+  (one row written by every write, and blind to expiry); a cached count recomputed on the caller's thread when stale
+  makes the first caller wait (Dropwizard's `CachedGauge`, Infinispan's cluster stats with `staleStatsThreshold`); a
+  count kept up to date in the background is unknown until the first (PostgreSQL's `reltuples`, -1 since 14 to tell
+  never counted from empty; Elasticsearch's cluster info, refreshed every 30 s), as ours, which the calls refresh in the
+  background instead of a timer; async APIs let the caller decide whether to wait (Redisson's `sizeAsync`, Kafka's admin
+  futures). Systems serving both metrics and one-shot callers offer two calls (`estimatedDocumentCount` and
+  `countDocuments`, `reltuples` and `count(*)`), as we do.
+- **The gauge:** `cache.store.size` in `DistributedCaffeineMetrics` reads `estimatedSize()` on every scrape, from
+  memory, so a scrape never waits for the store; bound with or without `recordStats()` (a size, as Caffeine's
+  `cache.size`), which refreshes the count for the next scrape; NaN at its first scrape, while the last refresh failed,
+  and once the cache is closed.
+- **The pattern beyond the count** (weighed 2026-11-28, the user's question): sharing work through a reserved row fits
+  work whose every run is expensive (O(n)), whose result is the same whoever does it, and which may be late or skipped
+  harmlessly (an interval late, or the earlier result kept). The count has all three. Maintenance has none: its runs are
+  cheap when nothing is due (indexed ranges by write time, N small queries an interval rather than N scans), and its
+  work is shared already (each row expired or deleted once, `SKIP LOCKED`, conditional writes); its result depends on
+  who runs it, since the store bounds can be set per instance at runtime (during a rollout the strictest wins today; one
+  coordinating instance would make the bound flap); and a backlog (after an `invalidateAll`, a lowered size) is worked
+  off by every instance in paced batches, by one alone if coordinated, delayed an interval by one that dies mid-run. The
+  heartbeat fails the second: each instance proves its own subscription by its own beat's version arriving, which
+  another's beat does not prove as exactly, and one write per instance and interval is cheap for a check correctness
+  rests on. Revalidation after a gap and the start's checks concern each instance's own state. So the count only, for
+  now; maintenance becomes a candidate only if its idle runs are measured as a cost with very many instances, and the
+  per-instance bounds would need an answer first.
+- **Tests:** the store contract (`contract7_countValues_...`, `contract6_countValues_...`) on every store;
+  `InternalCoreTest` on every store (the count of every instance's values, the hidden ones not; the lazy start; the
+  shared count read by another instance without a count of its own; the rhythm; a failing count, a failing read; 0
+  after an `invalidateAll`, the last count after a backdated one; an unreadable and a very old row; a closed cache); the
+  property test compares the store's count with a read of every key at each check (exact but in the expiring variant);
+  `DistributedCaffeineMetricsTest` (the shared count, NaN once closed).
+
 **The distributed API aligned with Caffeine's** (decided and built 2026-11-17, after the refill was committed):
 `cache.distributedStats()` next to Caffeine's `cache.stats()` (moved from `distributedPolicy().stats()`);
 `distributedPolicy()` as Caffeine's `policy()`, a direct query of the instance next to views per concern:
@@ -4116,6 +4350,15 @@ gives.
    instance can repair (MongoDB: causal sessions, majority journaled writes).
 5. **The write time set by the store** in the write itself, for ages and for `invalidateAll`.
 6. **Indexed queries for maintenance:** by state and write time.
+
+**The scan adds no must** (noted 2026-11-28, `Store.scan`, see "Inspection API", "The store's entries"): it pages over
+what musts 1 and 6 need anyway. A store with an order by key, the index its read by key runs on (PostgreSQL's and
+MariaDB/MySQL's primary key, MongoDB's `_id`), pages by it and returns every row once; a store with only the order by
+write time of must 6 (Redis's sorted set of values, which maintenance reads the same way) pages by that and returns a
+row rewritten during the scan again, at least once. Redis needs neither a new structure nor a new command
+(`ZRANGEBYSCORE` only, which the documented ACL grants), and its scripts declare every key, as for the cluster and
+Dragonfly. Of the candidates, DynamoDB (`Scan` or `Query` with `LastEvaluatedKey`) and Cassandra (paging by token range)
+would page so too; a store without any range read fails must 6 already.
 
 **Can,** used where available: a monotonic counter (a PostgreSQL sequence, `$$CLUSTER_TIME`) instead of the clock for
 the start value; a change feed. **Not native expiry (TTL):** it deletes hard and silently, so holders are not told
@@ -5634,8 +5877,12 @@ One binder for all of a cache's metrics, in `...integration.micrometer`, `microm
   counter in `DistributedStats` cannot be left out.
 - **The synchronization state** is a gauge per state (`state` tag, 1 for the current one), so an alert reads one series
   (`state="degraded"`) and the states stay readable without a value mapping.
-- **Without `recordStats()`** only the state is bound, as Micrometer binds nothing of Caffeine's counts then (zeros
-  would read as idle). What Micrometer binds of its own then differs by its version (1.14 binds no `cache.size`).
+- **The store's size,** `cache.store.size`, is a gauge of `store().estimatedSize()`: from memory, refreshed in the
+  background for the next scrape, NaN at the first scrape, while the last refresh failed and once closed (see "The
+  store's estimated size").
+- **Without `recordStats()`** only the state and the store's size are bound (a size, as Caffeine's `cache.size`, not a
+  count of the stats), as Micrometer binds nothing of Caffeine's counts then (zeros would read as idle). What Micrometer
+  binds of its own then differs by its version (1.14 binds no `cache.size`).
 - **Reading:** every meter reads one `distributedStats()` snapshot (a sum of each counter), at a scrape's pace. The
   meters hold the cache weakly (Micrometer's function meters), and the reads they use answer after `close()` (see
   "Lifecycle: build, run, close").
@@ -5647,7 +5894,10 @@ Spring Boot binds every cache of every `CacheManager` at startup through `CacheM
 Ours returns the combined binder for a `CaffeineCache` whose native cache is a `DistributedCache` (the synchronous
 view in async mode too), `null` for any other, and comes first (`Ordered.HIGHEST_PRECEDENCE`), so each meter is bound
 once, from one place; `DistributedCaffeineCacheMeterBinderProviderTest` runs Boot's auto-configuration with and
-without it. Spring Boot 4 only: the interface moved from `spring-boot-actuator`
+without it. The names are Spring's: the binder tags `cache` with the cache's name, and Spring Boot adds `name` (the
+same) and `cache.manager` (the manager's bean name, less a trailing `CacheManager`). Spring Boot binds the caches known
+at startup only, so a cache the manager creates on first use later has no meters; the README advises fixing the names
+with `setCacheNames`. Spring Boot 4 only: the interface moved from `spring-boot-actuator`
 (`org.springframework.boot.actuate.metrics.cache`) to `spring-boot-cache` (`org.springframework.boot.cache.metrics`)
 in 4.0, and one class cannot implement both. A bean rather than an auto-configuration of ours (the user's decision,
 2026-11-28): the application decides whether its caches report the distributed metrics, as it declares the manager.
@@ -5707,15 +5957,14 @@ demand, and the three plug in differently.
   own, and an object cache that is internal, kept in step across instances by its own event bridges (JMS, JGroups),
   with no plug-in point. A JCache provider would serve the query cache with nothing Cayenne-specific.
 
-Through JCache: Hibernate (`hibernate-jcache`), Cayenne's query cache, Spring's `JCacheCacheManager`, Micronaut's
-JCache module and Jakarta EE applications would be served by one provider; EclipseLink not (its shared cache has no
-JCache binding, and JPA's `Cache` interface is a control API, evicting and asking, not a plug-in point), nor Quarkus
-(`quarkus-cache` does not use JCache). The JCache provider's costs stay as designed: events for this instance's own
-changes only, `iterator()` and `removeAll()` per instance without a store scan, access expiry and read statistics
-local, an explicit registration. For Hibernate the native `RegionFactory` stays the better way (access strategies
-mapped onto the cache's guarantees, none of JCache's per-instance parts in between). The order stays as decided:
-Hibernate first, natively, once asked for; a JCache provider once JCache itself is asked for, or users of Cayenne or
-Jakarta EE come; EclipseLink only on a concrete request, through `CacheInterceptor`.
+Through JCache: Hibernate (`hibernate-jcache`), Cayenne's query cache, Spring's `JCacheCacheManager`, Micronaut's JCache
+module and Jakarta EE applications would be served by one provider; EclipseLink not (its shared cache has no JCache
+binding, and JPA's `Cache` interface is a control API, evicting and asking, not a plug-in point), nor Quarkus (`quarkus-
+cache` does not use JCache). The JCache provider's costs stay as designed: events for this instance's own changes only,
+access expiry and read statistics local, an explicit registration. For Hibernate the native `RegionFactory` stays the
+better way (access strategies mapped onto the cache's guarantees, none of JCache's per-instance parts in between). The
+order stays as decided: Hibernate first, natively, once asked for; a JCache provider once JCache itself is asked for, or
+users of Cayenne or Jakarta EE come; EclipseLink only on a concrete request, through `CacheInterceptor`.
 
 **Documentation first, integrations only at runtime plug-in points (decided 2026-11-23).** How heavy an integration
 gets depends on what the framework offers, not on the library. Every framework can already use the library as what
@@ -5788,9 +6037,9 @@ JSR-107's full behaviour across instances, and only in parts:
 - across instances already: `get`, `put`, `remove`, `clear`, `removeAll()` (both `invalidateAll`, every entry on every
   instance) and the atomic operations (`putIfAbsent`, `replace`, ...); expiry on creation and update through the
   store's maximum age per entry (its creating variant on demand, see "Open work");
-- reachable with a store scan (a new SPI operation, on demand): `iterator()` over every entry, and the writer calls
-  (`CacheWriter.deleteAll(keys)`) and removed events of `removeAll()` for every key; without it, both for this
-  instance's copies only;
+- reachable with the store scan (`Store.scan`, built 2026-11-28, see "Inspection API"): `iterator()` over every
+  entry, and the writer calls (`CacheWriter.deleteAll(keys)`) and removed events of `removeAll()` for every key, at
+  least once on Redis (a key rewritten during the scan comes again; the provider would document it);
 - local only, as with every near cache: expiry on access (a read served from a copy reaches no store; shared, it
   would cost a store write per read) and statistics;
 - not reachable cleanly: listener events for every instance's changes (above), the one part weaker than the near-cache
@@ -5957,8 +6206,8 @@ cannot answer cheaply, or at all:
   one), and `asMap()` iterates this instance's copies. Decided for the first version: `iterator()` covers this
   instance's copies, and `removeAll()` removes every entry on every instance (`invalidateAll`) but calls the writer and
   fires events for this instance's copies only, a partial guarantee stated in the Javadoc (the TCK runs one instance and
-  does not see it; Hibernate, Spring and Micronaut do not iterate caches). Recorded as a candidate: a scan of all of a
-  cache's rows, paged, for every adapter, which would also give a complete `asMap()` view.
+  does not see it; Hibernate, Spring and Micronaut do not iterate caches). The scan of all of a
+  cache's rows is built since (2026-11-28, `Store.scan`), so the provider covers every entry with it.
 - **An expiry time per entry, kept across updates:** `CreatedExpiryPolicy` (an update does not extend it),
   `Duration.ZERO` at creation (not stored at all, checked by the TCK), and every policy treating creation and update
   apart; the store has one maximum age per cache, counted from the last write, so an instance reading a row later cannot
@@ -6042,12 +6291,11 @@ deletes.
   concrete request.
 
 **So the extensions it would use are core features of their own** (see "Open work": "The write telling what it replaced"
-under Performance, "A scan of all of a cache's rows" under Features, and "Maximum age per entry", built in 0.10.0 with
-one age per write), each judged and measured for every user, JCache becoming cheaper and more complete with them.
-Without any the provider still works: reads where the answers are needed, `iterator()` over this instance's copies,
-`removeAll()` removing every entry on every instance but calling the writer and firing events for this instance's copies
-only, and keep on update by a read and a conditional write (above); `Duration.ZERO` at creation needs nothing (the entry
-is not written at all).
+under Performance, the creation, update and keep of the maximum age per entry under Features, and "Inspection API" for
+the scan of all of a cache's rows, built 2026-11-28), each judged and measured for every user, JCache becoming cheaper
+and more complete with them. Without the ones not built the provider still works: reads where the answers are needed,
+keep on update by a read and a conditional write (above); `Duration.ZERO` at creation needs nothing (the entry is not
+written at all).
 
 **Acceptance: the JSR-107 TCK (decided 2026-11-20), as in Caffeine's build** (its `tckTest` suite unpacks the TCK test
 jar and runs it against the provider, with `org.jsr107.tck.management.agentId` for the MBean server). Here a Surefire
@@ -7540,3 +7788,11 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
   read in every mode and in the background pass in `UPDATE` mode only;
 - **built 2026-11-28** (see "Integrations", "Micrometer"): the Micrometer integration, one combined binder
   (`DistributedCaffeineMetrics`) and a Spring Boot provider beside the manager;
+- **built 2026-11-28** (see "Inspection API", "The store's entries"): a scan of all of a cache's rows (noted 2026-11-20
+  from the JCache draft), `Store.scan` paged by key on every store and `store().entries()`, weakly consistent, at least
+  once on Redis;
+- **built 2026-11-28** (see "Inspection API", "The store's estimated size"): `store().estimatedSize()` with
+  `Store.countValues` on every store, shared by the instances through a reserved row and counted at most once per
+  `withSizeCountInterval` (a minute by default), answered from memory and refreshed in the background by the calls
+  (2026-12-01), empty while the last refresh failed, `estimatedSizeNow()` counting on the caller's thread (2026-11-30),
+  and the `cache.store.size` gauge of the Micrometer binder;
