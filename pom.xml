@@ -38,7 +38,7 @@
         <hikaricp.version>7.1.0</hikaricp.version>
         <mariadb.version>4.0.0</mariadb.version>
         <mysql.version>26.10.0</mysql.version>
-        <lincheck.version>3.7</lincheck.version>
+        <lincheck.version>4.0</lincheck.version>
         <jmh.version>1.37</jmh.version>
         <slf4j.version>2.0.20</slf4j.version>
     </properties>
