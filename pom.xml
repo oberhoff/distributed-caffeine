@@ -22,6 +22,7 @@
         <hash4j.version>0.31.0</hash4j.version>
         <fory.version>1.7.8</fory.version>
         <jspecify.version>1.0.1</jspecify.version>
+        <errorprone.annotations.version>2.50.0</errorprone.annotations.version>
         <mongodb.version>5.15.0</mongodb.version>
         <postgresql.version>42.7.14</postgresql.version>
         <lettuce.version>7.9.0.RELEASE</lettuce.version>
@@ -99,6 +100,13 @@
             <artifactId>fory-core</artifactId>
             <version>${fory.version}</version>
         </dependency>
+        <!-- @GuardedBy and @CheckReturnValue, which Error Prone checks; Caffeine brings them too, declared here as used
+             here, at Caffeine's version, so that a user's tree holds one -->
+        <dependency>
+            <groupId>com.google.errorprone</groupId>
+            <artifactId>error_prone_annotations</artifactId>
+            <version>${errorprone.annotations.version}</version>
+        </dependency>
         <dependency>
             <groupId>org.jspecify</groupId>
             <artifactId>jspecify</artifactId>
@@ -107,6 +115,19 @@
         <dependency>
             <groupId>org.mongodb</groupId>
             <artifactId>mongodb-driver-sync</artifactId>
+            <version>${mongodb.version}</version>
+            <optional>true</optional>
+        </dependency>
+        <!-- the MongoDB adapter uses their classes directly (exceptions, BSON); the driver's own, at its version -->
+        <dependency>
+            <groupId>org.mongodb</groupId>
+            <artifactId>mongodb-driver-core</artifactId>
+            <version>${mongodb.version}</version>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>org.mongodb</groupId>
+            <artifactId>bson</artifactId>
             <version>${mongodb.version}</version>
             <optional>true</optional>
         </dependency>
@@ -153,6 +174,25 @@
             <version>${spring.version}</version>
             <optional>true</optional>
         </dependency>
+        <!-- used by the Spring integration directly; Spring's own, at its version -->
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-context</artifactId>
+            <version>${spring.version}</version>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-beans</artifactId>
+            <version>${spring.version}</version>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-core</artifactId>
+            <version>${spring.version}</version>
+            <optional>true</optional>
+        </dependency>
         <!-- for the Micrometer integration and its Spring Boot provider (VISION.md, Integrations) -->
         <dependency>
             <groupId>io.micrometer</groupId>
@@ -188,10 +228,37 @@
             <version>${springboot.version}</version>
             <scope>test</scope>
         </dependency>
+        <!-- JUnit's parts as the tests use them, rather than its aggregator, which holds no classes; the engine runs them
+             and is referenced by no test (see the dependency analysis below) -->
         <dependency>
             <groupId>org.junit.jupiter</groupId>
-            <artifactId>junit-jupiter</artifactId>
+            <artifactId>junit-jupiter-api</artifactId>
             <version>${junit.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter-params</artifactId>
+            <version>${junit.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter-engine</artifactId>
+            <version>${junit.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.platform</groupId>
+            <artifactId>junit-platform-engine</artifactId>
+            <version>${junit.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <!-- used by tests only, which spring-boot-cache (optional) brings at compile scope -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot</artifactId>
+            <version>${springboot.version}</version>
             <scope>test</scope>
         </dependency>
         <!-- for the listener recording failed tests per test JVM (testing.FailureLog), which the workflows report -->
@@ -205,6 +272,18 @@
             <groupId>org.assertj</groupId>
             <artifactId>assertj-core</artifactId>
             <version>${assertj.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers</artifactId>
+            <version>${testcontainers.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-jdbc</artifactId>
+            <version>${testcontainers.version}</version>
             <scope>test</scope>
         </dependency>
         <dependency>
@@ -371,6 +450,39 @@
                                     <excludes>module-info.java</excludes>
                                 </artifactItem>
                             </artifactItems>
+                        </configuration>
+                    </execution>
+                    <!-- what the code uses is declared here, at the scope it needs: the build fails on a class used from
+                         a dependency only another one brings, and on one only the tests use at a wider scope. Not on
+                         one declared and never referenced, as the runtime-only ones below are; each exception named -->
+                    <execution>
+                        <id>analyze-dependencies</id>
+                        <phase>verify</phase>
+                        <goals>
+                            <goal>analyze-only</goal>
+                        </goals>
+                        <configuration>
+                            <failOnWarning>true</failOnWarning>
+                            <ignoredUsedUndeclaredDependencies>
+                                <!-- Lettuce's and Redisson's: Netty's modules must stay at one version, theirs -->
+                                <ignoredUsedUndeclaredDependency>io.netty:netty-common</ignoredUsedUndeclaredDependency>
+                                <!-- Testcontainers': declared here, its version would override Testcontainers' own -->
+                                <ignoredUsedUndeclaredDependency>com.github.docker-java:docker-java-api</ignoredUsedUndeclaredDependency>
+                            </ignoredUsedUndeclaredDependencies>
+                            <ignoredNonTestScopedDependencies>
+                                <!-- the tests reach it through Lettuce's and Redisson's types, which bring it -->
+                                <ignoredNonTestScopedDependency>io.netty:netty-common</ignoredNonTestScopedDependency>
+                            </ignoredNonTestScopedDependencies>
+                            <ignoredUnusedDeclaredDependencies>
+                                <!-- annotations in the drivers' class files, which javac and Error Prone read -->
+                                <ignoredUnusedDeclaredDependency>org.checkerframework:checker-qual</ignoredUnusedDeclaredDependency>
+                                <ignoredUnusedDeclaredDependency>com.google.code.findbugs:jsr305</ignoredUnusedDeclaredDependency>
+                                <!-- loaded at runtime, referenced by no class: the test engine, a JDBC driver, a logging
+                                     binding -->
+                                <ignoredUnusedDeclaredDependency>org.junit.jupiter:junit-jupiter-engine</ignoredUnusedDeclaredDependency>
+                                <ignoredUnusedDeclaredDependency>com.mysql:mysql-connector-j</ignoredUnusedDeclaredDependency>
+                                <ignoredUnusedDeclaredDependency>org.slf4j:slf4j-jdk-platform-logging</ignoredUnusedDeclaredDependency>
+                            </ignoredUnusedDeclaredDependencies>
                         </configuration>
                     </execution>
                 </executions>

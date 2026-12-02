@@ -15,6 +15,7 @@
  */
 package io.github.oberhoff.distributedcaffeine.serializer;
 
+import com.google.errorprone.annotations.CheckReturnValue;
 import org.apache.fory.ThreadSafeFory;
 import org.apache.fory.config.ForyBuilder;
 import org.apache.fory.config.Language;
@@ -82,6 +83,7 @@ public class ForySerializer<T> implements ByteArraySerializer<T> {
      * @param <T>            the type of the object to serialize
      * @return the serializer
      */
+    @CheckReturnValue
     public static <T> ForySerializer<T> allowing(Class<?>... allowedClasses) {
         return new ForySerializer<>(new ForyBuilder()
                 .withLanguage(Language.JAVA)

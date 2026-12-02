@@ -15,6 +15,7 @@
  */
 package io.github.oberhoff.distributedcaffeine.spi;
 
+import com.google.errorprone.annotations.ForOverride;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
@@ -87,6 +88,7 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
      * @param hashes the hashes
      * @return the rows found, by hash
      */
+    @ForOverride
     protected abstract Map<String, Row> readRows(Collection<String> hashes);
 
     /**
@@ -100,6 +102,7 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
      * @param expiresAfter the value's own maximum age, {@code null} for none
      * @return whether it was written; {@code false} if the row has a version at least as large
      */
+    @ForOverride
     protected abstract boolean advanceRow(String hash, byte @Nullable [] key, byte @Nullable [] value, State state,
                                           long version, @Nullable Duration expiresAfter);
 
@@ -114,6 +117,7 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
      * @param before  the earliest write time that stays visible
      * @return whether it was written; {@code false} if the row has a version at least as large
      */
+    @ForOverride
     protected abstract boolean advanceControl(byte[] key, byte[] value, long version, Instant before);
 
     /**
@@ -128,6 +132,7 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
      * @param expiresAfter the value's own maximum age, {@code null} for none
      * @return whether it was written: {@code false} if the row has another version or none
      */
+    @ForOverride
     protected abstract boolean replaceRow(String hash, long expected, long version, byte @Nullable [] key,
                                           byte @Nullable [] value, State state, @Nullable Duration expiresAfter);
 
@@ -142,6 +147,7 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
      * @param expiresAfter the value's own maximum age, {@code null} for none
      * @return whether it was written: {@code false} if a row exists
      */
+    @ForOverride
     protected abstract boolean insertRow(String hash, long version, byte @Nullable [] key, byte @Nullable [] value,
                                          State state, @Nullable Duration expiresAfter);
 
@@ -152,6 +158,7 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
      * @param version the version it must still have
      * @return whether it was deleted
      */
+    @ForOverride
     protected abstract boolean deleteRow(String hash, long version);
 
     /**
@@ -160,6 +167,7 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
      *
      * @return the rows
      */
+    @ForOverride
     protected abstract List<Head> scanRows();
 
     /**
@@ -170,6 +178,7 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
      * @param within how far back
      * @return the rows
      */
+    @ForOverride
     protected abstract List<Head> scanRowsWrittenWithin(Duration within);
 
     // reads: every row as it is; which ones the control row hides is the core's to decide
@@ -354,6 +363,7 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
      * @param limit how many hashes to return at most
      * @return the hashes, in order
      */
+    @ForOverride
     protected List<String> scanValueHashesAfter(@Nullable String after, int limit) {
         return scanRows().stream()
                 .filter(head -> head.state() == State.VALUE && maintained(head)
