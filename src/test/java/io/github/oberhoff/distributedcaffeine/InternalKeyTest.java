@@ -162,11 +162,29 @@ class InternalKeyTest {
     }
 
     @Test
-    @SuppressWarnings("DataFlowIssue") // the null hash is the point: it is rejected
-    void a_null_custom_hash_is_rejected() {
-        InternalHasher<Object> none = new InternalHasher<>((key, ignored) -> null);
+    void a_hash_provider_returning_null_leaves_the_key_to_the_cache_s_own_hashing() {
+        Hash provided = new Hasher().putString("provided").getHash();
+        // a provider for one key type, as the Javadoc shows it
+        InternalHasher<Object> onlyLongs = new InternalHasher<>((key, ignored) -> key instanceof Long ? provided : null);
 
-        assertThatThrownBy(() -> none.wrap("k")).isInstanceOf(IllegalStateException.class);
+        assertThat(onlyLongs.wrap(1L).hash()).as("its own type").isEqualTo(provided.toHex());
+        assertThat(onlyLongs.wrap("s").hash()).as("a built-in type, as without a provider").isEqualTo(hashOf("s"));
+        assertThat(onlyLongs.wrap(new Custom("c")).hash()).as("a Hashable, by its own hash")
+                .isEqualTo(new Hasher().putString("c").getHash().toHex());
+        Object unsupported = new Object();
+        assertThatThrownBy(() -> onlyLongs.wrap(unsupported)).as("any other, refused as without a provider")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Object").hasMessageContaining("Hashable").hasMessageContaining("HashProvider");
+    }
+
+    @Test
+    @SuppressWarnings("DataFlowIssue") // the null hash is the point: it is rejected
+    void a_hashable_returning_no_hash_is_rejected() {
+        InternalHasher<Object> plain = new InternalHasher<>(null);
+        Hashable none = ignored -> null;
+
+        assertThatThrownBy(() -> plain.wrap(none)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Hashable returned no hash");
     }
 
     @Test

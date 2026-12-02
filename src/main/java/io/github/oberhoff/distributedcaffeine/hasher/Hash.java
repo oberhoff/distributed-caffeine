@@ -15,6 +15,8 @@
  */
 package io.github.oberhoff.distributedcaffeine.hasher;
 
+import com.google.errorprone.annotations.Immutable;
+
 import java.util.HexFormat;
 
 /**
@@ -25,6 +27,7 @@ import java.util.HexFormat;
  * @param leastSignificantBits the least significant 64 bits
  * @author Andreas Oberhoff
  */
+@Immutable // checked: the core keeps hashes as map keys and shares them across threads
 public record Hash(long mostSignificantBits, long leastSignificantBits) {
 
     /**

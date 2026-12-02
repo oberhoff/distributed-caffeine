@@ -37,18 +37,20 @@ import static java.util.Objects.requireNonNull;
  *     <li>a {@code SimpleKey}: by its params, a custom hash (see below);</li>
  *     <li>of a built-in kind ({@link Hasher#builtInHash}: a {@link String}, {@link Long}, {@link Integer},
  *     {@link UUID} or {@link Enum enum} constant): as the cache hashes it without a hash provider;</li>
- *     <li>anything else: by the fallback, if one is given, else refused.</li>
+ *     <li>anything else: by the builder's own hash provider
+ *     ({@link io.github.oberhoff.distributedcaffeine.DistributedCaffeine#withHashProvider(HashProvider)}), if one is
+ *     set and returns a hash, else refused.</li>
  * </ol>
  * A {@code SimpleKey}'s hash is built with a {@link Hasher}, as any provider's:
- * {@code "distributed-caffeine:SimpleKey"} ({@link Hasher#putString}, so that no other provider's input begins
- * alike), the number of params, then per param a tag and its data: {@code 0} for {@code null}; {@code 1} and its
- * built-in hash ({@link Hasher#builtInHash}); {@code 2} and a {@code Hashable}'s or the fallback's hash; {@code 3}
- * and a nested {@code SimpleKey}'s hash, each hash put by {@link Hasher#putHash}. The tag keeps params of different
- * kinds apart. Built-in keys keep the hash the cache gives them without the provider; the format is fixed, pinned by
+ * {@code "distributed-caffeine:SimpleKey"} ({@link Hasher#putString}, so that no other provider's input begins alike),
+ * the number of params, then per param a tag and its data: {@code 0} for {@code null}; {@code 1} and its built-in hash
+ * ({@link Hasher#builtInHash}); {@code 2} and a {@code Hashable}'s or the builder's own provider's hash; {@code 3} and
+ * a nested {@code SimpleKey}'s hash, each hash put by {@link Hasher#putHash}. The tag keeps params of different kinds
+ * apart. Built-in keys keep the hash the cache gives them without the provider; the format is fixed, pinned by
  * SimpleKeyHashProviderTest.
  * <p>
- * {@link DistributedCaffeineCacheManager} sets one on every builder, with the builder's own hash provider, if any, as
- * the fallback.
+ * {@link DistributedCaffeineCacheManager} sets one on every builder, with the builder's own hash provider, if any,
+ * inside it.
  *
  * @author Andreas Oberhoff
  */
@@ -82,16 +84,16 @@ final class SimpleKeyHashProvider implements HashProvider<Object> {
     private static final byte CUSTOM_PARAM = 2;
     private static final byte SIMPLE_KEY_PARAM = 3;
 
-    private final @Nullable HashProvider<Object> fallback;
+    private final @Nullable HashProvider<Object> builderProvider;
 
     // refuses keys, and params, of other types
     SimpleKeyHashProvider() {
-        this.fallback = null;
+        this.builderProvider = null;
     }
 
-    // hashes keys, and params, of other types with the fallback
-    SimpleKeyHashProvider(HashProvider<Object> fallback) {
-        this.fallback = requireNonNull(fallback, "fallback cannot be null");
+    // hashes keys, and params, of other types with the builder's own hash provider
+    SimpleKeyHashProvider(HashProvider<Object> builderProvider) {
+        this.builderProvider = requireNonNull(builderProvider, "builderProvider cannot be null");
     }
 
     @Override
@@ -106,8 +108,11 @@ final class SimpleKeyHashProvider implements HashProvider<Object> {
         if (builtIn != null) {
             return builtIn;
         }
-        if (fallback != null) {
-            return fallback.getHash(key, hasher);
+        // the builder's own hash provider, where it gives one; its null (the core's own hashing) leaves nothing here,
+        // as Hashable and the built-in kinds are taken above
+        Hash provided = builderProvider != null ? builderProvider.getHash(key, hasher) : null;
+        if (provided != null) {
+            return provided;
         }
         throw refused(key);
     }
@@ -126,18 +131,19 @@ final class SimpleKeyHashProvider implements HashProvider<Object> {
             combined.putByte(NULL_PARAM);
         } else if (param instanceof Hashable hashable) {
             combined.putByte(CUSTOM_PARAM)
-                    .putHash(requireParamHash(hashable.getHash(hasher), "The param's Hashable", param));
+                    .putHash(requireParamHash(hashable.getHash(hasher), param));
         } else if (param instanceof SimpleKey simpleKey) {
             combined.putByte(SIMPLE_KEY_PARAM).putHash(hashSimpleKey(simpleKey, hasher));
         } else {
             Hash builtIn = Hasher.builtInHash(param);
             if (builtIn != null) {
                 combined.putByte(BUILT_IN_PARAM).putHash(builtIn);
-            } else if (fallback != null) {
-                combined.putByte(CUSTOM_PARAM)
-                        .putHash(requireParamHash(fallback.getHash(param, hasher), "The hash provider", param));
             } else {
-                throw refused(param);
+                Hash provided = builderProvider != null ? builderProvider.getHash(param, hasher) : null;
+                if (provided == null) {
+                    throw refused(param);
+                }
+                combined.putByte(CUSTOM_PARAM).putHash(provided);
             }
         }
     }
@@ -149,9 +155,9 @@ final class SimpleKeyHashProvider implements HashProvider<Object> {
                 + "builder").formatted(key.getClass().getName()));
     }
 
-    private static Hash requireParamHash(@Nullable Hash hash, String source, Object param) {
+    private static Hash requireParamHash(@Nullable Hash hash, Object param) {
         if (hash == null) {
-            throw new IllegalStateException(source + " returned no hash for the SimpleKey param " + param);
+            throw new IllegalStateException("The param's Hashable returned no hash for the SimpleKey param " + param);
         }
         return hash;
     }

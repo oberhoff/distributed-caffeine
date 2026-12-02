@@ -15,13 +15,14 @@
  */
 package io.github.oberhoff.distributedcaffeine.hasher;
 
-import java.util.UUID;
+import org.jspecify.annotations.Nullable;
+
 import java.util.function.Supplier;
 
 /**
- * Computes the hash of a key, for key types that are neither built in ({@link String}, {@link Long},
- * {@link Integer}, {@link UUID} and {@link Enum enum}, see {@link Hasher#builtInHash}) nor implement
- * {@link Hashable}. Keys that are equal must have the same hash.
+ * Computes the hash of a key, or returns {@code null} to leave the key to the cache's own hashing (see
+ * {@link io.github.oberhoff.distributedcaffeine.DistributedCaffeine#withHashProvider(HashProvider)} for when it is
+ * asked and what that hashing does). Keys that are equal must have the same hash.
  *
  * @param <K> the key type of the cache
  * @author Andreas Oberhoff
@@ -31,11 +32,12 @@ public interface HashProvider<K> {
 
     /**
      * Returns the hash of the key, computed with a fresh hasher from the supplier: put the values that
-     * {@code equals} compares, then return {@link Hasher#getHash()}.
+     * {@code equals} compares, then return {@link Hasher#getHash()}; or {@code null} to leave the key to the cache's
+     * own hashing.
      *
      * @param key    the key
      * @param hasher the supplier of a fresh hasher
-     * @return the hash
+     * @return the hash, or {@code null} for the cache's own hashing
      */
-    Hash getHash(K key, Supplier<Hasher> hasher);
+    @Nullable Hash getHash(K key, Supplier<Hasher> hasher);
 }

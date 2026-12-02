@@ -73,7 +73,7 @@ new DistributedCaffeineCacheManager(name -> DistributedCaffeine.newBuilder(adapt
             if (key instanceof LocalDate date) {
                 return hasher.get().putLong(date.toEpochDay()).getHash();
             }
-            throw new IllegalStateException("cannot hash " + key.getClass());
+            return null; // not a LocalDate: hashed as without this provider, an unsupported type failing on first use
         }));
 ```
 

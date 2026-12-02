@@ -19,6 +19,7 @@ import com.dynatrace.hash4j.hashing.HashStream128;
 import com.dynatrace.hash4j.hashing.HashValue128;
 import com.dynatrace.hash4j.hashing.Hasher128;
 import com.dynatrace.hash4j.hashing.Hashing;
+import com.google.errorprone.annotations.CheckReturnValue;
 import org.jspecify.annotations.Nullable;
 
 import java.lang.invoke.MethodHandles;
@@ -752,6 +753,7 @@ public final class Hasher {
      * @return the hash
      * @throws IllegalStateException if no value was put
      */
+    @CheckReturnValue
     public Hash getHash() {
         if (!hasData) {
             throw new IllegalStateException("Nothing to hash");
@@ -770,6 +772,7 @@ public final class Hasher {
      * @param value the value
      * @return the hash, or {@code null} if the value is of no built-in kind
      */
+    @CheckReturnValue
     public static @Nullable Hash builtInHash(Object value) {
         requireNonNull(value, "value cannot be null");
         if (value instanceof String string) {

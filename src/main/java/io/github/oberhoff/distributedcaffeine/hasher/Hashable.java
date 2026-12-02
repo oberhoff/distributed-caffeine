@@ -20,9 +20,10 @@ import java.util.function.Supplier;
 
 /**
  * A key that computes its own hash; needed for key types other than the built-in ones ({@link String}, {@link Long},
- * {@link Integer}, {@link UUID} and {@link Enum enum}, see {@link Hasher#builtInHash}), unless a {@link HashProvider}
- * is set. Keys that are equal must have the same hash. For example, a key whose {@code equals} compares an id and a
- * version:
+ * {@link Integer}, {@link UUID} and {@link Enum enum}, see {@link Hasher#builtInHash}), unless a {@link HashProvider},
+ * set by {@link io.github.oberhoff.distributedcaffeine.DistributedCaffeine#withHashProvider(HashProvider)}, hashes
+ * them, which is asked first. Keys that are equal must have the same hash. For example, a key whose {@code equals}
+ * compares an id and a version:
  * <pre>{@code
  * public class Key implements Hashable {
  *     ...

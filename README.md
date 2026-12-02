@@ -292,15 +292,17 @@ have a built-in hash; other keys need one of the two ways below, or their first 
 `IllegalStateException`.
 
 If the key class cannot or should not be changed, a hash provider can be configured. The supplied hasher computes the
-hash from the values of the key.
+hash from the values of the key. For any other key it returns `null`, and the cache hashes that key itself.
 
 ```java
 DistributedCache<Key, Value> cache = DistributedCaffeine.newBuilder(adapter)
-        .withHashProvider((key, hasher) -> hasher.get()
-                .putUUID(key.getId())
-                .putLong(key.getVersion())
-                ...
-                .getHash())
+        .withHashProvider((key, hasher) -> key instanceof Key k
+                ? hasher.get()
+                        .putUUID(k.getId())
+                        .putLong(k.getVersion())
+                        ...
+                        .getHash()
+                : null)
         .build();
 ```
 
@@ -320,9 +322,10 @@ public class Key implements Hashable {
 }
 ```
 
-Note: Hashing must be equivalent to key equality (`equals()`-semantics) and stable across instances, so all values
-relevant for key equality (and only those) should be put into the hasher. A hash provider takes precedence over
-`Hashable` and the built-in types.
+Note: A key's hash must follow its `equals()`. Keys that are equal must have the same hash, on every instance. So put
+exactly the values `equals()` compares into the hasher, no more and no fewer. A hash provider is asked before
+`Hashable` and the built-in hash, so it can also hash such keys itself. A key it returns `null` for is hashed as
+without it.
 
 #### Serialization
 

@@ -24,6 +24,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.cache.interceptor.SimpleKey;
 
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -129,7 +130,7 @@ class SimpleKeyHashProviderTest {
     }
 
     @Test
-    void the_fallback_hashes_keys_and_parts_of_other_types() {
+    void the_builder_s_own_provider_hashes_keys_and_parts_of_other_types() {
         HashProvider<Object> dates = (key, hasher) -> hasher.get().putLong(((LocalDate) key).toEpochDay())
                 .getHash();
         SimpleKeyHashProvider withDates = new SimpleKeyHashProvider(dates);
@@ -140,6 +141,21 @@ class SimpleKeyHashProviderTest {
                 .isEqualTo(withDates.getHash(new SimpleKey("a", LocalDate.of(2026, 11, 19)), Hasher::new))
                 .isNotEqualTo(withDates.getHash(new SimpleKey("a", date.plusDays(1)), Hasher::new));
         assertThat(withDates.getHash("a", Hasher::new).toHex()).as("the built-in hashing first").isEqualTo(hash("a"));
+    }
+
+    @Test
+    void a_type_the_builder_s_own_provider_returns_null_for_is_refused_naming_it() {
+        // a provider for one type, returning null for any other, as the builder's Javadoc shows it
+        SimpleKeyHashProvider withDates = new SimpleKeyHashProvider((key, hasher) -> key instanceof LocalDate date
+                ? hasher.get().putLong(date.toEpochDay()).getHash() : null);
+        LocalTime time = LocalTime.NOON;
+
+        assertThatThrownBy(() -> withDates.getHash(time, Hasher::new)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("java.time.LocalTime").hasMessageContaining("Hashable");
+        SimpleKey withTime = new SimpleKey("a", time);
+        assertThatThrownBy(() -> withDates.getHash(withTime, Hasher::new)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("java.time.LocalTime");
+        assertThat(withDates.getHash(LocalDate.of(2026, 12, 2), Hasher::new)).as("its own type").isNotNull();
     }
 
     @Test

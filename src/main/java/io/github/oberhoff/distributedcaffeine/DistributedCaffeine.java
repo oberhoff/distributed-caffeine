@@ -177,21 +177,25 @@ public final class DistributedCaffeine<K, V> {
     }
 
     /**
-     * Sets how keys are hashed, for key types other than the built-in ones ({@link String}, {@link Long},
-     * {@link Integer}, {@link UUID} and {@link Enum enum}, see {@link Hasher#builtInHash}) that do not implement
-     * {@code Hashable}. Keys that are equal must have the same hash. For example, for a key class that cannot be
-     * changed, hashed by the values its {@code equals} compares:
+     * Sets how keys are hashed. The hash provider is asked first, for every key; where it returns {@code null}, the
+     * cache hashes the key as without one: a {@link io.github.oberhoff.distributedcaffeine.hasher.Hashable} key by its
+     * own hash, a {@link String}, {@link Long}, {@link Integer}, {@link UUID} or {@link Enum enum} constant by the
+     * built-in hash ({@link Hasher#builtInHash}), and any other is refused. Keys that are equal must have the same
+     * hash. For example, for a key class that cannot be changed, hashed by the values its {@code equals} compares:
      * <pre>{@code
      * DistributedCache<Key, Value> cache = DistributedCaffeine.newBuilder(adapter)
-     *         .withHashProvider((key, hasher) -> hasher.get()
-     *                 .putUUID(key.getId())
-     *                 .putLong(key.getVersion())
-     *                 .getHash())
+     *         .withHashProvider((key, hasher) -> key instanceof Key k
+     *                 ? hasher.get()
+     *                         .putUUID(k.getId())
+     *                         .putLong(k.getVersion())
+     *                         .getHash()
+     *                 : null)
      *         .build();
      * }</pre>
      *
      * @param hashProvider the hash provider
      * @return this builder
+     * @throws IllegalStateException if a hash provider was set already
      */
     public DistributedCaffeine<K, V> withHashProvider(HashProvider<K> hashProvider) {
         requireNonNull(hashProvider, "hashProvider cannot be null");

@@ -17,7 +17,9 @@
 /**
  * Hashing of keys, by which the store finds them. {@link String}, {@link Long}, {@link Integer}, {@link UUID} and
  * {@link Enum enum} keys are hashed built in ({@link Hasher#builtInHash}); other keys implement {@link Hashable}, or
- * the cache gets a {@link HashProvider}. Both compute the hash with a {@link Hasher}.
+ * the cache gets a {@link HashProvider}, set by
+ * {@link io.github.oberhoff.distributedcaffeine.DistributedCaffeine#withHashProvider(HashProvider)}. Both compute the
+ * hash with a {@link Hasher}.
  *
  * @author Andreas Oberhoff
  * @see <a href="https://github.com/oberhoff/distributed-caffeine">Distributed Caffeine on GitHub</a>

@@ -30,10 +30,10 @@ import java.util.UUID;
 import static java.util.Objects.requireNonNull;
 
 /**
- * Wraps a user's key into an {@link InternalKey} with its hash: from a configured {@link HashProvider} first, then
- * from a key implementing {@link Hashable}, then by the built-in kinds of {@link Hasher#builtInHash}. Each gives a
- * {@link Hash}, whose bits are read directly, so no string is created on the hit path. Building one checks once per
- * JVM that the hash library resolved at runtime hashes as the stored format says ({@link #verify}).
+ * Wraps a user's key into an {@link InternalKey} with its hash: from a configured {@link HashProvider} first, where it
+ * gives one, then from a key implementing {@link Hashable}, then by the built-in kinds of {@link Hasher#builtInHash}.
+ * Each gives a {@link Hash}, whose bits are read directly, so no string is created on the hit path. Building one
+ * checks once per JVM that the hash library resolved at runtime hashes as the stored format says ({@link #verify}).
  *
  * @param <K> the key type
  * @author Andreas Oberhoff
@@ -50,13 +50,17 @@ final class InternalHasher<K> {
         this.hashProvider = hashProvider;
     }
 
+    // the hash provider first, for every key, so that it can give any key a hash of its own (a built-in type's too);
+    // null leaves the key to the cache's own hashing, as without a provider, so that a provider for one key type needs
+    // to hash no other (VISION.md, "Built from the list of later work", 2026-12-02)
     InternalKey<K> wrap(K key) {
         requireNonNull(key, "key cannot be null");
-        @Nullable Hash value;
-        if (hashProvider != null) {
-            value = requireHash(hashProvider.getHash(key, Hasher::new), "The hash provider", key);
-        } else if (key instanceof Hashable hashable) {
-            value = requireHash(hashable.getHash(Hasher::new), "The key's Hashable", key);
+        @Nullable Hash value = hashProvider != null ? hashProvider.getHash(key, Hasher::new) : null;
+        if (value != null) {
+            return InternalKey.of(key, value);
+        }
+        if (key instanceof Hashable hashable) {
+            value = requireHash(hashable.getHash(Hasher::new), key);
         } else {
             value = Hasher.builtInHash(key);
         }
@@ -68,9 +72,9 @@ final class InternalHasher<K> {
         return InternalKey.of(key, value);
     }
 
-    private static Hash requireHash(@Nullable Hash hash, String source, Object key) {
+    private static Hash requireHash(@Nullable Hash hash, Object key) {
         if (hash == null) {
-            throw new IllegalStateException(source + " returned no hash for key " + key);
+            throw new IllegalStateException("The key's Hashable returned no hash for key " + key);
         }
         return hash;
     }

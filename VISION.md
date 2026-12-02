@@ -487,30 +487,6 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   the others' cache metrics offer (Hazelcast's, Redisson's, Spring's), and with the rule that every count has a meter,
   which a review may relax into documented exceptions.
 
-- **The hash provider's Javadoc and code agreeing** (found 2026-12-01 in the JCache spike): `withHashProvider` says it
-  sets the hashing "for key types other than the built-in ones (...) that do not implement `Hashable`", while
-  `InternalHasher#wrap` consults a hash provider for every key, so one set for an odd key type re-hashes `String` and
-  `Long` keys as well, and a cache with it misses the rows of one without it on the same store. **Decided 2026-12-01:
-  the provider stays first, and `null` leaves a key to the core.** The core asks the provider for every key; where it
-  returns a hash, that is the key's; where it returns `null`, the core hashes the key as without a provider (`Hashable`,
-  then the built-in hash, else refused with the message it gives today). The Javadoc says so. Weighed: the Javadoc alone
-  fixed (no change in behaviour, but every integration keeps delegating back to `Hashable` and the built-in hash itself,
-  and a provider set for one odd key type still re-hashes every `String` key unless it delegates); the core first and
-  the provider only for the remaining keys (what the Javadoc says today: no delegation, but a built-in type's hash could
-  never be given by a provider, so an older or foreign hash format could not be reproduced to keep existing rows
-  reachable, and the hashes of users with a provider of their own would change, their rows going cold once). The
-  decision keeps every provider that always returns a hash as it is (only `null` changes meaning: an error today), lets
-  a provider override any key, and spares the integrations their delegation: Spring's `SimpleKeyHashProvider` hashes
-  `SimpleKey` and leaves the rest, after the user's own provider, to the core; a JCache provider gives the user's
-  provider, then the serialized key, for the keys the core cannot hash. For users no harder: a cache of one key type
-  never sees another, so its provider is unchanged; one with mixed keys returns `null` for those it does not handle,
-  where today it must call `Hasher.builtInHash` itself, which its Javadoc does not tell; a `null` by mistake ends in the
-  same refusal for a key the core cannot hash.
-
-The change listener is parked, and the integrations per framework are built each when asked for (see "Integrations":
-documentation first, runtime plug-in points; Hibernate's `RegionFactory` the first candidate), listed below.
-
-*On demand:*
 - **the change listener** (see "Change listener", parked 2026-11-23 by the user's decision): every instance's changes
   for an application to keep something of its own in step. Designed as far as the messages allow; parked because the
   key a listener wants is not in the messages (they identify a key by its hash), and every way to get it adds a
@@ -6329,13 +6305,13 @@ an exclude list), two statistics of entry processors (the spike's counting), and
   documentation names as what such keys need. Weighed the same day: **(c) the serialized key as the last resort,** as
   the distributed providers do (Hazelcast compares map keys by their serialized form and documents that equal keys must
   serialize to the same bytes, naming an unsorted set as a bad key; Redisson's `RMap` uses "serialized state of key
-  instead of hashCode or equals"; Infinispan's remote client compares marshalled bytes, from memory), which they get
-  for free, shipping the key as bytes anyway, and which here costs a serialization per access (a `Date` 288 ns and
-  2.7 KB, a local hit 411 ns), and so a memo of its own (weak keys found by `equals`: 67 ns and 73 B, see "How a message
-  finds the held key", its rejected alternatives); and built-in hashing widened to records (component-wise, as their
-  `equals` is by specification) and the JDK's value types, a core feature on its own for plain users, not taken up.
-  With the hash provider's `null` leaving a key to the core (see "Open work", "The hash provider's Javadoc and code
-  agreeing"), the provider passes the user's provider on and adds nothing of its own.
+  instead of hashCode or equals"; Infinispan's remote client compares marshalled bytes, from memory), which they get for
+  free, shipping the key as bytes anyway, and which here costs a serialization per access (a `Date` 288 ns and 2.7 KB, a
+  local hit 411 ns), and so a memo of its own (weak keys found by `equals`: 67 ns and 73 B, see "How a message finds the
+  held key", its rejected alternatives); and built-in hashing widened to records (component-wise, as their `equals` is
+  by specification) and the JDK's value types, a core feature on its own for plain users, not taken up. With the hash
+  provider's `null` leaving a key to the core (built 2026-12-02, see "Built from the list of later work"), the provider
+  passes the user's provider on and adds nothing of its own.
 - **Invisible to the TCK in one JVM:** keep on update (the spike kept the copy's remaining time,
   `expireVariably().getExpiresAfter`, which passes where the copy is held; the row's keep across instances still needs
   the core's `withMaximumAgePerEntry(StoreExpiry)`), and the writer and entry processors run inside the decision, so a
@@ -8380,3 +8356,16 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
   `withSizeCountInterval` (a minute by default), answered from memory and refreshed in the background by the calls
   (2026-12-01), empty while the last refresh failed, `estimatedSizeNow()` counting on the caller's thread (2026-11-30),
   and the `cache.store.size` gauge of the Micrometer binder;
+- **built 2026-12-02** (found 2026-12-01 in the JCache spike, decided the same day): the hash provider's Javadoc and
+  code agreeing. The provider is asked first, for every key, and a `null` it returns leaves the key to the cache's own
+  hashing (`Hashable`, then the built-in hash, else refused), where it was an error; its Javadoc said it was asked only
+  for the keys the cache could not hash, the README already that it came first. So a provider for one key type returns
+  `null` for every other, and one may still give a built-in type a hash of its own (the tests' `TestHashes` do, for
+  `String` keys); a provider always returning a hash behaves as before. Weighed: the Javadoc alone changed (every
+  integration delegating back to `Hashable` and the built-in hash itself); the core first and the provider only for the
+  rest, as the Javadoc said (no built-in type's hash given by a provider, so no older or foreign format reproducible,
+  and the hashes of users with a provider of their own changed). Spring's `SimpleKeyHashProvider` keeps its order and
+  message, a `null` from the builder's own provider now ending in that message, for a key and for a part of a
+  `SimpleKey`. `InternalKeyTest` (a provider for one type, `null` for the rest: built-in, `Hashable` and refused as
+  without one; a `Hashable` returning no hash still an error) and `SimpleKeyHashProviderTest` (the fallback's `null`
+  refused, naming the type). For the release notes: `HashProvider#getHash` may return `null`;
