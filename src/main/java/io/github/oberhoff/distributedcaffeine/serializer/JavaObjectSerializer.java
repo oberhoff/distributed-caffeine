@@ -15,6 +15,7 @@
  */
 package io.github.oberhoff.distributedcaffeine.serializer;
 
+import com.google.errorprone.annotations.CheckReturnValue;
 import org.jspecify.annotations.Nullable;
 
 import java.io.ByteArrayInputStream;
@@ -23,6 +24,7 @@ import java.io.IOException;
 import java.io.ObjectInputFilter;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.io.ObjectStreamClass;
 import java.io.Serializable;
 import java.util.Arrays;
 import java.util.stream.Collectors;
@@ -30,7 +32,9 @@ import java.util.stream.Collectors;
 import static java.util.Objects.requireNonNull;
 
 /**
- * Serializes to bytes with <i>Java Object Serialization</i>; the objects must implement {@link Serializable}.
+ * Serializes to bytes with <i>Java Object Serialization</i>; the objects must implement {@link Serializable}. Classes
+ * are loaded as Java's {@link ObjectInputStream} loads them, effectively by the class loader of this library, unless
+ * one is given ({@link #withClassLoader(ClassLoader)}).
  *
  * @param <T> the type of the object to serialize
  * @author Andreas Oberhoff
@@ -39,11 +43,14 @@ import static java.util.Objects.requireNonNull;
  */
 public class JavaObjectSerializer<T> implements ByteArraySerializer<T> {
 
+    private final @Nullable ObjectInputFilter filter;
+    private final @Nullable ClassLoader classLoader;
+
     /**
      * Constructs a serializer that accepts any serializable class.
      */
     public JavaObjectSerializer() {
-        this.filter = null;
+        this(null, null);
     }
 
     /**
@@ -53,7 +60,12 @@ public class JavaObjectSerializer<T> implements ByteArraySerializer<T> {
      * @param filter the filter applied to every deserialization
      */
     public JavaObjectSerializer(ObjectInputFilter filter) {
-        this.filter = requireNonNull(filter, "filter cannot be null");
+        this(requireNonNull(filter, "filter cannot be null"), null);
+    }
+
+    private JavaObjectSerializer(@Nullable ObjectInputFilter filter, @Nullable ClassLoader classLoader) {
+        this.filter = filter;
+        this.classLoader = classLoader;
     }
 
     /**
@@ -65,6 +77,7 @@ public class JavaObjectSerializer<T> implements ByteArraySerializer<T> {
      * @param <T>            the type of the object to serialize
      * @return the serializer
      */
+    @CheckReturnValue
     public static <T> JavaObjectSerializer<T> allowing(Class<?>... allowedClasses) {
         requireNonNull(allowedClasses, "allowedClasses cannot be null");
         String pattern = Arrays.stream(allowedClasses).map(Class::getName).collect(Collectors.joining(";"))
@@ -72,7 +85,19 @@ public class JavaObjectSerializer<T> implements ByteArraySerializer<T> {
         return new JavaObjectSerializer<>(ObjectInputFilter.Config.createFilter(pattern));
     }
 
-    private final @Nullable ObjectInputFilter filter;
+    /**
+     * Returns a copy of this serializer that loads the classes it deserializes by the given class loader, its filter
+     * kept; this one is unchanged. Needed only where the cached classes come from another class loader than this
+     * library's: without it, reads fail with a {@link ClassNotFoundException}, or a {@link ClassCastException} between
+     * two classes of the same name.
+     *
+     * @param classLoader the class loader of the cached classes
+     * @return the copy
+     */
+    @CheckReturnValue // a copy: called for its effect alone, it would do nothing
+    public JavaObjectSerializer<T> withClassLoader(ClassLoader classLoader) {
+        return new JavaObjectSerializer<>(filter, requireNonNull(classLoader, "classLoader cannot be null"));
+    }
 
     @Override
     public byte[] serialize(T object) throws IOException {
@@ -87,11 +112,34 @@ public class JavaObjectSerializer<T> implements ByteArraySerializer<T> {
     @SuppressWarnings("unchecked")
     public T deserialize(byte[] value) throws IOException, ClassNotFoundException {
         try (ByteArrayInputStream byteArrayInputStream = new ByteArrayInputStream(value);
-             ObjectInputStream objectInputStream = new ObjectInputStream(byteArrayInputStream)) {
+             ObjectInputStream objectInputStream = classLoader == null ? new ObjectInputStream(byteArrayInputStream)
+                     : new LoaderInputStream(byteArrayInputStream, classLoader)) {
             if (filter != null) {
                 objectInputStream.setObjectInputFilter(filter);
             }
             return (T) objectInputStream.readObject();
+        }
+    }
+
+    // resolves classes by the given class loader first; a dynamic proxy's interfaces as Java resolves them (rare in
+    // a cache's values, and Java's own resolution for them asks for a deprecated API)
+    private static final class LoaderInputStream extends ObjectInputStream {
+
+        private final ClassLoader classLoader;
+
+        LoaderInputStream(ByteArrayInputStream in, ClassLoader classLoader) throws IOException {
+            super(in);
+            this.classLoader = classLoader;
+        }
+
+        @Override
+        protected Class<?> resolveClass(ObjectStreamClass descriptor) throws IOException, ClassNotFoundException {
+            try {
+                return Class.forName(descriptor.getName(), false, classLoader);
+            } catch (ClassNotFoundException e) {
+                // primitive types, which no class loader finds by name
+                return super.resolveClass(descriptor);
+            }
         }
     }
 }

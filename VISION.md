@@ -469,14 +469,6 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
 ### Features
 
 *Next:*
-- **`JavaObjectSerializer` given a class loader** (found 2026-12-02 for JCache, a user's need without it): it reads
-  through a plain `ObjectInputStream`, which loads classes by the nearest class loader on the stack, effectively the
-  library's, so in an application server whose applications hold the cached classes while the library sits in a shared
-  directory, reads fail with `ClassNotFoundException`. A constructor or factory taking a class loader (`resolveClass`
-  through it), beside the one taking an `ObjectInputFilter`; Fory needs none (`ForySerializer(ForyBuilder)` takes a
-  builder with `withClassLoader`, and Fory's default is the building thread's context class loader). A README sentence
-  on class loaders in application servers, and a test with a class only a `URLClassLoader` of its own can load.
-
 - **The metrics as users expect them** (noted 2026-12-02, when the counts of the renewals were added): the Micrometer
   binder turns `DistributedStats`' 36 counts into 22 meter names, about 35 series a cache besides Caffeine's own, every
   count with a meter by rule (`DistributedCaffeineMetricsTest`). To review once `StoreExpiry` is built, from what a user
@@ -6580,7 +6572,7 @@ it directly and for frameworks without one (Jakarta EE, Micronaut's JCache modul
   the manager's class loader in an application server), as the provider cannot reach into any serializer; copies take
   the value serializer's. A test with a class only a class loader of its own can load (a `URLClassLoader`), as the spike
   passed the TCK's class-loader tests on a flat class path where the library's class loader saw every class. The
-  library's part, `JavaObjectSerializer` given a class loader, is in "Open work" (Features).
+  library's part, `JavaObjectSerializer` given a class loader, was built 2026-12-02 (`withClassLoader`).
 - Statistics and the management MXBeans: per instance, from `stats()` and `distributedStats()`.
 - Events for the changes made through this instance only, complete as JSR-107 has them (created, updated, removed,
   expired, with old values where asked), as Infinispan's listeners are by default; the TCK runs one JVM and is passed
@@ -7264,12 +7256,13 @@ What follows for the plan:
 
 *Since 2026-10-24.*
 
-**Static: `@GuardedBy`** (Error Prone's check, the annotations come with Caffeine) on the lock-guarded state of
-`InternalStoreGuard`, the poller, `MongoClusterTime`, `MongoWatcher` and `PostgresListener`, and on the helpers that
-run under a lock. A registration's `generation`/`lost` are guarded by its watcher's or session's lock, which the check
-cannot express: a comment says so. Found and fixed: `MongoWatcher.Watcher.register` read the watcher's `generation`
-without its lock (a registration during a reopen could get an old one), and the watching thread wrote `resumeToken`
-without the lock that a reopen on another thread reads it under (now only the current cursor's position, locked).
+**Static: `@GuardedBy`** (Error Prone's check; its annotations, `error_prone_annotations`, which Caffeine brings too,
+declared in the POM since 2026-12-02, at Caffeine's version) on the lock-guarded state of `InternalStoreGuard`, the
+poller, `MongoClusterTime`, `MongoWatcher` and `PostgresListener`, and on the helpers that run under a lock. A
+registration's `generation`/`lost` are guarded by its watcher's or session's lock, which the check cannot express: a
+comment says so. Found and fixed: `MongoWatcher.Watcher.register` read the watcher's `generation` without its lock (a
+registration during a reopen could get an old one), and the watching thread wrote `resumeToken` without the lock that a
+reopen on another thread reads it under (now only the current cursor's position, locked).
 
 **Dynamic: Lincheck** (3.7, test scope; `AbstractLinearizabilityTest`): one instance without background threads
 (`DistributionMode.NONE`, store and Caffeine tasks on the caller, the key as its hash since model checking does not
@@ -8369,3 +8362,14 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
   `SimpleKey`. `InternalKeyTest` (a provider for one type, `null` for the rest: built-in, `Hashable` and refused as
   without one; a `Hashable` returning no hash still an error) and `SimpleKeyHashProviderTest` (the fallback's `null`
   refused, naming the type). For the release notes: `HashProvider#getHash` may return `null`;
+- **built 2026-12-02** (found the same day for JCache, a plain user's need too): `JavaObjectSerializer` given a class
+  loader, `withClassLoader(ClassLoader)`, a serializer like the one it is called on (its filter kept) that resolves the
+  classes it reads by that class loader (`resolveClass`), Java's own resolution where that one finds nothing
+  (primitive types). Without it, a plain `ObjectInputStream` resolves by the nearest class loader on the stack,
+  effectively the library's, so in an application server whose applications hold the cached classes while the library
+  sits in a shared directory, reads failed or took another class of the same name. A wither rather than more
+  constructors, as it combines with `allowing(...)` and the filter. Fory needed nothing: `ForySerializer(ForyBuilder)`
+  takes a builder with `withClassLoader`, and by default Fory takes the context class loader of the thread that builds
+  the cache. `SerializersTest` (a class loaded by a `URLClassLoader` of its own over the test classes, with only the
+  JDK's above it: without the option the library's class of that name comes back, with it the application's; the
+  filter kept; a JDK class through it). The README's serialization section says it for both;

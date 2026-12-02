@@ -19,7 +19,11 @@ import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 import tools.jackson.core.type.TypeReference;
 
+import java.io.InvalidClassException;
 import java.io.Serializable;
+import java.lang.reflect.Constructor;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.util.List;
 import java.util.UUID;
 
@@ -90,6 +94,31 @@ class SerializersTest {
         byte[] other = open.serialize(new Other("x"));
         assertThatThrownBy(() -> allowing.deserialize(other)).isInstanceOf(java.io.InvalidClassException.class);
         assertThat(open.deserialize(other)).isEqualTo(new Other("x"));
+    }
+
+    @Test
+    void java_serialization_loads_classes_by_the_class_loader_given() throws Exception {
+        // a class loader of its own over the test classes, with only the JDK's above it, as an application's in an
+        // application server: its Other is another class than the one this library's class loader sees
+        URL testClasses = Other.class.getProtectionDomain().getCodeSource().getLocation();
+        try (URLClassLoader application = new URLClassLoader(new URL[]{testClasses},
+                ClassLoader.getPlatformClassLoader())) {
+            Class<?> applications = application.loadClass(Other.class.getName());
+            Constructor<?> constructor = applications.getDeclaredConstructor(String.class);
+            constructor.setAccessible(true);
+            byte[] bytes = new JavaObjectSerializer<>().serialize(constructor.newInstance("x"));
+
+            assertThat(new JavaObjectSerializer<>().deserialize(bytes).getClass()).as("as Java resolves it")
+                    .isSameAs(Other.class).isNotSameAs(applications);
+            assertThat(new JavaObjectSerializer<>().withClassLoader(application).deserialize(bytes).getClass())
+                    .as("by the class loader given").isSameAs(applications);
+            JavaObjectSerializer<Object> allowing = JavaObjectSerializer.allowing(Order.class)
+                    .withClassLoader(application);
+            assertThatThrownBy(() -> allowing.deserialize(bytes)).as("its filter kept")
+                    .isInstanceOf(InvalidClassException.class);
+            assertThat(allowing.deserialize(new JavaObjectSerializer<>().serialize(1L))).as("a JDK class through it")
+                    .isEqualTo(1L);
+        }
     }
 
     @Test

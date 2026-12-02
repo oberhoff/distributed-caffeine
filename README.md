@@ -350,7 +350,10 @@ DistributedCache<Key, Value> cache = DistributedCaffeine.newBuilder(adapter)
 
 Note: The byte serializers create whatever classes the stored bytes name, so whoever can write to the store chooses
 them. If the store's access cannot be trusted, use `ForySerializer.allowing(...)` or
-`JavaObjectSerializer.allowing(...)`.
+`JavaObjectSerializer.allowing(...)`. Only where the cached classes come from another class loader than the
+library's, give the serializer that class loader: `withClassLoader` on Fory's builder, or `JavaObjectSerializer`'s
+`withClassLoader(...)`. Reads otherwise fail with a `ClassNotFoundException`, or a `ClassCastException` between two
+classes of the same name.
 
 #### Negative caching
 

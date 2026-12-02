@@ -15,6 +15,7 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import com.google.errorprone.annotations.CheckReturnValue;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import org.jspecify.annotations.Nullable;
 
@@ -167,6 +168,7 @@ public interface DistributedPolicy<K, V> {
          * @return the mark, for this instance only
          * @throws StoreException if the store cannot be read
          */
+        @CheckReturnValue // a mark nobody keeps cannot be used
         Mark mark();
 
         /**
