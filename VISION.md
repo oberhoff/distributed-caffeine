@@ -417,18 +417,48 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   values of 1 KB are about 100 MB per instance, a second at 1 Gbit/s, still in the background. Both optimisations
   stay recorded, to revisit only with measurements from a real deployment.
 
-- **The write telling what it replaced** (noted 2026-11-20, from the JCache draft; for every user): an SPI extension of
-  the write in three parts. (1) The write result reports per write whether a value existed before (a tombstone or an
-  expired row counting as none), which every store can say in the same write: Redis (its scripts read the row's state),
-  PostgreSQL (`RETURNING` from the upsert), MongoDB (the bulk result's upserts), MariaDB and MySQL (affected rows, 1
-  inserted, 2 updated; their view of tombstones to check). (2) The old value in the result where a store gives it in the
-  same write: Redis, PostgreSQL 18 (`RETURNING OLD`; before it a CTE on the old row), MongoDB for single keys
-  (`findOneAndUpdate` returning the document before), not MongoDB's bulk write, MariaDB or MySQL. (3) A write condition
-  "only if a value exists" (any version), checked in the write by every store. Plain users gain on `asMap()`:
-  `put(k, v)` and `remove(k)`, which return the previous value and so read before they write, take one round trip where
-  the store returns the old value; `remove(k, v)` and `replace(k, old, new)` where it says the value existed;
-  `replace(k, v)` and `computeIfPresent` with the condition. Measure first: the share of `asMap()` atomic methods and
-  the read they save, with today's `asMap()` tests as the reference.
+- **The write telling what it replaced** (noted 2026-11-20, from the JCache draft; for every user; checked
+  2026-12-01 in the code and against containers): an SPI extension of the write in three parts. (1) The result tells
+  per write whether a value existed before, meaning what a read would show: a live value, not a tombstone, not older
+  than the maximum age, not past its own expiry, not hidden by the control row. (2) It returns the old value. (3) Two
+  conditions more, "only if a value exists" and "only if none exists" (any version), checked in the write.
+  - **What it saves:** a held, trusted key is decided on its copy and written conditionally on its version, one round
+    trip already. A round trip is saved only where the core reads first: `asMap().put(k, v)` on a key not held (read,
+    then write; one write returning the old value), `asMap().remove(k)` held or not (a read confirms a held removal
+    today; one tombstone returning the old value), `putIfAbsent` and `replace(k, v)` on a key not held (with the
+    conditions of (3)). No gain for `replace(k, old, new)` and `remove(k, v)` (the core compares by `equals`, which no
+    store does), `compute`, `merge` and `computeIfPresent` (the function needs the value first), nor for `Cache.put`,
+    `invalidate`, `putAll` and the reads (one call already). For plain users that is the `asMap()` methods returning
+    the previous value, mostly on keys not held; for a JCache provider also `getAndPut`, `getAndRemove`,
+    `getAndReplace`, `remove(k)`'s boolean and created versus updated events.
+  - **PostgreSQL 18:** `RETURNING old.state, old.value, old.version` in the upsert and the conditional update, inside
+    the write's CTEs and for batches, `old IS NULL` for an insert; a refused write returns nothing. Everything a read
+    checks, the control row included, can be decided in the same statement.
+  - **PostgreSQL 9.6 to 17:** the old rows locked first in a CTE (`FOR UPDATE`), which must be the upsert's sorted
+    source: as separate CTEs they run in no fixed order, the upsert changed the rows first, and `FOR UPDATE` skips a row
+    its own statement changed (the old values came back empty). Under concurrent writes (two sessions, PostgreSQL 10 to
+    18): a row updated meanwhile returns the other transaction's value, correctly; a key inserted meanwhile returns
+    "not inserted" (`xmax <> 0`) with nothing locked, the old value unknown but detected, so the core reads. 9.6.5 fails
+    the updated case with "ON CONFLICT DO UPDATE command cannot affect row a second time", 9.6.24 not (a fixed bug): to
+    be taken as a refusal there.
+  - **Redis (Valkey, Dragonfly, Kvrocks):** the write script reads every row (`HMGET`) before it decides, so it can
+    return state, value and write time and read the control row in the same script. The result kept for a request sent
+    again (the idempotency of the write) must then hold binary values, not today's comma-separated string.
+  - **MongoDB 4.4 and 9:** for a single write, `findOneAndUpdate` returning the document before (`null` for an insert),
+    the age computed by `$$NOW` in its projection as the reads do; an existing version at or above the proposed one
+    ends in a duplicate key, the refusal. At the proposed version only: the version assigned with the server's floor is
+    in the document after, so this path gives up the floor. The control row cannot be checked in the same call (an
+    update pipeline has no `$lookup`): whether a row was hidden comes from what the core heard, the race accepted for
+    updates in flight. Batches (`bulkWrite`) tell inserted from matched, not a tombstone from a value.
+  - **MariaDB and MySQL: no.** `UPDATE ... RETURNING` exists from MariaDB 13 only (10.5 to 12 reject it) and returns
+    the new values; the old ones caught in a user variable came back `NULL` once and right once (the order of
+    evaluation is undefined); MySQL has no `RETURNING` (from its documentation, not run). The core keeps reading first
+    there, so the extension is a capability a store may offer, with the read as the fallback. The conditions of (3)
+    are another matter: a `WHERE` on the row's state and ages, or MongoDB's filter, checks them on every store.
+  - **Cost:** a write variant in three adapters (two forms for PostgreSQL), the Redis request result made binary-safe,
+    a second single-write path for MongoDB, the conditions of (3), and tests for each race above. Built with a JCache
+    provider, or once a measurement shows the `asMap()` methods above matter: the share of these calls on keys not
+    held, with today's `asMap()` tests as the reference.
 
 *On demand:*
 - **MongoDB's reactive-streams driver** was not measured against the sync driver (PostgreSQL's R2DBC was, and lost
@@ -438,7 +468,44 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
 
 ### Features
 
-*Next:* none decided.
+*Next:*
+- **`JavaObjectSerializer` given a class loader** (found 2026-12-02 for JCache, a user's need without it): it reads
+  through a plain `ObjectInputStream`, which loads classes by the nearest class loader on the stack, effectively the
+  library's, so in an application server whose applications hold the cached classes while the library sits in a shared
+  directory, reads fail with `ClassNotFoundException`. A constructor or factory taking a class loader (`resolveClass`
+  through it), beside the one taking an `ObjectInputFilter`; Fory needs none (`ForySerializer(ForyBuilder)` takes a
+  builder with `withClassLoader`, and Fory's default is the building thread's context class loader). A README sentence
+  on class loaders in application servers, and a test with a class only a `URLClassLoader` of its own can load.
+
+- **The metrics as users expect them** (noted 2026-12-02, when the counts of the renewals were added): the Micrometer
+  binder turns `DistributedStats`' 36 counts into 22 meter names, about 35 series a cache besides Caffeine's own, every
+  count with a meter by rule (`DistributedCaffeineMetricsTest`). To review once `StoreExpiry` is built, from what a user
+  watches rather than what the core counts: which meters serve dashboards and alerts (the synchronization state, the
+  store's calls, failures and size, hits and misses in the store), which only diagnosis (counts kept in
+  `DistributedStats`, read where needed, without a meter), and whether some are bound only where their feature is
+  configured, as the counts are left out without `recordStats()`. Compared with what Micrometer's Caffeine binder and
+  the others' cache metrics offer (Hazelcast's, Redisson's, Spring's), and with the rule that every count has a meter,
+  which a review may relax into documented exceptions.
+
+- **The hash provider's Javadoc and code agreeing** (found 2026-12-01 in the JCache spike): `withHashProvider` says it
+  sets the hashing "for key types other than the built-in ones (...) that do not implement `Hashable`", while
+  `InternalHasher#wrap` consults a hash provider for every key, so one set for an odd key type re-hashes `String` and
+  `Long` keys as well, and a cache with it misses the rows of one without it on the same store. **Decided 2026-12-01:
+  the provider stays first, and `null` leaves a key to the core.** The core asks the provider for every key; where it
+  returns a hash, that is the key's; where it returns `null`, the core hashes the key as without a provider (`Hashable`,
+  then the built-in hash, else refused with the message it gives today). The Javadoc says so. Weighed: the Javadoc alone
+  fixed (no change in behaviour, but every integration keeps delegating back to `Hashable` and the built-in hash itself,
+  and a provider set for one odd key type still re-hashes every `String` key unless it delegates); the core first and
+  the provider only for the remaining keys (what the Javadoc says today: no delegation, but a built-in type's hash could
+  never be given by a provider, so an older or foreign hash format could not be reproduced to keep existing rows
+  reachable, and the hashes of users with a provider of their own would change, their rows going cold once). The
+  decision keeps every provider that always returns a hash as it is (only `null` changes meaning: an error today), lets
+  a provider override any key, and spares the integrations their delegation: Spring's `SimpleKeyHashProvider` hashes
+  `SimpleKey` and leaves the rest, after the user's own provider, to the core; a JCache provider gives the user's
+  provider, then the serialized key, for the keys the core cannot hash. For users no harder: a cache of one key type
+  never sees another, so its provider is unchanged; one with mixed keys returns `null` for those it does not handle,
+  where today it must call `Hasher.builtInHash` itself, which its Javadoc does not tell; a `null` by mistake ends in the
+  same refusal for a key the core cannot hash.
 
 The change listener is parked, and the integrations per framework are built each when asked for (see "Integrations":
 documentation first, runtime plug-in points; Hibernate's `RegionFactory` the first candidate), listed below.
@@ -453,13 +520,179 @@ documentation first, runtime plug-in points; Hibernate's `RegionFactory` the fir
   (Caffeine's `Expiry.creating`, JSR-107's `CreatedExpiryPolicy`), and separate creation and update ages, held by the
   store for every instance. For plain users: a lifetime from creation (a session or token ending a fixed time after it
   was created, however often it is updated), Caffeine's creation semantics for the store's age and not only the copies,
-  and no more creation time kept in the value with `compute` (the pattern that covers it until then). Opt-in, apart from
-  `withMaximumAgePerEntry((key, value) -> age)`, which stays one write: the core does a read and a conditional write for
-  each write whose age depends on whether the entry exists, paid only by caches configured so (see "JCache provider",
-  "Keep on update", the planned path; a declarative form such as "creating", Caffeine's `currentDuration` only on a
-  concrete request). Level 3's keep decided by the store, built once and removed (the scratchpad patch `level3-store-
-  expiry.patch`, to be kept outside the scratchpad), is no longer the plan; its guarded form is the optimization
-  recorded there. Additive to the API as it is;
+  and no more creation time kept in the value with `compute` (the pattern that covers it until then). **The form
+  (decided 2026-12-01 as Caffeine's `Expiry`; revised 2026-12-02: a type of its own with Caffeine's names,
+  `StoreExpiry`, replacing the function of key and value, see "The form, final" below):**
+  `withMaximumAgePerEntry(StoreExpiry<K, V>)`: `expireAfterCreate` for a key without a live value (missing, a tombstone,
+  expired, or hidden by an `invalidateAll`), `expireAfterUpdate` with `currentDuration` (the row's own maximum age less
+  its age, both on the store's clock, or the trusted copy's remaining time) for one with, so that
+  `StoreExpiry.creating(...)` keeps a lifetime from creation and returning `currentDuration` keeps in general. Each
+  write of such a cache reads first (a read and a conditional write, one round trip with a trusted copy), paid only by
+  caches configured so; for those, the cost is the same as JSR-107's `null` would have, since a cache whose lifetime
+  depends on whether the entry exists needs the read on every update either way, and the familiar API and the general
+  case come with it. The JCache provider maps its `ExpiryPolicy` onto it as Caffeine's adapter does (see "JCache
+  provider", "Keep on update"). `expireAfterRead` extends the row's time too, renewed in the background before it runs
+  out (decided 2026-12-01, revising the same day's "ignored for the store"), and `currentTime` is this instance's
+  `nanoTime`, as Caffeine's ticker (both with the options weighed in that section). How the core calls it (decided
+  2026-12-01 after the JCache spike, which counted every call of the policy): **once per decided write,** the one result
+  applied to the row and to the copy, so that a provider translating JSR-107's `ExpiryPolicy` calls it once per
+  operation without a hand-off of its own (the spike's, through the calling thread, rests on where the core installs a
+  copy); **on writes only,** never for a copy installed from a read of the store (a value written elsewhere, or read
+  again after an eviction), which is no creation and takes its row's remaining time as copies do today; **again on a
+  conflict,** as the decision runs again, documented as for a remapping function; **zero is expired at once, as today**
+  (decided 2026-12-02, replacing the day before's "nothing written at a creation, a tombstone at an update"): the write
+  happens with the row's time now, for the function of key and value as for the `Expiry`, one rule. On an update that is
+  JSR-107's "expired" (a tombstone would say "removed", and writing nothing would leave the old value); at a creation
+  every reader finds the key missing, as JSR-107's "not added" and Caffeine's zero have it. Decisive (the user's point):
+  a creation in the store's view is not one on every instance. An instance can hold a copy of a key whose row is gone:
+  the store's maximum size prunes rows without notifying the instances, rows past their time read as missing before
+  maintenance announces them, and with the maximum age for the store only copies outlive their rows by design. The
+  write's announcement makes those instances drop their copies; written nothing, they would serve the old value after an
+  explicit `put`. So the write and its message are needed, not a waste; their cost, a row expired at once where a cache
+  is configured to keep nothing, is rare. The provider decides its events from the `Expiry`'s answer (no created event
+  for zero at a creation, an expired one at an update). **Which operations read first (decided 2026-12-02):**
+  `expireAfterCreate` needs nothing of the row, `expireAfterUpdate` its remaining time, and telling the two apart
+  whether a live value exists; a read of the store gives both, and so does a trusted copy here (its row's version and
+  lifetime known, its remaining time counted down by this instance's clock, as the copies' cap is). So a `put` of a key
+  held as a trusted copy is decided on it and written conditionally on its version, one round trip as today's `put` (two
+  only where a write elsewhere, not yet heard, makes it conflict); a `put` of a key not held, or not trusted (another
+  epoch, the feed down), reads first, two round trips; `putAll` decides its held keys on their copies and reads the
+  others in one batch (chunked as reads are), then writes one batch of conditional writes; a load writes "only if
+  missing", a creation by definition (a row there conflicts and is read instead), so nothing more; a refresh writes
+  conditionally on the held version, its remaining time from the copy; the atomic methods read anyway; removals write
+  tombstones without the `Expiry`; a hit calls `expireAfterRead` on the copy, the row following by the touch; a copy
+  installed from a read calls nothing. Only caches built with the `Expiry` change: the others (no age, the maximum age
+  for all, the function of key and value) write a `put` as today, one advancing write, so the rule that a `put` reads
+  nothing extra (2026-10-28) holds for every setting there is, the `Expiry` its one documented exception. Its `put`
+  becomes conditional, decided again after a conflict, the `Expiry` with it, as `asMap().put` is today. Documented: the
+  `Expiry` only where creation and update differ (`Expiry.writing(...)` is the function of key and value, one write,
+  without the read; recognizing Caffeine's factory classes, internal, would be fragile). The race of the hot path, an
+  `invalidateAll` elsewhere not heard of yet, reaches the lifetime too: a trusted copy decides "update, keep", where
+  after the cut-off it is a creation, so the row gets the old remaining time instead of the creation's, the value right,
+  until the instance hears of it, as accepted for updates in flight ("invalidateAll by the store's time"). **Access
+  through it too** (decided 2026-12-01, moved from the JCache provider into the core): a read calls `expireAfterRead`
+  once and sets the copy's time at once, and notes locally that the key was accessed and when; the row is not written on
+  access. **Renewed at its deadline** (decided 2026-12-02, replacing a write on access throttled by a trail): the other
+  instances notice a row's time only when it runs out, so it need not follow each access, only be extended before it
+  runs out where the key was accessed since. Shortly before the row's time (less a margin covering the touch's own
+  write, the larger of a second and 5 % of the duration), the instance renews it to the last access plus the duration
+  where the key was accessed since its last renewal, and leaves it to run out otherwise; renewals due about the same
+  time go out as one batch touch, in buckets of about a second, from a structure of the keys accessed and not yet
+  renewed, ordered by their rows' deadlines and bounded by the cache's size. So every observer sees the row run out
+  exactly when JSR-107 says (the last access plus the duration), only too early where the renewing instance dies before
+  its deadline, and a key is written at most once per duration and accessing instance, and only where accessed: 100,000
+  active sessions of a 30-minute timeout make about 55 row writes a second, about 550 with a trail of 10 %. Weighed and
+  replaced the same day: the write on access where the row had less than half the duration left, then a trail of 10 %
+  and at least a second, through a coalescing queue drained in batches (the user's question: a queue saves round trips,
+  not row writes, every touch being a row write in the store), which left the row trailing the copy, another instance
+  seeing a session end up to the trail early (half a 30-minute timeout with the first), and a setting to tune it; with
+  the renewal there is nothing to tune but the internal margin. See "JCache provider", "Keep on update", 1, for the
+  options before. **With the copies' own expiry (decided 2026-12-02):** today's rule stays, the store's age the value's
+  lifetime and every copy capped at its row's time, a local expiry (`expireAfterWrite`, `expireAfterAccess`,
+  `expireAfter`) running inside it: the `Expiry` decides an entry's lifetime on every instance (creation, update and
+  keep set the row's time, the copy taking the same), and a local expiry only makes copies leave earlier (a copy living
+  the shorter of the two, read again from the store as at any miss; useful for memory, a local `expireAfterAccess` of 5
+  minutes beside sessions of 30). The one exception, for access: a copy extended by `expireAfterRead` runs to the access
+  plus the duration, past its row's time until the renewal at the deadline, so a copy may exceed its row's time only
+  while this instance has a renewal pending for it, which it guarantees itself; where that renewal fails (the store not
+  answering), the copy falls back to its row's time and ends with it, so that it serves no value its row no longer has.
+  The build's check of a local expiry longer than the maximum age has no counterpart for a variable `Expiry` (its
+  durations known per entry only): documented, a longer local setting has no effect beyond the store's time. Caffeine
+  combines no fixed and variable expiry in one cache, so `InternalExpiry` composes the store's `Expiry` with the local
+  settings as it emulates the fixed ones today; `policy()` shows the copies' variable expiry. Weighed: a local expiry
+  refused beside the `Expiry` (simpler, the memory use lost); the two independent (copies outliving their rows without a
+  guarantee, the stale values the cap is there to prevent). **With the other age settings (decided 2026-12-02):** the
+  maximum age for all is allowed beside the age per entry, as an outer bound: the earlier of the two ends an entry (its
+  own time, renewals included, or its last write plus the maximum age), and a copy is capped at the earlier too. The
+  exclusion had no reason recorded, and reads and maintenance check both bounds already (a cache with an age per entry
+  sets the maximum age to unbounded today). It serves the classic session: ended after 30 minutes without access, and at
+  the latest 12 hours after its last write, as an idle and an absolute timeout; the silent touch leaves the write time,
+  so renewals do not move the outer bound, which counts from the last real write (from creation where a value is never
+  rewritten), documented; the maximum age stays adjustable at runtime, lowering it shortening entries alike. The maximum
+  age for the store only stays refused beside an age per entry: its trust rules rest on every row living at least five
+  heartbeat intervals, which ages per entry, down to zero, do not keep, and nothing asks for it now that a JCache
+  provider renews rows instead. **The form, final (decided 2026-12-02):** a public type of its own, `StoreExpiry`, with
+  Caffeine's names (`expireAfterCreate`, `expireAfterUpdate`, `expireAfterRead`; factories `writing`, `creating`,
+  `accessing`), in `java.time.Duration` rather than nanoseconds, as the rest of the API, and
+  `withMaximumAgePerEntry((key, value) -> age)` removed: `StoreExpiry.writing((key, value) -> age)` replaces it,
+  recognized by the core as the same on every write, so it reads nothing, one write as the function today (migration in
+  the release notes, a break before 1.0). Of its own rather than Caffeine's `Expiry`: the core knows its own factory,
+  where recognizing Caffeine's `Expiry.writing` means testing for a class internal to Caffeine, pinned per version; its
+  Javadoc says when it is called here (once per decided write, again after a conflict, never for a copy installed from a
+  read, which Caffeine's `expireAfterCreate` is called for), what zero does (expired at once, announced), that
+  `expireAfterRead` renews the row at its deadline, and that `currentTime` is this instance's clock, where Caffeine's
+  Javadoc would mislead on each; and the local copies' `CaffeineConfigurer.expireAfter(Expiry)` and the store's
+  `withMaximumAgePerEntry(StoreExpiry)` are told apart by their types. Caffeine's `Expiry` offered familiarity and no
+  new type, which its names keep. The name had been level 3's (2026-11-21, built and removed). So one source of an age
+  per entry, `StoreExpiry`, beside the maximum age as an outer bound, and the maximum age for the store only on its own.
+  **Counted (decided 2026-12-02):** four counts in `DistributedStats`, each with a meter: renewals applied, refused (a
+  write between, or the row expired: normal in small numbers, many expired ones meaning renewals land late) and failed
+  (the store not answering, the copies falling back to their rows' time: the warning that sessions may end early), as
+  one meter `cache.store.renewals` tagged `result` (`renewed`, `refused`, `failed`), as `cache.store.gets` is by
+  `result`; and the reads a `StoreExpiry` causes (a `put` of a key not held), `cache.store.expiry.reads`, which shows
+  what the feature costs and how far trusted copies spare it. A batch touch is a write call, counted with every other in
+  `cache.store.writes`, no timer of its own; no gauge of the renewals pending (bounded by the cache's size, and
+  `DistributedStats` holds counts). A leaner form was weighed (two meters, bound only for caches whose `StoreExpiry`
+  uses access) against a surface already large (36 counts, 22 meter names, about 35 series a cache): taken as proposed,
+  the surface to be reviewed as a whole afterwards (see "Features", the metrics as users expect them). **Tested (decided
+  2026-12-02), in this order, the tests more than the code, as for any core mechanism:** (1) the store contract for
+  `touch` on every store, before the core uses it: the time moved to the later of the two, version and write time kept,
+  nothing announced (the feed sees nothing, MongoDB's watcher passing it over), refused on another version, a tombstone,
+  an expired or a missing row, batches and chunks, the count applied, polling stores not seeing it, Redis Cluster in one
+  slot; (2) the core with the code, `InternalCoreTest` on every store: creation, update and keep (`currentDuration` from
+  a trusted copy and from a read), zero expired at once and announced (an instance holding a copy whose row was pruned
+  dropping it), the round trips counted (a `put` with a trusted copy one, without two, `putAll` one batch read, loads
+  and atomic methods nothing more, `StoreExpiry.writing` no read at all), a conflict running the `StoreExpiry` again,
+  access (the copy at once, the row renewed before its deadline and in batches, run out without access, two instances
+  taking the later time, a failed renewal sending the copy back to its row's time), the outer bound (ending the entry,
+  not moved by a renewal), the local expiry (only shortening copies, but for a pending renewal), the builder's refusals
+  and permissions, the counts; on simulated time (`InternalEnvironment`), as deadlines and margins under real sleeps
+  would be slow and flaky; (3) before calling it done, a variant of the property test with `StoreExpiry` (creating,
+  accessing, random durations, accesses across instances, failures injected), threaded and deterministic on every
+  profile, its invariants never late (no instance serving a value past its end), never early but where a failure was
+  injected, a lifetime from creation not extended by updates, the outer bound kept; (4) model checking of the races (a
+  touch against a write, maintenance expiring the row and an `invalidateAll`; a decision on a trusted copy against a
+  write; two instances renewing at once); (5) failover last, one scenario of a renewal in a store's failover (Redis
+  Sentinel, a MongoDB replica set), counted as failed and the copies falling back. A JCache provider adds the TCK and
+  two-instance tests of its own. So plain users get sliding expiration across the cluster (a session expiring after
+  inactivity wherever it is read, where `expireAfterAccess` today acts on this instance's copies only), and a JCache
+  provider translates `getExpiryForAccess()` to `expireAfterRead` with nothing of its own. Reads causing writes only in
+  caches using this setting, a new API, so no cache writes on reads today that did not. **The silent touch, with it
+  (decided 2026-12-01):** announced as a write, each such write would make every other instance
+  (`DistributionMode.INVALIDATE`) drop its copy of exactly the key being read, up to N-1 store reads per write of a hot
+  key. So the background write is a store operation of its own, `Store#touch(Collection<Touch>)`, each `Touch` a hash,
+  the version expected and the duration from now (the last access plus the access duration less the time since, by this
+  instance's clock, so without skew): it sets the row's expiry time to **the later** of its own and the store's now plus
+  the duration (SQL's `GREATEST`, MongoDB's `$max`, a comparison in the script), so that instances renewing one key in
+  either order never shorten each other's renewal, where the row still has that version, is a value and is not past its
+  expiry time (an expired entry must not come back, the other instances having taken it as gone), and changes nothing
+  else: no new version (no conditional write elsewhere refused by a time alone), no write time, no announcement. The
+  other instances keep their copies, each capped at the row's time it read, then reading the row once and finding the
+  later one. Races: a write between refuses it by the version (the write set its own time), maintenance expiring the row
+  gives it a new version, a row hidden by an `invalidateAll` counts as missing whatever its time, and touches of several
+  instances each conditional and taking the later time. A refused touch needs nothing done, so the result is the number
+  applied (statistics, tests), not which. **Abstract** in the SPI, as `scan` and `countValues` (no third-party adapters
+  yet). **A batch,** as reads are (a `getAll` can need several): PostgreSQL one statement per chunk, `UPDATE ... FROM
+  (VALUES ...)` with the conditions and without `pg_notify` (the expiry time indexed, so no HOT update: a dead tuple per
+  touch for vacuum); Redis one script per chunk, checking each row, setting `x` and the `expiring` sorted set, no stream
+  entry (a cache's keys share one hash slot, so Redis Cluster too); MongoDB an unordered `bulkWrite` of `updateOne`s
+  with the condition in each filter, as its batches of writes are (a bulk result gives counts only, which is all a touch
+  needs), and its change stream's pipeline passing over updates of the expiry time alone, so the watchers are not even
+  sent them; MariaDB and MySQL one `UPDATE` per chunk (`SET expire_time = CASE id WHEN ? THEN ... END WHERE (id,
+  version) IN ((?, ?), ...) AND ...`, the update count the result), which polling does not see, as it goes by write
+  time; `PrimitiveStore` a primitive per key, looped as its `write` is, `JdbcStore` overriding it with that one
+  statement. The polling store's own "touch" (writing a row again after a slow write) is renamed, so that the two are
+  not confused. Contract tests: the time moved, version and write time kept, nothing announced, refused on another
+  version, a tombstone, an expired row or none. Weighed: the write announced as it is (the dropped copies); in `UPDATE`
+  mode only (the other instances read the value again, as many reads, the copies kept); a message kind "time only" (the
+  others learning the new time at once, but a kind of its own in every feed, which polling stores cannot carry).
+  **Later, on demand:** a public touch, `distributedPolicy().store().maximumAgePerEntry().touch(key, duration)`, a
+  keep-alive for plain users (a session's lifetime extended without rewriting its value). Beside it, on demand only: the
+  maximum age for all allowed beside the age per entry, as an outer bound for every row (noted 2026-12-01 for JCache's
+  access expiry, which the maximum age for the store only serves instead; left as an option for lifetimes from creation
+  under a global limit). Level 3's keep decided by the store, built once and removed (the scratchpad patch
+  `level3-store- expiry.patch`, to be kept outside the scratchpad), is no longer the plan; its guarded form is the
+  optimization recorded there. Additive to the API as it is;
 - the item above stays on demand, built when a plain user asks for it or together with the JCache provider, which needs
   it and the store scan (built 2026-11-28, see "Inspection API", "The store's entries"): built first, they leave the
   provider mostly a mapping (see "JCache provider", "Reachable, in parts"). With both, listener events for other
@@ -479,8 +712,9 @@ documentation first, runtime plug-in points; Hibernate's `RegionFactory` the fir
   `SyncCache` per configured cache, built through Micronaut's compile-time annotation processor in this library's
   build, Micronaut optional;
 - **a JCache (JSR-107) provider** (see "JCache provider", designed 2026-11-20; moved from next to on demand on
-  2026-11-23, the user's decision): only if a user asks for JCache itself, with its per-instance parts documented.
-  Jakarta EE, without a cache standard of its own, is the one framework left without an integration until then;
+  2026-11-23, the user's decision; its design paused 2026-12-01, see "Paused"): only if a user asks for JCache itself,
+  with its per-instance parts documented. Jakarta EE, without a cache standard of its own, is the one framework left
+  without an integration until then. When taken up, a spike against the TCK first, for the complete list of gaps;
 - **an OpenTelemetry integration** in `...integration.opentelemetry`: the same metrics through OpenTelemetry's metrics
   API, for applications without Micrometer (Micrometer reaches OpenTelemetry through its OTLP registry already); on
   demand;
@@ -1394,8 +1628,22 @@ Rejected alternatives:
   reads then grow with instances × writes whether anyone holds the key or not (16 instances at 5,000 writes/s are
   80,000 row reads/s), invalidations and expiries need reads too, and with population off all of them only serve
   to drop keys. Not needed: the compact form keeps hashing on the hit path affordable.
-- **The key in the message:** Mongo update events contain only changed fields, so the key would need
-  `UPDATE_LOOKUP` or post-images.
+- **The key in the message:** Mongo update events contain only changed fields, so the key would need `UPDATE_LOOKUP` or
+  post-images.
+- **A memo of the hashes, weak keys found by `equals`** (measured 2026-12-01, `HashMemoBenchmarkTest`, the user's idea
+  while the JCache spike's serialized keys were weighed): a hash computed once per key value, kept while the local cache
+  holds the key object (weak keys, so the memo is bounded by the cache and needs no rule of its own, and, a memo of a
+  pure function, cannot go stale: equal keys must hash alike by contract), looked up by the key's `equals`/`hashCode`
+  before computing. No ready concurrent map has weak keys found by `equals` (Caffeine's and Guava's compare weak keys by
+  identity, `WeakHashMap` is not thread-safe), so a small one of its own. Measured with a new key object per call equal
+  to a held one, as `SimpleKey` and JCache's copies make them (1 thread; JMH, JDK 25, a laptop; the 4-thread run too
+  noisy to read): a `Long` hashed in 14 ns and 112 B, from the memo in 11 ns and 40 B, a local hit 66 against 72 ns; a
+  two-field key hashed by a `Hasher` 30 ns and 254 B, from the memo 44 ns, a hit 121 against 121 ns; a `Date` hashed by
+  its Java serialization 288 ns and 2,688 B, from the memo 13 ns and 40 B, a hit 411 against 67 ns and 2,721 against 73
+  B. Not in the core: for built-in keys and keys hashed over their fields the lookup costs as much as the hash or more.
+  Only a serialized key gains (six times on a hit, and the garbage, 2.7 GB/s at a million hits per second), so the memo
+  would belong only where keys are hashed that way; the one such place weighed, a JCache provider's last resort, was
+  decided against the same day (keys hashed as in the Spring integration, see "JCache provider").
 
 ### Connection sharing: always per database
 
@@ -5921,8 +6169,8 @@ added 2026-11-28 from knowledge, see below):
 **Integrations per framework, not JCache first (decided 2026-11-23).** A JCache provider would serve several
 frameworks with one integration, but JSR-107 describes a cache whose state is the same everywhere, and here every
 instance holds copies of the store: expiry on access (`AccessedExpiryPolicy`, `TouchedExpiryPolicy`) extends only the
-accessing instance's copy, `iterator()` and `removeAll()` reach this instance's copies only (unless a scan of the
-store is built), other instances' events cannot always tell created from updated, and statistics are per instance. The
+accessing instance's copy, `iterator()` and `removeAll()` reached this instance's copies only (until the scan of the
+store, built 2026-11-28), other instances' events cannot always tell created from updated, and statistics are per instance. The
 TCK runs one instance and would not show any of it: passing it would hide the difference, not remove it, and the
 provider would promise a standard it keeps only in part. The frameworks themselves use little of it: Hibernate's
 second-level cache, Spring and Micronaut call `get`, `put`, `remove` and `clear` with eternal or fixed expiry, and
@@ -6016,11 +6264,142 @@ platform (Redisson: Spring, Micronaut, Quarkus; Hazelcast: Spring, Micronaut's m
 JCache), each with a team maintaining those modules; matching JetCache needs nothing more, matching them would mean
 taking on a vendor's maintenance.
 
-### JCache provider (designed 2026-11-20, not built; on demand since 2026-11-23)
+### JCache provider (designed 2026-11-20, brought up to date 2026-12-01, not built; on demand since 2026-11-23)
 
 *Kept as the design for a user asking for JCache itself; the frameworks get integrations of their own first (see
 "Integrations per framework, not JCache first"). Its per-instance parts, marked partial below, would be documented
 as such.*
+
+*Paused (2026-12-01, the user's decision).* Bringing the design up to date turned up a gap in each round (keep on update
+needing core support, access expiry against the copies' cap, the bound of rows written for access expiry, the last two
+settled the same day, after the TCK spike by the access written through to the row in the background), since JSR-107
+describes a cache with one central state and each of its rules that assumes it meets copies on several instances. More
+are likely (`Duration.ZERO` on update as a removal, the `CacheWriter` called again when a conflict decides once more,
+expired events timed by the copies rather than the rows, entry processors and `loadAll` with `replaceExisting` against
+read, decide and conditional write, the statistics and MXBeans per instance), each a round of its own, while nobody has
+asked for JCache and the frameworks need little of it. So the design stops here, as it stands below. What it produced
+for every user stays in "Open work": Caffeine's `Expiry` for the store's age (under creation, update and keep), and the
+findings on the write telling what it replaced. **Open when it is taken up**, besides what the spike finds: keep on
+update for `CreatedExpiryPolicy` (the core's `withMaximumAgePerEntry(StoreExpiry)`, not built), and the suspected gaps
+not yet analysed: `Duration.ZERO` on update or access (a removal, by a write or by a read), the `CacheWriter` and entry
+processors run again when a conflict decides once more (decided 2026-12-01, see the spike's findings), expired events
+timed by the copies' lazy expiry (and none for a row expiring with no copy held), `loadAll` with `replaceExisting` false
+(existence per key, a read), `destroyCache` and the store's data while other instances use the cache (decided
+2026-12-02: emptied for every instance, closed here, the table kept), the configuration against how Hibernate and Spring
+create caches (checked 2026-12-02 from knowledge: the design holds, the frameworks served by their native integrations),
+and store-by-reference over a serialized store. Known partial guarantees, to document: other instances' changes fire no
+events, access expiry renewed in the store before the row runs out, early only where the renewing instance dies first,
+statistics and MXBeans per instance, `iterator()` weakly consistent (a key twice on Redis), and `removeAll()` with a
+writer, removed-event listeners or statistics, whose scan misses keys written before its cut-off. **When it is taken up:
+a spike against the TCK first** (a minimal provider on the public API, run once against the TCK), whose failing tests
+give the complete list of gaps at once, to decide on with all of them in view, rather than one gap per round of design.
+
+*The spike (2026-12-01, the user's request): 475 of the TCK's 479 tests pass,* a provider of about 1,300 lines on the
+public API only (`asMap().compute` for every write, so each decides atomically and knows created against updated and
+the old value; `store().entries()` for `iterator()` and `removeAll()`; statistics and MXBeans of its own; events through
+Caffeine's eviction listener for expiry), on the in-memory store, the annotation tests left out; kept in the session's
+scratchpad, not in the repository. The four failures: `CachingTest.dummyTest` (a self-check implementations exclude by
+an exclude list), two statistics of entry processors (the spike's counting), and one real gap below. The TCK showed:
+- **The policy cannot be probed.** The TCK counts every call of the `ExpiryPolicy` (`CacheExpiryTest`), so neither a
+  call at build time nor a second call per operation (the provider's and the copy's `Expiry`) passes: the provider
+  calls the policy once per operation and hands the decision to the copy's expiry on the same thread, and applies
+  access by `policy().expireVariably().setExpiresAfter` (public API, Caffeine's). "The provider compares the durations
+  once" (above) is wrong.
+- **Nor can the mode be told by the policy's class.** The TCK wraps policies (`ExpiryPolicyServer` and its client), so a
+  `CreatedExpiryPolicy` arrives as an unknown class; taken for one extending on access, its cache used the maximum age
+  for the store only with a fixed bound (the policy's duration being unknown without a call), its rows outlived the
+  entries, and `removeAll()` over the scan removed 100 entries already expired (`testCacheStatisticsRemoveAll`, the one
+  real failure). The mode decided per cache at build needed a policy's behaviour before its first call. Settled the same
+  day without a mode: the access carried to the row in the background, renewed at its deadline since 2026-12-02 ("Keep
+  on update", 1), weighed against the rows aged per entry with the copies not capped by them (the maximum age for the
+  store only allows that for one age for all only, its trust rules resting on rows living at least five heartbeat
+  intervals) and the mode chosen by configuration (one setting cannot serve the TCK's caches). Its messages are open: a
+  silent touch is the remedy considered.
+- **Keys need a hash.** JCache keys are arbitrary objects, and a key type other than the built-in ones fails without
+  `Hashable` or a `HashProvider` (`Date`, the TCK's `domain.Identifier`). The spike hashed the serialized key
+  (`withHashProvider`, public), correct only where equal keys serialize to equal bytes (not for every type, a set's
+  order, say). **Decided 2026-12-01 (the user's choice): as the Spring integration does, no serialized hash.** A key is
+  hashed by the user's `HashProvider` from the provider's configuration where it gives a hash, else by `Hashable`, else
+  by the built-in hash; any other key is refused with the core's message (implement `Hashable`, or set a
+  `HashProvider`). One rule for both integrations, no serialization on the hit path, no hidden requirement on how equal
+  keys serialize, and an unsuitable key fails at its first use instead of landing in two rows. The cost: keys the
+  library does not know need that step, unlike Hazelcast and Redisson, where any serializable key works, so the error
+  message and the README make it a short fix; and the TCK runs with a `HashProvider` in the builder function its caches
+  are created with (for `Date` and `domain.Identifier`), its compliance holding with that configuration, which the
+  documentation names as what such keys need. Weighed the same day: **(c) the serialized key as the last resort,** as
+  the distributed providers do (Hazelcast compares map keys by their serialized form and documents that equal keys must
+  serialize to the same bytes, naming an unsorted set as a bad key; Redisson's `RMap` uses "serialized state of key
+  instead of hashCode or equals"; Infinispan's remote client compares marshalled bytes, from memory), which they get
+  for free, shipping the key as bytes anyway, and which here costs a serialization per access (a `Date` 288 ns and
+  2.7 KB, a local hit 411 ns), and so a memo of its own (weak keys found by `equals`: 67 ns and 73 B, see "How a message
+  finds the held key", its rejected alternatives); and built-in hashing widened to records (component-wise, as their
+  `equals` is by specification) and the JDK's value types, a core feature on its own for plain users, not taken up.
+  With the hash provider's `null` leaving a key to the core (see "Open work", "The hash provider's Javadoc and code
+  agreeing"), the provider passes the user's provider on and adds nothing of its own.
+- **Invisible to the TCK in one JVM:** keep on update (the spike kept the copy's remaining time,
+  `expireVariably().getExpiresAfter`, which passes where the copy is held; the row's keep across instances still needs
+  the core's `withMaximumAgePerEntry(StoreExpiry)`), and the writer and entry processors run inside the decision, so a
+  conflict deciding once more runs them twice (no conflicts in one JVM). The keep is the core's `Expiry` (decided); the
+  writer and entry processors below.
+- **The writer and entry processors after a conflict (decided 2026-12-01).** JSR-107 calls the `CacheWriter` before the
+  entry changes and leaves the entry unchanged where it fails; entry processors run atomically on one entry. The core
+  decides optimistically (read, decide, write conditionally on the version), and a conflict decides again, so whatever
+  runs in the decision runs again. For an entry processor that is its nature here, as for `asMap().compute` ("may run
+  more than once"): documented, its logic idempotent and without side effects outside the cache. For the writer it is
+  worse than twice: it can be told a decision that then does not happen (`putIfAbsent` finding the key absent writes `v`
+  through, the conditional write is refused by another instance's `w`, the second decision writes nothing, the database
+  holding `v` or `w` by the order of the two writers). **Taken: the writer called again where a conflict changed the
+  decision** (provider only: it keeps what it last told the writer and calls it again with the new decision, or after
+  `compute` with the value that stands, or a delete), so the writer ends with what the cache holds; it may be called
+  more than once, which `write(entry)` and `delete(key)` bear; a plain `put` without listeners or a keep goes through
+  the advancing write, one call and no rerun. The invariant kept: the cache never holds, at any moment, a value the
+  writer rejected. A writer failure is mostly the database refusing a value (a constraint, a rule), and a cache ahead of
+  its database does not heal and spreads (another instance builds on the value and writes its own through), while a
+  database ahead of or apart from the cache heals at the next miss. What remains: two instances writing a key at the
+  same moment reach the database in either order (a plain `put` each), the limit of write-through without a lock,
+  documented; a follow-up call that fails after a conflict leaves the two apart. As in Caffeine, whose `CacheWriter`
+  left in 3.0 for write-through inside `Map.compute` (once, under the entry's lock, in one JVM), and its JCache adapter
+  (every operation inside such a `compute`): the same once per operation here unless instances conflict. The writer runs
+  while the key is reserved on this instance, so a slow writer delays other operations on that key here, as Caffeine's
+  entry lock does. Weighed: **the cache written first, the writer after, the cache reverted where it fails** (the writer
+  exactly once and only for decisions that happened, no store operation more but on a failure), rejected: between the
+  write and the revert other instances see a value the database may refuse and can build on it (a `replace` conditioned
+  on it succeeds, the revert then yields to it, and its writer writes a value derived from one never stored), and a
+  revert the store does not take leaves it; **a lock per key across instances** for caches with a writer (exactly once
+  and serialized, as Hazelcast runs the writer and entry processors on the partition owner, at least once on failures by
+  its own account), two store writes more per operation, on demand only. Redisson's `JCache` (its `JCache.java`, read
+  2026-12-01) runs, by default, one script per operation without a lock, the writer after the update and asynchronously,
+  removing the value where it fails, and entry processors in the caller's JVM, not atomic across clients; a per-key
+  `RLock` only where the TCK's `org.jsr107.tck.management.agentId` is set, so it passes the TCK in another mode than it
+  runs in, which this provider does not do. **Built as a proxy around the writer** (noted 2026-12-02, the user's idea):
+  per operation, the provider wraps the user's writer; the first call goes through at once, before the cache changes; a
+  rerun with the same decision is swallowed, one with another decision goes through, and after `compute`, where the
+  decision wrote nothing because another instance's value stands, that value (or a delete) once: option taken, in one
+  place. A proxy holding the call back until the decision is final would run the writer after the change, the reverting
+  option rejected above. **On demand, the step up without a core change: a writer that keeps its change open.** Where
+  the writer can hold a transaction (JDBC, JPA, Spring's `PlatformTransactionManager`), the proxy begins one, the writer
+  writes into it (a constraint or a rule failing here, before the cache changes), the conditional write follows, then a
+  commit, or a rollback on a conflict and a fresh attempt: the database gets exactly the decision that happened, once,
+  and the cache runs ahead of it only where a commit fails after the store write, an infrastructure failure, not a
+  refused value; a database lock held for the store write meanwhile. JSR-107's `CacheWriter` knows no transaction, so an
+  optional interface of the provider (`begin`, `commit`, `rollback`, or an adapter to Spring's transaction manager),
+  plain writers keeping the option taken; a candidate for the first version after the provider itself, most writers
+  writing to a transactional database. **Exactly once for every writer only with a deep change:** a reservation in the
+  store, the row marked as pending with this instance's decision by a first conditional write (readers keep the old
+  value, others conflict), the writer once, then a second write making it final or removing the reservation: two store
+  writes per operation with a writer and a row state of its own in every store and every feed, with recovery where an
+  instance dies between them; the lock per key above built into the row, on demand as that one. A hook for the writer in
+  the core instead of the provider (weighed the same day) changes the order no more than the provider does: a decision
+  is final only after the conditional write, and the writer runs before it; it would add write-through to the core,
+  which Caffeine dropped in 3.0 for `Map.compute`. So: a plain writer, no core change: the proxy; a writer with a
+  transaction, no core change: the transactional proxy; exactly once for any writer: the reservation.
+- **Registration:** the class-loader tests (`CachingProviderClassLoaderTest`) find the provider only through
+  `META-INF/services`, against the decision to leave it out ("Registration"): the file on the TCK run's test class
+  path only (decided 2026-12-02, see there).
+- **Passing as designed:** expiry and its events (Caffeine's eviction listener on the copies), `Duration.ZERO` on
+  creation, update and access, read-through and `loadAll`, write-through and its partial failures, entry processors,
+  listeners with filters and old values, store-by-value by Java serialization, `iterator()` and `removeAll()` through
+  the scan, statistics and MXBeans on the platform MBean server, type checks and the provider's life cycle.
 
 *Events across instances (noted 2026-11-23, after the change listener was parked):* JCache's listeners need, per event,
 the key, the value, created vs. updated as separate types, optionally the old value, and expired events. Other
@@ -6036,7 +6415,8 @@ expect every instance's events, which this design cannot deliver cleanly.
 JSR-107's full behaviour across instances, and only in parts:
 - across instances already: `get`, `put`, `remove`, `clear`, `removeAll()` (both `invalidateAll`, every entry on every
   instance) and the atomic operations (`putIfAbsent`, `replace`, ...); expiry on creation and update through the
-  store's maximum age per entry (its creating variant on demand, see "Open work");
+  store's maximum age per entry, and keep on update by a read and a conditional write in the provider ("Keep on
+  update", below), which needs more of the core than the public API gives;
 - reachable with the store scan (`Store.scan`, built 2026-11-28, see "Inspection API"): `iterator()` over every
   entry, and the writer calls (`CacheWriter.deleteAll(keys)`) and removed events of `removeAll()` for every key, at
   least once on Redis (a key rewritten during the scan comes again; the provider would document it);
@@ -6101,7 +6481,19 @@ library on its classpath would register the provider, and one with another JCach
 Caffeine's) would then fail on `Caching.getCachingProvider()` (more than one provider). The provider is named
 explicitly, as the frameworks let it be: `Caching.getCachingProvider("...DistributedCaffeineCachingProvider")`,
 `hibernate.javax.cache.provider`, Spring Boot's `spring.cache.jcache.provider`. One artifact stays (the package rule),
-unlike Caffeine's separate `jcache` artifact, which can register itself.
+unlike Caffeine's separate `jcache` artifact, which can register itself. **Confirmed 2026-12-02 after the TCK spike**
+(whose class-loader tests find a provider only through the file): the file on the TCK run's test class path only,
+documented as such (the cache behaves the same, only how it is found differs). Naming the provider costs users
+nothing extra: a provider found without its configuration cannot build a single cache (the adapter and its client,
+the serializers, the hash provider), so they configure it anyway, programmatically (`register(...)`) or by the
+`CacheManager`'s URI naming a builder class, and name it beside that (Spring Boot's `spring.cache.jcache.config` and
+`spring.cache.jcache.provider`, Hibernate's `hibernate.javax.cache.uri` and `hibernate.javax.cache.provider`), or add
+the file to their own resources for discovery without arguments, a one-line opt-in. Used without configuration, the
+provider fails at the first `createCache` with what to do ("No builders for cache manager <URI>: call register(...)
+or use a URI naming a builder class"). Weighed: the file in the artifact, as Ehcache 3, Hazelcast and Redisson ship
+it, with "Multiple CachingProviders" their users' known stumbling block (from memory), where adding this library would
+break another provider's lookup without arguments; a separate artifact holding only the file, as Caffeine's and
+Infinispan's are, which would spare one line beside a configuration needed regardless, for a second artifact.
 
 **Configuration, both ways (decided 2026-11-20), as Caffeine has both:** JSR-107's calls carry no store, while
 frameworks create caches by name with standard configurations (`createCache(region, new MutableConfiguration<>())`,
@@ -6120,25 +6512,104 @@ configuration is applied on top (read-through, write-through, expiry, statistics
 - A `DistributedCaffeineConfiguration` (a `MutableConfiguration` carrying one cache's builder) for programmatic use;
   specs (`withSpec`) for settings read as strings. No Typesafe Config.
 
+**Against how the frameworks create caches (checked 2026-12-02 from knowledge; their sources to be read before
+building).** Hibernate (`hibernate-jcache`) takes `hibernate.javax.cache.provider` and `hibernate.javax.cache.uri`, gets
+the `CacheManager` by the URI and per region `getCache(name)`, creating a missing one by
+`hibernate.javax.cache.missing_cache_strategy` with `new MutableConfiguration<>()`; its keys are its own classes
+(`CacheKeyImplementation`: entity name, id, tenant; the id alone with `hibernate.cache.keys_factory=simple`; natural ids
+a class of their own). Spring Boot (`JCacheCacheManager`) takes `spring.cache.jcache.provider` and
+`spring.cache.jcache.config`, creates each of `spring.cache.cache-names` with a `Configuration` bean or
+`new MutableConfiguration<>()`, and lets `JCacheManagerCustomizer` beans create caches of their own; its keys are method
+arguments, several or none a `SimpleKey`, and null values Spring's `NullValue`. So both create caches by name with a
+default configuration, which the function from cache name to builder serves; the design holds. Three things with it:
+- **Dependency injection:** a builder class named by the URI is made by its no-argument constructor and cannot get a
+  framework's beans (the `DataSource`, the `MongoClient`). With Spring, a `JCacheManagerCustomizer` bean, injected,
+  creates the caches with a `DistributedCaffeineConfiguration`; Hibernate inside Spring, `register(...)` in a bean the
+  `SessionFactory` depends on; the URI class only without injection, building its own clients. The others take the
+  same way: Hazelcast names an existing `HazelcastInstance` by a property (`hazelcast.instance.name`), Redisson carries
+  the client in its configuration (`RedissonConfiguration.fromInstance`), Ehcache 3 has a programmatic configuration
+  (`Eh107Configuration`), Caffeine a `FactoryCreator` for the container (from knowledge).
+- **Keys:** keys are hashed as in the Spring integration (see the spike's findings), so Hibernate's
+  `CacheKeyImplementation` and Spring's `SimpleKey` are refused through JCache without a `HashProvider`; Hibernate's
+  simple keys work where the ids are built-in types. The others serialize keys for the network anyway (Hazelcast,
+  Redisson, Infinispan's remote client) or compare them in the heap (Ehcache), so any key works there: the one
+  difference this provider has, the cost of the hashing chosen.
+- **Store-by-value:** `new MutableConfiguration<>()` stores by value, a copy on every `get` and `put`, for Hibernate's
+  entries a serialization each read on top of the library's (Caffeine's adapter copies alike by default), and through
+  Hibernate's default configuration not easily switched off.
+So the frameworks are served by their native integrations, not through JCache: Spring's
+`DistributedCaffeineCacheManager` hashes `SimpleKey` and handles `NullValue` itself, and the planned Hibernate
+`RegionFactory` would hash Hibernate's keys without copies. The distributed providers do likewise, each with a Hibernate
+integration of its own (`hazelcast-hibernate`, `redisson-hibernate`, `infinispan-hibernate-cache`) and Redisson a Spring
+cache manager of its own, while Ehcache 3, local first, left its own Hibernate integration for `hibernate-jcache` (from
+knowledge). The provider's documentation says it: for Spring and Hibernate the native integration; JCache for code using
+it directly and for frameworks without one (Jakarta EE, Micronaut's JCache module).
+
 **Mapping onto the core:**
 - `get`, `put`, `remove`, `getAll`, `putAll`, `containsKey`: the core's operations, distributed as they are.
 - `putIfAbsent`, `replace`, `getAndPut`, `getAndRemove`, `getAndReplace`, `remove(k, v)`, `invoke` and `invokeAll`
   (entry processors): `asMap()`'s atomic methods, decided against the store by conditional writes.
 - Read-through (`CacheLoader`) and `loadAll`: the cache's loader. Write-through (`CacheWriter`): called by the instance
   making the change, before its store write, as JSR-107 has it.
-- `ExpiryPolicy`: an `Expiry` of the local copies, bounded by the store's maximum age. Creation and update durations
-  count from the value's write time, kept with the row, so an entry expires alike on every instance, also one reading it
-  later (to verify: a value read past its duration counts as expired, not served once); access extends only the
-  accessing instance's copy (partial).
-- `clear()` and `removeAll()`: `invalidateAll`, on every instance; `removeAll()` also calls the writer and fires events
-  for the keys this instance holds.
+- `ExpiryPolicy`: the creation and update durations as the write's maximum age per entry (`Write#expiresAfter`, built in
+  0.10.0), an expiry time on the store's clock, so an entry expires alike on every instance, also one reading it later,
+  maintenance expires the row at its time and announces it; `Duration.ZERO` a row expired at once (no created event at a
+  creation, an expired one at an update; see "Open work", creation, update and keep); a keep on update (`null`) as
+  below. Access extends the accessing instance's copy at once and the row before it runs out, renewed in the background
+  ("Keep on update", 1, and "Open work", creation, update and keep).
+- `clear()` and `removeAll()`: `invalidateAll`, on every instance. They differ in what JSR-107 tells: `clear()` calls
+  no writer, fires no event and counts no removal, so it is `invalidateAll` exactly; `removeAll()` calls
+  `CacheWriter.deleteAll(keys)` with every key, fires a removed event per entry and counts each in the statistics, so it
+  needs the keys, which `invalidateAll` (a cut-off, no keys) does not know: it scans them first, then invalidates. Only
+  where something listens: without a writer, a listener for removed events and statistics, `removeAll()` is
+  `invalidateAll` alone, without a scan. With one, weakly consistent: a key written between the scan and the cut-off is
+  removed but neither written to the writer nor announced, and on Redis a key rewritten during the scan can come
+  twice (noted 2026-12-01 on the user's question whether `removeAll()` is not just `invalidateAll`).
+- `iterator()`: `store().entries()`, every entry the store holds, weakly consistent (a key rewritten meanwhile can
+  come again on Redis); `Iterator.remove()` as `remove(k)`.
+- `CacheManager.destroyCache(name)` (decided 2026-12-02): JSR-107 makes it the cache's `clear()` and `close()`, the
+  name free again, also for another configuration. So `invalidateAll`, empty for every instance as `clear()` is; the
+  cache closed here (its resources and background tasks released, its MXBeans unregistered) and its name released in
+  this manager; the table or collection kept, which the other instances go on writing to (removing it is an
+  administrator's act, not the cache API's). The other instances' caches stay open (another JVM's manager holds them)
+  and find the cache empty, as after a `clear()`. A cache created again by the name maps to the same table, which is
+  how the instances find each other, so it starts empty by that `invalidateAll` (the spike gave each created cache a
+  table of its own, so it started empty for nothing). Created again with another configuration (another value type or
+  serializer), it cannot read what an instance still on the old one writes (unreadable rows, counted and taken as
+  missing, as for any two instances set differently): documented, a cache's configuration changed on every instance.
+  Weighed: closing it here only, the data kept (against JSR-107's `clear()`: a cache created again would find the old
+  values); closing it on every instance too (no JSR-107 requirement, a control message of its own, other parts of an
+  application broken without warning); dropping the table (every other instance's next write failing). Caffeine's
+  adapter clears and closes in its one JVM; Hazelcast and Redisson remove the data cluster-wide (from memory).
 - Store-by-value (JSR-107's default): copies through the cache's value serializer; store-by-reference as configured.
+  **The serializers (decided 2026-12-02):** the builder's, as every cache's, so with nothing set the library's default,
+  Fory, "out of the box over secure by default", its hardening documented as everywhere (`ForySerializer.allowing`,
+  `JavaObjectSerializer.allowing`); no default of the provider's own. JSR-107 asks of store-by-value copies, not Java
+  serialization (Caffeine's adapter copies by it, its own choice; the spike used it as a shortcut). Fory takes
+  `Serializable` classes too (the TCK's domain) and others besides, is much faster and more compact, which counts twice
+  here, at every store access and at every copy, and keeps a JCache cache in the same format as a plain one on the same
+  store; Java serialization carries the same threat and needs an allow list as much. Documented: store-by-value needs no
+  `Serializable` with the default, unlike other providers; a class changed between deployments is read as everywhere (a
+  row an instance cannot read counted as unreadable, taken as missing, loaded again); Java serialization a line in the
+  builder (`JavaObjectSerializer`) for objects with their own `writeObject` and `readObject`. **Their class loader
+  (decided 2026-12-02):** JSR-107 gives each `CacheManager` a class loader for loading the classes of keys and values.
+  Fory fixes its class loader when it is built (one given by `ForyBuilder.withClassLoader`, else the building thread's
+  context class loader, else its own; read from its bytecode, 1.7.8), so the default `ForySerializer` takes the context
+  class loader of the thread building the cache; `JavaObjectSerializer` reads through a plain `ObjectInputStream`, so
+  effectively the library's own class loader, with no other to give. In an application server, where the library may sit
+  in a shared directory and the cached classes in one application, the first holds where the cache is built on that
+  application's thread, the second fails (`ClassNotFoundException`, for plain users of it today as well). So the
+  provider sets, where the user's builder sets no serializers, the default itself, Fory built with the manager's class
+  loader, JSR-107's expectation kept by construction; serializers the user sets are the user's, documented (built with
+  the manager's class loader in an application server), as the provider cannot reach into any serializer; copies take
+  the value serializer's. A test with a class only a class loader of its own can load (a `URLClassLoader`), as the spike
+  passed the TCK's class-loader tests on a flat class path where the library's class loader saw every class. The
+  library's part, `JavaObjectSerializer` given a class loader, is in "Open work" (Features).
 - Statistics and the management MXBeans: per instance, from `stats()` and `distributedStats()`.
-- Events, in the first version for the changes made through this instance only, complete as JSR-107 has them (created,
-  updated, removed, expired, with old values where asked), as Infinispan's listeners are by default; the TCK runs one
-  JVM and is passed so. Changes from other instances later through the change listener (see "Change listener"), with its
-  limits: a remote write cannot tell created from updated (taken as updated where this instance held the key, created
-  otherwise, documented as such), no old value, the value current on read, coalesced on polled stores.
+- Events for the changes made through this instance only, complete as JSR-107 has them (created, updated, removed,
+  expired, with old values where asked), as Infinispan's listeners are by default; the TCK runs one JVM and is passed
+  so. Other instances' changes fire no events: the change listener they would come from is parked ("Events across
+  instances", above), documented as the provider's one weaker point.
 
 **Event flow, after Caffeine's adapter (2026-11-20):** there, `CacheFactory` registers the configuration's listeners and
 `CacheProxy.registerCacheEntryListener` later ones with an `EventDispatcher`, a registration each: the listener wrapped
@@ -6153,6 +6624,17 @@ class, but internal: the jar declares only `...jcache.configuration`, `.copy` an
 manifest; no `module-info`, an automatic module). So the provider has a dispatcher of its own after that one (about 400
 lines), the seam where this instance's events and, later, other instances' (from the change listener, quiet, as updated,
 removed or expired) meet.
+**Asynchronous listeners (decided 2026-12-02):** that dispatcher, ported from Caffeine's `EventDispatcher` with its
+attribution (Apache 2.0, as this library), adapted: events staged in the operation and published after its commit,
+chained per registration and key, asynchronous ones on the cache's executor (the builder's Caffeine setting,
+`ForkJoinPool.commonPool()` by default; no setting of its own), synchronous ones awaited, their exception the caller's.
+The order per key holds as the core reserves a key on this instance for an operation, so its events arise in the
+order of the commits. Documented: a slow asynchronous listener lengthens its keys' chains in memory, without a bound at
+first, as in Caffeine; on close, pending asynchronous events are delivered as far as the executor still runs, then
+dropped (JSR-107 leaves it open). Weighed: every event synchronous, as the spike delivered them and the TCK passed
+(allowed, asynchronous meaning only that the caller need not wait), which would let a slow asynchronous listener slow
+every write, the opposite of what one is chosen for; a thread per listener (the order kept, but one slow key holding
+every other up).
 
 **What an event costs here (decided 2026-11-20):** Caffeine's adapter decides every operation by a `compute` on memory;
 here the atomic methods decide against the store: a plain `put` is one round trip (an advancing write, no read), an
@@ -6176,57 +6658,40 @@ Redis says a registered listener wants it (`oldValueRequired`), publishing on a 
 before the change and skips events and previous values nothing needs (from their designs, not checked again). None adds
 a read to a `put`.
 
-**Next, on demand (an SPI change):** the store reports per write whether a value existed before, which every store here
-can say in the same write: Redis (its scripts read the row's state), PostgreSQL (`RETURNING` from the upsert), MongoDB
-(the bulk result's upserts per write), MariaDB and MySQL (affected rows, 1 inserted, 2 updated). That makes the third
-case one round trip too. "Existed before" has to mean a value, a tombstone or an expired row counting as none: Redis and
-PostgreSQL see the row's state, MongoDB and MariaDB/MySQL to be checked. Old values only where a store gives them in the
-same write: Redis (the script returns it), PostgreSQL 18 (`RETURNING OLD`; before it a CTE on the old row), MongoDB for
-single-key writes (`findOneAndUpdate` returning the document before), not in its bulk write. MariaDB and MySQL return no
-old values from an update (MariaDB's `RETURNING` covers inserts and deletes): there, and for MongoDB's bulk writes, a
-read before the write remains, made on demand (only while a registration wants old values, or for a `getAnd...` method,
-as Redisson fetches them only when asked) but not lazily: once written, the old value is gone from the store, so it
-cannot wait until a listener asks for it. A trusted held copy needs no read at all.
+**The write telling what it replaced, not in the first version (checked 2026-12-01, see "Open work", "The write telling
+what it replaced"):** the store reporting in the write whether a value existed and the old value would make the third
+case one round trip: possible in the same call on PostgreSQL (`RETURNING old` from 18, a locking CTE before), Redis
+(the write script) and MongoDB for single keys (the document before, at the proposed version), not on MariaDB and
+MySQL, nor in MongoDB's bulk write. The first version reads where the answer is needed, on every store alike; the
+extension comes as a speedup once measured, the read staying its fallback. Not lazily: once written, the old value is
+gone from the store, so the read is made before the write, while a registration wants old values or for a `getAnd...`
+method. A trusted held copy needs no read at all.
 
 **What JSR-107 needs beyond the core (checked 2026-11-20, every method of `Cache`, `MutableEntry`, `CacheWriter` and the
 `CacheManager`'s switches):** besides the entry before for events and expiry (above), six places ask for what the core
 cannot answer cheaply, or at all:
 - **Whether a value existed:** `remove(k)` returns `true` only if a value was removed, an answer every caller gets, so
-  always decided: today a read and a conditional tombstone (two round trips, one with a trusted copy); with the write
-  result reporting "existed before" (above) one, on every store.
+  always decided: a read and a conditional tombstone (two round trips, one with a trusted copy); with the write result
+  reporting "existed before" (above) one, except on MariaDB and MySQL.
 - **Writing only if a value exists:** `replace(k, v)` and `getAndReplace` write only if the key is mapped: today a read
   and a conditional write on its version; with a write condition "only if a value exists" (any version) one round trip,
   a check every store can make in the write (Redis and PostgreSQL on the row's state, MongoDB by a filter on it, MariaDB
   and MySQL by a `WHERE` on it), an SPI change in the same spirit.
-- **The old value:** `getAndPut`, `getAndRemove`, `getAndReplace` and listeners wanting it, as above: in the write on
-  Redis, PostgreSQL 18 and MongoDB for single keys, a read before it on MariaDB and MySQL.
+- **The old value:** `getAndPut`, `getAndRemove`, `getAndReplace` and listeners wanting it, as above: a read before the
+  write in the first version; in the write later on Redis, PostgreSQL and MongoDB for single keys.
 - **Every key of the cache:** `iterator()` over all entries, and `removeAll()` without keys, which calls
   `CacheWriter.deleteAll(keys)` and fires a removed event per entry (unlike `clear()`, silent by definition), need the
-  cache's keys; the SPI reads rows by hash only (the scan of polled stores covers a time window, and not every store has
-  one), and `asMap()` iterates this instance's copies. Decided for the first version: `iterator()` covers this
-  instance's copies, and `removeAll()` removes every entry on every instance (`invalidateAll`) but calls the writer and
-  fires events for this instance's copies only, a partial guarantee stated in the Javadoc (the TCK runs one instance and
-  does not see it; Hibernate, Spring and Micronaut do not iterate caches). The scan of all of a
-  cache's rows is built since (2026-11-28, `Store.scan`), so the provider covers every entry with it.
+  cache's keys, and `asMap()` iterates this instance's copies. Settled by the store scan (`Store.scan` and
+  `store().entries()`, built 2026-11-28): `iterator()` reads every entry, and `removeAll()` scans the keys before its
+  `invalidateAll`, so the writer and the events cover every key, at least once on Redis. Before the scan, both would
+  have reached this instance's copies only.
 - **An expiry time per entry, kept across updates:** `CreatedExpiryPolicy` (an update does not extend it),
-  `Duration.ZERO` at creation (not stored at all, checked by the TCK), and every policy treating creation and update
-  apart; the store has one maximum age per cache, counted from the last write, so an instance reading a row later cannot
-  tell when the entry was created. Settled since: the field in the store is built as the maximum age per entry (0.10.0,
-  one age per write), and keeping it across updates is planned as a read and a conditional write ("Keep on update",
-  below). The choice as it was weighed:
-  - **A field in the store (recommended):** a per-entry expiry time in every row, so that maintenance expires, deletes
-    and announces each row at its own time (`EXPIRED` reaching the other instances and the change listener when due,
-    rows not left until the maximum age) and reads filter expired rows in the store, as for the maximum age. Useful
-    beyond JCache: Caffeine's variable expiry (`expireAfter(Expiry)`) acts on the local copies only today, and could
-    hold on every instance. Costs an SPI change for every adapter (a column with an index in PostgreSQL, MariaDB and
-    MySQL, a field with an index in MongoDB, a sorted set or the key's own TTL in Redis) and a layout change of the
-    rows: existing places reset through the marker, as for the hash format, so best together with another break, one
-    cold start for the users.
-  - **An envelope around the value (the fallback):** the value stored with its expiry time (wall clock), as Caffeine's
-    adapter keeps an `Expirable` in memory: no store change and no reset, JCache caches only; but the store does not
-    know the time (rows live until the maximum age or pruning), no `EXPIRED` message at the entry's time, a stored
-    format of its own, a JSON value in the store's type becomes a wrapper object, and the instances' clock skew limits
-    it. Taken only if JCache comes before the field and no reset is wanted.
+  `Duration.ZERO` at creation (not added, which the TCK checks: here a row expired at once, which every read finds
+  missing), and every policy treating creation and update apart. Settled: the time is a field of the row, built as the
+  maximum age per entry (0.10.0, an expiry time on the store's clock, set by every write), so that maintenance expires
+  and announces each row at its own time and reads filter it in the store; chosen over an envelope around the value (the
+  store not knowing the time, no `EXPIRED` at it, a stored format of its own, the instances' clock skew). Keeping it
+  across updates: a read and a conditional write ("Keep on update", below).
 - **Statistics switched at runtime:** `CacheManager.enableStatistics(name, flag)` (and `enableManagement`), while the
   core records statistics as built (`recordStats`): the provider builds every cache recording and reports only while
   enabled; no SPI change.
@@ -6248,21 +6713,22 @@ age per entry), but a keep decided by the store failed on 2026-11-21 (see "Maxim
 a key not held here cannot know its copy's time, and a row an `invalidateAll` hid still holds its time, which an update
 would keep. The others have neither problem, as their central side decides and knows the time, and their `clear`
 deletes.
-- **Planned: a read, then a conditional write,** for every write whose expiry depends on whether the entry exists: where
-  the policy's `getExpiryForCreation()` and `getExpiryForUpdate()` differ (a keep, `null` on update, or two different
-  durations; both take no arguments, so the provider compares them once), and where a listener on this instance's
-  changes needs created against updated, whatever the policy. A write of a key not known to exist pays as well, as only
-  the read tells creation from update. The read shows whether the row is visible through the cut-off, its age and its
-  own maximum age; a hidden or missing row is a creation; the write sets the duration that applies, for a keep what is
-  left (the maximum age less the age, both on the store's clock, so no skew), explicitly and conditional on the version
-  read. Exact, the same on every store, no SPI change and no branch in the store: every write still sets its time, the
-  rule that keeps the maximum age per entry cheap (a store choosing between two durations by the row's state would meet
-  the hidden rows as a keep does). Two round trips (one with a trusted copy), paid only there, as `replace` and the
-  entry processors pay them; operations reading anyway (`getAndPut`, `replace`, `putIfAbsent`, the entry processors) pay
-  nothing extra. One write per `put`, as today, where creation and update agree and no listener asks:
-  `EternalExpiryPolicy`, `ModifiedExpiryPolicy`, `TouchedExpiryPolicy`, fixed durations, what the frameworks use. To
-  prove by a property test before relying on it: an `invalidateAll` or a write between the read and the write (the
-  version should catch both).
+- **Planned: a read, then a conditional write, in the core** (since 2026-12-01 through Caffeine's `Expiry` for the
+  store's age, below), for every write whose expiry depends on whether the entry exists: where the policy's
+  `getExpiryForCreation()` and `getExpiryForUpdate()` differ (a keep, `null` on update, or two different durations; both
+  take no arguments, so the provider compares them once and keeps the plain function where they agree), and where a
+  listener on this instance's changes needs created against updated, whatever the policy. A write of a key not known to
+  exist pays as well, as only the read tells creation from update. The read shows whether the row is visible through the
+  cut-off, its age and its own maximum age; a hidden or missing row is a creation; the write sets the duration that
+  applies, for a keep what is left (the maximum age less the age, both on the store's clock, so no skew), explicitly and
+  conditional on the version read. Exact, the same on every store, no SPI change and no branch in the store: every write
+  still sets its time, the rule that keeps the maximum age per entry cheap (a store choosing between two durations by
+  the row's state would meet the hidden rows as a keep does). Two round trips (one with a trusted copy), paid only
+  there, as `replace` and the entry processors pay them; operations reading anyway (`getAndPut`, `replace`,
+  `putIfAbsent`, the entry processors) pay nothing extra. One write per `put`, as today, where creation and update agree
+  and no listener asks: `EternalExpiryPolicy`, `ModifiedExpiryPolicy`, `TouchedExpiryPolicy`, fixed durations, what the
+  frameworks use. To prove by a property test before relying on it: an `invalidateAll` or a write between the read and
+  the write (the version should catch both).
 - **The optimization, if that round trip is measured as a cost: a keep in the store, guarded by the cut-off the instance
   knows.** The write carries the instance's cut-off, and the store keeps the row's time only for a row written after it,
   else sets the creation duration: a comparison with a parameter on every store (SQL `CASE`, MongoDB's update pipeline,
@@ -6277,25 +6743,90 @@ deletes.
   by key and version, so a keep landing meanwhile rewrites an old row with its old time and survives), unless writes
   waited for it (a lock across instances), and brings back what the cut-off removed (an O(n) call in the caller's
   thread, an event per row on MongoDB).
-- **Caffeine's `currentDuration` with the same mechanism (noted 2026-11-28):** a Caffeine-style `Expiry` for the store's
-  age, whose `expireAfterUpdate(key, value, currentTime, currentDuration)` returning `currentDuration` keeps, could be
-  fed the row's remaining time by the same read. Unlike JSR-107's `null`, it does not say when it is needed: the
-  function may return, halve or ignore it, so every update of such a cache needs the remaining time before the write (a
-  conditional write on a trusted copy's lifetime, a read and a conditional write for a key not held here), against the
-  rule that a `put` reads nothing extra (2026-10-28). Acceptable only opt-in and apart from
-  `withMaximumAgePerEntry((key, value) -> age)`, which stays as it is: (1) a variant taking such an `Expiry`, every
-  update of its caches paying; or (2) a declarative form without `currentDuration`, such as "creating" (a fixed time
-  from creation, not extended by updates), which names the keep as JSR-107's `null` does and covers the main use, at the
-  same cost per update. Both additive. Not now: it is the Open work item on creation, update and keep, on demand; built
-  with the JCache provider, the mechanism comes with it and (2) is then a small step for plain users; (1) only on a
-  concrete request.
+- **Caffeine's `Expiry` with `currentDuration`, the core's form (noted 2026-11-28, decided 2026-12-01 on the user's
+  question; its form revised 2026-12-02 to a type of its own with Caffeine's names, `StoreExpiry`, see "Open work",
+  creation, update and keep):** `withMaximumAgePerEntry(StoreExpiry<K, V>)` for the store's age, `expireAfterUpdate(key,
+  value, currentTime, currentDuration)` fed the row's remaining time by the read the keep needs anyway. Held back first
+  because, unlike JSR-107's `null`, it does not say when the remaining time is needed (the function may return, halve or
+  ignore it), so every update of such a cache reads, against the rule that a `put` reads nothing extra (2026-10-28).
+  That cost is no difference: a cache whose lifetime depends on whether the entry exists reads on every update with
+  JSR-107's `null` as well, and one whose creation and update agree keeps the plain function of key and value, one
+  write. So the general form, Caffeine's own API (`Expiry.creating(...)` for a lifetime from creation), serving plain
+  users and the provider with one setting; a declarative "creating" of our own is not needed. The provider maps
+  `getExpiryForCreation()` to `expireAfterCreate` and `getExpiryForUpdate()` to `expireAfterUpdate`, `null` returning
+  `currentDuration`, as Caffeine's JCache adapter maps its policies. Two questions, decided 2026-12-01 (the user's
+  choice, 1a and 2a):
+  - **1. `expireAfterRead`: ignored for the store (a), revised the same day: honored, in the core, the row renewed in
+    the background.** A read served from a copy reaches no store, so access cannot move the row's time without a store
+    write per read. Options: (a) ignored for the store, documented, the copies keeping their own local expiry
+    (`expireAfterAccess`, `expireAfter` in the Caffeine settings, inside the row's time as today); (b) driving the
+    copies' expiry on read with it, inside the row's time, which can then only shorten a copy, as the cap allows no copy
+    beyond its row; (c) a store write per read for caches whose `expireAfterRead` extends (shared access expiry,
+    declined so far for its cost: a write per read on every instance). Taken: (a), documented on the method, as the
+    store's age is a lifetime of the value and the copies have access expiry of their own. Open for the provider, as its
+    access expiry needs more than any of them: JSR-107's `AccessedExpiryPolicy` extends an entry past its creation time
+    on access, while the row keeps its time (the update keeps it) and the cap ends every copy with it, so in one JVM an
+    accessed entry would still expire at its creation time, which the TCK checks. **Decided 2026-12-01, after the TCK
+    spike: the access written through to the row in the background, throttled, like Caffeine's `refreshAfterWrite` for
+    the row's time instead of the value; in the core, as part of `withMaximumAgePerEntry(StoreExpiry)`
+    (`expireAfterRead`), rather than in the provider, so that plain users get sliding expiration across the cluster and
+    the provider only translates (the user's question why it was the provider's: no reason left once the write is
+    throttled).** A read extending the entry sets its copy's time (`policy().expireVariably().setExpiresAfter`, public),
+    and where the row has less than half the access duration left, it starts one write of the row's new time in the
+    background, at most one per key in flight, conditional on the row's version (dropped where another write came
+    between, which set its own time); the read returns at once. So no mode is chosen in advance (the spike found it
+    cannot be: the policy may not be called to tell, nor told by its class, see "Paused"), access reaches the store and
+    so every instance, and rows stay bounded by their own time. Cost: about one write per key and half duration, paid
+    only by caches whose policy extends on access, decided by its answer at each read; the write answers the provider's
+    own `Expiry` without calling the policy again, fires no updated event and calls no writer. The limit then: the row
+    trails the copy by up to the threshold, so another instance (or this one after an eviction) may see the entry end up
+    to half the duration early, never late; replaced on 2026-12-02 by renewing the row at its deadline, exact for every
+    observer, at most one write per duration (see "Open work", creation, update and keep). **The messages:** written as
+    a value, each such write is announced, and in `DistributionMode.INVALIDATE` every other instance drops its copy of
+    exactly the keys being read, its next read going to the store: up to N-1 store reads per write of a hot key. Not
+    acceptable. So a **silent touch** (decided 2026-12-01, its SPI and stores in "Open work", creation, update and
+    keep), a store operation moving only the row's expiry time, conditional on its version, without a new version and
+    without an announcement, so the other instances keep their copies (each capped at the row's time it read, then
+    reading the row again and finding the later one). Each store can do it: PostgreSQL and Redis announce in the
+    statement or the script, so they leave it out; MongoDB's watcher already inspects the updated fields and would pass
+    over an update of the expiry time alone; MariaDB and MySQL poll by write time, which the touch leaves as it is. An
+    SPI extension (one operation in every adapter and `PrimitiveStore`, contract tests), useful beyond JCache as a
+    keep-alive for plain users (a session's lifetime extended without rewriting its value). Weighed and replaced the
+    same day: the maximum age for the store only with the copies carrying the access expiry (the user's idea, itself
+    replacing a row written without an age of its own), which needs the mode chosen when the cache is built, before the
+    policy can be asked; (A) as Hazelcast's near cache, whose hits "are not reflected as hits to the original keys on
+    the primary members", so an accessed key "may expire" there (its documentation, 5.6): no cost, but a TCK failure
+    here; (C) unthrottled, as Redisson's `JCache`, whose every `get` is a round trip to Redis and, for a policy
+    extending on access, a write script moving the entry's time (`zadd` on its timeout set; its `JCache.java`): exact,
+    but a store write per read where a copy would serve. Policies that do not extend on access (`Eternal`, `Created`,
+    `Modified`, what the frameworks use) keep one lifetime for the row and the copies; `CreatedExpiryPolicy` keeps it in
+    the row, through `withMaximumAgePerEntry(StoreExpiry)` (below), since without access expiry the row is what every
+    instance reads.
+  - **2. `currentTime`: this instance's `nanoTime` (a).** Caffeine passes its ticker's nanoseconds, meaningful only
+    relative to that ticker. Options: (a) this instance's `nanoTime` (the environment's), as Caffeine does, relative
+    only to this instance, documented so; (b) the store's clock, the same for every instance, which the read delivers
+    but a write decided on a trusted copy, without a read, does not have, so two sources of time behind one parameter;
+    (c) the wall clock in nanoseconds, comparable across instances within their skew but not Caffeine's contract. Taken:
+    (a), the parameter rarely used, and where it is, Caffeine's meaning holds.
+
+**What the provider needs of the core, beyond the public API (noted 2026-12-01).** "Public API only" (see
+"Integrations") holds for everything but the keep: the atomic methods, the reads, the scan and the per-entry age are
+public. The keep's read needs the row's own remaining time and its version, and its write a duration of its own
+conditional on that version; `StoredValue` carries the value and its age only, and a write's age comes from the cache's
+`withMaximumAgePerEntry` function of key and value. Weighed: an addition to the public API, or the provider as a second
+exception to the rule (a public class marked internal, public API in all but name, or reflection, invisible to the
+compiler; either ties the provider to the core and gives plain users nothing). Decided 2026-12-01: the public API, in
+Caffeine's form (a `StoreExpiry` of its own with Caffeine's names since 2026-12-02),
+`withMaximumAgePerEntry(StoreExpiry<K, V>)` (above), so the provider only translates its `ExpiryPolicy` when it builds a
+cache, and the rule holds without exception. The version stays inside the core, as in every atomic method. Everything
+else maps onto the public API as it is.
 
 **So the extensions it would use are core features of their own** (see "Open work": "The write telling what it replaced"
 under Performance, the creation, update and keep of the maximum age per entry under Features, and "Inspection API" for
 the scan of all of a cache's rows, built 2026-11-28), each judged and measured for every user, JCache becoming cheaper
-and more complete with them. Without the ones not built the provider still works: reads where the answers are needed,
-keep on update by a read and a conditional write (above); `Duration.ZERO` at creation needs nothing (the entry is not
-written at all).
+and more complete with them. The first version builds neither of the two left: reads where the answers are needed, keep
+on update by a read and a conditional write (above); `Duration.ZERO` at creation is a row expired at once, announced, so
+that instances still holding the key drop it.
 
 **Acceptance: the JSR-107 TCK (decided 2026-11-20), as in Caffeine's build** (its `tckTest` suite unpacks the TCK test
 jar and runs it against the provider, with `org.jsr107.tck.management.agentId` for the MBean server). Here a Surefire
@@ -6304,9 +6835,62 @@ against the in-memory store. The TCK runs one JVM, so the partial guarantees acr
 distribution is tested by two-instance tests of our own, as for Spring. The whole `Cache` API, no operation left
 unsupported.
 
+**The TCK in the build (decided 2026-12-02, after the spike):** test scope only, `javax.cache:cache-tests:1.1.1` (its
+jar with the domain classes and its `tests` jar), JUnit 4 and Hamcrest, run on the project's JUnit Platform by the
+Vintage engine; Surefire scanning the TCK jar (nothing to leave out: its annotation tests are abstract, see below);
+system properties naming the provider, the implementation classes for the `unwrap` tests (`javax.cache.Cache`,
+`javax.cache.Cache.Entry`, `javax.cache.CacheManager`), the loopback for the TCK's loader and writer servers and the
+statistics timeout; in the test resources the services file (see "Registration") and the TCK's `ExcludeList` with
+`dummyTest`. The management tests on the platform MBean server, without the TCK's `agentId`, so the TCK runs in the mode
+users get. Its builders: the TCK creates its caches itself, by the default URI and `new MutableConfiguration<>()`, with
+no hook for `register(...)`, so the provider takes, where none is registered, a builder class named by a system property
+(a third channel beside `register(...)` and the URI, for setups that can neither run code nor pass a URI); the TCK's
+class builds on the store a property names (in memory by default, else a container of that store's latest image through
+the project's test setup), with a `HashProvider` for `Date` and `domain.Identifier` (see "Keys need a hash"). Weighed: a
+JUnit `LauncherSessionListener` calling `register(...)` (test-only machinery where a product channel serves). Where it
+runs: locally and in CI's in-memory job in memory; in each CI job per store family (MongoDB, PostgreSQL, Redis, Valkey,
+Dragonfly, Kvrocks, MariaDB, MySQL) against its latest image, through a small suite class each, as the stores' own paths
+meet the TCK's surface (value formats, the touch per store, `invalidateAll` for `clear()` and `destroyCache`, the scan
+for `iterator()` and `removeAll()`) and CI gates the release; not on the older images, as JSR-107's behaviour does not
+depend on a store's version and the store contract covers each image. Its time, from the spike: 43 s for 479 tests, 41
+of them `CacheMBStatisticsBeanTest`, whose assertions poll up to the statistics timeout and whose two failures there
+waited it out (with them fixed, about 30 to 35 s; against a store about a minute, estimated). The spike's leftovers, the
+statistics of entry processors, are fixed, not excluded. **Tests of our own, for what one JVM does not show,** on every
+store as `InternalCoreTest`, beside the TCK: across two instances the keep on update kept where the other one updates,
+access renewing the row so the other sees the entry end at the last access plus the duration, zero on update dropping
+the others' copies; events only for the own instance's changes; `clear()`, `removeAll()` and `destroyCache` emptying
+every instance, `destroyCache` closing only here, a cache created again starting empty; the writer after a conflict (two
+instances' `putIfAbsent` on one key: called again on the changed decision and ending with what the cache holds; a plain
+`put` once); entry processors running again, the last run counting. In one instance: the class loader (a value class
+only its own `URLClassLoader` loads, the default serializer on the manager's); a key the library does not know refused
+with its message, and taken with a `HashProvider` configured; registration (`getCachingProvider()` without arguments not
+finding the provider without the file, the named lookup finding it), no configuration failing at the first `createCache`
+with what to do, the system-property channel; asynchronous listeners in order per key under concurrent operations and a
+slow one not slowing writes; Spring Boot through `JCacheCacheManager` with a `JCacheManagerCustomizer` and
+`DistributedCaffeineConfiguration`, the documented path (Hibernate stays with its native `RegionFactory`).
+
+**The JSR-107 annotations, supported, not implemented (decided 2026-12-02).** `@CacheResult`, `@CachePut`,
+`@CacheRemove`, `@CacheRemoveAll` and their companions are carried out by interceptors in the container, which compute
+a key and call `get`, `put` and `remove` on a JCache `Cache`; JSR-107 does not ask a provider to implement them. Spring
+has its own support for them (`JCacheInterceptor`), on any Spring `CacheManager`, so with the native
+`DistributedCaffeineCacheManager` too, no JCache provider involved; CDI (Jakarta EE) has the reference
+implementation's interceptors (`cache-annotations-ri-cdi`), which find the provider by `Caching.getCachingProvider()`
+without arguments and use the default `CacheManager`, so they need the one-line registration (the services file in the
+application's resources, or `javax.cache.spi.CachingProvider`) and the builders by `register(...)` or the
+system-property channel; Micronaut and Quarkus have annotations of their own. Tested by an integration test through
+the CDI reference interceptors, Jakarta EE's path, the registration with it; Spring's support goes through the Spring
+cache abstraction, which the Spring integration's tests cover. The TCK's `tests` jar holds only abstract annotation
+tests (`AbstractInterceptionTest`, `AbstractBlogManagerInterceptionTest`), the concrete ones living in harness modules
+(CDI with Weld, Guice, Spring), so a TCK run has none to leave out. As Caffeine does (its `build.gradle.kts`, read
+2026-12-02): its `tckTest` runs the whole unpacked `tests` jar, with no exclusion and no harness, and its own tests
+depend on Guice and a catalog entry `jcache.guice` (the reference Guice interceptors, by its name), an integration test
+of its own; it supports the annotations, as this provider, without implementing them. Its build also sets the TCK's
+`agentId` and an `MBeanServerBuilder` of its own for the management tests, which the spike passed without on the
+platform MBean server.
+
 **Size:** about 1,500 to 2,500 lines and their tests, comparable to Caffeine's adapter without Typesafe Config; the
 largest integration so far, most of it the whole API, the TCK and the MXBeans. Self-contained: the first version needs
-no change listener, though built after it (the user's choice).
+no change listener (parked since 2026-11-23).
 
 ### Java baseline: 17
 
