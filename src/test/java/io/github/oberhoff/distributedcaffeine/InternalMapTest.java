@@ -85,7 +85,7 @@ class InternalMapTest {
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(LONG).withMaximumSize(1_000));
+                        .expireEverywhereAfterWrite(LONG).withMaximumSize(1_000));
     }
 
     private DistributedCache<String, String> cache() {

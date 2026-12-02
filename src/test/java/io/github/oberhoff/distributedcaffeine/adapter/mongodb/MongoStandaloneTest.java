@@ -47,7 +47,7 @@ abstract class MongoStandaloneTest {
                         MongoTestDatabase.freshCollection()).build())
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(Duration.ofHours(1)).withMaximumSize(1_000))
+                .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1)).withMaximumSize(1_000))
                 .withDistributionMode(distributionMode);
     }
 

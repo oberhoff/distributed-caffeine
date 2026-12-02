@@ -94,7 +94,7 @@ abstract class PostgresFailoverTest {
                                 "cache").build())
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(1_000)
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(1_000)
                         .withOperationTimeout(Duration.ofSeconds(5)))
                 .withDistributionMode(mode)
                 .build());

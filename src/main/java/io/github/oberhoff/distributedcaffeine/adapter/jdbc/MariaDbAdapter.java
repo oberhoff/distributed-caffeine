@@ -29,12 +29,12 @@ import static java.util.Objects.requireNonNull;
  * ({@code org.mariadb.jdbc:mariadb-java-client}). Several caches can share a table, told apart by their discriminator;
  * the table is created if missing.
  * <pre>{@code
- * DistributedCache<Key, Value> cache = DistributedCaffeine.newBuilder(
- *                 MariaDbAdapter.newBuilder(dataSource, tableName).build())
- *         .withStore(store -> store.withMaximumAge(Duration.ofHours(1)).withMaximumSize(100_000))
+ * MariaDbAdapter<Key, Value> adapter = MariaDbAdapter.newBuilder(dataSource, tableName)
+ *         .withDiscriminator(discriminator)
  *         .build();
  * }</pre>
- * Changes made elsewhere arrive by polling, within about the poll interval ({@code StoreConfigurer.withPollInterval},
+ * An adapter serves one cache: building a second cache with the same adapter fails while the first is open. Changes
+ * made elsewhere arrive by polling, within about the poll interval ({@code StoreConfigurer.withPollInterval},
  * 1 second by default).
  * <p>
  * Requires MariaDB 10.2 or later. A MySQL server is refused (use {@link MySqlAdapter}), as is MySQL Connector/J, which

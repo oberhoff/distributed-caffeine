@@ -134,7 +134,7 @@ public final class MissBenchmark {
         return DistributedCaffeine.newBuilder(adapter)
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(10_000_000));
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(10_000_000));
     }
 
     // the store, measured: the time of its reads and writes added up (a proxy with every interface the store has)

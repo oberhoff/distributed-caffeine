@@ -25,6 +25,7 @@ import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
+import io.github.oberhoff.distributedcaffeine.spi.Touch;
 import io.github.oberhoff.distributedcaffeine.spi.VersionsResult;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
@@ -129,6 +130,11 @@ final class InternalPendingStore implements Store, ChangeFeed {
     @Override
     public long countValues(Duration maxAge) {
         return store().countValues(maxAge);
+    }
+
+    @Override
+    public int touch(Collection<Touch> touches) {
+        return store().touch(touches);
     }
 
     @Override

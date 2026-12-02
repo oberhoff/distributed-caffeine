@@ -15,9 +15,14 @@
  */
 package io.github.oberhoff.distributedcaffeine.adapter.redis;
 
+import io.github.oberhoff.distributedcaffeine.CaffeineConfigurer;
 import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
+import io.github.oberhoff.distributedcaffeine.DistributedExpiry;
 import io.github.oberhoff.distributedcaffeine.DistributedPolicy;
+import io.github.oberhoff.distributedcaffeine.DistributedStats;
+import io.github.oberhoff.distributedcaffeine.StoreConfigurer;
+import io.github.oberhoff.distributedcaffeine.StoredValue;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
@@ -40,6 +45,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.UnaryOperator;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
@@ -104,11 +110,16 @@ abstract class RedisFailoverTests {
     // a cache noticing a silent feed within seconds, and giving up on a paused primary within two; a key is its own
     // hash, so its row can be read directly
     private DistributedCache<String, String> cache() {
+        return cache(store -> store.expireEverywhereAfterWrite(LONG));
+    }
+
+    private DistributedCache<String, String> cache(UnaryOperator<StoreConfigurer<String, String>> expiry) {
         return track(DistributedCaffeine.newBuilder(adapter())
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
                 .withHashProvider((key, hasher) -> TestHashes.of(key))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(10_000)
+                .withCaffeine(CaffeineConfigurer::recordStats)
+                .withStore(store -> expiry.apply(store).withMaximumSize(10_000)
                         .withOperationTimeout(Duration.ofSeconds(2)).withHeartbeatInterval(Duration.ofSeconds(2)))
                 .build());
     }
@@ -142,7 +153,22 @@ abstract class RedisFailoverTests {
 
     private static void converges(DistributedCache<String, String> cache, String value) {
         assertThat(awaitUpTo(() -> value.equals(quietly(cache)), CONVERGENCE, Duration.ofMillis(200)))
-                .as("converges on " + value + ", last " + quietly(cache)).isTrue();
+                .as(() -> "converges on " + value + ", last " + quietly(cache) + diagnosis(cache)).isTrue();
+    }
+
+    // on a failure only: whether the copy answered is trusted or checked (a read answering what the store lacks was
+    // trusted, so no gap reached it, or a check confirmed it against the old primary), what the store holds now, and
+    // the cache's gaps, interruptions and revalidations (VISION.md, "Open work": a write lost with a clock ahead)
+    private static String diagnosis(DistributedCache<String, String> cache) {
+        String stored;
+        try {
+            StoredValue<String> value = cache.distributedPolicy().store().get(KEY);
+            stored = value == null ? "nothing" : value.value();
+        } catch (StoreException e) {
+            stored = "failed: " + e.getMessage();
+        }
+        return "; held quietly " + cache.policy().getIfPresentQuietly(KEY) + ", the store " + stored + ", state "
+                + cache.distributedPolicy().synchronizationState() + ", " + cache.distributedStats();
     }
 
     // the store's write script, its writes not replicated
@@ -168,6 +194,53 @@ abstract class RedisFailoverTests {
         put(writer, "after");
         converges(holder, "after");
         converges(writer, "after");
+    }
+
+    // a renewal after a read (DistributedExpiry#expireAfterRead) due while the primary dies: it rides out the failover
+    // and renews the row, or fails, and the copy falls back to its row's time. Either way, past the value's first time
+    // no instance serves a value the store no longer has
+    @Test
+    void a_renewal_while_the_primary_dies_renews_or_falls_back_never_outliving_the_stored_value() {
+        Assumptions.assumeTrue(topology.revives(), "a killed node does not return as a replica here");
+        Duration idle = Duration.ofSeconds(5);
+        DistributedExpiry<String, String> expiry = DistributedExpiry.accessing((key, value) -> idle);
+        DistributedCache<String, String> reader = cache(store -> store.expireEverywhereAfter(expiry));
+        put(reader, "v");
+        long written = System.nanoTime();
+        pause(1_000);
+        assertThat(reader.getIfPresent(KEY)).as("read: extended until six seconds after the write").isEqualTo("v");
+
+        try {
+            // the renewal is due half the duration before the row's time, two and a half seconds after the write, and
+            // goes out at the next check, once a second from the read, about three seconds after the write: the primary
+            // dies in between, so that the renewal meets the failover
+            pause(Math.max(0, 2_500 - (System.nanoTime() - written) / 1_000_000));
+            topology.kill(row);
+            pause(Math.max(0, 7_000 - (System.nanoTime() - written) / 1_000_000));
+
+            DistributedStats stats = reader.distributedStats();
+            assertThat(stats.renewedCount() + stats.renewalRefusedCount() + stats.renewalFailedCount())
+                    .as("the renewal went out").isPositive();
+            String held = reader.policy().getIfPresentQuietly(KEY);
+            if (held != null) {
+                String stored = null;
+                boolean read = false;
+                long until = System.nanoTime() + CONVERGENCE.toNanos();
+                while (!read && System.nanoTime() < until) {
+                    try {
+                        StoredValue<String> value = reader.distributedPolicy().store().get(KEY);
+                        stored = value == null ? null : value.value();
+                        read = true;
+                    } catch (StoreException e) {
+                        pause(200);
+                    }
+                }
+                assertThat(stored).as("a copy past the value's first time is the stored value, " + stats)
+                        .isEqualTo(held);
+            }
+        } finally {
+            topology.revive();
+        }
     }
 
     // killed rather than failed over by hand, so that it hands nothing over: the writer's commands fail until the

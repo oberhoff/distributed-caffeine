@@ -92,7 +92,8 @@ final class RedisFeed {
     // where a client library that reads only blocking (Jedis) waits, a thread per read in flight
     static final Executor BLOCKING_READS = daemons("distributed-caffeine-redis-read");
     private static final IdentityHashMap<RedisDriver, Map<String, Reader>> READERS = new IdentityHashMap<>();
-    // the drivers whose server refused a read across hash slots (CROSSSLOT): a reader per keyspace from then on
+    // the drivers whose server refused a read across hash slots (CROSSSLOT): a reader per keyspace from then on, as
+    // long as any reader uses the driver
     private static final Set<RedisDriver> SPLIT = Collections.newSetFromMap(new IdentityHashMap<>());
 
     private RedisFeed() {
@@ -118,6 +119,13 @@ final class RedisFeed {
     static int openReaders() {
         synchronized (READERS) {
             return READERS.values().stream().mapToInt(Map::size).sum();
+        }
+    }
+
+    // whether the driver is remembered as split: only while a reader uses it (tests check it, a leak would show)
+    static boolean isSplit(RedisDriver driver) {
+        synchronized (READERS) {
+            return SPLIT.contains(driver);
         }
     }
 
@@ -324,6 +332,9 @@ final class RedisFeed {
                             byRoute.remove(route);
                             if (byRoute.isEmpty()) {
                                 READERS.remove(driver);
+                                // remembered only while a reader uses the driver, so that a closed client is not kept:
+                                // a reader started on it later tries one read for all again, split after one refusal
+                                SPLIT.remove(driver);
                             }
                         }
                         closing = connection;

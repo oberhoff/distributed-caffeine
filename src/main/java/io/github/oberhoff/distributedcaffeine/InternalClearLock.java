@@ -17,103 +17,114 @@ package io.github.oberhoff.distributedcaffeine;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+
 /**
  * The lock between the atomic map operations and this instance's own {@code invalidateAll} (VISION.md,
  * "{@code invalidateAll} by the store's time, hidden on read"): an operation holds the shared side from its
  * decision to its commit, {@code invalidateAll} the exclusive side while it writes the control row and clears L1, so
  * that an operation is atomic per key against it, as in Caffeine.
  * <p>
- * Built on the monitor rather than on {@code ReentrantReadWriteLock}: Lincheck's model checker reports correct uses of
- * the latter as hung once more locking happens inside it (Caffeine's own lock in {@code clear}), and models monitors
- * correctly (checked 2026-10-28 with a probe). Shared holds are reentrant per thread (a remapping function may run an
- * atomic operation on another key); an exclusive holder waiting blocks new shared holders, but not a thread already
- * holding the shared side, so neither starves nor deadlocks the other.
+ * Its state in fields, changed under a {@code ReentrantLock} held only for the change, never across the store calls or
+ * Caffeine's: rather than {@code ReentrantReadWriteLock}, which Lincheck's model checker reports as hung once more
+ * locking happens inside it (Caffeine's own lock in {@code clear}, checked 2026-10-28 with a probe); and rather than
+ * the monitor ({@code synchronized} with {@code wait}), which pins a virtual thread's carrier while it waits on Java 21
+ * to 23 (JEP 491 lifted it in 24): the operations waiting for an {@code invalidateAll}, each for its store round trip,
+ * would each hold a carrier. Shared holds are reentrant per thread (a remapping function may run an atomic operation on
+ * another key); an exclusive holder waiting blocks new shared holders, but not a thread already holding the shared
+ * side, so neither starves nor deadlocks the other. Waits are not interrupted: an interrupt is kept for the caller.
  *
  * @author Andreas Oberhoff
  */
 final class InternalClearLock {
 
-    // the shared holds of the current thread; a thread holding any is let in again at once. One small array per
-    // thread that ever used this cache, kept while the thread lives (or until the garbage collector clears it after
-    // the cache is gone): bounded by threads and caches, and not removed after every operation, which would allocate
-    // on the hot path
-    @SuppressWarnings("java:S5164")
-    private final ThreadLocal<int[]> holds = ThreadLocal.withInitial(() -> new int[1]);
-    @GuardedBy("this")
+    // the shared holds per thread holding any, so that a thread holding the shared side is let in again at once. An
+    // entry only while its thread holds the lock, changed by that thread alone: nothing is left in any thread once an
+    // operation ends, as a ThreadLocal kept per thread would leave a value in every pool thread for every cache, closed
+    // ones included until the JDK expunged them (and an application server's leak detector warns of)
+    private final Map<Thread, Integer> holders = new ConcurrentHashMap<>();
+    private final ReentrantLock lock = new ReentrantLock();
+    // signalled whenever the state changes in a way a waiter waits for: one condition for both sides, as the monitor's
+    // notifyAll was, so that the fairness between them stays as it was
+    private final Condition changed = lock.newCondition();
+    @GuardedBy("lock")
     private int readers;
-    @GuardedBy("this")
+    @GuardedBy("lock")
     private int writersWaiting;
-    @GuardedBy("this")
+    @GuardedBy("lock")
     private boolean writing;
 
     void lockShared() {
-        int[] held = holds.get();
-        if (held[0] == 0) {
-            synchronized (this) {
-                boolean interrupted = false;
-                while (writing || writersWaiting > 0) {
-                    interrupted |= await();
-                }
-                readers++;
-                if (interrupted) {
-                    Thread.currentThread().interrupt();
-                }
-            }
+        Thread current = Thread.currentThread();
+        if (holders.computeIfPresent(current, (thread, held) -> held + 1) != null) {
+            return;
         }
-        held[0]++;
+        lock.lock();
+        try {
+            while (writing || writersWaiting > 0) {
+                changed.awaitUninterruptibly();
+            }
+            readers++;
+        } finally {
+            lock.unlock();
+        }
+        holders.put(current, 1);
     }
 
     void unlockShared() {
-        int[] held = holds.get();
-        if (--held[0] == 0) {
-            synchronized (this) {
-                if (--readers == 0) {
-                    notifyAll();
-                }
+        Thread current = Thread.currentThread();
+        Integer held = holders.get(current);
+        if (held == null) {
+            throw new IllegalStateException("The shared side is not held by this thread");
+        }
+        if (held > 1) {
+            holders.put(current, held - 1);
+            return;
+        }
+        holders.remove(current);
+        lock.lock();
+        try {
+            if (--readers == 0) {
+                changed.signalAll();
             }
+        } finally {
+            lock.unlock();
         }
     }
 
     // refused inside an atomic operation of the same thread, which would wait for itself (Caffeine likewise forbids
     // changing the cache from inside a remapping function)
     void lockExclusive() {
-        if (holds.get()[0] > 0) {
+        if (holders.containsKey(Thread.currentThread())) {
             throw new IllegalStateException("invalidateAll() cannot be called from inside an atomic map operation "
                     + "(compute, merge, replace and their kin) of the same cache");
         }
-        synchronized (this) {
-            boolean interrupted = false;
+        lock.lock();
+        try {
             writersWaiting++;
             try {
                 while (writing || readers > 0) {
-                    interrupted |= await();
+                    changed.awaitUninterruptibly();
                 }
             } finally {
                 writersWaiting--;
             }
             writing = true;
-            if (interrupted) {
-                Thread.currentThread().interrupt();
-            }
+        } finally {
+            lock.unlock();
         }
     }
 
-    synchronized void unlockExclusive() {
-        writing = false;
-        notifyAll();
-    }
-
-    // waits for a change; true if interrupted in the meantime (the wait goes on, the interrupt is restored by the
-    // caller)
-    @GuardedBy("this")
-    // every caller loops on its condition, holds the monitor (@GuardedBy) and restores the interrupt
-    @SuppressWarnings({"WaitNotInLoop", "java:S2273", "java:S2274", "java:S2142"})
-    private boolean await() {
+    void unlockExclusive() {
+        lock.lock();
         try {
-            wait();
-            return false;
-        } catch (InterruptedException e) {
-            return true;
+            writing = false;
+            changed.signalAll();
+        } finally {
+            lock.unlock();
         }
     }
 }

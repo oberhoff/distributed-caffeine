@@ -309,7 +309,7 @@ class InternalInterleavingTest {
                         .withValueSerializer(StringSerializer.ofString()))
                 // a hash without hash4j: Lincheck 3.7 does not support hash4j's VarHandle on byte arrays
                 .withHashProvider((key, hasher) -> TestHashes.of(key))
-                .withStore(store -> store.withMaximumAge(Duration.ofHours(1)).withMaximumSize(1_000)
+                .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1)).withMaximumSize(1_000)
                         .withExecutor(Runnable::run))
                 .withCaffeine(caffeine -> caffeine.executor(Runnable::run))
                 // a load finding nothing remembered (the scenario of absences); no other scenario's load finds nothing

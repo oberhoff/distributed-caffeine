@@ -131,6 +131,29 @@ public class CaffeineParityTest {
         }
     }
 
+    // the same with the store's expiry deciding creation and update (DistributedExpiry): every put through its decision
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void a_cache_with_a_deciding_store_expiry_behaves_as_caffeine(boolean async) {
+        for (int seed = 0; seed < SEEDS; seed++) {
+            try (Pair pair = new Pair(backend(), true, 1, DistributionMode.INVALIDATE, async, true)) {
+                List<Operation> operations = new ArrayList<>(async ? asyncOperations(true) : List.of());
+                operations.addAll(syncOperations(true));
+                pair.run(seed, operations, true);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"INVALIDATE", "UPDATE"})
+    void two_instances_with_a_deciding_store_expiry_behave_as_one_caffeine_cache(String mode) {
+        for (int seed = 0; seed < SEEDS; seed++) {
+            try (Pair pair = new Pair(backend(), true, 2, DistributionMode.valueOf(mode), false, true)) {
+                pair.run(seed, syncOperations(false), false);
+            }
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------------------------
     // the operations: each draws its arguments, then runs on either side
 
@@ -632,6 +655,14 @@ public class CaffeineParityTest {
         private final Removals distributedRemovals = new Removals();
 
         Pair(CacheBackend backend, boolean bulkLoader, int instanceCount, DistributionMode mode, boolean async) {
+            this(backend, bulkLoader, instanceCount, mode, async, false);
+        }
+
+        // deciding: the store's expiry per entry deciding creation and update (DistributedExpiry#creating), an hour, so
+        // that every put is decided on a trusted copy or read first and written conditionally; nothing expires
+        // meanwhile
+        Pair(CacheBackend backend, boolean bulkLoader, int instanceCount, DistributionMode mode, boolean async,
+             boolean deciding) {
             this.backend = backend;
             Removals caffeineRemovals = new Removals();
             // expiring at the store's maximum age, as every copy of a distributed cache does (no step lasts that long)
@@ -654,8 +685,11 @@ public class CaffeineParityTest {
                 DistributedCaffeine<String, String> distributed = DistributedCaffeine.newBuilder(adapter)
                         .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                                 .withValueSerializer(StringSerializer.ofString()))
-                        .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                                .withMaximumAge(Duration.ofHours(1)).withMaximumSize(10_000))
+                        .withStore(store -> (deciding
+                                ? store.expireEverywhereAfter(DistributedExpiry.creating((key, value) ->
+                                        Duration.ofHours(1)))
+                                : store.expireEverywhereAfterWrite(Duration.ofHours(1)))
+                                .withPollInterval(Duration.ofMillis(10)).withMaximumSize(10_000))
                         .withDistributionMode(mode)
                         .withCaffeine(configurer -> configurer.recordStats().executor(Runnable::run)
                                 .removalListener((key, value, cause) ->

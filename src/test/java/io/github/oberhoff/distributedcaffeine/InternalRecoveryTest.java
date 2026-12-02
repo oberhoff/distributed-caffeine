@@ -112,7 +112,7 @@ public class InternalRecoveryTest {
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(maximumAge).withMaximumSize(maximumSize)
+                        .expireEverywhereAfterWrite(maximumAge).withMaximumSize(maximumSize)
                         .withMaintenanceInterval(maintenance))
                 .withCaffeine(CaffeineConfigurer::recordStats);
     }
@@ -127,7 +127,7 @@ public class InternalRecoveryTest {
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(LONG).withMaximumSize(1_000).withMaintenanceInterval(LONG))
+                        .expireEverywhereAfterWrite(LONG).withMaximumSize(1_000).withMaintenanceInterval(LONG))
                 .build());
     }
 
@@ -203,7 +203,7 @@ public class InternalRecoveryTest {
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(new JacksonSerializer<>(Item.class, true)))
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(LONG).withMaximumSize(1_000).withMaintenanceInterval(LONG))
+                        .expireEverywhereAfterWrite(LONG).withMaximumSize(1_000).withMaintenanceInterval(LONG))
                 .withCaffeine(CaffeineConfigurer::recordStats)
                 .build());
         Item first = new Item("an item", 2);
@@ -226,7 +226,7 @@ public class InternalRecoveryTest {
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(LONG).withMaximumSize(1_000).withMaintenanceInterval(LONG)
+                        .expireEverywhereAfterWrite(LONG).withMaximumSize(1_000).withMaintenanceInterval(LONG)
                         .withHeartbeatInterval(interval))
                 .withCaffeine(CaffeineConfigurer::recordStats)
                 .build());
@@ -474,7 +474,7 @@ public class InternalRecoveryTest {
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(LONG).withMaximumSize(1_000).withMaintenanceInterval(LONG))
+                        .expireEverywhereAfterWrite(LONG).withMaximumSize(1_000).withMaintenanceInterval(LONG))
                 .build(key -> "source"));
         Store other = track(database.openStore("cache"));
         database.setDown(true);

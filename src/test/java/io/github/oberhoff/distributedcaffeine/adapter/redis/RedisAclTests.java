@@ -206,7 +206,7 @@ abstract class RedisAclTests {
                 caches.add(DistributedCaffeine.newBuilder(adapter)
                         .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                                 .withValueSerializer(StringSerializer.ofString()))
-                        .withStore(store -> store.withMaximumAge(Duration.ofHours(1)).withMaximumSize(10)
+                        .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1)).withMaximumSize(10)
                                 .withMaintenanceInterval(Duration.ofMillis(100)))
                         .build());
             }

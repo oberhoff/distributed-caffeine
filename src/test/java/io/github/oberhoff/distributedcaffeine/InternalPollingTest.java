@@ -87,7 +87,8 @@ class InternalPollingTest {
         return track(DistributedCaffeine.newBuilder(adapter)
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(1_000).withPollInterval(POLL))
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(1_000)
+                        .withPollInterval(POLL))
                 .build());
     }
 
@@ -159,7 +160,7 @@ class InternalPollingTest {
                             .withValueSerializer(StringSerializer.ofString()))
                     // older than the window of interval and overlap when it expires: found only by the expiry's own
                     // write time
-                    .withStore(store -> store.withMaximumAge(Duration.ofSeconds(3)).withMaximumSize(1_000)
+                    .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofSeconds(3)).withMaximumSize(1_000)
                             .withPollInterval(POLL).withMaintenanceInterval(Duration.ofMillis(100)))
                     .withCaffeine(CaffeineConfigurer::recordStats)
                     .build());
@@ -181,7 +182,7 @@ class InternalPollingTest {
         DistributedCaffeine<String, String> builder = DistributedCaffeine.newBuilder(adapter)
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(1_000)
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(1_000)
                         .withPollInterval(Duration.ofSeconds(6)).withHeartbeatInterval(Duration.ofSeconds(10)));
 
         assertThatThrownBy(builder::build).isInstanceOf(IllegalStateException.class)

@@ -38,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import java.util.function.UnaryOperator;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -66,12 +67,16 @@ class InternalPolicyTest {
     }
 
     private DistributedCaffeine<String, String> builder() {
+        return builder(store -> store.expireEverywhereAfterWrite(LONG));
+    }
+
+    private DistributedCaffeine<String, String> builder(UnaryOperator<StoreConfigurer<String, String>> expiry) {
         Adapter<String, String> adapter = settings -> database.openStore("cache");
         return DistributedCaffeine.newBuilder(adapter)
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(LONG).withMaximumSize(1_000));
+                .withStore(store -> expiry.apply(store.withPollInterval(Duration.ofMillis(10)))
+                        .withMaximumSize(1_000));
     }
 
     private <C extends AutoCloseable> C track(C closeable) {
@@ -270,31 +275,33 @@ class InternalPolicyTest {
                         .withValueSerializer(StringSerializer.ofString()))
                 .build());
 
-        assertThat(bounded.distributedPolicy().store().maximumAge().orElseThrow().getMaximumAge()).isEqualTo(LONG);
+        assertThat(bounded.distributedPolicy().store().expireEverywhereAfterWrite().orElseThrow().getExpiresAfter())
+                .isEqualTo(LONG);
         assertThat(bounded.distributedPolicy().store().maximumSize().orElseThrow().getMaximumSize()).isEqualTo(1_000);
-        assertThat(unbounded.distributedPolicy().store().maximumAge()).isEmpty();
+        assertThat(unbounded.distributedPolicy().store().expireEverywhereAfterWrite()).isEmpty();
         assertThat(unbounded.distributedPolicy().store().maximumSize()).isEmpty();
     }
 
     @Test
     void the_store_bounds_are_set_and_checked_as_the_builder_does() {
         DistributedCache<String, String> cache = track(builder().build());
-        DistributedPolicy.MaximumAge age = cache.distributedPolicy().store().maximumAge().orElseThrow();
+        DistributedPolicy.FixedExpiry age = cache.distributedPolicy().store().expireEverywhereAfterWrite()
+                .orElseThrow();
         DistributedPolicy.MaximumSize size = cache.distributedPolicy().store().maximumSize().orElseThrow();
 
-        age.setMaximumAge(Duration.ofMinutes(10));
+        age.setExpiresAfter(Duration.ofMinutes(10));
         size.setMaximumSize(5);
-        assertThat(age.getMaximumAge()).isEqualTo(Duration.ofMinutes(10));
+        assertThat(age.getExpiresAfter()).isEqualTo(Duration.ofMinutes(10));
         assertThat(size.getMaximumSize()).isEqualTo(5);
         Duration negative = Duration.ofSeconds(-1);
-        assertThatThrownBy(() -> age.setMaximumAge(Duration.ZERO)).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> age.setMaximumAge(negative)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> age.setExpiresAfter(Duration.ZERO)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> age.setExpiresAfter(negative)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> size.setMaximumSize(0)).isInstanceOf(IllegalArgumentException.class);
-        assertThat(age.getMaximumAge()).isEqualTo(Duration.ofMinutes(10));
+        assertThat(age.getExpiresAfter()).isEqualTo(Duration.ofMinutes(10));
         assertThat(size.getMaximumSize()).isEqualTo(5);
 
-        age.setMaximumAge(ChronoUnit.FOREVER.getDuration());
-        assertThat(age.getMaximumAge()).as("capped, as by the builder").isEqualTo(Duration.ofNanos(Long.MAX_VALUE));
+        age.setExpiresAfter(ChronoUnit.FOREVER.getDuration());
+        assertThat(age.getExpiresAfter()).as("capped, as by the builder").isEqualTo(Duration.ofNanos(Long.MAX_VALUE));
     }
 
     @Test
@@ -303,23 +310,24 @@ class InternalPolicyTest {
         DistributedCache<String, String> cache = track(builder().withCaffeine(caffeine -> caffeine.ticker(nanos::get))
                 .build());
         Policy.FixedExpiration<String, String> writing = cache.policy().expireAfterWrite().orElseThrow();
-        DistributedPolicy.MaximumAge age = cache.distributedPolicy().store().maximumAge().orElseThrow();
+        DistributedPolicy.FixedExpiry age = cache.distributedPolicy().store().expireEverywhereAfterWrite()
+                .orElseThrow();
         cache.put("k", "v");
         assertThat(writing.getExpiresAfter()).as("the maximum age without one set").isEqualTo(LONG);
 
         nanos.addAndGet(Duration.ofMinutes(5).toNanos());
-        age.setMaximumAge(Duration.ofMinutes(10));
+        age.setExpiresAfter(Duration.ofMinutes(10));
         assertThat(writing.getExpiresAfter()).isEqualTo(Duration.ofMinutes(10));
         nanos.addAndGet(Duration.ofMinutes(4).toNanos());
         assertThat(cache.policy().getIfPresentQuietly("k")).isEqualTo("v");
         cache.put("longer", "v");
 
-        age.setMaximumAge(LONG.multipliedBy(2));
+        age.setExpiresAfter(LONG.multipliedBy(2));
         assertThat(writing.getExpiresAfter()).as("following the maximum age").isEqualTo(LONG.multipliedBy(2));
         nanos.addAndGet(Duration.ofMinutes(2).toNanos());
         assertThat(cache.policy().getIfPresentQuietly("k")).as("lengthened again").isEqualTo("v");
 
-        age.setMaximumAge(Duration.ofMinutes(10));
+        age.setExpiresAfter(Duration.ofMinutes(10));
         assertThat(cache.policy().getIfPresentQuietly("k")).as("ten minutes after its write").isNull();
         assertThat(cache.policy().getIfPresentQuietly("longer")).isEqualTo("v");
         nanos.addAndGet(Duration.ofMinutes(8).plusSeconds(1).toNanos());
@@ -331,12 +339,13 @@ class InternalPolicyTest {
         DistributedCache<String, String> cache = track(builder().withCaffeine(caffeine -> caffeine
                 .expireAfterWrite(Duration.ofMinutes(50))).build());
         Policy.FixedExpiration<String, String> writing = cache.policy().expireAfterWrite().orElseThrow();
-        DistributedPolicy.MaximumAge age = cache.distributedPolicy().store().maximumAge().orElseThrow();
+        DistributedPolicy.FixedExpiry age = cache.distributedPolicy().store().expireEverywhereAfterWrite()
+                .orElseThrow();
         assertThat(writing.getExpiresAfter()).isEqualTo(Duration.ofMinutes(50));
 
-        age.setMaximumAge(Duration.ofMinutes(30));
+        age.setExpiresAfter(Duration.ofMinutes(30));
         assertThat(writing.getExpiresAfter()).as("lowered to the maximum age").isEqualTo(Duration.ofMinutes(30));
-        age.setMaximumAge(LONG.multipliedBy(2));
+        age.setExpiresAfter(LONG.multipliedBy(2));
         assertThat(writing.getExpiresAfter()).isEqualTo(Duration.ofMinutes(50));
         writing.setExpiresAfter(LONG.multipliedBy(3));
         assertThat(writing.getExpiresAfter()).as("set at runtime: lowered, not rejected")
@@ -348,17 +357,16 @@ class InternalPolicyTest {
         DistributedCaffeine<String, String> writing = builder().withCaffeine(caffeine -> caffeine
                 .expireAfterWrite(LONG.plusNanos(1)));
         assertThatThrownBy(writing::build).isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("expireAfterWrite").hasMessageContaining("withMaximumAgeForStoreOnly()");
+                .hasMessageContaining("expireAfterWrite").hasMessageContaining("expireStoreOnlyAfterWrite");
         DistributedCaffeine<String, String> accessing = builder().withCaffeine(caffeine -> caffeine
                 .expireAfterAccess(LONG.plusNanos(1)));
         assertThatThrownBy(accessing::build).isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("expireAfterAccess").hasMessageContaining("withMaximumAgeForStoreOnly()");
+                .hasMessageContaining("expireAfterAccess").hasMessageContaining("expireStoreOnlyAfterWrite");
         DistributedCache<String, String> equal = track(builder().withCaffeine(caffeine -> caffeine
                 .expireAfterWrite(LONG).expireAfterAccess(LONG)).build());
         assertThat(equal.policy().expireAfterAccess().orElseThrow().getExpiresAfter()).isEqualTo(LONG);
 
-        DistributedCache<String, String> storeOnly = track(builder()
-                .withStore(StoreConfigurer::withMaximumAgeForStoreOnly)
+        DistributedCache<String, String> storeOnly = track(builder(store -> store.expireStoreOnlyAfterWrite(LONG))
                 .withCaffeine(caffeine -> caffeine.expireAfterWrite(LONG.multipliedBy(2))
                         .expireAfterAccess(LONG.multipliedBy(2))).build());
         assertThat(storeOnly.policy().expireAfterWrite().orElseThrow().getExpiresAfter())
@@ -380,12 +388,13 @@ class InternalPolicyTest {
         AtomicLong nanos = new AtomicLong();
         DistributedCache<String, String> cache = track(builder().withCaffeine(caffeine -> caffeine.ticker(nanos::get)
                 .expireAfter(Expiry.writing((String key, String value) -> Duration.ofMinutes(50)))).build());
-        DistributedPolicy.MaximumAge age = cache.distributedPolicy().store().maximumAge().orElseThrow();
+        DistributedPolicy.FixedExpiry age = cache.distributedPolicy().store().expireEverywhereAfterWrite()
+                .orElseThrow();
         cache.put("k", "v");
 
-        age.setMaximumAge(Duration.ofMinutes(10));
+        age.setExpiresAfter(Duration.ofMinutes(10));
         cache.put("capped", "v");
-        age.setMaximumAge(LONG);
+        age.setExpiresAfter(LONG);
         nanos.addAndGet(Duration.ofMinutes(10).plusSeconds(1).toNanos());
         assertThat(cache.policy().getIfPresentQuietly("k")).isNull();
         assertThat(cache.policy().getIfPresentQuietly("capped")).as("keeps what was left of it").isNull();

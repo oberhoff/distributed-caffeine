@@ -83,7 +83,7 @@ class InternalStartWithoutStoreTest {
         return DistributedCaffeine.newBuilder(adapter)
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(Duration.ofHours(1))
+                .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1))
                         .withPollInterval(Duration.ofMillis(10)));
     }
 

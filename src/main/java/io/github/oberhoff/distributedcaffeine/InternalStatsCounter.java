@@ -57,6 +57,8 @@ final class InternalStatsCounter {
         POPULATION_READ,
         GAP,
         INTERRUPTION,
+        // of the interruptions, those the heartbeat found (a silent feed), not reported by the feed
+        SILENCE,
         REVALIDATION_KEPT,
         REVALIDATION_DROPPED,
         UNREADABLE_ROW,
@@ -65,7 +67,11 @@ final class InternalStatsCounter {
         UNCACHED_LOAD,
         CLOCK_AHEAD,
         MAINTENANCE_EXPIRED,
-        MAINTENANCE_PRUNED
+        MAINTENANCE_PRUNED,
+        RENEWED,
+        RENEWAL_REFUSED,
+        RENEWAL_FAILED,
+        EXPIRY_READ
     }
 
     private static final InternalStatsCounter DISABLED = new InternalStatsCounter(false);

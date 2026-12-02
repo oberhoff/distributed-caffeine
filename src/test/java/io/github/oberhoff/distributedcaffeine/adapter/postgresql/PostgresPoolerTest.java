@@ -54,7 +54,7 @@ abstract class PostgresPoolerTest {
                         "pooler", table)).build())
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(1_000));
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(1_000));
     }
 
     @Test

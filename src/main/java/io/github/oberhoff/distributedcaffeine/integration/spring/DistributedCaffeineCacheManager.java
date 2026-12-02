@@ -58,7 +58,7 @@ import static java.util.Objects.requireNonNull;
  *                     // .newBuilder(mongoClient, databaseName, collectionName).withDiscriminator(name)
  *                     .build())
  *             .withCaffeine(caffeine -> caffeine.maximumSize(10_000))
- *             .withStore(store -> store.withMaximumAge(Duration.ofHours(1))));
+ *             .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1))));
  * }
  * }</pre>
  * Differences to {@link CaffeineCacheManager}:

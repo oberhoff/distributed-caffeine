@@ -987,4 +987,111 @@ public abstract class StoreContractTest extends AbstractContractTest {
         theirs.write(List.of(control()));
         assertThat(ours.countValues(LONG)).as("not hidden by their control row").isEqualTo(1);
     }
+
+    // contract point 7, the silent renewal (Store#touch)
+
+    @Test
+    void contract7_touch_moves_the_expiry_time_to_the_later_of_its_own_and_now_plus_the_duration() {
+        Store writer = open();
+        Store reader = open();
+        long version = written(writer, entry("k", "v").expiring(Duration.ofSeconds(30)));
+        pause(200);
+        Duration before = reader.read(List.of("k"), LONG).get("k").age();
+
+        assertThat(writer.touch(List.of(new Touch("k", version, Duration.ofHours(1))))).isEqualTo(1);
+
+        Row touched = reader.read(List.of("k"), LONG).get("k");
+        assertThat(touched.state()).isEqualTo(State.VALUE);
+        assertThat(value(touched)).as("the value kept").isEqualTo("v");
+        assertThat(touched.version()).as("the version kept").isEqualTo(version);
+        assertThat(touched.age()).as("the write time kept").isGreaterThanOrEqualTo(before);
+        // counted from the write time: the age at the touch plus the duration, by the store's clock (milliseconds on
+        // Redis and MongoDB, a duration rounded up on MongoDB)
+        assertThat(touched.expiresAfter()).isNotNull();
+        assertThat(touched.expiresAfter()).isBetween(Duration.ofHours(1).plus(before).minusMillis(2),
+                Duration.ofHours(1).plus(touched.age()).plusMillis(2));
+
+        assertThat(writer.touch(List.of(new Touch("k", version, Duration.ofMinutes(1))))).as("applied, but shorter")
+                .isEqualTo(1);
+        assertThat(reader.read(List.of("k"), LONG).get("k").expiresAfter()).as("the later of the two kept")
+                .isEqualTo(touched.expiresAfter());
+        assertThat(applied(writer, ifVersion(entry("k", "w"), version))).as("a write on the same version still")
+                .isTrue();
+    }
+
+    @Test
+    void contract7_touch_is_refused_on_another_version_a_tombstone_an_expired_or_a_missing_row() {
+        Store writer = open();
+        long other = written(writer, entry("other", "o").expiring(LONG));
+        long gone = written(writer, entry("gone", "g").expiring(LONG));
+        long removed = written(writer, ifVersion(tombstone("gone"), gone));
+        long expired = written(writer, entry("expired", "e").expiring(Duration.ofMillis(300)));
+        pause(500);
+        Map<String, Row> before = writer.read(List.of("other", "gone", "expired"), LONG);
+
+        assertThat(writer.touch(List.of(new Touch("other", other + 1, LONG), new Touch("gone", removed, LONG),
+                new Touch("expired", expired, LONG), new Touch("missing", nextVersion(), LONG)))).isZero();
+
+        Map<String, Row> after = writer.read(List.of("other", "gone", "expired", "missing"), LONG);
+        assertThat(after.get("other").expiresAfter()).as("another version").isEqualTo(before.get("other")
+                .expiresAfter());
+        assertThat(after.get("gone").state()).as("a tombstone").isEqualTo(State.TOMBSTONE);
+        assertThat(after.get("expired").state()).as("an expired value does not come back").isEqualTo(State.EXPIRED);
+        assertThat(after).as("nothing created").doesNotContainKey("missing");
+        assertThat(writer.expire(LONG, nextVersion(), ALL)).as("the expired row expires all the same").isEqualTo(1);
+    }
+
+    @Test
+    void contract7_touch_leaves_a_row_without_its_own_expiry_without_one_and_counts_it() {
+        Store writer = open();
+        long version = written(writer, entry("lasting", "l"));
+
+        assertThat(writer.touch(List.of(new Touch("lasting", version, Duration.ofMinutes(1))))).isEqualTo(1);
+
+        Row row = writer.read(List.of("lasting"), LONG).get("lasting");
+        assertThat(row.state()).isEqualTo(State.VALUE);
+        assertThat(row.expiresAfter()).as("never expires on its own, as before").isNull();
+    }
+
+    @Test
+    void contract7_touch_renews_a_batch_beyond_a_chunk_counting_each_applied() {
+        Store writer = open();
+        int keys = 1_200;
+        List<Write> writes = new ArrayList<>();
+        for (int i = 0; i < keys; i++) {
+            writes.add(entry("k" + i, "v").expiring(Duration.ofMinutes(1)));
+        }
+        writer.write(writes);
+        Map<String, Row> rows = writer.read(writes.stream().map(Write::hash).toList(), LONG);
+        List<Touch> touches = new ArrayList<>();
+        for (int i = 0; i < keys; i++) {
+            long version = rows.get("k" + i).version();
+            // every third on a version the row does not have
+            touches.add(new Touch("k" + i, i % 3 == 0 ? version + 1 : version, Duration.ofHours(2)));
+        }
+
+        assertThat(writer.touch(touches)).isEqualTo(keys - keys / 3);
+
+        Map<String, Row> after = writer.read(writes.stream().map(Write::hash).toList(), LONG);
+        for (int i = 0; i < keys; i++) {
+            Duration expiresAfter = after.get("k" + i).expiresAfter();
+            assertThat(expiresAfter).as("k" + i).isNotNull();
+            if (i % 3 == 0) {
+                assertThat(expiresAfter).as("k" + i + " refused").isLessThan(Duration.ofMinutes(2));
+            } else {
+                assertThat(expiresAfter).as("k" + i + " renewed").isGreaterThan(Duration.ofHours(1));
+            }
+        }
+    }
+
+    @Test
+    void contract6_touch_renews_only_its_own_caches_rows() {
+        Store ours = open();
+        Store theirs = openOther();
+        long version = written(theirs, entry("h1", "theirs").expiring(Duration.ofMinutes(1)));
+
+        assertThat(ours.touch(List.of(new Touch("h1", version, Duration.ofHours(2))))).isZero();
+
+        assertThat(theirs.read(List.of("h1"), LONG).get("h1").expiresAfter()).isLessThan(Duration.ofMinutes(2));
+    }
 }

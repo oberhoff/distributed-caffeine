@@ -77,7 +77,7 @@ class InternalStatsTest {
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(LONG).withMaximumSize(1_000));
+                        .expireEverywhereAfterWrite(LONG).withMaximumSize(1_000));
     }
 
     private DistributedCache<String, String> cache() {
@@ -213,7 +213,7 @@ class InternalStatsTest {
         Adapter<String, String> adapter = settings -> database.openStore("cache");
         DistributedCache<String, String> cache = track(DistributedCaffeine.newBuilder(adapter)
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(LONG).withMaximumSize(1_000)).build());
+                        .expireEverywhereAfterWrite(LONG).withMaximumSize(1_000)).build());
         cache.put("k", "v");
         assertThat(cache.getIfPresent("missing")).isNull();
 
@@ -381,7 +381,7 @@ class InternalStatsTest {
                 .withCaffeine(CaffeineConfigurer::recordStats)
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withPollInterval(Duration.ofMillis(10)).withMaximumAge(LONG)
+                .withStore(store -> store.withPollInterval(Duration.ofMillis(10)).expireEverywhereAfterWrite(LONG)
                         .withMaximumSize(2).withMaintenanceInterval(Duration.ofMillis(50)))
                 .build());
         for (int i = 0; i < 5; i++) {
@@ -454,7 +454,7 @@ class InternalStatsTest {
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofLong()))
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(LONG).withMaximumSize(1_000)).build());
+                        .expireEverywhereAfterWrite(LONG).withMaximumSize(1_000)).build());
         writer.put("a", "not a number");
         writer.put("b", "nor this");
 
@@ -482,7 +482,7 @@ class InternalStatsTest {
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofLong()))
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(LONG).withMaximumSize(1_000)).build());
+                        .expireEverywhereAfterWrite(LONG).withMaximumSize(1_000)).build());
         cache.put("text", "not a number");
         assertThat(reader.getIfPresent("text")).isNull();
         assertThat(reader.distributedStats().unreadableRowCount()).isEqualTo(1);

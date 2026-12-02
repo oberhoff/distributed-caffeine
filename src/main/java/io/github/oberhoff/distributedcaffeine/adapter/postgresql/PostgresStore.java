@@ -24,6 +24,7 @@ import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
+import io.github.oberhoff.distributedcaffeine.spi.Touch;
 import io.github.oberhoff.distributedcaffeine.spi.VersionsResult;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
@@ -392,6 +393,39 @@ final class PostgresStore implements Store, ChangeFeed {
             throw applied ? e.afterPartlyApplied() : e;
         }
         return new WriteResult(conflicts, assigned);
+    }
+
+    // the silent renewal (Store#touch) in one UPDATE per chunk, without pg_notify, so nothing is announced: the expiry
+    // time moved to the later of its own and now() plus the duration, where the version still matches and the row
+    // holds a value not past its expiry time. GREATEST skips NULL in PostgreSQL, so a row without an expiry time is
+    // kept without one by the CASE. The write time stays. The expiry time is indexed (maintenance), so no HOT update:
+    // a dead tuple per touch for vacuum, as for any write. The update count is of the rows matched
+    @Override
+    public int touch(Collection<Touch> touches) {
+        String sql = """
+                UPDATE %s AS r SET expire_time = CASE WHEN r.expire_time IS NULL THEN NULL
+                        ELSE GREATEST(r.expire_time, now() + i.exp * interval '1 microsecond') END
+                FROM unnest(?::text[], ?::bigint[], ?::bigint[]) AS i (id, version, exp)
+                WHERE r.discriminator = ? AND r.id = i.id AND r.version = i.version AND r.state = 'VALUE'
+                    AND (r.expire_time IS NULL OR r.expire_time > now())""".formatted(t);
+        List<Touch> all = new ArrayList<>(touches);
+        return run(Kind.WRITE, connection -> {
+            int applied = 0;
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                for (int from = 0; from < all.size(); from += CHUNK) {
+                    List<Touch> chunk = all.subList(from, Math.min(all.size(), from + CHUNK));
+                    statement.setArray(1, connection.createArrayOf("text",
+                            chunk.stream().map(Touch::hash).toArray()));
+                    statement.setArray(2, connection.createArrayOf("bigint",
+                            chunk.stream().map(Touch::version).toArray()));
+                    statement.setArray(3, connection.createArrayOf("bigint",
+                            chunk.stream().map(touch -> micros(touch.expiresAfter())).toArray()));
+                    statement.setString(4, table.discriminator);
+                    applied += statement.executeUpdate();
+                }
+            }
+            return applied;
+        });
     }
 
     // the control row backdated (Store#writeControl): an upsert as write's, its write time the last microsecond

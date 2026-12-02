@@ -120,7 +120,8 @@ abstract class PostgresConnectionTest {
         return DistributedCaffeine.newBuilder(adapter)
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(1_000).withHeartbeatInterval(heartbeat));
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(1_000)
+                        .withHeartbeatInterval(heartbeat));
     }
 
     private DistributedCache<String, String> cache(DataSource listener) {

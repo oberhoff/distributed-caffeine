@@ -78,7 +78,7 @@ abstract class JdbcAdapterTest {
                         JdbcTestDatabase.adapter(JdbcTestDatabase.dataSource(), table, discriminator))
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(Duration.ofHours(1)).withMaximumSize(1_000)
+                .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1)).withMaximumSize(1_000)
                         .withPollInterval(Duration.ofMillis(50)))
                 .build();
         closeables.add(cache);
@@ -346,7 +346,7 @@ abstract class JdbcAdapterTest {
                         JdbcTestDatabase.adapter(pool, table, JdbcTestDatabase.DEFAULT_DISCRIMINATOR))
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(Duration.ofHours(1)).withMaximumSize(1_000)
+                .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1)).withMaximumSize(1_000)
                         .withOperationTimeout(Duration.ofSeconds(2)))
                 .withDistributionMode(DistributionMode.NONE) // no polls taking the pool's only connection
                 .build();

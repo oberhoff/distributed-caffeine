@@ -15,25 +15,32 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.oberhoff.distributedcaffeine.spi.Change;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
+import org.jspecify.annotations.Nullable;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Deque;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Queue;
-import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 /**
  * A cache's subscription: what the store delivers is queued and processed serially on the store executor (one drain at
  * a time, in delivery order), so the store's listening thread never calls into the cache and no thread of its own is
  * needed per cache. A failure while processing counts as a gap, since messages may then have been lost. A cache that
- * falls too far behind (more messages pending than MAXIMUM_PENDING: its executor busy, its store slow) drops what is
- * pending and revalidates instead, as after a gap, rather than letting the queue grow without bound.
+ * falls behind (more messages pending than MAXIMUM_PENDING: its executor busy, its store slow) first compacts what is
+ * pending to the newest message per key and kind, which a write storm on few keys shrinks to a handful; only where
+ * that many different keys are still pending does it drop them and revalidate instead, as after a gap, rather than
+ * letting the queue grow without bound.
  *
  * @author Andreas Oberhoff
  */
@@ -53,11 +60,16 @@ final class InternalDelivery implements ChangeListener {
     private static final System.Logger LOGGER = System.getLogger(DistributedCaffeine.class.getPackageName());
 
     private final Runnable onLost;
-    private final Queue<Object> queue = new ConcurrentLinkedQueue<>();
+    // the batches and markers in delivery order, and the messages the batches hold: taken by the store's listening
+    // thread and the drain alike, each for a moment (a compaction, rare, for a few milliseconds)
+    private final ReentrantLock lock = new ReentrantLock();
+    @GuardedBy("lock")
+    private final Deque<Object> queue = new ArrayDeque<>();
+    @GuardedBy("lock")
+    private int pending;
     private final AtomicBoolean draining = new AtomicBoolean();
-    // the messages queued and not yet taken, and whether that number went beyond the maximum
-    private final AtomicInteger pending = new AtomicInteger();
     private final String name;
+    // whether pending messages were dropped for a gap since the last drain looked
     private final AtomicBoolean overflowed = new AtomicBoolean();
     private volatile boolean closed;
 
@@ -73,11 +85,22 @@ final class InternalDelivery implements ChangeListener {
 
     @Override
     public void onChanges(List<Change> messages) {
-        if (pending.addAndGet(messages.size()) > MAXIMUM_PENDING) {
-            pending.addAndGet(-messages.size());
-            overflowed.set(true);
-        } else {
+        if (closed) {
+            return;
+        }
+        lock.lock();
+        try {
             queue.add(List.copyOf(messages));
+            pending += messages.size();
+            if (pending > MAXIMUM_PENDING) {
+                compact();
+            }
+            if (pending > MAXIMUM_PENDING) {
+                dropMessages();
+                overflowed.set(true);
+            }
+        } finally {
+            lock.unlock();
         }
         schedule();
     }
@@ -88,26 +111,47 @@ final class InternalDelivery implements ChangeListener {
     public void onGap() {
         LOGGER.log(System.Logger.Level.INFO, name + ": Changes may have been missed; what is held is checked against "
                 + "the store");
-        queue.add(Marker.GAP);
-        schedule();
+        enqueue(Marker.GAP);
     }
 
     @Override
     public void onLost(Throwable cause) {
         LOGGER.log(System.Logger.Level.WARNING, name + ": The change feed lost delivery; resuming", cause);
-        queue.add(Marker.LOST);
+        enqueue(Marker.LOST);
+    }
+
+    private void enqueue(Marker marker) {
+        if (closed) {
+            return;
+        }
+        lock.lock();
+        try {
+            queue.add(marker);
+        } finally {
+            lock.unlock();
+        }
         schedule();
     }
 
     // nothing queued and no drain running (tests)
     boolean isIdle() {
-        return queue.isEmpty() && !overflowed.get() && !draining.get();
+        lock.lock();
+        try {
+            return queue.isEmpty() && !overflowed.get() && !draining.get();
+        } finally {
+            lock.unlock();
+        }
     }
 
     void close() {
         closed = true;
-        queue.clear();
-        pending.set(0);
+        lock.lock();
+        try {
+            queue.clear();
+            pending = 0;
+        } finally {
+            lock.unlock();
+        }
     }
 
     private void schedule() {
@@ -120,35 +164,85 @@ final class InternalDelivery implements ChangeListener {
         }
     }
 
-    // fallen too far behind: what is pending is dropped (the markers kept, in order) and replaced by a gap
-    private void dropPending() {
-        LOGGER.log(System.Logger.Level.WARNING, name + ": The cache fell behind the change feed (more than "
-                + MAXIMUM_PENDING + " changes pending); they are dropped, and what is held is checked against the "
-                + "store");
-        queue.removeIf(item -> {
-            if (item instanceof List<?> messages) {
-                pending.addAndGet(-messages.size());
-                return true;
+    /**
+     * Fallen behind: each run of batches between two markers becomes the newest message per key and kind, in version
+     * order, so that pending memory follows the keys changed, not the writes. Applying it does what applying them all
+     * does: a message raises the key's minimum and drops older copies (InternalCore#apply), which a newer one of the
+     * same kind does at least as far, and every observation is of the newest version (the clock, the heartbeat, the
+     * control row, applied once per version anyway). Per kind, not per key, as the kinds differ in effect (an expiry is
+     * ignored with the maximum age for the store only, a write read or dropped). Never across a marker, so the order
+     * of gaps and losses is kept. Counted messages (DistributedStats) then count the compacted ones.
+     */
+    @GuardedBy("lock")
+    private void compact() {
+        Deque<Object> compacted = new ArrayDeque<>();
+        Map<String, Change> run = new LinkedHashMap<>();
+        int count = 0;
+        for (Object item : queue) {
+            if (item instanceof List<?> batch) {
+                for (Object message : batch) {
+                    Change change = (Change) message;
+                    run.merge(change.kind().name() + ':' + change.hash(), change,
+                            (held, next) -> next.version() >= held.version() ? next : held);
+                }
+            } else {
+                count += flush(run, compacted);
+                compacted.add(item);
             }
-            return false;
-        });
-        onGap.run();
+        }
+        count += flush(run, compacted);
+        queue.clear();
+        queue.addAll(compacted);
+        pending = count;
     }
 
-    // consecutive batches as one (a store may deliver one message at a time, as PostgreSQL does), so that the reads
-    // of a batch (population) stay batched; never across a marker, so the order is kept
+    // a run compacted, in version order and batches of at most MAXIMUM_BATCH; returns its messages
+    private static int flush(Map<String, Change> run, Deque<Object> into) {
+        if (run.isEmpty()) {
+            return 0;
+        }
+        List<Change> changes = new ArrayList<>(run.values());
+        run.clear();
+        changes.sort(Comparator.comparingLong(Change::version));
+        for (int from = 0; from < changes.size(); from += MAXIMUM_BATCH) {
+            into.add(List.copyOf(changes.subList(from, Math.min(changes.size(), from + MAXIMUM_BATCH))));
+        }
+        return changes.size();
+    }
+
+    // still too many different keys pending: the batches dropped (the markers kept, in order), a gap reported by the
+    // drain
+    @GuardedBy("lock")
+    private void dropMessages() {
+        queue.removeIf(List.class::isInstance);
+        pending = 0;
+    }
+
+    // the next item to deliver, consecutive batches as one (a store may deliver one message at a time, as PostgreSQL
+    // does), so that the reads of a batch (population) stay batched; never across a marker, so the order is kept
     @SuppressWarnings("unchecked")
-    private List<Change> merged(List<Change> first) {
-        if (!(queue.peek() instanceof List<?>)) {
-            return first;
+    private @Nullable Object next() {
+        lock.lock();
+        try {
+            Object item = queue.poll();
+            if (!(item instanceof List<?>)) {
+                return item;
+            }
+            List<Change> first = (List<Change>) item;
+            pending -= first.size();
+            if (!(queue.peek() instanceof List<?>)) {
+                return first;
+            }
+            List<Change> merged = new ArrayList<>(first);
+            while (merged.size() < MAXIMUM_BATCH && queue.peek() instanceof List<?>) {
+                List<Change> following = (List<Change>) queue.poll();
+                pending -= following.size();
+                merged.addAll(following);
+            }
+            return merged;
+        } finally {
+            lock.unlock();
         }
-        List<Change> merged = new ArrayList<>(first);
-        while (merged.size() < MAXIMUM_BATCH && queue.peek() instanceof List<?>) {
-            List<Change> next = (List<Change>) queue.poll();
-            pending.addAndGet(-next.size());
-            merged.addAll(next);
-        }
-        return merged;
     }
 
     private void drain() {
@@ -160,23 +254,35 @@ final class InternalDelivery implements ChangeListener {
         } finally {
             draining.set(false);
         }
-        if (!closed && (!queue.isEmpty() || overflowed.get())) {
+        if (!closed && (!isEmpty() || overflowed.get())) {
             schedule();
         }
     }
 
-    // one step of draining: an overflow handled, or one item delivered; false once the queue is empty. A listener
+    private boolean isEmpty() {
+        lock.lock();
+        try {
+            return queue.isEmpty();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    // one step of draining: an overflow reported, or one item delivered; false once the queue is empty. A listener
     // failing is reported as a gap
     private boolean drainOne() {
         if (overflowed.getAndSet(false)) {
+            LOGGER.log(System.Logger.Level.WARNING, name + ": The cache fell behind the change feed (more than "
+                    + MAXIMUM_PENDING + " keys with changes pending); they are dropped, and what is held is checked "
+                    + "against the store");
             try {
-                dropPending();
+                onGap.run();
             } catch (RuntimeException e) {
                 onGap.run();
             }
             return true;
         }
-        Object item = queue.poll();
+        Object item = next();
         if (item == null) {
             return false;
         }
@@ -196,9 +302,7 @@ final class InternalDelivery implements ChangeListener {
                 case LOST -> onLost.run();
             }
         } else {
-            List<Change> messages = (List<Change>) item;
-            pending.addAndGet(-messages.size());
-            onMessages.accept(merged(messages));
+            onMessages.accept((List<Change>) item);
         }
     }
 }

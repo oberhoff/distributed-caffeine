@@ -38,8 +38,8 @@ import static java.util.Objects.requireNonNull;
 /**
  * Caffeine's builder methods for this instance's own copies, one to one, typed with the cache's key and value types.
  * Each keeps its meaning and validation from {@link Caffeine} and applies to this instance only: the expiries and
- * bounds decide which copies this instance keeps and for how long, while the store's maximum age decides how long a
- * value is valid ({@link StoreConfigurer#withMaximumAge(Duration)}). A copy that goes sends the instance back to the
+ * bounds decide which copies this instance keeps and for how long, while the store's expiry decides how long a value is
+ * valid ({@link StoreConfigurer#expireEverywhereAfterWrite(Duration)}). A copy that goes sends the instance back to the
  * store, not to the source. Except: {@link #weakKeys()}, {@link #weakValues()} and {@link #softValues()} are rejected.
  * In place of Caffeine's static {@code Caffeine.from}, a spec is applied by {@link #withSpec(String)}.
  *
@@ -202,16 +202,16 @@ public final class CaffeineConfigurer<K, V> {
      * See {@link Caffeine#expireAfterWrite(Duration)}.
      * <p>
      * <b>Distributed Caffeine:</b> Governs this instance's copies only: an expired copy is read from the store again,
-     * where the value stays valid until the store's maximum age. With distribution, it bounds how long a lost change
-     * can go unnoticed; with {@link DistributionMode#NONE}, how long the other instances' writes stay unseen. A
-     * duration longer than the store's maximum age fails the build, as the copies would outlive their values' validity
-     * (not with {@link StoreConfigurer#withMaximumAgeForStoreOnly()}). Whatever the duration, a copy goes at the
-     * maximum age after its value's write in the store, sooner for a value already old when read. With a maximum age,
-     * the local level expires each copy by a variable expiry to do so; {@code policy()} still offers the fixed
-     * durations as Caffeine does. At runtime, where instances change one after another, a duration longer than the
-     * maximum age is lowered instead, also one set through {@code policy().expireAfterWrite()}:
-     * {@code getExpiresAfter()} returns it lowered, and a longer maximum age set later
-     * ({@link DistributedPolicy.Store#maximumAge()}) lifts it again, up to the duration set.
+     * where the value stays valid until the store's expiry. With distribution, it bounds how long a lost change can go
+     * unnoticed; with {@link DistributionMode#NONE}, how long the other instances' writes stay unseen. A duration
+     * longer than the store's expiry fails the build, as the copies would outlive their values' validity (not with
+     * {@link StoreConfigurer#expireStoreOnlyAfterWrite(Duration)}). Whatever the duration, a copy goes at the store's
+     * expiry after its value's write, sooner for a value already old when read. With the store's expiry, the local
+     * level expires each copy by a variable expiry to do so; {@code policy()} still offers the fixed durations as
+     * Caffeine does. At runtime, where instances change one after another, a duration longer than the store's expiry is
+     * lowered instead, also one set through {@code policy().expireAfterWrite()}: {@code getExpiresAfter()} returns it
+     * lowered, and a longer expiry set later ({@link DistributedPolicy.Store#expireEverywhereAfterWrite()}) lifts it
+     * again, up to the duration set.
      *
      * @param duration the duration
      * @return this configurer
@@ -226,16 +226,16 @@ public final class CaffeineConfigurer<K, V> {
      * See {@link Caffeine#expireAfterWrite(long, TimeUnit)}.
      * <p>
      * <b>Distributed Caffeine:</b> Governs this instance's copies only: an expired copy is read from the store again,
-     * where the value stays valid until the store's maximum age. With distribution, it bounds how long a lost change
-     * can go unnoticed; with {@link DistributionMode#NONE}, how long the other instances' writes stay unseen. A
-     * duration longer than the store's maximum age fails the build, as the copies would outlive their values' validity
-     * (not with {@link StoreConfigurer#withMaximumAgeForStoreOnly()}). Whatever the duration, a copy goes at the
-     * maximum age after its value's write in the store, sooner for a value already old when read. With a maximum age,
-     * the local level expires each copy by a variable expiry to do so; {@code policy()} still offers the fixed
-     * durations as Caffeine does. At runtime, where instances change one after another, a duration longer than the
-     * maximum age is lowered instead, also one set through {@code policy().expireAfterWrite()}:
-     * {@code getExpiresAfter()} returns it lowered, and a longer maximum age set later
-     * ({@link DistributedPolicy.Store#maximumAge()}) lifts it again, up to the duration set.
+     * where the value stays valid until the store's expiry. With distribution, it bounds how long a lost change can go
+     * unnoticed; with {@link DistributionMode#NONE}, how long the other instances' writes stay unseen. A duration
+     * longer than the store's expiry fails the build, as the copies would outlive their values' validity (not with
+     * {@link StoreConfigurer#expireStoreOnlyAfterWrite(Duration)}). Whatever the duration, a copy goes at the store's
+     * expiry after its value's write, sooner for a value already old when read. With the store's expiry, the local
+     * level expires each copy by a variable expiry to do so; {@code policy()} still offers the fixed durations as
+     * Caffeine does. At runtime, where instances change one after another, a duration longer than the store's expiry is
+     * lowered instead, also one set through {@code policy().expireAfterWrite()}: {@code getExpiresAfter()} returns it
+     * lowered, and a longer expiry set later ({@link DistributedPolicy.Store#expireEverywhereAfterWrite()}) lifts it
+     * again, up to the duration set.
      *
      * @param duration the duration
      * @param unit     its unit
@@ -250,10 +250,10 @@ public final class CaffeineConfigurer<K, V> {
     /**
      * See {@link Caffeine#expireAfterAccess(Duration)}.
      * <p>
-     * <b>Distributed Caffeine:</b> Governs this instance's copies only, counting the accesses on this instance: an
-     * idle copy is read from the store again. However often it is accessed, a copy still expires at the store's
-     * maximum age after its value's write, so a duration longer than the maximum age, which would never apply, fails
-     * the build (not with {@link StoreConfigurer#withMaximumAgeForStoreOnly()}).
+     * <b>Distributed Caffeine:</b> Governs this instance's copies only, counting the accesses on this instance: an idle
+     * copy is read from the store again. However often it is accessed, a copy still expires at the store's expiry after
+     * its value's write, so a duration longer than it, which would never apply, fails the build (not with
+     * {@link StoreConfigurer#expireStoreOnlyAfterWrite(Duration)}).
      *
      * @param duration the duration
      * @return this configurer
@@ -267,10 +267,10 @@ public final class CaffeineConfigurer<K, V> {
     /**
      * See {@link Caffeine#expireAfterAccess(long, TimeUnit)}.
      * <p>
-     * <b>Distributed Caffeine:</b> Governs this instance's copies only, counting the accesses on this instance: an
-     * idle copy is read from the store again. However often it is accessed, a copy still expires at the store's
-     * maximum age after its value's write, so a duration longer than the maximum age, which would never apply, fails
-     * the build (not with {@link StoreConfigurer#withMaximumAgeForStoreOnly()}).
+     * <b>Distributed Caffeine:</b> Governs this instance's copies only, counting the accesses on this instance: an idle
+     * copy is read from the store again. However often it is accessed, a copy still expires at the store's expiry after
+     * its value's write, so a duration longer than it, which would never apply, fails the build (not with
+     * {@link StoreConfigurer#expireStoreOnlyAfterWrite(Duration)}).
      *
      * @param duration the duration
      * @param unit     its unit
@@ -287,12 +287,12 @@ public final class CaffeineConfigurer<K, V> {
      * <p>
      * <b>Distributed Caffeine:</b> Governs this instance's copies only, so it decides how long a copy is kept, not how
      * long its value is valid: an expired copy is read from the store again, where the value stays until the store's
-     * maximum age. For a validity of each value's own on every instance, use the store's maximum age per entry
-     * ({@link StoreConfigurer#withMaximumAgePerEntry(java.util.function.BiFunction)}).
-     * The methods are called on each instance's own install, update and read of a copy: {@code expireAfterCreate} also
-     * for a value read from the store, written long before. A duration longer than what is left of the store's maximum
-     * age since the value's write is lowered to it, also one set through {@code policy().expireVariably()}, so no copy
-     * outlives its value's validity (not with {@link StoreConfigurer#withMaximumAgeForStoreOnly()}).
+     * expiry. For a validity of each value's own on every instance, use a {@link DistributedExpiry}
+     * ({@link StoreConfigurer#expireEverywhereAfter(DistributedExpiry)}). The methods are called on each
+     * instance's own install, update and read of a copy: {@code expireAfterCreate} also for a value read from the
+     * store, written long before. A duration longer than what is left of the store's expiry since the value's write is
+     * lowered to it, also one set through {@code policy().expireVariably()}, so no copy outlives its value's validity
+     * (not with {@link StoreConfigurer#expireStoreOnlyAfterWrite(Duration)}).
      *
      * @param expiry the expiry
      * @return this configurer
@@ -356,9 +356,10 @@ public final class CaffeineConfigurer<K, V> {
     /**
      * See {@link Caffeine#evictionListener(RemovalListener)}.
      * <p>
-     * <b>Distributed Caffeine:</b> Notified for the copies this instance evicts or expires, also at the store's maximum
-     * age, which applies even without an expiry configured. A change made elsewhere is reported to the removal listener
-     * only.
+     * <b>Distributed Caffeine:</b> Notified for the copies this instance evicts or expires, also where the store's
+     * expiry everywhere ends a value ({@link StoreConfigurer#expireEverywhereAfterWrite(Duration)},
+     * {@link StoreConfigurer#expireEverywhereAfter(DistributedExpiry)}), which ends the copies even without a local
+     * expiry configured. A change made elsewhere is reported to the removal listener only.
      *
      * @param evictionListener the listener
      * @return this configurer

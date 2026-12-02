@@ -153,7 +153,18 @@ public class InternalPropertyTest {
     // passed: what is left lives an hour, so that nothing expires while the check reads. An expired confirmed write is
     // gone, so presence cannot be asked for
     private boolean expiring;
+    // the expiring variant with the store's expiry deciding creation and update (DistributedExpiry): a time per value
+    // set on its creation and kept by updates (creating), or set on every write and every read of a copy, the reads
+    // renewing the rows (accessing). The same oracles: a value kept by an update, or renewed by reads, must still be
+    // the source's in the store and the same on every instance
+    private @Nullable String deciding;
+    // the most renewals the instances counted at a check (sent, applied or refused), to tell that reads renewed rows
+    private final AtomicLong renewals = new AtomicLong();
     private static final Duration[] DURATIONS = {Duration.ofMillis(30), Duration.ofMillis(100), LONG};
+    // the variant renewed by reads: a duration the renewals' checks (once a second, InternalRenewals) can renew while
+    // it is read, beside the short ones, which run out between two checks
+    private static final Duration[] RENEWABLE_DURATIONS = {Duration.ofMillis(30), Duration.ofMillis(100),
+            Duration.ofSeconds(3), LONG};
     private static final Duration SHORTEST_PASSED = Duration.ofMillis(150);
     // the restarting variant (VISION.md, "Starting without the store"): in some phases the plain instance is closed and
     // built again while it cannot reach the store (a pod restarted during a partial partition), so it starts without
@@ -169,6 +180,13 @@ public class InternalPropertyTest {
     // the deterministic mode (VISION.md, "Deterministic simulation"): one thread, simulated time, choices from the
     // seed; null in the threaded mode
     private @Nullable SimulatedEnvironment simulation;
+    // the deterministic mode's store, read directly for "never late" (served); the answers found late, reported by the
+    // phase's check
+    private @Nullable InMemoryDatabase servingDatabase;
+    private final List<String> lateAnswers = java.util.Collections.synchronizedList(new ArrayList<>());
+    // how far past its row's own end an answer may come: the store's clock moves a microsecond per reading and counts
+    // in milliseconds under some profiles, so that a row's end and a copy's, both right, differ by up to that
+    private static final long LATE_TOLERANCE_MICROS = 2_000;
     private Random choices = new Random(0);
     // the deterministic mode's clock faults: per instance, how far its wall clock is off the store's, in milliseconds
     // (drawn from the seed); the store's clock is the simulated one. Within a minute either way the instances'
@@ -258,6 +276,25 @@ public class InternalPropertyTest {
 
     @ParameterizedTest
     @ValueSource(longs = {1, 2, 3, 4})
+    void with_an_expiry_from_creation_while_the_instances_work_too(long seed) throws Exception {
+        expiring = true;
+        deciding = "creating";
+        assertThat(run(seed, new InMemoryBackend(seed), PHASES)).as("phases checked").isEqualTo(PHASES);
+        assertThat(trace).as("values expired while the instances worked").anyMatch(event -> event.contains("EXPIRED"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {1, 2, 3, 4})
+    void with_an_expiry_renewed_by_reads_while_the_instances_work_too(long seed) throws Exception {
+        expiring = true;
+        deciding = "accessing";
+        assertThat(run(seed, new InMemoryBackend(seed), PHASES)).as("phases checked").isEqualTo(PHASES);
+        assertThat(trace).as("values expired while the instances worked").anyMatch(event -> event.contains("EXPIRED"));
+        assertThat(renewals).as("rows renewed by reads").hasPositiveValue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {1, 2, 3, 4})
     void with_a_maximum_age_per_entry_while_the_instances_work_too(long seed) throws Exception {
         expiring = true;
         assertThat(run(seed, new InMemoryBackend(seed), PHASES)).as("phases checked").isEqualTo(PHASES);
@@ -304,6 +341,27 @@ public class InternalPropertyTest {
 
     @ParameterizedTest(name = "{0}, seed {1}")
     @MethodSource("profilesAndSeeds")
+    void deterministically_with_an_expiry_from_creation_while_the_instances_work_too(String profile, long seed)
+            throws Exception {
+        expiring = true;
+        deciding = "creating";
+        assertThat(runDeterministically(seed, StoreProfile.of(profile))).as("phases checked").isEqualTo(PHASES);
+        assertThat(trace).as("values expired while the instances worked").anyMatch(event -> event.contains("EXPIRED"));
+    }
+
+    @ParameterizedTest(name = "{0}, seed {1}")
+    @MethodSource("profilesAndSeeds")
+    void deterministically_with_an_expiry_renewed_by_reads_while_the_instances_work_too(String profile, long seed)
+            throws Exception {
+        expiring = true;
+        deciding = "accessing";
+        assertThat(runDeterministically(seed, StoreProfile.of(profile))).as("phases checked").isEqualTo(PHASES);
+        assertThat(trace).as("values expired while the instances worked").anyMatch(event -> event.contains("EXPIRED"));
+        assertThat(renewals).as("rows renewed by reads").hasPositiveValue();
+    }
+
+    @ParameterizedTest(name = "{0}, seed {1}")
+    @MethodSource("profilesAndSeeds")
     void deterministically_with_an_instance_restarted_while_it_cannot_reach_the_store(String profile, long seed)
             throws Exception {
         restarting = true;
@@ -340,7 +398,9 @@ public class InternalPropertyTest {
             skews.put(label, millis);
             trace("CLOCK " + label + " off by " + millis + " ms");
         }
-        return run(seed, new InMemoryBackend(seed, profile, simulated), PHASES);
+        InMemoryBackend backend = new InMemoryBackend(seed, profile, simulated);
+        servingDatabase = backend.database;
+        return run(seed, backend, PHASES);
     }
 
     /**
@@ -352,6 +412,18 @@ public class InternalPropertyTest {
      * @return the number of phases checked
      * @throws Exception if the test fails
      */
+    // the expiring variant renewed by reads (DistributedExpiry#accessing), for the stores' property tests; returns the
+    // renewals counted
+    public long runRenewingOnRead(long seed, PropertyBackend backend, int phases) throws Exception {
+        expiring = true;
+        deciding = "accessing";
+        int checked = run(seed, backend, phases);
+        if (checked != phases) {
+            throw new AssertionError(checked + " of " + phases + " phases checked");
+        }
+        return renewals.get();
+    }
+
     public int run(long seed, PropertyBackend backend, int phases) throws Exception {
         int checked = 0;
         List<AutoCloseable> closeables = new ArrayList<>();
@@ -437,6 +509,9 @@ public class InternalPropertyTest {
                 check(seed, phase, instances);
                 checked++;
             }
+            if ("accessing".equals(deciding) && simulation == null) {
+                readUntilRenewed(instances.get(1));
+            }
         } finally {
             threads.shutdownNow();
             backend.heal();
@@ -446,6 +521,27 @@ public class InternalPropertyTest {
             backend.close();
         }
         return checked;
+    }
+
+    // the variant renewed by reads, threaded: a row of the renewable duration read until a renewal is counted, so that
+    // "rows renewed by reads" does not hang on the phases' timing. A renewal is due at half the row's duration
+    // (InternalRenewals), and the phases write their few keys so often that a row is mostly renewed by its next write
+    // first (found: PostgreSQL, seed 1, no renewal in 25 phases)
+    private void readUntilRenewed(DistributedLoadingCache<String, String> cache) {
+        Duration renewable = Duration.ofSeconds(3);
+        int index = List.of(RENEWABLE_DURATIONS).indexOf(renewable);
+        String value = "renewable";
+        for (int suffix = 0; Math.floorMod(value.hashCode(), RENEWABLE_DURATIONS.length) != index; suffix++) {
+            value = "renewable-" + suffix;
+        }
+        String key = "renewed by reads";
+        cache.put(key, value);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (cache.distributedStats().renewedCount() == 0 && System.nanoTime() < deadline) {
+            cache.getIfPresent(key);
+            pause(100);
+        }
+        renewals.accumulateAndGet(cache.distributedStats().renewedCount(), Math::max);
     }
 
     // a plain instance with a small L1 and bulk loads returning an extra key
@@ -494,14 +590,30 @@ public class InternalPropertyTest {
                     .withStore(store -> store.withExecutor(Runnable::run))
                     .withCaffeine(caffeine -> caffeine.executor(Runnable::run).ticker(simulated::nanoTime));
         }
+        if (deciding != null) {
+            builder.withCaffeine(CaffeineConfigurer::recordStats);
+        }
         return builder
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> (expiring ? store.withMaximumAgePerEntry((key, value) -> ageOf(value)) : store.withMaximumAge(LONG))
+                .withStore(store -> (expiring ? store.expireEverywhereAfter(distributedExpiry())
+                        : store.expireEverywhereAfterWrite(LONG))
                         .withMaximumSize(pruning ? KEYS / 2 : 1_000)
                         .withMaintenanceInterval(pruning || ageing || expiring ? Duration.ofMillis(5)
                                 : Duration.ofMinutes(1))
                         .withPollInterval(Duration.ofMillis(10)));
+    }
+
+    // the expiring variant's store expiry: by writing, unless a deciding one is asked for
+    private DistributedExpiry<String, String> distributedExpiry() {
+        if ("creating".equals(deciding)) {
+            return DistributedExpiry.creating((key, value) -> ageOf(value));
+        }
+        if ("accessing".equals(deciding)) {
+            return DistributedExpiry.accessing((key, value) -> RENEWABLE_DURATIONS[Math.floorMod(value.hashCode(),
+                    RENEWABLE_DURATIONS.length)]);
+        }
+        return DistributedExpiry.writing((key, value) -> ageOf(value));
     }
 
     // the expiring variant's maximum age per entry: a duration per value, from its token
@@ -521,7 +633,8 @@ public class InternalPropertyTest {
         int instance = random.nextInt(instances.size());
         Duration age = AGES[random.nextInt(AGES.length)];
         trace("AGE instance " + instance + " " + age);
-        instances.get(instance).distributedPolicy().store().maximumAge().orElseThrow().setMaximumAge(age);
+        instances.get(instance).distributedPolicy().store().expireEverywhereAfterWrite().orElseThrow()
+                .setExpiresAfter(age);
     }
 
     // the change reached every instance: the same maximum age everywhere before the check, long enough that nothing
@@ -530,7 +643,7 @@ public class InternalPropertyTest {
         if (ageing) {
             trace("AGE all " + LONG);
             for (DistributedLoadingCache<String, String> instance : instances) {
-                instance.distributedPolicy().store().maximumAge().orElseThrow().setMaximumAge(LONG);
+                instance.distributedPolicy().store().expireEverywhereAfterWrite().orElseThrow().setExpiresAfter(LONG);
             }
         }
     }
@@ -664,21 +777,22 @@ public class InternalPropertyTest {
         double choice = random.nextDouble();
         try {
             if (choice < 0.30) {
-                cache.get(k);
+                served(cache, k, cache.get(k));
             } else if (choice < 0.45) {
-                cache.getAll(List.of(k, key(random.nextInt(KEYS)), key(random.nextInt(KEYS))));
+                cache.getAll(List.of(k, key(random.nextInt(KEYS)), key(random.nextInt(KEYS))))
+                        .forEach((key, value) -> served(cache, key, value));
             } else if (choice < 0.60) {
-                cache.getIfPresent(k);
+                served(cache, k, cache.getIfPresent(k));
             } else if (choice < 0.70) {
                 cache.refresh(k).get(10, TimeUnit.SECONDS);
             } else if (choice < 0.78) {
                 cache.asMap().containsKey(k);
             } else if (choice < 0.86) {
-                cache.get(k, ignored -> readSource(k));
+                served(cache, k, cache.get(k, ignored -> readSource(k)));
             } else if (choice < 0.93) {
-                async.get(k).get(10, TimeUnit.SECONDS);
+                served(async.synchronous(), k, async.get(k).get(10, TimeUnit.SECONDS));
             } else {
-                async.getIfPresent(k).get(10, TimeUnit.SECONDS);
+                served(async.synchronous(), k, async.getIfPresent(k).get(10, TimeUnit.SECONDS));
             }
         } catch (StoreException e) {
             // an injected fault; the phase check decides
@@ -686,6 +800,35 @@ public class InternalPropertyTest {
             if (!(e.getCause() instanceof StoreException)) {
                 throw new AssertionError("load failed", e);
             }
+        }
+    }
+
+    // "never late" (DistributedExpiry, a write's own time): no instance answers from a copy whose row passed its own
+    // expiry time, measured on the store's clock at the answer. Only in the deterministic mode, where the time stands
+    // still within an operation, so that the answer, the copy held and the measurement are one instant. Only a
+    // confirmed copy (a copy of a row): one no store confirmed is a value the source loaded while the store did not
+    // answer, a value of its own with the same bytes as a row perhaps, not that row's. Only the row's own time: a value
+    // replaced or removed elsewhere may still be answered until its message arrives, which is distribution, not expiry
+    private void served(DistributedLoadingCache<String, String> cache, String k, @Nullable String answer) {
+        InMemoryDatabase database = servingDatabase;
+        if (database == null || answer == null) {
+            return;
+        }
+        InternalCore<String, String> core = ((InternalDistributedLoadingCache<String, String>) cache).core;
+        InternalValue<String> held = core.l1().synchronous().policy().getIfPresentQuietly(core.wrap(k));
+        if (held == null || held.version() == InternalVersion.UNCONFIRMED || !held.value().equals(answer)) {
+            return;
+        }
+        Long past = database.pastOwnEndMicros("cache", core.hashOf(k), core.serialized(answer));
+        if (past != null && past > LATE_TOLERANCE_MICROS) {
+            // the copy served as this instance counts it, so that a failure shows why it outlived its row
+            long now = requireNonNull(simulation).nanoTime();
+            lateAnswers.add("never late: an instance answers " + answer + " for " + k + ", " + past
+                    + " us after its row's own end (copy: version " + held.version() + ", lifetime "
+                    + held.lifetime() / 1_000 + " us, age " + held.age() / 1_000 + " us, installed "
+                    + (now - held.installedAt()) / 1_000 + " us ago, row end in "
+                    + (InternalExpiry.rowEnd(held) - now) / 1_000 + " us, extended until "
+                    + (held.extendedUntil() == 0 ? "-" : (held.extendedUntil() - now) / 1_000 + " us") + ")");
         }
     }
 
@@ -788,7 +931,24 @@ public class InternalPropertyTest {
     }
 
     private void check(long seed, int phase, List<DistributedLoadingCache<String, String>> instances) {
-        List<String> violations = new ArrayList<>();
+        long renewed = 0;
+        for (DistributedLoadingCache<String, String> instance : instances) {
+            renewed += instance.distributedStats().renewedCount() + instance.distributedStats().renewalRefusedCount()
+                    + instance.distributedStats().renewalFailedCount();
+        }
+        renewals.accumulateAndGet(renewed, Math::max);
+        List<String> violations = new ArrayList<>(lateAnswers);
+        lateAnswers.clear();
+        // a lifetime from creation (DistributedExpiry#creating), deterministic mode: no update ends a value later than
+        // the value it replaced, which a write decided as a creation where the key held a live value would do, the row
+        // and every copy agreeing on the longer time, unseen by the other oracles. Within the clock's resolution, as
+        // for "never late"
+        InMemoryDatabase judged = servingDatabase;
+        if ("creating".equals(deciding) && judged != null) {
+            violations.addAll(judged.takeLaterEnds("cache", LATE_TOLERANCE_MICROS).stream()
+                    .map(found -> "a lifetime from creation extended for " + keysByHash.getOrDefault(
+                            found.substring(0, found.indexOf(':')), "?") + " " + found).toList());
+        }
         // with nothing running, the reservation registries are empty (a release runs on the store executor right
         // after the last future completed, so waited for briefly): a leak would grow without bound
         for (DistributedLoadingCache<String, String> instance : instances) {

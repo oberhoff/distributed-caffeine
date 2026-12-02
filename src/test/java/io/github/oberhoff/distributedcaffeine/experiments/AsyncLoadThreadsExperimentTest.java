@@ -28,6 +28,7 @@ import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
 import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
+import io.github.oberhoff.distributedcaffeine.spi.Touch;
 import io.github.oberhoff.distributedcaffeine.spi.VersionsResult;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
@@ -121,7 +122,8 @@ public class AsyncLoadThreadsExperimentTest {
                             .withSerializers(serializers -> serializers
                                     .withKeySerializer(StringSerializer.ofString())
                                     .withValueSerializer(StringSerializer.ofString()))
-                            .withStore(store -> store.withMaximumAge(Duration.ofHours(1)).withMaximumSize(1_000_000));
+                            .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1))
+                                    .withMaximumSize(1_000_000));
                     // a fresh pool per run, like the default (cached daemon threads), whose idle threads from an
                     // earlier run would otherwise hide new ones from the peak
                     ExecutorService storePool = variant.equals("current+virtual") ? virtualThreads()
@@ -217,6 +219,11 @@ public class AsyncLoadThreadsExperimentTest {
         @Override
         public long countValues(Duration maxAge) {
             return slow(delegate.countValues(maxAge));
+        }
+
+        @Override
+        public int touch(Collection<Touch> touches) {
+            return slow(delegate.touch(touches));
         }
 
         @Override

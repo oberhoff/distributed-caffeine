@@ -63,6 +63,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -84,6 +85,7 @@ import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * The core's read and write paths against the reference store: several instances of one cache, each with an adapter
@@ -146,7 +148,7 @@ public class InternalCoreTest {
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(maximumAge).withMaximumSize(maximumSize));
+                        .expireEverywhereAfterWrite(maximumAge).withMaximumSize(maximumSize));
     }
 
     private DistributedLoadingCache<String, String> loading(CacheLoader<String, String> loader) {
@@ -184,7 +186,7 @@ public class InternalCoreTest {
                 .withCaffeine(caffeine -> expiry == null ? caffeine : caffeine.expireAfter(expiry))
                 .withStore(store -> {
                     store.withPollInterval(Duration.ofMillis(10)).withMaintenanceInterval(Duration.ofMillis(50));
-                    return maximumAge == null ? store : store.withMaximumAge(maximumAge);
+                    return maximumAge == null ? store : store.expireEverywhereAfterWrite(maximumAge);
                 })
                 .build();
         closeables.add(cache);
@@ -291,7 +293,7 @@ public class InternalCoreTest {
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofLong()))
                 .withCaffeine(CaffeineConfigurer::recordStats)
-                .withStore(store -> store.withPollInterval(Duration.ofMillis(10)).withMaximumAge(LONG)
+                .withStore(store -> store.withPollInterval(Duration.ofMillis(10)).expireEverywhereAfterWrite(LONG)
                         .withMaximumSize(1_000))
                 .build();
         closeables.add(cache);
@@ -454,7 +456,7 @@ public class InternalCoreTest {
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
                 .withDistributionMode(DistributionMode.NONE)
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(1_000)
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(1_000)
                         .withSizeCountInterval(SIZE_INTERVAL).withOperationTimeout(SIZE_TIMEOUT))
                 .build();
         closeables.add(cache);
@@ -481,7 +483,9 @@ public class InternalCoreTest {
         DistributedCache<String, String> cache = counted(counts, new AtomicBoolean());
         cache.put("a", "1");
         size(cache);
-        await(() -> counts.get() == 1);
+        // the first count's result, not only its start: a write while a store still counts may be counted (found on
+        // Redis Cluster and MongoDB, whose counts take longer than the in-memory store's)
+        await(() -> sizeIs(cache, 1));
         cache.put("b", "2");
 
         pause(SIZE_INTERVAL.toMillis() * 2);
@@ -694,7 +698,7 @@ public class InternalCoreTest {
                         .withValueSerializer(StringSerializer.ofString()))
                 .withCaffeine(caffeine -> caffeine.recordStats()
                         .removalListener((key, value, cause) -> removals.add(cause + " " + key + "=" + value)))
-                .withStore(store -> store.withMaximumAge(maximumAge).withMaximumAgeForStoreOnly()
+                .withStore(store -> store.expireStoreOnlyAfterWrite(maximumAge)
                         .withMaximumSize(maximumSize).withPollInterval(Duration.ofMillis(10))
                         .withHeartbeatInterval(STORE_AGE.dividedBy(5)).withMaintenanceInterval(Duration.ofMillis(50)));
     }
@@ -782,14 +786,15 @@ public class InternalCoreTest {
 
     @Test
     void the_maximum_age_for_the_store_only_can_be_set_to_five_heartbeat_intervals_at_least() {
-        DistributedPolicy.MaximumAge age = storeOnlyCache().distributedPolicy().store().maximumAge().orElseThrow();
+        DistributedPolicy.FixedExpiry age = storeOnlyCache().distributedPolicy().store().expireStoreOnlyAfterWrite()
+                .orElseThrow();
 
         Duration tooShort = STORE_AGE.minusMillis(1);
-        assertThatThrownBy(() -> age.setMaximumAge(tooShort))
+        assertThatThrownBy(() -> age.setExpiresAfter(tooShort))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("five heartbeat intervals");
-        assertThat(age.getMaximumAge()).isEqualTo(STORE_AGE);
-        age.setMaximumAge(STORE_AGE.multipliedBy(2));
-        assertThat(age.getMaximumAge()).isEqualTo(STORE_AGE.multipliedBy(2));
+        assertThat(age.getExpiresAfter()).isEqualTo(STORE_AGE);
+        age.setExpiresAfter(STORE_AGE.multipliedBy(2));
+        assertThat(age.getExpiresAfter()).isEqualTo(STORE_AGE.multipliedBy(2));
     }
 
     // the maximum age set on one instance only, as while a change reaches the instances one after another: its reads
@@ -805,7 +810,8 @@ public class InternalCoreTest {
         assertThat(other.get("k")).isEqualTo("v1");
         assertThat(shortened.get("k")).as("from the store").isEqualTo("v1");
 
-        shortened.distributedPolicy().store().maximumAge().orElseThrow().setMaximumAge(Duration.ofMillis(200));
+        shortened.distributedPolicy().store().expireEverywhereAfterWrite().orElseThrow()
+                .setExpiresAfter(Duration.ofMillis(200));
 
         await(() -> other.policy().getIfPresentQuietly("k") == null);
         await(() -> shortened.policy().getIfPresentQuietly("k") == null);
@@ -889,15 +895,15 @@ public class InternalCoreTest {
         assertThat(cache.estimatedSize()).isZero();
     }
 
-    // the maximum age per entry (StoreConfigurer#withMaximumAgePerEntry): without distribution, so that only the
+    // the maximum age per entry (StoreConfigurer#expireEverywhereAfter): without distribution, so that only the
     // store's reads and the copies' caps end a value, no message
     private DistributedCache<String, String> perEntry(BiFunction<String, String, Duration> maximumAge) {
         DistributedCache<String, String> cache = DistributedCaffeine.newBuilder(adapter())
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
                 .withDistributionMode(DistributionMode.NONE)
-                .withStore(store -> store.withPollInterval(Duration.ofMillis(10)).withMaximumAgePerEntry(maximumAge)
-                        .withMaximumSize(1_000))
+                .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
+                        .expireEverywhereAfter(DistributedExpiry.writing(maximumAge)).withMaximumSize(1_000))
                 .build();
         closeables.add(cache);
         return cache;
@@ -939,7 +945,8 @@ public class InternalCoreTest {
         // a lifetime from the first write (README, "Store"): the creation time in the value, carried over by compute
         long start = System.currentTimeMillis();
         DistributedCache<String, String> created = perEntry((key, value) -> Duration.ofMillis(
-                Long.parseLong(value.substring(0, value.indexOf('|'))) + SHORT.toMillis() - System.currentTimeMillis()));
+                Long.parseLong(value.substring(0, value.indexOf('|'))) + SHORT.toMillis()
+                        - System.currentTimeMillis()));
         created.asMap().compute("c", (key, old) -> (old == null ? start : Long.parseLong(old.substring(0,
                 old.indexOf('|')))) + "|1");
         assertThat(created.policy().getIfPresentQuietly("c")).as("held after the write").isEqualTo(start + "|1");
@@ -957,11 +964,499 @@ public class InternalCoreTest {
         assertThat(created.policy().getIfPresentQuietly("c")).as("the copy too").isNull();
     }
 
+    // the store's expiry per entry deciding creation and update (DistributedExpiry), with distribution
+    private DistributedCache<String, String> deciding(DistributedExpiry<String, String> expiry) {
+        DistributedCache<String, String> cache = DistributedCaffeine.newBuilder(adapter())
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withCaffeine(CaffeineConfigurer::recordStats)
+                .withStore(store -> store.withPollInterval(Duration.ofMillis(10)).expireEverywhereAfter(expiry)
+                        .withMaximumSize(1_000))
+                .build();
+        closeables.add(cache);
+        return cache;
+    }
+
+    // what the expiry was asked: "create k" or "update k <currentDuration in ms>"
+    private static DistributedExpiry<String, String> recording(List<String> calls, Duration duration) {
+        return new DistributedExpiry<>() {
+            @Override
+            public Duration expireAfterCreate(String key, String value) {
+                calls.add("create " + key);
+                return duration;
+            }
+
+            @Override
+            public Duration expireAfterUpdate(String key, String value, Duration currentDuration) {
+                calls.add("update " + key + " " + currentDuration.toMillis());
+                return currentDuration;
+            }
+
+            @Override
+            public Duration expireAfterRead(String key, String value, Duration currentDuration) {
+                return currentDuration;
+            }
+        };
+    }
+
+    @Test
+    void a_lifetime_from_creation_is_kept_by_updates_through_a_copy_and_through_a_read() {
+        DistributedCache<String, String> holder = deciding(DistributedExpiry.creating((key, value) -> SHORT));
+        DistributedCache<String, String> other = deciding(DistributedExpiry.creating((key, value) -> SHORT));
+        holder.put("k", "1");
+        pause(1_000);
+        holder.put("k", "2");
+        other.put("k", "3");
+        assertThat(other.policy().getIfPresentQuietly("k")).isEqualTo("3");
+        pause(1_500);
+
+        assertThat(other.distributedPolicy().store().get("k")).as("ended two seconds after its creation").isNull();
+        assertThat(holder.policy().getIfPresentQuietly("k")).as("every copy with it").isNull();
+        assertThat(other.policy().getIfPresentQuietly("k")).isNull();
+        other.put("k", "4");
+        assertThat(other.distributedPolicy().store().get("k")).as("created anew").isNotNull();
+    }
+
+    @Test
+    void an_update_is_told_what_is_left_of_the_value_from_a_trusted_copy_or_from_a_read() {
+        List<String> calls = new CopyOnWriteArrayList<>();
+        DistributedCache<String, String> holder = deciding(recording(calls, LONG));
+        DistributedCache<String, String> other = deciding(recording(calls, LONG));
+        holder.put("k", "1");
+        pause(300);
+        holder.put("k", "2");
+        other.put("k", "3");
+        other.put("new", "n");
+
+        assertThat(calls).hasSize(4);
+        assertThat(calls.get(0)).isEqualTo("create k");
+        assertThat(calls.get(3)).isEqualTo("create new");
+        for (String update : calls.subList(1, 3)) {
+            assertThat(update).startsWith("update k ");
+            long left = Long.parseLong(update.substring("update k ".length()));
+            assertThat(left).as(update).isBetween(LONG.toMillis() - 5_000, LONG.toMillis() - 250);
+        }
+    }
+
+    @Test
+    void a_put_reads_first_only_without_a_trusted_copy_and_never_with_an_expiry_by_writing() {
+        DistributedCache<String, String> deciding = deciding(DistributedExpiry.creating((key, value) -> LONG));
+        // the keys read first, as counted for the expiry: a store may read on its own besides (a cluster's topology)
+        deciding.put("k", "1");
+        long reads = deciding.distributedStats().expiryReadCount();
+        deciding.put("k", "2");
+        assertThat(deciding.distributedStats().expiryReadCount()).as("decided on the copy").isEqualTo(reads);
+        deciding.put("absent", "a");
+        assertThat(deciding.distributedStats().expiryReadCount()).as("read first").isEqualTo(reads + 1);
+        deciding.putAll(Map.of("x", "1", "y", "2", "k", "3"));
+        assertThat(deciding.distributedStats().expiryReadCount()).as("the keys not held").isEqualTo(reads + 3);
+
+        assertThat(deciding.distributedStats().expiryReadCount()).as("the keys read first, the first put too")
+                .isEqualTo(4);
+        assertThat(deciding.distributedStats().putCount()).as("decided puts are conditional writes").isZero();
+        assertThat(deciding.distributedStats().conditionalWriteCount()).isEqualTo(6);
+
+        DistributedCache<String, String> writing = deciding(DistributedExpiry.writing((key, value) -> LONG));
+        writing.put("absent", "a");
+        writing.putAll(Map.of("x", "1", "y", "2"));
+        assertThat(writing.distributedStats().expiryReadCount()).as("nothing read first").isZero();
+
+        // an update the same as a creation: nothing to decide
+        DistributedCache<String, String> accessing = deciding(DistributedExpiry.accessing((key, value) -> LONG));
+        accessing.put("absent", "a");
+        accessing.putAll(Map.of("x", "1", "y", "2"));
+        assertThat(accessing.distributedStats().expiryReadCount()).as("nothing read first, accessing").isZero();
+        assertThat(accessing.distributedStats().conditionalWriteCount()).isZero();
+    }
+
+    // cache-aside (a miss, the value computed, then put): the put decides "creation" on the miss, without reading
+    // again, conditional on the version the miss found; a write elsewhere in between has it refused, read and decided
+    // again, an update then
+    @Test
+    void a_put_after_a_miss_decides_on_the_miss_and_a_write_elsewhere_in_between_is_caught() {
+        List<String> calls = new CopyOnWriteArrayList<>();
+        DistributedCache<String, String> cache = deciding(recording(calls, LONG));
+        DistributedCache<String, String> other = deciding(DistributedExpiry.creating((key, value) -> LONG));
+
+        assertThat(cache.getIfPresent("k")).isNull();
+        long reads = cache.distributedStats().expiryReadCount();
+        cache.put("k", "computed");
+        assertThat(cache.distributedStats().expiryReadCount()).as("nothing read again").isEqualTo(reads);
+        assertThat(cache.distributedStats().conditionalWriteCount()).isEqualTo(1);
+        assertThat(cache.distributedStats().conflictCount()).isZero();
+        assertThat(other.distributedPolicy().store().get("k")).isNotNull();
+        assertThat(calls).containsExactly("create k");
+
+        assertThat(cache.getIfPresent("j")).isNull();
+        other.put("j", "elsewhere");
+        cache.put("j", "computed");
+        assertThat(cache.distributedStats().conflictCount()).as("refused once").isEqualTo(1);
+        assertThat(cache.distributedStats().expiryReadCount()).as("then read").isEqualTo(reads + 1);
+        assertThat(calls).hasSize(3);
+        assertThat(calls.get(1)).isEqualTo("create j");
+        assertThat(calls.get(2)).startsWith("update j ");
+        assertThat(cache.get("j", key -> "loaded")).isEqualTo("computed");
+    }
+
+    // an expiry of the user's may renew a row on reads elsewhere, silently: the time a copy held here counts down falls
+    // short of the row's, so an update decides on the row read, also where a trusted copy is held
+    @Test
+    void under_an_expiry_of_the_users_a_put_reads_the_rows_time_first_also_with_a_copy_held() {
+        List<String> calls = new CopyOnWriteArrayList<>();
+        DistributedCache<String, String> cache = deciding(recording(calls, LONG));
+        cache.put("k", "1");
+        long reads = cache.distributedStats().expiryReadCount();
+        assertThat(cache.policy().getIfPresentQuietly("k")).isEqualTo("1");
+        cache.put("k", "2");
+
+        assertThat(cache.distributedStats().expiryReadCount()).as("read first, a copy held").isEqualTo(reads + 1);
+        assertThat(calls).hasSize(2).first().isEqualTo("create k");
+        assertThat(calls.get(1)).startsWith("update k ");
+    }
+
+    @Test
+    void a_put_meeting_a_write_elsewhere_is_decided_again_asking_the_expiry_again() {
+        List<String> calls = new CopyOnWriteArrayList<>();
+        DistributedCache<String, String> other = deciding(DistributedExpiry.creating((key, value) -> LONG));
+        AtomicBoolean raced = new AtomicBoolean();
+        DistributedCache<String, String> cache = deciding(new DistributedExpiry<>() {
+            @Override
+            public Duration expireAfterCreate(String key, String value) {
+                calls.add("create");
+                if (raced.compareAndSet(false, true)) {
+                    other.put(key, "elsewhere"); // lands between the decision and the write
+                }
+                return SHORT;
+            }
+
+            @Override
+            public Duration expireAfterUpdate(String key, String value, Duration currentDuration) {
+                calls.add("update");
+                return currentDuration;
+            }
+
+            @Override
+            public Duration expireAfterRead(String key, String value, Duration currentDuration) {
+                return currentDuration;
+            }
+        });
+
+        cache.put("k", "mine");
+
+        assertThat(calls).containsExactly("create", "update");
+        assertThat(valueIn(cache.distributedPolicy().store().get("k"))).isEqualTo("mine");
+        assertThat(cache.distributedStats().conflictCount()).isEqualTo(1);
+    }
+
+    // without distribution every copy held counts as trusted, also one a write elsewhere left behind: the put decides
+    // on it, is refused, and decides again on a read, not on the copy again (found by
+    // InternalLinearizabilityDistributedExpiryTest: refused a hundred times, each time on the same copy)
+    @Test
+    void a_put_refused_on_a_stale_copy_decides_again_on_a_read() {
+        DistributedExpiry<String, String> expiry = DistributedExpiry.creating((key, value) -> LONG);
+        DistributedCache<String, String> stale = DistributedCaffeine.newBuilder(adapter())
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withCaffeine(CaffeineConfigurer::recordStats)
+                .withDistributionMode(DistributionMode.NONE)
+                .withStore(store -> store.expireEverywhereAfter(expiry))
+                .build();
+        closeables.add(stale);
+        DistributedCache<String, String> other = deciding(expiry);
+        stale.put("k", "1");
+        other.put("k", "2");
+        assertThat(stale.policy().getIfPresentQuietly("k")).as("the copy left behind").isEqualTo("1");
+
+        stale.put("k", "3");
+
+        assertThat(valueIn(stale.distributedPolicy().store().get("k"))).isEqualTo("3");
+        assertThat(stale.distributedStats().conflictCount()).as("refused once, on the copy").isEqualTo(1);
+    }
+
+    // a refresh writes an update of the copy it started from: the expiry asked with what is left of the copy's time,
+    // so that a lifetime from creation is not extended by refreshes either
+    @Test
+    void a_refresh_updates_with_what_is_left_of_its_copy() {
+        List<String> calls = new CopyOnWriteArrayList<>();
+        AtomicInteger loads = new AtomicInteger();
+        DistributedLoadingCache<String, String> cache = DistributedCaffeine.newBuilder(adapter())
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withCaffeine(caffeine -> caffeine.refreshAfterWrite(Duration.ofMillis(500)))
+                .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
+                        .expireEverywhereAfter(recording(calls, LONG)))
+                .build(key -> "v" + loads.incrementAndGet());
+        closeables.add(cache);
+        assertThat(cache.get("k")).isEqualTo("v1");
+        pause(800);
+
+        // the old value while the refresh runs, or the new one where it finished first (a store this fast)
+        assertThat(cache.get("k")).isIn("v1", "v2");
+        await(() -> "v2".equals(cache.policy().getIfPresentQuietly("k")));
+
+        assertThat(calls).hasSize(2);
+        assertThat(calls.get(0)).isEqualTo("create k");
+        assertThat(calls.get(1)).startsWith("update k ");
+        long left = Long.parseLong(calls.get(1).substring("update k ".length()));
+        assertThat(left).as("what was left of the copy's time").isBetween(LONG.toMillis() - 5_000,
+                LONG.toMillis() - 700);
+    }
+
+    // an explicit refresh, which reads the store only for the version to write on (refresh rule 1), writes an update
+    // where the row holds a value, on an instance holding no copy as on the one holding it: the expiry asked with what
+    // is left of the row's time, so that a lifetime from creation is not restarted (found by the property test's
+    // lifetime from creation, which a refresh written as a creation restarted)
+    @Test
+    void an_explicit_refresh_updates_a_value_the_store_holds() {
+        List<String> created = new CopyOnWriteArrayList<>();
+        List<String> refreshed = new CopyOnWriteArrayList<>();
+        AtomicInteger loads = new AtomicInteger();
+        DistributedLoadingCache<String, String> holder = loading(recording(created, LONG), loads);
+        DistributedLoadingCache<String, String> other = loading(recording(refreshed, LONG), loads);
+        assertThat(holder.get("k")).isEqualTo("v1");
+        pause(500);
+
+        assertThat(other.refresh("k").join()).isEqualTo("v2");
+        // the holder hears of it first, so that its refresh does not start from v1 and meet v2, which then wins
+        await(() -> !"v1".equals(holder.policy().getIfPresentQuietly("k")));
+        assertThat(holder.refresh("k").join()).isEqualTo("v3");
+
+        assertThat(created).hasSize(2);
+        assertThat(created.get(0)).isEqualTo("create k");
+        assertThat(refreshed).hasSize(1);
+        for (String call : List.of(refreshed.get(0), created.get(1))) {
+            assertThat(call).startsWith("update k ");
+            long left = Long.parseLong(call.substring("update k ".length()));
+            assertThat(left).as("what was left of the row's time").isBetween(LONG.toMillis() - 5_000,
+                    LONG.toMillis() - 400);
+        }
+    }
+
+    private DistributedLoadingCache<String, String> loading(DistributedExpiry<String, String> expiry,
+                                                           AtomicInteger loads) {
+        DistributedLoadingCache<String, String> cache = DistributedCaffeine.newBuilder(adapter())
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withStore(store -> store.withPollInterval(Duration.ofMillis(10)).expireEverywhereAfter(expiry))
+                .build(key -> "v" + loads.incrementAndGet());
+        closeables.add(cache);
+        return cache;
+    }
+
+    // the asynchronous cache's put decides as the synchronous one does: a creation, then an update keeping the
+    // lifetime from creation
+    @Test
+    void an_asynchronous_put_decides_on_creation_and_update_too() {
+        List<String> calls = new CopyOnWriteArrayList<>();
+        DistributedAsyncCache<String, String> cache = DistributedCaffeine.newBuilder(adapter())
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
+                        .expireEverywhereAfter(recording(calls, SHORT)))
+                .buildAsync();
+        closeables.add(cache);
+        cache.put("k", CompletableFuture.completedFuture("1"));
+        await(() -> "1".equals(valueIn(cache.synchronous().distributedPolicy().store().get("k"))));
+        pause(1_000);
+        cache.put("k", CompletableFuture.completedFuture("2"));
+        await(() -> "2".equals(valueIn(cache.synchronous().distributedPolicy().store().get("k"))));
+
+        assertThat(calls).hasSize(2);
+        assertThat(calls.get(0)).isEqualTo("create k");
+        assertThat(calls.get(1)).startsWith("update k ");
+        pause(1_500);
+        assertThat(cache.synchronous().distributedPolicy().store().get("k")).as("ended with its creation's time")
+                .isNull();
+    }
+
+    private static @Nullable String valueIn(@Nullable StoredValue<String> stored) {
+        return stored == null ? null : stored.value();
+    }
+
+    @Test
+    void loads_create_and_the_atomic_methods_update_with_what_is_left() {
+        List<String> calls = new CopyOnWriteArrayList<>();
+        DistributedCache<String, String> cache = deciding(recording(calls, LONG));
+        assertThat(cache.get("loaded", key -> "l")).isEqualTo("l");
+        cache.asMap().compute("loaded", (key, old) -> old + "+");
+        cache.asMap().merge("merged", "m", (old, value) -> old + value);
+        cache.asMap().merge("merged", "m", (old, value) -> old + value);
+
+        assertThat(calls).hasSize(4);
+        assertThat(calls.get(0)).isEqualTo("create loaded");
+        assertThat(calls.get(1)).startsWith("update loaded ");
+        assertThat(calls.get(2)).isEqualTo("create merged");
+        assertThat(calls.get(3)).startsWith("update merged ");
+    }
+
+    @Test
+    void a_time_of_zero_writes_and_announces_the_value_expired_at_once() {
+        // "new" expires at once, as an update here, and as a creation where the row is gone
+        DistributedExpiry<String, String> expiry = DistributedExpiry.accessing((key, value) -> value.equals("new")
+                ? Duration.ZERO : LONG);
+        DistributedCache<String, String> writer = deciding(expiry);
+        DistributedCache<String, String> holder = deciding(expiry);
+        writer.put("k", "old");
+        assertThat(holder.get("k", key -> "loaded")).isEqualTo("old");
+
+        writer.put("k", "new");
+
+        assertThat(writer.distributedPolicy().store().get("k")).as("missing for every reader").isNull();
+        await(() -> holder.policy().getIfPresentQuietly("k") == null);
+        assertThat(writer.policy().getIfPresentQuietly("k")).isNull();
+        holder.put("created", "new");
+        assertThat(holder.distributedPolicy().store().get("created")).isNull();
+    }
+
+    // a sliding expiration across the cluster (DistributedExpiry#expireAfterRead): reads on one instance keep the value
+    // alive for every instance, renewed in the store before its time runs out; without reads it runs out everywhere
+    @Test
+    void reads_on_one_instance_keep_the_value_valid_everywhere_and_it_runs_out_without_them() {
+        Duration idle = Duration.ofSeconds(3);
+        DistributedCache<String, String> reader = deciding(DistributedExpiry.accessing((key, value) -> idle));
+        DistributedCache<String, String> other = deciding(DistributedExpiry.accessing((key, value) -> idle));
+        reader.put("k", "v");
+        for (int i = 0; i < 4; i++) {
+            pause(1_500);
+            assertThat(reader.getIfPresent("k")).as("read " + i).isEqualTo("v");
+        }
+        // six seconds after the write, twice its time: renewed by the reads, also in the store
+        assertThat(other.distributedPolicy().store().get("k")).as("renewed in the store").isNotNull();
+        assertThat(reader.distributedStats().renewedCount()).isPositive();
+
+        pause(idle.plusMillis(1_500).toMillis());
+        assertThat(other.distributedPolicy().store().get("k")).as("run out without reads").isNull();
+        assertThat(reader.policy().getIfPresentQuietly("k")).isNull();
+    }
+
+    // the user's expiry failing on a read (DistributedExpiry#expireAfterRead): the read answers, the value keeps its
+    // time, and a warning names the cache; nothing is renewed
+    @Test
+    void an_expiry_failing_on_a_read_keeps_the_values_time() {
+        DistributedCache<String, String> reader = deciding(new DistributedExpiry<>() {
+            @Override
+            public Duration expireAfterCreate(String key, String value) {
+                return SHORT;
+            }
+
+            @Override
+            public Duration expireAfterUpdate(String key, String value, Duration currentDuration) {
+                return currentDuration;
+            }
+
+            @Override
+            public Duration expireAfterRead(String key, String value, Duration currentDuration) {
+                throw new IllegalStateException("expiry broken");
+            }
+        });
+        reader.put("k", "v");
+        try (LogCapture log = new LogCapture()) {
+            assertThat(reader.getIfPresent("k")).isEqualTo("v");
+            assertThat(log.count("The DistributedExpiry failed on a read")).isEqualTo(1);
+        }
+        pause(SHORT.plusMillis(500).toMillis());
+
+        assertThat(reader.policy().getIfPresentQuietly("k")).as("ended at its own time").isNull();
+        assertThat(reader.distributedStats().renewedCount()).isZero();
+    }
+
+    // the user's expiry failing on a write (DistributedExpiry#expireAfterCreate, #expireAfterUpdate): the exception
+    // reaches the caller, as Caffeine's does, before anything is sent; the store and the copy keep what they had, no
+    // key stays reserved, and the next write goes through
+    @Test
+    void an_expiry_failing_on_a_write_fails_the_write_and_changes_nothing() {
+        DistributedExpiry<String, String> breaking = new DistributedExpiry<>() {
+            @Override
+            public Duration expireAfterCreate(String key, String value) {
+                breaksOn(value);
+                return LONG;
+            }
+
+            @Override
+            public Duration expireAfterUpdate(String key, String value, Duration currentDuration) {
+                breaksOn(value);
+                return currentDuration;
+            }
+
+            @Override
+            public Duration expireAfterRead(String key, String value, Duration currentDuration) {
+                return currentDuration;
+            }
+
+            private void breaksOn(String value) {
+                if (value.equals("bad")) {
+                    throw new IllegalStateException("expiry broken");
+                }
+            }
+        };
+        DistributedCache<String, String> writer = deciding(breaking);
+        InternalCore<?, ?> core = ((InternalDistributedCache<?, ?>) writer).core;
+
+        assertThat(rootCause(catchThrowable(() -> writer.put("created", "bad")))).as("a creation")
+                .hasMessage("expiry broken");
+        assertThat(rootCause(catchThrowable(() -> writer.get("loaded", key -> "bad")))).as("a load")
+                .hasMessage("expiry broken");
+        writer.put("updated", "good");
+        assertThat(rootCause(catchThrowable(() -> writer.put("updated", "bad")))).as("an update")
+                .hasMessage("expiry broken");
+
+        assertThat(writer.distributedPolicy().store().get("created")).as("nothing created").isNull();
+        assertThat(writer.distributedPolicy().store().get("loaded")).as("nothing loaded").isNull();
+        StoredValue<String> kept = writer.distributedPolicy().store().get("updated");
+        assertThat(kept == null ? null : kept.value()).as("the value before kept").isEqualTo("good");
+        assertThat(writer.getIfPresent("updated")).isEqualTo("good");
+        assertThat(awaitUpTo(() -> core.reservedKeys() == 0, Duration.ofSeconds(5), Duration.ofMillis(10)))
+                .as("no key left reserved").isTrue();
+        writer.put("created", "good");
+        assertThat(writer.getIfPresent("created")).as("the next write goes through").isEqualTo("good");
+    }
+
+    private static Throwable rootCause(@Nullable Throwable thrown) {
+        assertThat(thrown).as("thrown").isNotNull();
+        Throwable root = requireNonNull(thrown);
+        while (root.getCause() != null) {
+            root = root.getCause();
+        }
+        return root;
+    }
+
+    @Test
+    void a_shorter_time_on_read_cuts_this_copy_alone() {
+        DistributedCache<String, String> reader = deciding(new DistributedExpiry<>() {
+            @Override
+            public Duration expireAfterCreate(String key, String value) {
+                return LONG;
+            }
+
+            @Override
+            public Duration expireAfterUpdate(String key, String value, Duration currentDuration) {
+                return currentDuration;
+            }
+
+            @Override
+            public Duration expireAfterRead(String key, String value, Duration currentDuration) {
+                return Duration.ofMillis(500);
+            }
+        });
+        reader.put("k", "v");
+        // the put's own message may replace the copy with an equal one first, which a cut made before does not reach
+        pause(300);
+        assertThat(reader.getIfPresent("k")).isEqualTo("v");
+        pause(300);
+        assertThat(reader.getIfPresent("k")).as("a later read cuts it anew, without extending it").isEqualTo("v");
+        pause(1_000);
+
+        assertThat(reader.policy().getIfPresentQuietly("k")).as("this copy cut").isNull();
+        assertThat(reader.distributedStats().renewedCount() + reader.distributedStats().renewalRefusedCount())
+                .as("nothing to renew").isZero();
+        assertThat(reader.distributedPolicy().store().get("k")).as("the value kept").isNotNull();
+    }
+
     @Test
     void a_write_through_the_policy_has_its_own_duration() {
         DistributedCache<String, String> cache = perEntry((key, value) -> LONG);
-        assertThat(cache.distributedPolicy().store().maximumAge()).as("no maximum age for all").isEmpty();
-        cache.distributedPolicy().store().maximumAgePerEntry().orElseThrow().put("k", "v", SHORT);
+        assertThat(cache.distributedPolicy().store().expireEverywhereAfterWrite()).as("no fixed expiry").isEmpty();
+        cache.distributedPolicy().store().expireEverywhereVariably().orElseThrow().put("k", "v", SHORT);
         cache.put("other", "v");
         assertThat(cache.policy().getIfPresentQuietly("k")).isEqualTo("v");
         pause(SHORT.plusMillis(500).toMillis());
@@ -969,7 +1464,7 @@ public class InternalCoreTest {
         assertThat(cache.policy().getIfPresentQuietly("k")).isNull();
         assertThat(cache.distributedPolicy().store().get("k")).isNull();
         assertThat(cache.distributedPolicy().store().get("other")).isNotNull();
-        assertThat(plain().distributedPolicy().store().maximumAgePerEntry()).as("not with a maximum age for all")
+        assertThat(plain().distributedPolicy().store().expireEverywhereVariably()).as("not with a maximum age for all")
                 .isEmpty();
     }
 
@@ -980,7 +1475,7 @@ public class InternalCoreTest {
                         .withValueSerializer(StringSerializer.ofString()))
                 .withCaffeine(CaffeineConfigurer::recordStats)
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAgePerEntry((key, value) -> byKey(key))
+                        .expireEverywhereAfter(DistributedExpiry.writing((key, value) -> byKey(key)))
                         .withMaintenanceInterval(Duration.ofMillis(200)))
                 .build();
         closeables.add(writer);
@@ -1020,7 +1515,7 @@ public class InternalCoreTest {
         DistributedCache<String, Long> cache = DistributedCaffeine.<String, Long>newBuilder(backend::open)
                 .withSerializers(serializers -> serializers.withValueSerializer(StringSerializer.ofLong()))
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(LONG).withMaximumSize(10))
+                        .expireEverywhereAfterWrite(LONG).withMaximumSize(10))
                 .build();
         closeables.add(cache);
 
@@ -1391,7 +1886,7 @@ public class InternalCoreTest {
         DistributedCache<String, String> cache = DistributedCaffeine.newBuilder(offered(delaying))
                 .withSerializers(serializers -> serializers.withValueSerializer(StringSerializer.ofString()))
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(LONG).withMaximumSize(10)).build();
+                        .expireEverywhereAfterWrite(LONG).withMaximumSize(10)).build();
         closeables.add(cache);
 
         CompletableFuture<Void> slow = CompletableFuture.runAsync(() -> cache.put("k", "slow"), background);
@@ -1433,7 +1928,7 @@ public class InternalCoreTest {
                 .withSerializers(serializers -> serializers.withValueSerializer(StringSerializer.ofString()))
                 .withDistributionMode(DistributionMode.NONE)
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(LONG).withMaximumSize(10)).build();
+                        .expireEverywhereAfterWrite(LONG).withMaximumSize(10)).build();
         closeables.add(cache);
 
         CompletableFuture<Void> invalidating = CompletableFuture.runAsync(() -> cache.invalidate("k"), background);
@@ -1855,12 +2350,12 @@ public class InternalCoreTest {
         Adapter<String, String> adapter = adapter();
         DistributedCache<String, String> cache = DistributedCaffeine.newBuilder(adapter)
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(LONG).withMaximumSize(10)).build();
+                        .expireEverywhereAfterWrite(LONG).withMaximumSize(10)).build();
         cache.put("k", "v");
 
         DistributedCaffeine<String, String> second = DistributedCaffeine.newBuilder(adapter)
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(LONG).withMaximumSize(10));
+                        .expireEverywhereAfterWrite(LONG).withMaximumSize(10));
         assertThatThrownBy(second::build).isInstanceOf(IllegalStateException.class).hasMessageContaining("adapter");
 
         cache.close();
@@ -1881,7 +2376,7 @@ public class InternalCoreTest {
         assertThat(cache.distributedPolicy().synchronizationState()).isEqualTo(SynchronizationState.CLOSED);
         DistributedCache<String, String> again = DistributedCaffeine.newBuilder(adapter)
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(LONG).withMaximumSize(10)).build();
+                        .expireEverywhereAfterWrite(LONG).withMaximumSize(10)).build();
         closeables.add(again);
         assertThat(again.getIfPresent("k")).isEqualTo("v");
     }
@@ -1897,12 +2392,12 @@ public class InternalCoreTest {
 
         DistributedCaffeine<String, String> builder = DistributedCaffeine.newBuilder(failing)
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(LONG).withMaximumSize(10));
+                        .expireEverywhereAfterWrite(LONG).withMaximumSize(10));
         assertThatThrownBy(builder::build).isInstanceOf(StoreException.class);
         faults.setDown(false);
         DistributedCache<String, String> cache = DistributedCaffeine.newBuilder(adapter())
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(LONG).withMaximumSize(10)).build();
+                        .expireEverywhereAfterWrite(LONG).withMaximumSize(10)).build();
         closeables.add(cache);
     }
 

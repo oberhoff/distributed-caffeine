@@ -104,7 +104,7 @@ public final class RefillBenchmark {
         Instance instance = new Instance(DistributedCaffeine.newBuilder(adapter)
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(10_000_000))
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(10_000_000))
                 .withDistributionMode(mode)
                 .build(), reads, rows);
         // closed by the scenario; also here, should a scenario fail before

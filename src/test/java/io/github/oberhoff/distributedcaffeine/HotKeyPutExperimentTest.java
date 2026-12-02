@@ -78,7 +78,7 @@ class HotKeyPutExperimentTest {
                             .withValueSerializer(StringSerializer.ofString()))
                     .withCaffeine(CaffeineConfigurer::recordStats)
                     .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                            .withMaximumAge(Duration.ofHours(1)))
+                            .expireEverywhereAfterWrite(Duration.ofHours(1)))
                     .build());
         }
         AtomicLong puts = new AtomicLong();

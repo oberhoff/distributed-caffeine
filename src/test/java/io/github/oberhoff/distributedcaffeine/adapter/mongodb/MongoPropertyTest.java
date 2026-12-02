@@ -54,6 +54,16 @@ abstract class MongoPropertyTest {
         assertThat(new InternalPropertyTest().run(seed, new MongoBackend(), 25)).as("phases checked").isEqualTo(25);
     }
 
+    // the store's expiry per entry renewed by reads (DistributedExpiry#accessing): puts deciding on what each key
+    // holds, rows renewed by a silent touch, values expiring in the store, all while the instances work
+    @ParameterizedTest
+    @ValueSource(longs = {1, 2})
+    void with_an_expiry_renewed_by_reads_the_store_stays_fresh_and_every_instance_converges(long seed)
+            throws Exception {
+        assertThat(new InternalPropertyTest().runRenewingOnRead(seed, new MongoBackend(), 25))
+                .as("rows renewed by reads").isPositive();
+    }
+
     private static final class MongoBackend implements PropertyBackend {
 
         private final MongoTestDatabase database = MongoTestDatabase.get();

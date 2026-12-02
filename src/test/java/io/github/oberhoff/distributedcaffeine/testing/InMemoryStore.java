@@ -23,6 +23,7 @@ import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
 import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
+import io.github.oberhoff.distributedcaffeine.spi.Touch;
 import io.github.oberhoff.distributedcaffeine.spi.VersionsResult;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
@@ -74,6 +75,12 @@ public final class InMemoryStore implements Store, ChangeFeed, ChangeScan {
     public long countValues(Duration maxAge) {
         checkOpen();
         return table.countValues(requireNonNull(maxAge));
+    }
+
+    @Override
+    public int touch(Collection<Touch> touches) {
+        checkOpen();
+        return table.touch(requireNonNull(touches));
     }
 
     @Override

@@ -20,7 +20,9 @@ import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 
 import static java.util.Objects.requireNonNull;
 
@@ -52,12 +54,106 @@ final class InternalValue<V> {
     private final long age;
     // when this copy was installed and last read, by Caffeine's ticker: the fixed expiry InternalExpiry emulates
     private volatile long installedAt;
+    // when the store call it came from was sent, a write of this instance's (written) or the read that found it
+    // (readSince), from which its time counts: the store measures the row at or after it, so the copy ends no later
+    // than its row however long the answer and the install took; set before the copy is shared
+    private long sentAt = Long.MAX_VALUE;
     private volatile long accessedAt;
     // the row's own maximum age (Row#expiresAfter, in nanoseconds), counted from its write like the age: the copy goes
     // when the age reaches it, as the store's maximum age caps every copy (InternalExpiry); NONE for a row without
     // one. For a copy of this instance's own write, the one the write carried (Write#expiresAfter), which the store
     // applies whatever the row held
     private final long lifetime;
+    // the store's expiry per entry on reads (DistributedExpiry#expireAfterRead), by L1's ticker (InternalExpiry): the
+    // extension reads made and its renewal (null until the first read extends this copy), and until when a shorter
+    // read cut this copy alone, Long.MAX_VALUE where none did
+    // published once, by compare-and-set (extending), and thread-safe itself (its fields volatile, raised by
+    // compare-and-set): the reference volatile is all it needs, which Sonar's rule cannot see
+    @SuppressWarnings("java:S3077")
+    private volatile @Nullable Extension extension;
+    // field updaters rather than VarHandles, which Lincheck's model checker does not support
+    @SuppressWarnings("rawtypes") // the class literal names no type argument
+    private static final AtomicReferenceFieldUpdater<InternalValue, @Nullable Extension> EXTENSION_UPDATER =
+            AtomicReferenceFieldUpdater.newUpdater(InternalValue.class, Extension.class, "extension");
+    private volatile long cutAt = Long.MAX_VALUE;
+
+    /**
+     * A copy's extension by reads and its renewal in the store (DistributedExpiry#expireAfterRead), apart from the
+     * value: a renewal pending for a copy evicted since its read keeps this, a few dozen bytes, not the value
+     * (InternalRenewals). The version and the row's end as read or written are the copy's; until when this instance
+     * renewed the row (0: never), and until when reads extended the copy with its renewal pending (0: none, and past
+     * the row's time only while it is pending), by L1's ticker.
+     */
+    static final class Extension {
+
+        private static final AtomicLongFieldUpdater<Extension> EXTENDED_UNTIL =
+                AtomicLongFieldUpdater.newUpdater(Extension.class, "extendedUntil");
+
+        private final long version;
+        private final long baseEnd;
+        private volatile long renewedUntil;
+        private volatile long extendedUntil;
+        // the row's end as a check read it, where that was earlier than this copy counted on (cap): a renewal of its
+        // own lost in a failover; Long.MAX_VALUE where none, and lifted by the next renewal applied
+        private volatile long cappedAt = Long.MAX_VALUE;
+
+        Extension(long version, long baseEnd) {
+            this.version = version;
+            this.baseEnd = baseEnd;
+        }
+
+        long version() {
+            return version;
+        }
+
+        long renewedUntil() {
+            return renewedUntil;
+        }
+
+        long extendedUntil() {
+            return extendedUntil;
+        }
+
+        // when the row ends by its own time, as read or written, or renewed here (Long.MAX_VALUE: none of its own)
+        long rowEnd() {
+            long end = baseEnd == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(baseEnd, renewedUntil);
+            return Math.min(end, cappedAt);
+        }
+
+        // a read extended the copy until then, its renewal pending; never shortened by a later, shorter one.
+        // Lock-free, as every read of a hot key extends it: raised to the later of the two by compare-and-set
+        void extend(long until) {
+            long current = EXTENDED_UNTIL.get(this);
+            while (until > current && !EXTENDED_UNTIL.compareAndSet(this, current, until)) {
+                current = EXTENDED_UNTIL.get(this);
+            }
+        }
+
+        // the row renewed until then: the extension made good. One writer, the renewal call in flight
+        // (InternalRenewals has one at a time), so no compare-and-set
+        void renewed(long until) {
+            if (until > renewedUntil) {
+                renewedUntil = until;
+            }
+            cappedAt = Long.MAX_VALUE;
+        }
+
+        // the row read ends earlier than this copy counts on: a renewal the store no longer has (a failover lost the
+        // touch). The copy capped to the row's end; an extension already renewed goes with it (its renewal was the
+        // one lost), one still pending stays, its renewal to come. A cap read before a renewal applied after it only
+        // makes the copy end early
+        void cap(long rowEnd) {
+            if (extendedUntil <= renewedUntil) {
+                extendedUntil = 0;
+            }
+            cappedAt = rowEnd;
+        }
+
+        // the renewal failed: the copy back to its row's time
+        void fallBack() {
+            extendedUntil = 0;
+        }
+    }
 
     InternalValue(V value, long version, int epoch) {
         this(value, version, epoch, Duration.ZERO);
@@ -87,9 +183,19 @@ final class InternalValue<V> {
     // no expiry of the row's own: only the store's maximum age caps the copy
     static final long NONE = -1;
 
-    // a copy of this instance's write of the value, with the maximum age of its own the write carried (see lifetime)
-    static <V> InternalValue<V> written(V value, long version, int epoch, Write write) {
-        return new InternalValue<>(value, version, epoch, Duration.ZERO, write.expiresAfter());
+    // a copy of this instance's write of the value, with the maximum age of its own the write carried (see lifetime),
+    // its time counted from when the write was sent (sentAt, this instance's clock): the store starts the row's time
+    // when it applies the write, after that, so the copy ends no later than its row, however long the answer took
+    static <V> InternalValue<V> written(V value, long version, int epoch, Write write, long sentAt) {
+        InternalValue<V> written = new InternalValue<>(value, version, epoch, Duration.ZERO, write.expiresAfter());
+        written.sentAt = sentAt;
+        return written;
+    }
+
+    // a copy of a row read: its time counted from when the read was sent (see sentAt)
+    InternalValue<V> readSince(long sentAt) {
+        this.sentAt = sentAt;
+        return this;
     }
 
     // the same value with another version and epoch, its expiry kept (a refresh confirming the copy held)
@@ -150,13 +256,53 @@ final class InternalValue<V> {
     }
 
     void installed(long ticks) {
-        installedAt = ticks;
+        installedAt = Math.min(ticks, sentAt);
         accessedAt = ticks;
     }
 
     void accessed(long ticks) {
         accessedAt = ticks;
     }
+
+    long renewedUntil() {
+        Extension current = extension;
+        return current == null ? 0 : current.renewedUntil();
+    }
+
+    long extendedUntil() {
+        Extension current = extension;
+        return current == null ? 0 : current.extendedUntil();
+    }
+
+    @Nullable Extension extension() {
+        return extension;
+    }
+
+    // the extension, made by the first read extending this copy: after its install, so the row's end is known
+    Extension extending() {
+        Extension current = extension;
+        if (current == null) {
+            EXTENSION_UPDATER.compareAndSet(this, null, new Extension(version, InternalExpiry.baseEnd(this)));
+            current = requireNonNull(extension);
+        }
+        return current;
+    }
+
+    long cutAt() {
+        return cutAt;
+    }
+
+    // a read extended this copy until then (Extension#extend), any cut lifted
+    void extend(long until) {
+        extending().extend(until);
+        cutAt = Long.MAX_VALUE;
+    }
+
+    // a shorter read: this copy alone goes then
+    void cut(long until) {
+        cutAt = until;
+    }
+
 
     // binds the user key of the entry this value is held under; a lookup key binds nothing
     InternalValue<V> bind(InternalKey<?> internalKey) {

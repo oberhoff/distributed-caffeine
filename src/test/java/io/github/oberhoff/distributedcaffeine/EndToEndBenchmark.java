@@ -103,7 +103,7 @@ public final class EndToEndBenchmark {
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
                 .withCaffeine(CaffeineConfigurer::recordStats)
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(10_000_000));
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(10_000_000));
     }
 
     // the store, measured: every call's time added up (a proxy with every interface the store has, feed and scan)

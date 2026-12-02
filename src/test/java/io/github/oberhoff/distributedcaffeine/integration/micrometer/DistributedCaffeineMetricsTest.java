@@ -19,7 +19,9 @@ import io.github.oberhoff.distributedcaffeine.CaffeineConfigurer;
 import io.github.oberhoff.distributedcaffeine.DistributedAsyncCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
+import io.github.oberhoff.distributedcaffeine.DistributedExpiry;
 import io.github.oberhoff.distributedcaffeine.DistributedStats;
+import io.github.oberhoff.distributedcaffeine.DistributionMode;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.micrometer.core.instrument.FunctionTimer;
@@ -32,14 +34,17 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.UnaryOperator;
+import java.util.stream.Collectors;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -78,7 +83,7 @@ class DistributedCaffeineMetricsTest {
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(Duration.ofHours(1)).withMaximumSize(1_000));
+                        .expireEverywhereAfterWrite(Duration.ofHours(1)).withMaximumSize(1_000));
     }
 
     private DistributedCache<String, String> cache() {
@@ -133,20 +138,85 @@ class DistributedCaffeineMetricsTest {
                 .containsAll(Tags.of("cache", "products", "region", "eu")));
     }
 
-    @Test
-    void every_count_of_the_distributed_stats_has_a_meter() {
-        DistributedCaffeineMetrics.monitor(registry, cache(), "products");
+    // what a dashboard or an alert watches, bound always (with recorded stats)
+    private static final Set<String> ALWAYS = Set.of("cache.synchronization.state", "cache.store.size",
+            "cache.store.reads", "cache.store.writes", "cache.store.gets", "cache.source.loads", "cache.store.failures",
+            "cache.store.guard.opens", "cache.store.unreadable.rows", "cache.clock.ahead");
+    // the features' meters, bound where the cache was built with them
+    private static final Set<String> FEATURES = Set.of("cache.messages", "cache.copies.dropped", "cache.gaps",
+            "cache.interruptions", "cache.population.reads", "cache.negative.hits", "cache.store.maintenance",
+            "cache.store.renewals", "cache.store.expiry.reads");
+    // the counts behind the meters, and those deliberately without one (diagnosis, read from distributedStats())
+    private static final Set<String> METERED = Set.of("storeReadCount", "totalStoreReadTime", "storeWriteCount",
+            "totalStoreWriteTime", "storeHitCount", "storeMissCount", "sourceLoadCount", "sourceReloadCount",
+            "storeFailureCount", "guardOpenCount", "unreadableRowCount", "clockAheadCount", "writtenMessageCount",
+            "invalidatedMessageCount", "expiredMessageCount", "invalidatedAllMessageCount", "replacedCount",
+            "invalidatedCount", "expiredCount", "gapCount", "interruptionCount", "silenceCount", "populationReadCount",
+            "negativeHitCount", "maintenanceExpiredCount", "maintenancePrunedCount", "renewedCount",
+            "renewalRefusedCount", "renewalFailedCount", "expiryReadCount");
+    private static final Set<String> WITHOUT_METER = Set.of("putCount", "conditionalWriteCount", "conflictCount",
+            "versionRefusalCount", "unknownOutcomeCount", "refusedCount", "ignoredMessageCount", "revalidatedCount",
+            "revalidationKeptCount", "revalidationDroppedCount", "uncachedLoadCount");
 
-        long meters = registry.getMeters().stream()
-                .map(meter -> meter.getId().getName())
-                .filter(name -> !LOCAL.contains(name) && !name.equals("cache.synchronization.state")
-                        && !name.equals("cache.store.size"))
-                .count();
-        long counts = Arrays.stream(DistributedStats.class.getMethods())
+    private Set<String> distributedMeters() {
+        return registry.getMeters().stream().map(meter -> meter.getId().getName())
+                .filter(name -> !LOCAL.contains(name)).collect(Collectors.toSet());
+    }
+
+    // a cache using none of the features: the meters watched always, none of a feature that would stay zero
+    @Test
+    void without_the_features_binds_only_the_meters_watched_always() {
+        DistributedCache<String, String> cache = track(DistributedCaffeine.<String, String>newBuilder(
+                        settings -> database.openStore("cache"))
+                .withCaffeine(CaffeineConfigurer::recordStats)
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withDistributionMode(DistributionMode.NONE)
+                .build());
+
+        DistributedCaffeineMetrics.monitor(registry, cache, "products");
+
+        assertThat(distributedMeters()).isEqualTo(ALWAYS);
+    }
+
+    // a cache using every feature: the meters of each beside them, interruptions by cause
+    @Test
+    void with_every_feature_binds_its_meters_too() {
+        DistributedCache<String, String> cache = track(DistributedCaffeine.<String, String>newBuilder(
+                        settings -> database.openStore("cache"))
+                .withCaffeine(CaffeineConfigurer::recordStats)
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withDistributionMode(DistributionMode.UPDATE)
+                .withNegativeCaching(Duration.ofMinutes(1))
+                .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
+                        .expireEverywhereAfter(DistributedExpiry.accessing((key, value) -> Duration.ofHours(1)))
+                        .expireEverywhereAfterWrite(Duration.ofHours(2)).withMaximumSize(1_000))
+                .build());
+
+        DistributedCaffeineMetrics.monitor(registry, cache, "products");
+
+        Set<String> expected = new HashSet<>(ALWAYS);
+        expected.addAll(FEATURES);
+        assertThat(distributedMeters()).isEqualTo(expected);
+        assertThat(count("cache.interruptions", "cause", "lost")).isZero();
+        assertThat(count("cache.interruptions", "cause", "silent")).isZero();
+        assertThat(count("cache.store.maintenance", "kind", "expired")).isZero();
+        assertThat(count("cache.store.maintenance", "kind", "pruned")).isZero();
+    }
+
+    // every count is decided: behind a meter, or explaining what happened and read from distributedStats() without
+    // one, so that a new count is not left out by accident
+    @Test
+    void every_count_has_a_meter_or_is_kept_for_diagnosis() {
+        Set<String> counts = Arrays.stream(DistributedStats.class.getMethods())
                 .filter(method -> method.getReturnType() == long.class && method.getParameterCount() == 0)
-                .count();
-        // a timer takes a count and a time, and revalidatedCount is the sum of the kept and the dropped
-        assertThat(meters).isEqualTo(counts - 2 - 1);
+                .map(Method::getName).collect(Collectors.toSet());
+
+        Set<String> decided = new HashSet<>(METERED);
+        decided.addAll(WITHOUT_METER);
+        assertThat(counts).isEqualTo(decided);
+        assertThat(METERED).doesNotContainAnyElementsOf(WITHOUT_METER);
     }
 
     @Test
@@ -167,7 +237,7 @@ class DistributedCaffeineMetricsTest {
         DistributedCaffeineMetrics.monitor(registry, cache, "products");
         cache.put("k", "v");
         assertThat(cache.getIfPresent("k")).isEqualTo("v");
-        double puts = count("cache.store.puts");
+        double writes = writes();
 
         cache.close();
 
@@ -177,7 +247,7 @@ class DistributedCaffeineMetricsTest {
         }
         assertThat(state("closed")).isEqualTo(1);
         assertThat(state("synchronized")).isZero();
-        assertThat(count("cache.store.puts")).isEqualTo(puts).isEqualTo(1);
+        assertThat(writes()).as("the last count, the put among them").isEqualTo(writes).isPositive();
         assertThat(registry.get("cache.gets").tags("cache", "products", "result", "hit").functionCounter().count())
                 .isEqualTo(1);
     }
@@ -189,8 +259,13 @@ class DistributedCaffeineMetricsTest {
         assertThat(DistributedCaffeineMetrics.monitor(registry, cache, "products")).isSameAs(cache);
         cache.synchronous().put("k", "v");
 
-        assertThat(count("cache.store.puts")).isEqualTo(1);
+        assertThat(writes()).as("the put").isPositive();
         assertThat(state("synchronized")).isEqualTo(1);
+    }
+
+    // the write calls that reached the store (a put, and the heartbeat's beats)
+    private double writes() {
+        return registry.get("cache.store.writes").tags("cache", "products").functionTimer().count();
     }
 
     @Test

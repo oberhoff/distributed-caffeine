@@ -99,6 +99,40 @@ class InternalDeliveryTest {
         assertThat(events).endsWith("messages 1");
     }
 
+    // a write storm on few keys: compacted to the newest message per key and kind, nothing dropped, no gap; never
+    // across a marker, and a key's kinds kept apart (an expiry may be ignored where a write is not)
+    @Test
+    void a_cache_behind_on_few_keys_compacts_to_the_newest_message_per_key_and_kind() {
+        List<List<Change>> delivered = new ArrayList<>();
+        InternalDelivery compacting = new InternalDelivery("test", executor, delivered::add,
+                () -> events.add("gap"), () -> events.add("lost"));
+        compacting.onChanges(List.of(new Change(Change.Kind.EXPIRED, "h0", 1)));
+        for (int index = 0; index <= InternalDelivery.MAXIMUM_PENDING / 2; index++) {
+            compacting.onChanges(List.of(new Change(Change.Kind.WRITTEN, "h" + index % 10, index + 2L)));
+        }
+        compacting.onLost(new IllegalStateException("lost"));
+        for (int index = 0; index <= InternalDelivery.MAXIMUM_PENDING / 2; index++) {
+            compacting.onChanges(List.of(new Change(Change.Kind.WRITTEN, "h" + index % 10, 1_000_000L + index)));
+        }
+
+        executor.runAll();
+
+        assertThat(events).as("no gap, the marker kept").containsExactly("lost");
+        assertThat(delivered).hasSize(2);
+        List<Change> before = delivered.get(0);
+        assertThat(before).as("ten keys written, one expired, before the marker").hasSize(11);
+        assertThat(before.get(0)).isEqualTo(new Change(Change.Kind.EXPIRED, "h0", 1));
+        assertThat(before).as("in version order").isSortedAccordingTo(
+                java.util.Comparator.comparingLong(Change::version));
+        assertThat(before.get(10).version()).as("the newest write")
+                .isEqualTo(InternalDelivery.MAXIMUM_PENDING / 2 + 2L);
+        // compacted once past the bound: the newest per key, and the two arriving after it as they came
+        assertThat(delivered.get(1)).as("after the marker").hasSize(12)
+                .allMatch(change -> change.version() >= 1_000_000L)
+                .contains(new Change(Change.Kind.WRITTEN, "h0", 1_000_000L + InternalDelivery.MAXIMUM_PENDING / 2));
+        assertThat(compacting.isIdle()).isTrue();
+    }
+
     @Test
     void an_executor_refusing_the_drain_does_not_fail_the_stores_listening_thread() {
         Executor refusing = command -> {

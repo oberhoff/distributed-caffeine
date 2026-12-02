@@ -196,6 +196,36 @@ public final class InMemoryDatabase {
     }
 
     /**
+     * How long ago, on the store's clock, the row of the hash in the table passed its own expiry time
+     * ({@code Write#expiresAfter}, as renewed by {@code Store#touch}), where it holds this value: for tests checking
+     * that no instance serves a value its row has ended. Negative while the time is still ahead.
+     *
+     * @param table the table
+     * @param hash  the hash of the key
+     * @param value the value served, serialized
+     * @return the microseconds past the row's own expiry time, or null where the row holds another value, none, or no
+     * expiry time of its own
+     */
+    public @Nullable Long pastOwnEndMicros(String table, String hash, byte[] value) {
+        InMemoryTable held = tables.get(table);
+        return held == null ? null : held.pastOwnEndMicros(hash, value);
+    }
+
+    /**
+     * Returns the updates since the last call that replaced a value still live by its own expiry time and ended more
+     * than the tolerance later than it, described, for an expiry keeping a value's time on updates
+     * ({@code DistributedExpiry#creating}), which never writes one.
+     *
+     * @param table           the table
+     * @param toleranceMicros how much later an update may end: the store's clock's resolution
+     * @return the updates found, empty if none
+     */
+    public List<String> takeLaterEnds(String table, long toleranceMicros) {
+        InMemoryTable held = tables.get(table);
+        return held == null ? List.of() : held.takeLaterEnds(toleranceMicros);
+    }
+
+    /**
      * Fails over to a replica that lacks the writes of the last window, as a store replicating asynchronously does
      * (MongoDB with {@code w:1}, Redis): every row goes back to its state before the window (to older versions, or
      * missing), the messages not delivered yet are lost, and every subscription is told about a gap. The store's own

@@ -26,6 +26,7 @@ import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
 import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.spi.Touch;
 import io.github.oberhoff.distributedcaffeine.spi.VersionsResult;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
@@ -44,6 +45,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -60,7 +62,7 @@ import static java.util.Objects.requireNonNull;
  * row of at all), so what is held is checked against the store (found with MySQL's asynchronous replication, VISION.md
  * "MariaDB and MySQL"); a store noticing another server answering fails its scan once for that reason. A write of this
  * instance that may have committed too late for every poll (its call slower than the overlap, or its outcome unknown)
- * is touched again: its keys rewritten as they are, conditionally on their version, so that a poll finds them. Every
+ * is written again: its keys rewritten as they are, conditionally on their version, so that a poll finds them. Every
  * other call passes through.
  *
  * @author Andreas Oberhoff
@@ -126,6 +128,12 @@ final class InternalPollingStore implements Store, ChangeFeed {
         return store.countValues(maxAge);
     }
 
+    // silent, so nothing for a poll to miss: passes through
+    @Override
+    public int touch(Collection<Touch> touches) {
+        return store.touch(touches);
+    }
+
     @Override
     public int pruneToSize(long maxSize, Duration minAge, int limit) {
         return store.pruneToSize(maxSize, minAge, limit);
@@ -151,23 +159,23 @@ final class InternalPollingStore implements Store, ChangeFeed {
         store.close();
     }
 
-    // writes: timed, and touched again if a poll may have missed them
+    // writes: timed, and rewritten if a poll may have missed them
 
     @Override
     public WriteResult write(Collection<Write> writes) {
         Set<String> hashes = new LinkedHashSet<>();
         writes.forEach(write -> hashes.add(write.hash()));
-        return touchingIfLate(hashes, () -> store.write(writes));
+        return rewritingIfLate(hashes, () -> store.write(writes));
     }
 
-    // never touched: every scan reports the control row, whatever its write time (ChangeScan), so a poll finds it
+    // never rewritten: every scan reports the control row, whatever its write time (ChangeScan), so a poll finds it
     // however late it commits
     @Override
     public WriteResult writeControl(Write control, Instant before) {
         return store.writeControl(control, before);
     }
 
-    // which rows it expired is not returned: if late, the expired rows of the window are touched
+    // which rows it expired is not returned: if late, the expired rows of the window are rewritten
     @Override
     public int expire(Duration maxAge, long version, int limit) {
         long start = environment.nanoTime();
@@ -175,13 +183,13 @@ final class InternalPollingStore implements Store, ChangeFeed {
             int expired = store.expire(maxAge, version, limit);
             Duration took = Duration.ofNanos(environment.nanoTime() - start);
             if (took.compareTo(overlap) > 0) {
-                touchLater(Duration.ZERO, () -> expiredWithin(took.plus(overlap)));
+                rewriteLater(Duration.ZERO, () -> expiredWithin(took.plus(overlap)));
             }
             return expired;
         } catch (StoreException e) {
             if (e.isOutcomeUnknown()) {
                 Duration window = timeout.multipliedBy(2).plus(overlap);
-                touchLater(timeout.multipliedBy(2), () -> expiredWithin(window));
+                rewriteLater(timeout.multipliedBy(2), () -> expiredWithin(window));
             }
             throw e;
         }
@@ -192,21 +200,21 @@ final class InternalPollingStore implements Store, ChangeFeed {
                 .map(change -> requireNonNull(change.hash())).collect(Collectors.toCollection(LinkedHashSet::new));
     }
 
-    private <T> T touchingIfLate(Set<String> hashes, Supplier<T> write) {
+    private <T> T rewritingIfLate(Set<String> hashes, Supplier<T> write) {
         long start = environment.nanoTime();
         try {
             T result = write.get();
             if (environment.nanoTime() - start > overlap.toNanos()) {
-                // returned: committed, but maybe after a poll's window. Touched before the write returns, as part of
-                // it, not in the background: an invalidateAll its caller issues afterwards then comes after the touch,
-                // which in the background could rewrite rows after it and bring them back (found on MariaDB and MySQL,
-                // a large putAll; see touchValues for one running concurrently)
-                touchNow(hashes);
+                // returned: committed, but maybe after a poll's window. Rewritten before the write returns, as part of
+                // it, not in the background: an invalidateAll its caller issues afterwards then comes after the
+                // rewrite, which in the background could rewrite rows after it and bring them back (found on MariaDB
+                // and MySQL, a large putAll; see rewriteValues for one running concurrently)
+                rewriteNow(hashes);
             }
             return result;
         } catch (StoreException e) {
             if (e.isOutcomeUnknown()) {
-                touchLater(timeout.multipliedBy(2), () -> hashes); // by then it has landed or never will
+                rewriteLater(timeout.multipliedBy(2), () -> hashes); // by then it has landed or never will
             }
             throw e;
         }
@@ -216,49 +224,50 @@ final class InternalPollingStore implements Store, ChangeFeed {
     // announces itself, a deleted row has nothing to announce, a row hidden by the cut-off stays hidden (rewritten, it
     // would come back); best effort, a failure only leaves what the overlap left. Never the control row: every scan
     // reports it, whatever its write time (ChangeScan), so a poll finds it however late it commits. Rewriting it would
-    // give it a new write time and hide every row written since (found 2026-11-12 with the touch this replaced)
-    @SuppressWarnings("FutureReturnValueIgnored") // the delayed touch is scheduled for its effect, never cancelled
-    private void touchLater(Duration delay, Supplier<Set<String>> hashes) {
-        Runnable touch = () -> {
+    // give it a new write time and hide every row written since (found 2026-11-12 with the rewrite this replaced)
+    @SuppressWarnings("FutureReturnValueIgnored") // the delayed rewrite is scheduled for its effect, never cancelled
+    private void rewriteLater(Duration delay, Supplier<Set<String>> hashes) {
+        Runnable rewrite = () -> {
             try {
-                touch(hashes.get());
+                rewrite(hashes.get());
             } catch (RuntimeException e) {
-                // the store does not answer: the late write stays unannounced, as it would without the touch
+                // the store does not answer: the late write stays unannounced, as it would without the rewrite
             }
         };
         if (delay.isZero()) {
-            execute(touch);
+            execute(rewrite);
         } else {
-            InternalMaintenance.schedule(environment, () -> execute(touch), delay);
+            InternalMaintenance.schedule(environment, () -> execute(rewrite), delay);
         }
     }
 
-    // best effort, as touchLater: a store not answering leaves the late write unannounced, as it would without the touch
-    private void touchNow(Set<String> hashes) {
+    // best effort, as rewriteLater: a store not answering leaves the late write unannounced, as it would without the
+    // rewrite
+    private void rewriteNow(Set<String> hashes) {
         try {
-            touch(hashes);
+            rewrite(hashes);
         } catch (RuntimeException e) {
-            // the store does not answer: the late write stays unannounced, as it would without the touch
+            // the store does not answer: the late write stays unannounced, as it would without the rewrite
         }
     }
 
-    private void touch(Set<String> hashes) {
+    private void rewrite(Set<String> hashes) {
         Set<String> values = new LinkedHashSet<>(hashes);
         values.remove(Store.CONTROL_HASH);
         if (!values.isEmpty()) {
-            touchValues(values);
+            rewriteValues(values);
         }
     }
 
-    // value rows and tombstones as they are now; the control row is read only to leave the rows it hides alone.
-    // An invalidateAll landing between that read and the rewrite (here or on any instance) would otherwise let the
-    // rewrite give rows written before it a write time after it, and bring them back after invalidateAll returned
-    // (found by InternalCoreTest on MariaDB and MySQL, a large putAll touched while it ran). So the control row is read
-    // again after the rewrite, as a load checks the cut-off after its write: if it moved, every row the rewrite
-    // applied is invalidated, conditionally on the version it applied, so that a newer write meanwhile stays. Where
-    // the new cut-off is a backdated one, which may not have hidden the row, that costs a load of it, never a value
-    // that should be gone
-    private void touchValues(Set<String> hashes) {
+    // value rows and tombstones as they are now; the control row is read only to leave the rows it hides alone. An
+    // invalidateAll landing between that read and the rewrite (here or on any instance) would otherwise let the rewrite
+    // give rows written before it a write time after it, and bring them back after invalidateAll returned (found by
+    // InternalCoreTest on MariaDB and MySQL, a large putAll rewritten while it ran). So the control row is read again
+    // after the rewrite, as a load checks the cut-off after its write: if it moved, every row the rewrite applied is
+    // invalidated, conditionally on the version it applied, so that a newer write meanwhile stays. Where the new
+    // cut-off is a backdated one, which may not have hidden the row, that costs a load of it, never a value that should
+    // be gone
+    private void rewriteValues(Set<String> hashes) {
         List<String> toRead = new ArrayList<>(hashes);
         toRead.add(Store.CONTROL_HASH);
         Map<String, Row> read = store.read(toRead, Duration.ofNanos(Long.MAX_VALUE));
@@ -293,7 +302,7 @@ final class InternalPollingStore implements Store, ChangeFeed {
 
     // a row written again as it is, at a version above its own and only if it still has that version: a newer write
     // announces itself, a deleted row has nothing to announce. A value's own maximum age goes with it, what was left
-    // of it when read (StoreConfigurer#withMaximumAgePerEntry)
+    // of it when read (StoreConfigurer#expireEverywhereAfter)
     private Write rewrite(String hash, Row row) {
         long version = clock.next(row.version());
         byte[] value = row.value();
@@ -341,20 +350,24 @@ final class InternalPollingStore implements Store, ChangeFeed {
 
         private final ChangeListener listener;
         private final AtomicReference<@Nullable ScheduledFuture<?>> task = new AtomicReference<>();
-        // guarded by this: when the last successful poll began (the environment's nanoTime), and whether delivery was
-        // reported lost (no further polls until resumed)
-        @GuardedBy("this")
+        // a ReentrantLock rather than the monitor: a poll queries the store under it, and on Java 21 to 23 a virtual
+        // thread (the store executor may run on them) blocked inside a monitor pins its carrier (JEP 491 lifted it in
+        // 24)
+        private final ReentrantLock lock = new ReentrantLock();
+        // guarded by the lock: when the last successful poll began (the environment's nanoTime), and whether delivery
+        // was reported lost (no further polls until resumed)
+        @GuardedBy("lock")
         private long polled;
-        @GuardedBy("this")
+        @GuardedBy("lock")
         private boolean lost;
-        // whether a poll failed since the last successful one (a gap to report): written under this, read without it,
-        // as every read of the core asks (isFailing), and must not wait for a poll in progress
+        // whether a poll failed since the last successful one (a gap to report): written under the lock, read without
+        // it, as every read of the core asks (isFailing), and must not wait for a poll in progress
         private volatile boolean failed;
-        // guarded by this: the changes delivered while a poll can still report them again (within its overlap), by
+        // guarded by the lock: the changes delivered while a poll can still report them again (within its overlap), by
         // hash: the version and when the poll began. Each change is delivered once: one reported again carries
         // nothing new, and as a message it would drop an operation in flight on its key (which cannot compare
         // versions yet), and the control row's would make the core look at it again
-        @GuardedBy("this")
+        @GuardedBy("lock")
         private final Map<String, Delivered> delivered = new HashMap<>();
         private volatile boolean closed;
 
@@ -387,7 +400,8 @@ final class InternalPollingStore implements Store, ChangeFeed {
             // the failure that began a run of failed polls, logged once, as the poll succeeding again is
             RuntimeException began = null;
             boolean gap = false;
-            synchronized (this) {
+            lock.lock();
+            try {
                 if (closed || lost) {
                     return;
                 }
@@ -421,6 +435,8 @@ final class InternalPollingStore implements Store, ChangeFeed {
                         failure = e;
                     }
                 }
+            } finally {
+                lock.unlock();
             }
             if (began != null) {
                 LOGGER.log(System.Logger.Level.WARNING, name + ": Polling the store for changes failed; changes may "
@@ -448,10 +464,13 @@ final class InternalPollingStore implements Store, ChangeFeed {
             }
             probe();
             boolean restart;
-            synchronized (this) {
+            lock.lock();
+            try {
                 restart = lost;
                 lost = false;
                 polled = environment.nanoTime();
+            } finally {
+                lock.unlock();
             }
             if (restart) {
                 schedule();

@@ -33,6 +33,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -51,7 +52,10 @@ final class LettuceConnection implements AutoCloseable {
 
     private final Supplier<StatefulConnection<byte[], byte[]>> opener;
     private final Duration timeout;
-    private final Object lock = new Object();
+    // a ReentrantLock rather than a monitor: a connect under it waits up to the connect timeout, and on Java 21 to 23 a
+    // virtual thread waiting for a monitor, or blocked inside one, pins its carrier (JEP 491 lifted it in 24); the
+    // commands waiting for a reconnect could take every carrier for that long
+    private final ReentrantLock lock = new ReentrantLock();
     private @Nullable StatefulConnection<byte[], byte[]> connection;
     private boolean closed;
 
@@ -149,7 +153,8 @@ final class LettuceConnection implements AutoCloseable {
     // opened under the lock, so that concurrent first commands open one connection; the wait is bounded by the
     // client's connect timeout (10 s unless the user set another)
     private StatefulConnection<byte[], byte[]> connection(String what) {
-        synchronized (lock) {
+        lock.lock();
+        try {
             if (closed) {
                 throw new IllegalStateException("The connection was closed");
             }
@@ -164,6 +169,8 @@ final class LettuceConnection implements AutoCloseable {
                 connection = current;
             }
             return current;
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -171,10 +178,13 @@ final class LettuceConnection implements AutoCloseable {
     // The same connection object, not an equal one; closed without waiting, as a silent one would not answer
     @SuppressWarnings({"ReferenceEquality", "FutureReturnValueIgnored"})
     private void drop(StatefulConnection<byte[], byte[]> failed) {
-        synchronized (lock) {
+        lock.lock();
+        try {
             if (connection == failed) {
                 connection = null;
             }
+        } finally {
+            lock.unlock();
         }
         failed.closeAsync();
     }
@@ -206,10 +216,13 @@ final class LettuceConnection implements AutoCloseable {
     @Override
     public void close() {
         StatefulConnection<byte[], byte[]> open;
-        synchronized (lock) {
+        lock.lock();
+        try {
             closed = true;
             open = connection;
             connection = null;
+        } finally {
+            lock.unlock();
         }
         if (open != null) {
             open.close();

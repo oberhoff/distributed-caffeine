@@ -30,8 +30,8 @@ Each instance has its own local Caffeine cache (first level, L1), which answers 
 level, L2). Behind both is the source, where values come from: the loader or mapping function, if the cache has one;
 otherwise values enter only through writes such as `put`. The two levels split the work:
 
-* **The store holds the values.** Its maximum age decides how long a value is valid; its maximum size, how many values
-  it keeps.
+* **The store holds the values.** Its expiry decides how long a value is valid; its maximum size, how many values it
+  keeps.
 * **Each instance holds copies.** Caffeine's expiry and eviction decide which copies it keeps and for how long, by
   default never beyond their values' validity.
 * **Without a copy, an instance asks the store,** and only if the store has no valid value, the source.
@@ -47,16 +47,16 @@ How the operations use the two levels:
 
 **Important:** Expiry and eviction work differently than in a plain Caffeine cache:
 
-* **The store's maximum age ends a value's validity everywhere.** It counts from the value's write to the store, one for
-  all values or one per entry: the store stops serving the value, every instance drops its copy at the same moment, no
-  matter when it got the copy and in every distribution mode, and the next read goes to the source. Without a maximum
-  age (the default), a value stays valid until it is overwritten or removed.
+* **The store's expiry ends a value's validity everywhere.** It counts from the value's write to the store, one for all
+  values or one per entry: the store stops serving the value, every instance drops its copy at the same moment, no
+  matter when it got the copy and in every distribution mode, and the next read goes to the source. Without an expiry
+  (the default), a value stays valid until it is overwritten or removed.
 * **The store's maximum size acts on the store alone.** The store removes the values written longest ago, without
   telling the instances: their copies stay, and only an instance without a copy loads the value from the source again.
 * **Caffeine's expiry and eviction act on this instance's copies alone.** They decide only how long this instance keeps
   a copy: a copy that goes leaves the store's value and the other instances' copies untouched, and the next read on this
   instance finds the value in the store again, not in the source. To have values loaded from the source again after a
-  while, set the store's maximum age.
+  while, set the store's expiry.
 
 With distribution, a change made on one instance reaches the others shortly after; until it has arrived there, they
 still serve the previous value. If the distribution or the store fails, the instances keep serving what they hold and
@@ -77,7 +77,7 @@ DistributedLoadingCache<UUID, Value> cache = DistributedCaffeine.newBuilder(adap
         .withCaffeine(caffeine -> caffeine // each instance's copies
                 .maximumSize(10_000)) // at most 10,000 copies
         .withStore(store -> store // the shared values
-                .withMaximumAge(Duration.ofHours(1))) // valid an hour after each write, on every instance
+                .expireEverywhereAfterWrite(Duration.ofHours(1))) // valid an hour after each write, on every instance
         .build(key -> loadExpensiveValue(key)); // called on a miss in both
 
 Value value = cache.get(key); // local cache, then the store, then the loader
@@ -177,9 +177,9 @@ describes, with these differences, which the Javadoc of each method concerned al
   reaches neither the store nor the other instances, and is lost when the copy goes. Treat values as immutable and
   write a change with `put`, `compute` or `merge`.
 * Expiry and eviction by Caffeine's settings drop only this instance's copy, and the next read finds the value in the
-  store again instead of loading it from the source. A copy also expires at the store's maximum age, even without an
-  expiry configured (`policy()` then shows `expireAfterWrite` at the maximum age), and an `expireAfterWrite` or
-  `expireAfterAccess` longer than the maximum age fails the build (see [Configuration](#configuration)).
+  store again instead of loading it from the source. A copy also expires at the store's expiry, even without a local
+  expiry configured (`policy()` then shows `expireAfterWrite` at the store's duration), and an `expireAfterWrite` or
+  `expireAfterAccess` longer than the store's expiry fails the build (see [Configuration](#configuration)).
 * `refreshAfterWrite` counts from when this instance got the value, so a value is refreshed at an age of up to twice
   the duration.
 * With distribution, the removal listener also reports copies dropped or replaced by changes made on other instances.
@@ -200,24 +200,24 @@ settings (`withStore`):
 ```java
 DistributedLoadingCache<Key, Value> cache = DistributedCaffeine.newBuilder(adapter)
         .withCaffeine(caffeine -> caffeine
-                .maximumSize(10_000)
                 .expireAfterWrite(Duration.ofMinutes(10))
+                .maximumSize(10_000)
                 .refreshAfterWrite(Duration.ofMinutes(5))
                 .recordStats())
         .withStore(store -> store
-                .withMaximumAge(Duration.ofHours(1)) // important: also caps the local copies
+                .expireEverywhereAfterWrite(Duration.ofHours(1)) // also caps the local copies
                 .withMaximumSize(1_000_000)) // the store's values only, not the local copies
         .build(key -> loadExpensiveValue(key));
 ```
 
-The two levels are configured apart but work together: the store's maximum age decides how long a value is valid,
+The two levels are configured apart but work together: the store's expiry decides how long a value is valid,
 Caffeine's settings only how long an instance keeps its copy (see [Introduction](#introduction)). In detail:
 
-* **Age:** a local copy goes at the local expiry (Caffeine's) or at the store's maximum age, whichever comes first. The
-  store's maximum age counts from the value's write to the store, not from when the copy was taken, so a value already
-  old when read leaves a short-lived copy. Without a store maximum age, only the local expiry counts: copies go, but
-  their values stay valid in the store until overwritten or removed. A fixed local expiry longer than the store's
-  maximum age would never apply and fails the build.
+* **Expiry:** a local copy goes at the local expiry (Caffeine's) or at the store's expiry, whichever comes first. The
+  store's expiry counts from the value's write to the store, not from when the copy was taken, so a value already old
+  when read leaves a short-lived copy. Without a store expiry, only the local expiry counts: copies go, but their values
+  stay valid in the store until overwritten or removed. A fixed local expiry longer than the store's expiry would never
+  apply and fails the build.
 * **Size:** the two bounds are independent: the local size bound (Caffeine's) limits only this instance's copies, the
   store's maximum size only the store's values. When the store removes a value, its copies stay and still serve
   reads, but the atomic `asMap()` methods (`compute`, `merge`, `putIfAbsent`, ...) go by the store and treat the key as
@@ -237,17 +237,28 @@ Caffeine's spec format (as read by `Caffeine.from(...)`):
 
 Most caches bound the store (unbounded by default):
 
-* `withMaximumAge(...)`: how long a value is valid after its write: the store serves it no longer, and the local copies
-  go then too (default: unbounded).
+* `expireEverywhereAfterWrite(...)`: how long a value is valid after its write, everywhere: the store serves it no
+  longer, and the local copies go then too (default: none).
 * `withMaximumSize(...)`: how many values the store keeps: trimmed each maintenance run to the most recently written
-  ones (default: unbounded).
-* `withMaximumAgePerEntry((key, value) -> age)`: as `withMaximumAge(...)`, but computed from key and value on every
-  write (default: none).
-* `withMaximumAgeForStoreOnly()`: the maximum age bounds the store's values but not the local copies, for which only the
-  local expiry counts, and it may be longer than the maximum age; a miss after the maximum age calls the source
-  (default: off). For local copies meant to live longer than the store should keep values. Requires distribution and a
-  maximum age of at least five heartbeat intervals (see `withHeartbeatInterval(...)` below): 50 seconds with the default
-  interval.
+  ones (default: none).
+* `expireEverywhereAfter(DistributedExpiry)`: how long each value is valid everywhere, decided per entry, as Caffeine's
+  `expireAfter(Expiry)` decides it for the local copies (default: none). `DistributedExpiry` offers Caffeine's three
+  factories, or takes an expiry of your own:
+  * `creating(...)`: a lifetime from creation, set once and kept however often the value is updated.
+  * `writing(...)`: a time set anew on every write.
+  * `accessing(...)`: a time set anew on every write and every read, a sliding expiration across the cluster: a value
+    read on any instance stays valid on all of them.
+
+  A `put` with `creating(...)` or an expiry of your own may read the store first, to tell a creation from an update;
+  reads with `accessing(...)` renew a value's time in the store in the background.
+* `expireStoreOnlyAfterWrite(...)`: how long a value is valid after its write, in the store only (default: none). For
+  local copies meant to live longer than the store keeps values: they go at the local expiry alone, and a miss after the
+  store's time calls the source. Requires distribution and a duration of at least five heartbeat intervals (see
+  `withHeartbeatInterval(...)` below): 50 seconds with the default interval.
+
+Note: A cache sets one store expiry. Only `expireEverywhereAfterWrite(...)` and `expireEverywhereAfter(...)` go together: the
+first bounds the second from the outside, the earlier of the two ending a value, the fixed time counted from the value's
+last write, which reads do not move. `expireStoreOnlyAfterWrite(...)` goes with neither.
 
 Further settings, whose defaults suit most uses:
 
@@ -255,15 +266,16 @@ Further settings, whose defaults suit most uses:
 * `withFailFast()`: building fails when the store cannot be reached, instead of starting without it and connecting in
   the background (default: off). For applications that should not start while their store is out of reach, rather than
   run `DEGRADED` until it is reached (see [Failures](#failures) and the health checks under [Deployment](#deployment)).
-* `withMaintenanceInterval(...)`: how often values beyond the maximum age or size are removed (default: 1 minute).
+* `withMaintenanceInterval(...)`: how often expired values and values beyond the maximum size are removed (default: 1
+  minute).
 * `withSizeCountInterval(...)`: how often the store counts its values for `store().estimatedSize()` at most, for all
   instances together (default: 1 minute). The calls set the pace, so nothing is counted while nobody calls. It must be
   longer than the operation timeout.
 * `withPollInterval(...)`: how often an instance polls for changes (default: 1 second). Only for adapters that poll to
   support distribution (see [Adapters](#adapters)).
 * `withHeartbeatInterval(...)`: how often an instance checks that distribution still works (default: 10 seconds). A
-  stop is noticed within about two intervals, after which the instance checks its copies against the store until
-  distribution works again.
+  stop is noticed within about two intervals, and so are two checks in a row that the store refuses. After that, the
+  instance checks its copies against the store until distribution works again.
 * `withExecutor(...)`: where the blocking store calls run, never on the calling thread (default: daemon threads). Once
   `store().estimatedSize()` was called, its refresh runs there too, one at a time, for up to the operation timeout, so
   an executor with very few threads waits for it meanwhile.
@@ -376,7 +388,8 @@ Note: Negative caching is off by default, as Caffeine caches no missing value.
 ### Distributed policy
 
 `distributedPolicy()` gives access to the distributed side of a cache instance, as Caffeine's `policy()` does to the
-local one: its synchronization state and its view of the store.
+local one: its synchronization state, how it learns of changes made elsewhere (`distributionMode()`) and remembers
+absent keys (`negativeCaching()`), and its view of the store.
 
 #### Synchronization state
 
@@ -390,8 +403,8 @@ local one: its synchronization state and its view of the store.
 #### Store contents
 
 `store().get(...)` and `store().getAll(...)` read the store directly, never the instance's copies, and keep nothing
-they read: to see what the store holds, for example while diagnosing. Values older than the store's maximum
-age are not returned, nor values the instance cannot read (counted as `unreadableRowCount`), as for every read.
+they read: to see what the store holds, for example while diagnosing. Expired values are not returned, nor values the
+instance cannot read (counted as `unreadableRowCount`), as for every read.
 
 `store().entries()` reads every value the store holds for the cache as the stream is consumed, likewise never from the
 instance's copies, and keeps nothing. The stream is weakly consistent: a value stored while it runs is returned once,
@@ -420,12 +433,13 @@ duration, at the time of the call.
 
 #### Store bounds
 
-`store().maximumAge()` and `store().maximumSize()` adjust the store's bounds at runtime, as Caffeine's
-`policy().expireAfterWrite()` and `policy().eviction()` adjust the local ones; `store().maximumAgePerEntry()` writes a
-value with a maximum age of its own, as Caffeine's `policy().expireVariably()` does. Each is present only if the cache
-was built with that bound, and each applies to the instance it is called on, so a change is made on every instance, for
-example from a configuration service. A maximum age lowered below the local `expireAfterWrite` takes it down too, and a
-longer one set later lifts it back, up to the duration set.
+`store().expireEverywhereAfterWrite()`, `store().expireStoreOnlyAfterWrite()` and `store().maximumSize()` adjust the
+store's bounds at runtime, as Caffeine's `policy().expireAfterWrite()` and `policy().eviction()` adjust the local ones.
+`store().expireEverywhereVariably()` writes a value valid for a time of its own, as Caffeine's
+`policy().expireVariably()` does. Each is present only if the cache was built with that bound. Each applies to the
+instance it is called on, so a change is made on every instance, for example from a configuration service. An expiry
+everywhere lowered below the local `expireAfterWrite` takes it down too, and a longer one set later lifts it back, up
+to the duration set.
 
 ### Distributed stats
 
@@ -440,10 +454,10 @@ An integration connects the caches to a framework. The Spring integration makes 
 ones, so that code using Spring's caching stays as it is. The Micrometer integration reports each cache's local and
 distributed metrics. The framework is an optional dependency, like the drivers (see [Requirements](#requirements)):
 
-| Framework  | Integration                       | Details                                                                                                         |
-|------------|-----------------------------------|-----------------------------------------------------------------------------------------------------------------|
-| Spring     | `DistributedCaffeineCacheManager` | [Spring integration](src/main/java/io/github/oberhoff/distributedcaffeine/integration/spring/README.md)         |
-| Micrometer | `DistributedCaffeineMetrics`      | [Micrometer integration](src/main/java/io/github/oberhoff/distributedcaffeine/integration/micrometer/README.md) |
+| Framework  | Integration                                                                      | Details                                                                                                         |
+|------------|----------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------|
+| Spring     | `DistributedCaffeineCacheManager`, `DistributedCaffeineCacheMeterBinderProvider` | [Spring integration](src/main/java/io/github/oberhoff/distributedcaffeine/integration/spring/README.md)         |
+| Micrometer | `DistributedCaffeineMetrics`                                                     | [Micrometer integration](src/main/java/io/github/oberhoff/distributedcaffeine/integration/micrometer/README.md) |
 
 ### Settings by goal
 
@@ -451,9 +465,11 @@ Which setting serves which goal; the rest can stay at their defaults:
 
 | Goal                                                                                            | Setting                                                                                        |
 |-------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------|
-| Every value loaded from the source again at the latest a given time after its write             | the store's `withMaximumAge(...)`                                                              |
-| A value valid for a time of its own, such as a token or a session                               | the store's `withMaximumAgePerEntry(...)`                                                      |
-| Local copies kept longer than the store keeps values                                            | the store's `withMaximumAgeForStoreOnly()`                                                     |
+| Every value loaded from the source again at the latest a given time after its write             | the store's `expireEverywhereAfterWrite(...)`                                                  |
+| A value valid for a time from its creation, however often it is updated                         | the store's `expireEverywhereAfter(...)` with `DistributedExpiry.creating(...)`                |
+| A value valid for a time of its own, such as a token                                            | the store's `expireEverywhereAfter(...)` with `DistributedExpiry.writing(...)`                 |
+| A value valid until no instance read it for a time, such as a session                           | the store's `expireEverywhereAfter(...)` with `DistributedExpiry.accessing(...)`               |
+| Local copies kept longer than the store keeps values                                            | the store's `expireStoreOnlyAfterWrite(...)`                                                   |
 | Read values reloaded in the background, the old value served meanwhile                          | Caffeine's `refreshAfterWrite(...)` (a loading cache)                                          |
 | Other instances' copies dropped on a write, read again on their next access (the default)       | `withDistributionMode(DistributionMode.INVALIDATE)`                                            |
 | Other instances' copies replaced on a write, not dropped                                        | `withDistributionMode(DistributionMode.UPDATE)`                                                |
@@ -462,13 +478,13 @@ Which setting serves which goal; the rest can stay at their defaults:
 | Missing keys not looked up in the store and the source again and again                          | `withNegativeCaching(...)`                                                                     |
 | Less memory per instance                                                                        | Caffeine's `maximumSize(...)`, `maximumWeight(...)` or `expireAfterAccess(...)`                |
 | A smaller store                                                                                 | the store's `withMaximumSize(...)`                                                             |
-| The maximum age for all values or the maximum size changed at runtime                           | `distributedPolicy().store()`: `maximumAge()` or `maximumSize()`                               |
-| A value written with a maximum age of its own, other than the function's                        | `distributedPolicy().store()`: `maximumAgePerEntry().put(...)`                                 |
+| The store's fixed expiry or maximum size changed at runtime                                     | `distributedPolicy().store()`: `expireEverywhereAfterWrite()` or `maximumSize()`               |
+| A value written with a time of its own, other than the function's                               | `distributedPolicy().store()`: `expireEverywhereVariably().put(...)`                           |
 | Values written before a point in time dropped at once, e.g. after a refill while serving        | `distributedPolicy().store()`: `invalidateAllBeforeMark(...)` or `invalidateAllOlderThan(...)` |
 
 Caffeine's `expireAfter(...)` can't expire a value with a validity of its own, such as a token: it drops only the local
-copy, and the next read finds the value in the store again. The store's `withMaximumAgePerEntry(...)` does: the store
-serves the value no longer after its maximum age, and every instance drops its copy then.
+copy, and the next read finds the value in the store again. The store's `expireEverywhereAfter(...)` does: the store
+serves the value no longer after its time, and every instance drops its copy then.
 
 ## Remarks
 
@@ -481,7 +497,7 @@ serves the value no longer after its maximum age, and every instance drops its c
   method makes it: also the sets of `asMap()` (such as `keySet().remove(key)` or `values().removeIf(...)`), the writes
   of `policy().expireVariably()`, and `invalidateAll()` or `asMap().clear()`.
 * **Eviction and expiry:** Caffeine's act on the instance's own copies, the store's maximum size on the store alone;
-  only the store's maximum age reaches every instance (see [Introduction](#introduction)).
+  only the store's expiry reaches every instance (see [Introduction](#introduction)).
 * **Removal listener:** it reports only the copies of its own instance. With distribution, that includes a copy dropped
   or replaced because of a change made elsewhere; another instance evicting its own copy is not reported here.
 * **First reads:** an instance starts with an empty local cache and loads nothing ahead, so its first read of a key
@@ -493,17 +509,17 @@ serves the value no longer after its maximum age, and every instance drops its c
 * **Versions:** every write carries a version, so a racing write, a slow load or a change arriving late never replaces
   a newer value, neither in the store nor in a copy.
 * **Outdated copies:** a copy can be outdated until the change reaches its instance, and at the latest until its local
-  expiry or the store's maximum age.
+  expiry or the store's expiry.
   <details><summary>Details</summary>
 
   A copy is outdated at most until the first of:
     * the change reaches its instance: within milliseconds with MongoDB, PostgreSQL and Redis, within about one poll
       interval with MariaDB and MySQL, and never if it is lost unnoticed on its way or the distribution mode is `NONE`;
     * its local expiry (Caffeine's `expireAfterWrite`, `expireAfterAccess` or `expireAfter`);
-    * the store's maximum age (not with `withMaximumAgeForStoreOnly()`): every copy expires on its own at the maximum
-      age after its value's write, in every distribution mode and also if a change never arrives.
+    * the store's expiry (not with `expireStoreOnlyAfterWrite(...)`): every copy expires on its own at the store's
+      expiry after its value's write, in every distribution mode and also if a change never arrives.
 
-  Without local expiry and maximum age, a copy whose change never reaches its instance stays outdated for good.
+  Without local expiry and store expiry, a copy whose change never reaches its instance stays outdated for good.
   </details>
 * **Changes only through the cache:** the store's data belongs to the cache. A change made to it directly, by hand, by
   a script or by another application, is not guaranteed to reach the instances, so their copies may stay outdated;
@@ -518,7 +534,7 @@ serves the value no longer after its maximum age, and every instance drops its c
   `invalidateAll()` is not atomic with operations already running on other instances. Two kinds can write their result
   after it: a load that read the source before it, and an atomic `asMap()` method (`compute`, `merge`, `replace`, ...)
   that decided on a value present before it. Such a result may even be older than a write made before the
-  `invalidateAll()`; it stays until the key is written again or reaches the store's maximum age. Caffeine, too, leaves
+  `invalidateAll()`; it stays until the key is written again or expires in the store. Caffeine, too, leaves
   loads in flight during `invalidateAll()` undefined.
   </details>
 * **Refresh:** `refreshAfterWrite` counts from when an instance got its copy, so a value is refreshed at an age of up to

@@ -94,6 +94,7 @@ class InternalPathParityTest {
     private final DistributionMode mode;
     private final boolean maximumAgeForStoreOnly;
     private final boolean weighedWithVariableExpiry;
+    private final boolean decidingExpiry;
     private final CacheBackend backend = CacheBackend.of(database);
     private final List<AutoCloseable> closeables = new ArrayList<>();
     private final ExecutorService background = Executors.newCachedThreadPool(runnable -> {
@@ -120,26 +121,34 @@ class InternalPathParityTest {
         this.mode = configuration.mode();
         this.maximumAgeForStoreOnly = configuration.maximumAgeForStoreOnly();
         this.weighedWithVariableExpiry = configuration.weighedWithVariableExpiry();
+        this.decidingExpiry = configuration.decidingExpiry();
     }
 
-    // every distribution mode; the maximum age for the store only (which needs distribution), where the atomic
-    // methods read the store instead of deciding on a held copy; and the local level bounded by weight and expiring
-    // variably, which Caffeine runs through other code and which offers policy().expireVariably()
+    // every distribution mode; the maximum age for the store only (which needs distribution), where the atomic methods
+    // read the store instead of deciding on a held copy; and the local level bounded by weight and expiring variably,
+    // which Caffeine runs through other code and which offers policy().expireVariably(); and the store's expiry per
+    // entry deciding creation and update (DistributedExpiry#creating), which sends every put through its decision (on a
+    // trusted copy, or read first, written conditionally), with distribution and without (where every copy held counts
+    // as trusted, also a stale one)
     static List<Configuration> configurations() {
-        return List.of(new Configuration(DistributionMode.INVALIDATE, false, false),
-                new Configuration(DistributionMode.UPDATE, false, false),
-                new Configuration(DistributionMode.NONE, false, false),
-                new Configuration(DistributionMode.INVALIDATE, true, false),
-                new Configuration(DistributionMode.UPDATE, true, false),
-                new Configuration(DistributionMode.INVALIDATE, false, true));
+        return List.of(new Configuration(DistributionMode.INVALIDATE, false, false, false),
+                new Configuration(DistributionMode.UPDATE, false, false, false),
+                new Configuration(DistributionMode.NONE, false, false, false),
+                new Configuration(DistributionMode.INVALIDATE, true, false, false),
+                new Configuration(DistributionMode.UPDATE, true, false, false),
+                new Configuration(DistributionMode.INVALIDATE, false, true, false),
+                new Configuration(DistributionMode.INVALIDATE, false, false, true),
+                new Configuration(DistributionMode.NONE, false, false, true));
     }
 
-    record Configuration(DistributionMode mode, boolean maximumAgeForStoreOnly, boolean weighedWithVariableExpiry) {
+    record Configuration(DistributionMode mode, boolean maximumAgeForStoreOnly, boolean weighedWithVariableExpiry,
+                         boolean decidingExpiry) {
 
         @Override
         public String toString() {
-            return mode + (maximumAgeForStoreOnly ? ", maximum age for the store only" : "")
-                    + (weighedWithVariableExpiry ? ", weighed, variable expiry" : "");
+            return mode + (maximumAgeForStoreOnly ? ", expiry in the store only" : "")
+                    + (weighedWithVariableExpiry ? ", weighed, variable expiry" : "")
+                    + (decidingExpiry ? ", deciding store expiry" : "");
         }
     }
 
@@ -1308,9 +1317,12 @@ class InternalPathParityTest {
                 .withDistributionMode(mode)
                 // maintenance would close the guard on its own, before the paths' probe
                 .withStore(store -> {
-                    store.withPollInterval(Duration.ofMillis(10)).withMaintenanceInterval(LONG).withMaximumAge(LONG)
-                            .withMaximumSize(1_000);
-                    return maximumAgeForStoreOnly ? store.withMaximumAgeForStoreOnly() : store;
+                    store.withPollInterval(Duration.ofMillis(10)).withMaintenanceInterval(LONG).withMaximumSize(1_000);
+                    if (decidingExpiry) {
+                        return store.expireEverywhereAfter(DistributedExpiry.creating((key, value) -> LONG));
+                    }
+                    return maximumAgeForStoreOnly ? store.expireStoreOnlyAfterWrite(LONG)
+                            : store.expireEverywhereAfterWrite(LONG);
                 });
     }
 

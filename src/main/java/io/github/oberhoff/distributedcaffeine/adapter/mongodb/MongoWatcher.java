@@ -413,7 +413,14 @@ final class MongoWatcher {
                     + "'$updateDescription', {updatedFields: {$mergeObjects: ['$updateDescription.updatedFields', {"
                     + VALUE_WRITTEN + ": {$ne: [{$type: '$updateDescription.updatedFields.value'}, 'missing']}"
                     + "}]}}]}}}}}");
-            List<BsonDocument> stages = List.of(new BsonDocument("$match", match), valueWritten,
+            // an update of the expiry time alone is a silent renewal (MongoStore#touch), not a change: passed over in
+            // the server, so the watchers are not even sent it
+            BsonDocument renewal = BsonDocument.parse("{$match: {$expr: {$not: {$and: ["
+                    + "{$eq: ['$operationType', 'update']}, "
+                    + "{$eq: [{$size: {$objectToArray: {$ifNull: ['$updateDescription.updatedFields', {}]}}}, 1]}, "
+                    + "{$ne: [{$type: '$updateDescription.updatedFields.expireTime'}, 'missing']}, "
+                    + "{$eq: [{$size: {$ifNull: ['$updateDescription.removedFields', []]}}, 0]}]}}}}");
+            List<BsonDocument> stages = List.of(new BsonDocument("$match", match), renewal, valueWritten,
                     BsonDocument.parse("{$project: {'fullDocument.value': 0, 'fullDocument.key': 0, "
                             + "'updateDescription.updatedFields.value': 0, "
                             + "'updateDescription.updatedFields.key': 0}}"));

@@ -168,7 +168,8 @@ abstract class JdbcRetryTest {
                                 JdbcTestDatabase.DEFAULT_DISCRIMINATOR))
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(10_000).withMaintenanceInterval(LONG))
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(10_000)
+                        .withMaintenanceInterval(LONG))
                 .build();
         executions.set(0);
         return cache;

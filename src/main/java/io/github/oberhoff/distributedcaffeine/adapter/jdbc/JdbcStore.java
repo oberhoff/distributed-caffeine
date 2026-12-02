@@ -22,6 +22,7 @@ import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreMarker;
+import io.github.oberhoff.distributedcaffeine.spi.Touch;
 import org.jspecify.annotations.Nullable;
 
 import javax.sql.DataSource;
@@ -751,6 +752,50 @@ final class JdbcStore extends PrimitiveStore {
         } catch (Duplicate e) {
             return false;
         }
+    }
+
+    // the silent renewal (Store#touch) in one UPDATE per chunk: each row's duration and version picked by CASE on its
+    // id, the expiry time moved to the later of its own and now plus the duration (GREATEST of NULL stays NULL: a row
+    // without one keeps none), only where the version still matches and the row holds a value not past its expiry
+    // time. The write time stays, so polling (by write time) does not see it. The count is of matched rows, as both
+    // drivers report by default (useAffectedRows off), so a row whose time was later already counts too
+    @Override
+    @SuppressWarnings("java:S6909") // each chunk prepares a statement of its own, the discriminator set on each
+    public int touch(Collection<Touch> touches) {
+        List<Touch> all = new ArrayList<>(touches);
+        int applied = 0;
+        for (int from = 0; from < all.size(); from += CHUNK) {
+            List<Touch> chunk = all.subList(from, Math.min(all.size(), from + CHUNK));
+            String cases = String.join(" ", Collections.nCopies(chunk.size(), "WHEN ? THEN ?"));
+            String sql = ("UPDATE %1$s SET expire_time = GREATEST(expire_time, DATE_ADD(%2$s, "
+                    + "INTERVAL CASE id %3$s END MICROSECOND)) WHERE discriminator = ? AND id IN (%4$s) AND version = CASE id %3$s END "
+                    + "AND state = 'VALUE' AND (expire_time IS NULL OR expire_time > %2$s)")
+                    .formatted(table, dialect.now, cases, String.join(", ", Collections.nCopies(chunk.size(), "?")));
+            applied += run(Kind.WRITE, connection -> {
+                try (PreparedStatement statement = prepare(connection, sql)) {
+                    int next = 1;
+                    for (Touch touch : chunk) {
+                        statement.setString(next++, touch.hash());
+                        statement.setLong(next++, touch.expiresAfter().toNanos() / 1_000);
+                    }
+                    statement.setString(next++, discriminator);
+                    for (Touch touch : chunk) {
+                        statement.setString(next++, touch.hash());
+                    }
+                    for (Touch touch : chunk) {
+                        statement.setString(next++, touch.hash());
+                        statement.setLong(next++, touch.version());
+                    }
+                    return statement.executeUpdate();
+                }
+            });
+        }
+        return applied;
+    }
+
+    @Override
+    protected boolean touchRow(String hash, long version, Duration expiresAfter) {
+        return touch(List.of(new Touch(hash, version, expiresAfter))) > 0;
     }
 
     @Override

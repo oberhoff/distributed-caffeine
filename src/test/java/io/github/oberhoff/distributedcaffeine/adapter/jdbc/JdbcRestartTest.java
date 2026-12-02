@@ -72,7 +72,7 @@ abstract class JdbcRestartTest {
                         JdbcTestDatabase.DEFAULT_DISCRIMINATOR))
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(1_000)
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(1_000)
                         .withPollInterval(Duration.ofMillis(200)).withOperationTimeout(Duration.ofSeconds(5)))
                 .withDistributionMode(mode)
                 .build());

@@ -23,6 +23,7 @@ import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
 import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.spi.Touch;
 import io.github.oberhoff.distributedcaffeine.spi.VersionsResult;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
@@ -75,6 +76,7 @@ final class RedisStore implements Store, ChangeFeed {
     private static final long REQUEST_RETENTION_MILLIS = 60_000;
     // keys per script: a command of about ten thousand arguments at most (a write takes nine per key)
     private static final int CHUNK = 1_000;
+    private static final String NIL_NUMBER = "a script returned nil where it returns a number";
 
     private final RedisDriver driver;
     private final RedisSession session;
@@ -164,7 +166,30 @@ final class RedisStore implements Store, ChangeFeed {
     public long countValues(Duration maxAge) {
         Object count = run(false, () -> session.eval(RedisScripts.COUNT,
                 List.of(keys.values(), keys.expiring(), keys.control()), List.of(number(micros(maxAge)))));
-        return (Long) requireNonNull(count, "a script returned nil where it returns a number");
+        return (Long) requireNonNull(count, NIL_NUMBER);
+    }
+
+    // the silent renewal in chunks of one script each (RedisScripts#TOUCH), as reads are chunked; a cache's keys share
+    // one hash slot, so one script reaches them in Redis Cluster too
+    @Override
+    public int touch(Collection<Touch> touches) {
+        List<Touch> ordered = List.copyOf(touches);
+        int applied = 0;
+        for (int from = 0; from < ordered.size(); from += CHUNK) {
+            List<Touch> chunk = ordered.subList(from, Math.min(ordered.size(), from + CHUNK));
+            List<String> scriptKeys = new ArrayList<>(List.of(keys.expiring()));
+            List<byte[]> arguments = new ArrayList<>();
+            for (Touch touch : chunk) {
+                scriptKeys.add(keys.row(touch.hash()));
+                arguments.add(text(touch.hash()));
+                arguments.add(number(high(touch.version())));
+                arguments.add(number(low(touch.version())));
+                arguments.add(number(micros(touch.expiresAfter())));
+            }
+            Object count = run(true, () -> session.eval(RedisScripts.TOUCH, scriptKeys, arguments));
+            applied += ((Long) requireNonNull(count, NIL_NUMBER)).intValue();
+        }
+        return applied;
     }
 
     @Override
@@ -459,7 +484,7 @@ final class RedisStore implements Store, ChangeFeed {
     }
 
     private static int count(@Nullable Object result) {
-        return Math.toIntExact((Long) requireNonNull(result, "a script returned nil where it returns a number"));
+        return Math.toIntExact((Long) requireNonNull(result, NIL_NUMBER));
     }
 
     // one attempt, the failure classified for the core (see the class comment)

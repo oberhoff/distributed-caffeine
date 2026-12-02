@@ -84,6 +84,18 @@ public abstract class ChangeScanContractTest extends AbstractContractTest {
     }
 
     @Test
+    void contract1_a_touch_is_not_reported() {
+        Store writer = open();
+        ChangeScan scan = scanning(open());
+        long version = written(writer, entry("touched", "v").expiring(Duration.ofMinutes(1)));
+        pause(1_500);
+        assertThat(writer.touch(List.of(new Touch("touched", version, Duration.ofHours(1))))).isEqualTo(1);
+
+        // wide margins, as for a row written before the window
+        assertThat(byHash(scan.changedWithin(Duration.ofSeconds(1)))).doesNotContainKey("touched");
+    }
+
+    @Test
     void contract1_a_write_of_the_control_row_is_reported_like_any_row() {
         Store writer = open();
         ChangeScan scan = scanning(open());

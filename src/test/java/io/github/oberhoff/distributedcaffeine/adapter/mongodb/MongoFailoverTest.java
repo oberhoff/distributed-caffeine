@@ -17,9 +17,12 @@ package io.github.oberhoff.distributedcaffeine.adapter.mongodb;
 
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
+import io.github.oberhoff.distributedcaffeine.CaffeineConfigurer;
 import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
+import io.github.oberhoff.distributedcaffeine.DistributedExpiry;
 import io.github.oberhoff.distributedcaffeine.DistributedPolicy;
+import io.github.oberhoff.distributedcaffeine.DistributedStats;
 import io.github.oberhoff.distributedcaffeine.StoredValue;
 import io.github.oberhoff.distributedcaffeine.SynchronizationState;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
@@ -112,8 +115,20 @@ abstract class MongoFailoverTest {
                         MongoAdapter.newBuilder(client, "failover", collection).build())
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(maximumSize)
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(maximumSize)
                         .withMaintenanceInterval(maintenance))
+                .build());
+    }
+
+    // the store's expiry per entry renewed by reads (DistributedExpiry#accessing), every few seconds without them
+    private DistributedCache<String, String> renewing(MongoClient client, Duration idle) {
+        return track(DistributedCaffeine.<String, String>newBuilder(
+                        MongoAdapter.newBuilder(client, "failover", collection).build())
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withCaffeine(CaffeineConfigurer::recordStats)
+                .withStore(store -> store.expireEverywhereAfter(DistributedExpiry.accessing((key, value) -> idle))
+                        .withMaximumSize(10_000))
                 .build());
     }
 
@@ -181,6 +196,49 @@ abstract class MongoFailoverTest {
             replicaSet.awaitFailover();
             replicaSet.start(0);
             replicaSet.handBack();
+        });
+    }
+
+    // a renewal after a read (DistributedExpiry#expireAfterRead) due while the primary dies: it rides out the failover
+    // (the driver retries the bulk write on the new primary) and renews the row, or fails, and the copy falls back to
+    // its row's time. Either way, past the value's first time no instance serves a value the store no longer has
+    @Test
+    void a_renewal_while_the_primary_dies_renews_or_falls_back_never_outliving_the_stored_value() throws Throwable {
+        MongoClient client = client(Duration.ofSeconds(30));
+        Duration idle = Duration.ofSeconds(5);
+        DistributedCache<String, String> reader = renewing(client, idle);
+        reader.put("k", "v");
+        long written = System.nanoTime();
+        pause(1_000);
+        assertThat(reader.getIfPresent("k")).as("read: extended until six seconds after the write").isEqualTo("v");
+
+        // the renewal is due half the duration before the row's time, two and a half seconds after the write, and goes
+        // out at the next check, once a second from the read, about three seconds after the write: the primary dies
+        // in between, so that the renewal meets the failover
+        pause(Math.max(0, 2_500 - (System.nanoTime() - written) / 1_000_000));
+        replicaSet.killPreferred();
+        checkThenHandBack(() -> {
+            replicaSet.awaitFailover();
+            pause(Math.max(0, 7_000 - (System.nanoTime() - written) / 1_000_000));
+            DistributedStats stats = reader.distributedStats();
+            assertThat(stats.renewedCount() + stats.renewalRefusedCount() + stats.renewalFailedCount())
+                    .as("the renewal went out").isPositive();
+            String held = reader.policy().getIfPresentQuietly("k");
+            if (held != null) {
+                AtomicReference<@Nullable String> stored = new AtomicReference<>();
+                assertThat(awaitUpTo(() -> {
+                    try {
+                        StoredValue<String> value = reader.distributedPolicy().store().get("k");
+                        stored.set(value == null ? null : value.value());
+                        return true;
+                    } catch (StoreException e) {
+                        return false;
+                    }
+                }, CONVERGENCE, Duration.ofMillis(200))).as("the store read").isTrue();
+                assertThat(stored.get()).as("a copy past the value's first time is the stored value, " + stats)
+                        .isEqualTo(held);
+            }
+            replicaSet.start(0);
         });
     }
 

@@ -22,6 +22,7 @@ import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
 import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.spi.Touch;
 import io.github.oberhoff.distributedcaffeine.spi.VersionsResult;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
@@ -32,6 +33,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Deque;
@@ -65,6 +67,16 @@ final class InMemoryTable {
 
     private final InMemoryDatabase database;
     private final Map<String, StoredRow> rows = new HashMap<>();
+    // the latest own expiry time of a row that held a value, by hash and value, kept past the row (pastOwnEndMicros)
+    private final Map<String, Long> ownEnds = new HashMap<>();
+    // writes that replaced a value still live by its own time and moved its own end later (takeLaterEnds): an update
+    // ending later than the value it replaced, which an expiry keeping the time on updates (DistributedExpiry#creating)
+    // never writes; each as {its own end before, after, the write time before, after, the control row's write time or
+    // -1}, by hash, until taken
+    private final List<Map.Entry<String, long[]>> laterEnds = new ArrayList<>();
+    // an own time this long or longer ends practically never (Write#MAX_EXPIRY, kept less a read's age by an update, or
+    // a row written without one, as InternalPropertyTest's version fault does): no later end extends it
+    private static final long NEVER_MICROS = Write.MAX_EXPIRY.toNanos() / 1_000 / 2;
     // every change of a row in the last seconds, oldest first, for a failover to undo (InMemoryDatabase#failover)
     private final Deque<Undo> journal = new ArrayDeque<>();
     private static final long JOURNAL_NANOS = 30_000_000_000L;
@@ -175,6 +187,64 @@ final class InMemoryTable {
                 .filter(entry -> !entry.getKey().startsWith("#") && entry.getValue().live(maxAge, now)
                         && (control == null || entry.getValue().writeTimeMicros > control.writeTimeMicros))
                 .count();
+    }
+
+    // how long ago, on the store's clock, the latest row of the hash holding this value passed its own expiry time
+    // (negative: still ahead): the row now, or one replaced, expired, removed or undone since (ownEnds); null where no
+    // row held it with an expiry time of its own, or the row now holds it without one. The latest of them, so that a
+    // copy of any is judged by the longest: never a false "late". For tests checking that no copy outlives its row
+    synchronized @Nullable Long pastOwnEndMicros(String hash, byte[] value) {
+        StoredRow row = rows.get(hash);
+        Long end = ownEnds.get(ownEndKey(hash, value));
+        if (row != null && row.state() == State.VALUE && Arrays.equals(row.value(), value)) {
+            if (row.expiresAtMicros() == null) {
+                return null;
+            }
+            end = end == null ? row.expiresAtMicros() : Math.max(end, row.expiresAtMicros());
+        }
+        return end == null ? null : database.nowMicros() - end;
+    }
+
+    // a value written over a row that still holds a value live by its own time (not past it, not hidden by an
+    // invalidateAll; a maximum age for all is not known here, and the variant checked sets none): an update, noted
+    // where it ends later than the value it replaced, none counting as unbounded
+    private void noteLaterEnd(String hash, @Nullable StoredRow replaced, @Nullable Long end, long writeTime) {
+        if (replaced != null && replaced.state == State.VALUE && replaced.expiresAtMicros != null && !hidden(replaced)
+                && replaced.expiresAtMicros - replaced.writeTimeMicros < NEVER_MICROS
+                && writeTime < replaced.expiresAtMicros && (end == null || end > replaced.expiresAtMicros)) {
+            StoredRow control = rows.get(Store.CONTROL_HASH);
+            laterEnds.add(Map.entry(hash, new long[] {replaced.expiresAtMicros, end == null ? Long.MAX_VALUE : end,
+                    replaced.writeTimeMicros, writeTime, control == null ? -1 : control.writeTimeMicros}));
+        }
+    }
+
+    // the updates noted since the last call that ended later than the value they replaced by more than the tolerance,
+    // described; the notes cleared
+    synchronized List<String> takeLaterEnds(long toleranceMicros) {
+        List<String> found = new ArrayList<>();
+        for (Map.Entry<String, long[]> noted : laterEnds) {
+            long[] ends = noted.getValue();
+            if (ends[1] - ends[0] > toleranceMicros) {
+                found.add(noted.getKey() + ": an update ended at " + ends[1] + " µs, the value it replaced at "
+                        + ends[0] + " µs (written at " + ends[3] + " and " + ends[2] + " µs, the control row at "
+                        + ends[4] + " µs)");
+            }
+        }
+        laterEnds.clear();
+        return found;
+    }
+
+    // a value row about to be replaced (by a write, a renewal, an expiry, a removal, an undo): its own end kept for
+    // pastOwnEndMicros, as an expiry drops the value and the time
+    private void remember(String hash, @Nullable StoredRow replaced) {
+        if (replaced != null && replaced.state() == State.VALUE && replaced.value() != null
+                && replaced.expiresAtMicros() != null) {
+            ownEnds.merge(ownEndKey(hash, replaced.value()), replaced.expiresAtMicros(), Math::max);
+        }
+    }
+
+    private static String ownEndKey(String hash, byte[] value) {
+        return hash + ':' + java.util.HexFormat.of().formatHex(value);
     }
 
     // the store's time (Store#time), as a read takes it: failed by the faults of reads
@@ -290,12 +360,40 @@ final class InMemoryTable {
                     messages.add(new Change(Change.Kind.WRITTEN, write.hash(), version));
                 } else {
                     long writeTime = database.nextWriteTime();
+                    Long end = expiresAt(write, writeTime);
+                    noteLaterEnd(write.hash(), current, end, writeTime);
                     journal(write.hash(), rows.put(write.hash(), new StoredRow(requireNonNull(write.key()),
-                            write.value(), State.VALUE, version, writeTime, expiresAt(write, writeTime))));
+                            write.value(), State.VALUE, version, writeTime, end)));
                     messages.add(new Change(Change.Kind.WRITTEN, write.hash(), version));
                 }
             }
             return new Outcome<>(new WriteResult(conflicts, assigned), messages, null);
+        });
+    }
+
+    // the silent renewal (Store#touch): the expiry time moved to the later of its own and now plus the duration, where
+    // the row still has the version and holds a value not past its expiry time; nothing else changes, nothing is
+    // announced. A row without an expiry time keeps none. Atomic as a whole here, under the monitor
+    synchronized int touch(Collection<Touch> touches) {
+        return committing(() -> {
+            long now = database.nowMicros();
+            int applied = 0;
+            for (Touch touch : touches) {
+                StoredRow current = rows.get(touch.hash());
+                if (current == null || current.version != touch.version() || current.state != State.VALUE
+                        || (current.expiresAtMicros != null && now >= current.expiresAtMicros)) {
+                    continue;
+                }
+                applied++;
+                if (current.expiresAtMicros != null) {
+                    long renewed = now + touch.expiresAfter().toNanos() / 1_000;
+                    if (renewed > current.expiresAtMicros) {
+                        journal(touch.hash(), rows.put(touch.hash(), new StoredRow(current.key, current.value,
+                                current.state, current.version, current.writeTimeMicros, renewed)));
+                    }
+                }
+            }
+            return new Outcome<>(applied, List.of(), null);
         });
     }
 
@@ -411,6 +509,7 @@ final class InMemoryTable {
     synchronized void undoSince(long nanoTime) {
         while (!journal.isEmpty() && journal.peekLast().nanoTime >= nanoTime) {
             Undo undo = journal.pollLast();
+            remember(undo.hash, rows.get(undo.hash));
             if (undo.previous == null) {
                 rows.remove(undo.hash);
             } else {
@@ -513,6 +612,7 @@ final class InMemoryTable {
     }
 
     private void journal(String hash, @Nullable StoredRow previous) {
+        remember(hash, previous);
         long now = database.nanoTime();
         journal.addLast(new Undo(now, hash, previous));
         while (!journal.isEmpty() && now - journal.peekFirst().nanoTime > JOURNAL_NANOS) {

@@ -93,7 +93,7 @@ class InternalStoreProfileTest {
                         settings -> database.openStore("cache"))
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(maximumAge).withMaximumSize(1_000)
+                .withStore(store -> store.expireEverywhereAfterWrite(maximumAge).withMaximumSize(1_000)
                         .withPollInterval(Duration.ofMillis(10)))).build();
         closeables.add(cache);
         return cache;
@@ -469,7 +469,7 @@ class InternalStoreProfileTest {
         Duration maximumAge = Duration.ofMillis(300);
         DistributedCache<String, String> longer = cache(database, LONG,
                 builder -> builder.withCaffeine(caffeine -> caffeine.expireAfterWrite(LONG)));
-        longer.distributedPolicy().store().maximumAge().orElseThrow().setMaximumAge(maximumAge);
+        longer.distributedPolicy().store().expireEverywhereAfterWrite().orElseThrow().setExpiresAfter(maximumAge);
         DistributedCache<String, String> lengthening = cache(database, maximumAge,
                 builder -> builder.withCaffeine(caffeine -> caffeine.expireAfter(new Expiry<>() {
                     @Override

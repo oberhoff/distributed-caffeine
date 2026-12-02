@@ -90,7 +90,7 @@ abstract class RedisFeedTests {
         return DistributedCaffeine.newBuilder(adapter)
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(values))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(10_000));
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(10_000));
     }
 
     private DistributedCache<String, String> cache(RedisDriver driver) {
@@ -200,7 +200,12 @@ abstract class RedisFeedTests {
         String server = admin().info("server");
         if (!server.contains("redis_mode:cluster") && !server.contains("server_mode:cluster")) {
             assertThat(enforcing.refused).as("the shared read refused once").hasPositiveValue();
+            assertThat(RedisFeed.isSplit(enforcing)).as("remembered while its readers run").isTrue();
         }
+        // remembered only while a reader uses the driver: a closed client is not kept
+        first.close();
+        second.close();
+        await(() -> !RedisFeed.isSplit(enforcing));
     }
 
     private DistributedCaffeine<String, String> strings(RedisDriver driver, String keyspace) {
@@ -208,7 +213,7 @@ abstract class RedisFeedTests {
         return DistributedCaffeine.newBuilder(adapter)
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(10_000));
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(10_000));
     }
 
     // the reader caches share

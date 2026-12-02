@@ -152,6 +152,19 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
                                          State state, @Nullable Duration expiresAfter);
 
     /**
+     * Renews a value row's expiry time, silently ({@link Store#touch}): only if the row still has the given version,
+     * holds a value and is not past its expiry time, its expiry time becomes the later of its own and the store's time
+     * now plus the duration; nothing else changes, not the write time either. A row without an expiry time keeps none.
+     *
+     * @param hash         the hash
+     * @param version      the version it must still have
+     * @param expiresAfter how long from now the value is valid at least
+     * @return whether the condition held (the expiry time moved, or was later already, or there is none)
+     */
+    @ForOverride
+    protected abstract boolean touchRow(String hash, long version, Duration expiresAfter);
+
+    /**
      * Deletes a row only if it still has the given version.
      *
      * @param hash    the hash
@@ -234,6 +247,19 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
             }
         }
         return WriteResult.refused(conflicts);
+    }
+
+    // one primitive per touch, as write loops; a touch is silent and idempotent, so a failure part way needs nothing
+    // reported beyond the failure: the core renews again or lets the copies fall back to their rows' time
+    @Override
+    public int touch(Collection<Touch> touches) {
+        int applied = 0;
+        for (Touch touch : touches) {
+            if (touchRow(touch.hash(), touch.version(), touch.expiresAfter())) {
+                applied++;
+            }
+        }
+        return applied;
     }
 
     @Override

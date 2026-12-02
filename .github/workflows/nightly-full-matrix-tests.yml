@@ -153,6 +153,15 @@ jobs:
           - name: Test model checking, linearizability, two instances 3/3
             tests: "InternalLinearizabilityTwoInstancesTest#model_checking"
             flags: -Dmodelchecking=true -Dlincheck.shard=3/3
+          - name: Test model checking, linearizability, store expiry 1/3
+            tests: "InternalLinearizabilityDistributedExpiryTest#model_checking"
+            flags: -Dmodelchecking=true -Dlincheck.shard=1/3
+          - name: Test model checking, linearizability, store expiry 2/3
+            tests: "InternalLinearizabilityDistributedExpiryTest#model_checking"
+            flags: -Dmodelchecking=true -Dlincheck.shard=2/3
+          - name: Test model checking, linearizability, store expiry 3/3
+            tests: "InternalLinearizabilityDistributedExpiryTest#model_checking"
+            flags: -Dmodelchecking=true -Dlincheck.shard=3/3
           # the in-memory suites on each store profile (the default is jdbc); the default one also compares Hasher with
           # hash4j on 100,000 random sequences instead of the 3,000 per build
           - name: Test in-memory

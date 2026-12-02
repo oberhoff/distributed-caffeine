@@ -15,7 +15,7 @@ DistributedCaffeineCacheManager cacheManager(MongoClient mongoClient) {
                     // .newBuilder(mongoClient, databaseName, collectionName).withDiscriminator(name)
                     .build())
             .withCaffeine(caffeine -> caffeine.maximumSize(10_000))
-            .withStore(store -> store.withMaximumAge(Duration.ofHours(1))));
+            .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1))));
 }
 ```
 
@@ -49,8 +49,8 @@ both fails when the cache is built. With a manager bean of its own, Spring Boot 
 `spring.cache.caffeine.spec` on by itself: hand it over with
 `manager.setCacheSpecification(cacheProperties.getCaffeine().getSpec())`, given Boot's `CacheProperties`. A spec's
 expiry and size apply to each instance's copies only: an expired copy is read from the store again, not loaded from the
-source. How long a value is valid is the store's maximum age (`withMaximumAge`), so a spec carried over from a plain
-Caffeine cache that relies on `expireAfterWrite` to load values again needs it.
+source. How long a value is valid is the store's expiry (`expireEverywhereAfterWrite`), so a spec carried over from a
+plain Caffeine cache that relies on `expireAfterWrite` to load values again needs it.
 
 ## Keys
 

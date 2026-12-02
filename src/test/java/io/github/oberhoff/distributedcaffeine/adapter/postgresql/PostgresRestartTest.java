@@ -92,7 +92,7 @@ abstract class PostgresRestartTest {
                                 "cache").build())
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(maximumSize)
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(maximumSize)
                         .withMaintenanceInterval(maintenance).withOperationTimeout(Duration.ofSeconds(5)))
                 .withDistributionMode(mode)
                 .build());

@@ -18,7 +18,11 @@ package io.github.oberhoff.distributedcaffeine;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Change;
+import io.github.oberhoff.distributedcaffeine.spi.Row;
+import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.spi.Write;
+import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.LogCapture;
 import io.github.oberhoff.distributedcaffeine.testing.ScanOnlyStore;
@@ -30,10 +34,13 @@ import org.junit.jupiter.api.Timeout;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.UnaryOperator;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -71,7 +78,7 @@ class InternalSimulationTest {
         DistributedCache<String, String> cache = DistributedCaffeine.newBuilder(adapter)
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(Duration.ofHours(1)).withMaximumSize(1_000)
+                .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1)).withMaximumSize(1_000)
                         .withExecutor(Runnable::run))
                 // Caffeine on the simulation too: its executor direct, its clock (L1's expiry) the environment's
                 .withCaffeine(caffeine -> caffeine.recordStats().executor(Runnable::run)
@@ -194,6 +201,47 @@ class InternalSimulationTest {
         assertThat(holder.distributedPolicy().synchronizationState()).as("delivering again")
                 .isEqualTo(SynchronizationState.SYNCHRONIZED);
         assertThat(holder.distributedStats().gapCount()).isPositive();
+    }
+
+    // the same silence, while the holder's writes fail and its reads still answer (a connection left on a node that
+    // takes no writes): its beats fail too, so no beat can be missed, and nothing else of the holder writes. A feed
+    // whose health cannot be proven is not trusted either: within the heartbeat's two intervals, its held values are
+    // checked against the store, and a write elsewhere meanwhile is not served stale (VISION.md, "Open work", the Redis
+    // Sentinel item: a started cache serving a value its store had lost for a minute)
+    @Test
+    @SuppressWarnings("resource") // the caches closed after the test
+    void a_silent_feed_is_found_also_while_the_beats_fail() {
+        SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
+        InMemoryDatabase database = polledDatabase(environment);
+        AtomicBoolean silent = new AtomicBoolean();
+        DistributedCache<String, String> holder = cache(settings -> new ScanOnlyStore(database.openFeed("cache")) {
+            @Override
+            public List<Change> changedWithin(Duration within) {
+                List<Change> changes = super.changedWithin(within);
+                return silent.get() ? List.of() : changes;
+            }
+
+            @Override
+            public WriteResult write(Collection<Write> writes) {
+                if (silent.get()) {
+                    throw new StoreException("writes refused here", null, false, true);
+                }
+                return super.write(writes);
+            }
+        }, environment);
+        DistributedCache<String, String> writer = cache(database, environment);
+        writer.put("k", "before");
+        environment.advance(Duration.ofSeconds(2));
+        assertThat(holder.getIfPresent("k")).isEqualTo("before");
+
+        silent.set(true);
+        writer.put("k", "while silent");
+        environment.advance(Duration.ofSeconds(30));
+
+        assertThat(holder.getIfPresent("k")).as("checked against the store, not served stale")
+                .isEqualTo("while silent");
+        assertThat(holder.distributedPolicy().synchronizationState()).as("not in step, as it cannot tell")
+                .isNotEqualTo(SynchronizationState.SYNCHRONIZED);
     }
 
     // a store with a feed of its own, delivering late and twice at random: under one seed, every run sees the same
@@ -392,5 +440,220 @@ class InternalSimulationTest {
         assertThat(stored).as("still in the store").isNotNull();
         assertThat(requireNonNull(stored).value()).isEqualTo("written after the invalidateAll");
         assertThat(clearing.getIfPresent("k")).isEqualTo("written after the invalidateAll");
+    }
+
+    // the store's expiry per entry renewed by reads (DistributedExpiry#accessing) at the production scale: a session of
+    // 30 minutes without reads, on the simulation, so that the deadlines and margins run in milliseconds
+    private DistributedCache<String, String> session(InMemoryDatabase database, SimulatedEnvironment environment,
+                                                     UnaryOperator<StoreConfigurer<String, String>> bounds) {
+        DistributedExpiry<String, String> idle = DistributedExpiry.accessing((key, value) -> Duration.ofMinutes(30));
+        DistributedCache<String, String> cache = DistributedCaffeine.newBuilder(
+                        (Adapter<String, String>) settings -> database.openStore("cache"))
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withStore(store -> bounds.apply(store.expireEverywhereAfter(idle)).withExecutor(Runnable::run))
+                .withCaffeine(caffeine -> caffeine.recordStats().executor(Runnable::run)
+                        .ticker(environment::nanoTime))
+                .withEnvironment(environment)
+                .build();
+        closeables.add(cache);
+        return cache;
+    }
+
+    // a reply taking its time (300 ms between the store measuring the row's age and the copy's install): the copy
+    // counts from when the read was sent, so it ends with its row, not 300 ms after (never late)
+    @Test
+    @SuppressWarnings("resource") // the caches closed after the test
+    void a_copy_read_with_a_slow_answer_ends_with_its_row() {
+        SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
+        InMemoryDatabase database = database(environment, StoreProfile.REDIS, SEED);
+        AtomicBoolean slow = new AtomicBoolean();
+        DistributedCache<String, String> writer = secondLong(database, environment, store -> store);
+        DistributedCache<String, String> reader = secondLong(database, environment,
+                store -> new InternalCoreTest.DelegatingStore(store) {
+                    @Override
+                    public Map<String, Row> read(Collection<String> hashes, Duration maxAge) {
+                        Map<String, Row> rows = super.read(hashes, maxAge);
+                        if (slow.get()) {
+                            try {
+                                environment.sleep(Duration.ofMillis(300)); // the answer on its way
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                        return rows;
+                    }
+                });
+        writer.put("k", "v");
+        environment.advance(Duration.ofMillis(100));
+        slow.set(true);
+        assertThat(reader.getIfPresent("k")).as("read 100 ms after the write, answered 300 ms later").isEqualTo("v");
+        slow.set(false);
+        environment.advance(Duration.ofMillis(700));
+
+        assertThat(writer.distributedPolicy().store().get("k")).as("ended in the store a second after its write")
+                .isNull();
+        assertThat(reader.policy().getIfPresentQuietly("k")).as("the copy with it, not 300 ms later").isNull();
+    }
+
+    // a value valid for a second after its write, on a store wrapped as given
+    private DistributedCache<String, String> secondLong(InMemoryDatabase database, SimulatedEnvironment environment,
+                                                        UnaryOperator<Store> wrapped) {
+        DistributedCache<String, String> cache = DistributedCaffeine.newBuilder(
+                        (Adapter<String, String>) settings -> wrapped.apply(database.openStore("cache")))
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withStore(store -> store.expireEverywhereAfter(DistributedExpiry.writing((key, value) ->
+                        Duration.ofSeconds(1))).withExecutor(Runnable::run))
+                .withCaffeine(caffeine -> caffeine.executor(Runnable::run).ticker(environment::nanoTime))
+                .withEnvironment(environment)
+                .build();
+        closeables.add(cache);
+        return cache;
+    }
+
+    // a failover losing a renewal (the touch undone, the row back at its earlier end): the instance that renewed hears
+    // of it as a gap, and its check caps the copy to the row's end, so that it ends with its row as on every other
+    // instance, never late (found reasoning about the "never late" invariant, InternalPropertyTest#served)
+    @Test
+    @SuppressWarnings("resource") // the caches closed after the test
+    void a_renewal_lost_in_a_failover_ends_the_copy_with_its_row() {
+        SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
+        InMemoryDatabase database = database(environment, StoreProfile.REDIS, SEED);
+        DistributedCache<String, String> reader = session(database, environment, UnaryOperator.identity());
+        DistributedCache<String, String> other = session(database, environment, UnaryOperator.identity());
+        reader.put("session", "s");
+        environment.advance(Duration.ofMinutes(20));
+        assertThat(reader.getIfPresent("session")).as("read: the copy until minute 50").isEqualTo("s");
+        // renewed about a minute before minute 30 (the margin), to minute 50
+        environment.advance(Duration.ofMinutes(9).plusSeconds(10));
+        assertThat(reader.distributedStats().renewedCount()).as("renewed").isEqualTo(1);
+
+        // the last 20 seconds lost, the touch with them
+        database.failover(Duration.ofSeconds(20));
+        environment.advance(Duration.ofSeconds(10));
+        // looked at quietly: a read would extend it again, and renew it before minute 30
+        assertThat(reader.policy().getIfPresentQuietly("session")).as("before minute 30 still held").isEqualTo("s");
+        environment.advance(Duration.ofMinutes(1));
+
+        assertThat(other.distributedPolicy().store().get("session")).as("ended in the store at minute 30").isNull();
+        assertThat(reader.policy().getIfPresentQuietly("session")).as("the reader's copy with it").isNull();
+        assertThat(reader.getIfPresent("session")).isNull();
+    }
+
+    // reads on one instance every ten minutes keep the session valid on every instance for an hour, renewed once per
+    // timeout at most, not per read; without reads it ends thirty minutes after the last one, everywhere
+    @Test
+    @SuppressWarnings("resource") // the caches closed after the test
+    void a_session_read_on_one_instance_stays_valid_everywhere_and_ends_thirty_minutes_after_the_last_read() {
+        SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
+        InMemoryDatabase database = database(environment, StoreProfile.REDIS, SEED);
+        DistributedCache<String, String> reader = session(database, environment, UnaryOperator.identity());
+        DistributedCache<String, String> other = session(database, environment, UnaryOperator.identity());
+        reader.put("session", "s");
+        for (int minute = 10; minute <= 60; minute += 10) {
+            environment.advance(Duration.ofMinutes(10));
+            assertThat(reader.getIfPresent("session")).as("read at minute " + minute).isEqualTo("s");
+        }
+        assertThat(other.distributedPolicy().store().get("session")).as("valid everywhere after an hour")
+                .isNotNull();
+        long renewed = reader.distributedStats().renewedCount();
+        assertThat(renewed).as("renewed, but not per read").isBetween(1L, 3L);
+
+        environment.advance(Duration.ofMinutes(29));
+        assertThat(other.distributedPolicy().store().get("session")).as("a minute before its end").isNotNull();
+        environment.advance(Duration.ofMinutes(2));
+        assertThat(other.distributedPolicy().store().get("session")).as("thirty minutes after the last read")
+                .isNull();
+        assertThat(reader.policy().getIfPresentQuietly("session")).as("the reader's copy too").isNull();
+    }
+
+    // the fixed expiry everywhere as the outer bound: reads keep the session alive until two hours after its write,
+    // not longer, as a renewal leaves the write time
+    @Test
+    @SuppressWarnings("resource") // the caches closed after the test
+    void the_outer_bound_ends_a_session_however_often_it_is_read() {
+        SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
+        InMemoryDatabase database = database(environment, StoreProfile.REDIS, SEED);
+        DistributedCache<String, String> reader = session(database, environment,
+                store -> store.expireEverywhereAfterWrite(Duration.ofHours(2)));
+        reader.put("session", "s");
+        for (int minute = 10; minute < 120; minute += 10) {
+            environment.advance(Duration.ofMinutes(10));
+            assertThat(reader.getIfPresent("session")).as("read at minute " + minute).isEqualTo("s");
+        }
+        environment.advance(Duration.ofMinutes(11));
+
+        assertThat(reader.distributedPolicy().store().get("session")).as("two hours after its write").isNull();
+        assertThat(reader.getIfPresent("session")).isNull();
+    }
+
+    // a renewal failing (the store down at its deadline): counted, and the copy ends with its row, not at its read
+    @Test
+    @SuppressWarnings("resource") // the caches closed after the test
+    void a_failed_renewal_ends_the_copy_with_its_row() {
+        SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
+        InMemoryDatabase database = database(environment, StoreProfile.REDIS, SEED);
+        DistributedCache<String, String> reader = session(database, environment, UnaryOperator.identity());
+        reader.put("session", "s");
+        environment.advance(Duration.ofMinutes(20));
+        assertThat(reader.getIfPresent("session")).as("read: extended to minute fifty").isEqualTo("s");
+
+        database.setDown(true);
+        environment.advance(Duration.ofMinutes(9).plusSeconds(30));
+        assertThat(reader.distributedStats().renewalFailedCount()).as("due a margin before minute thirty")
+                .isPositive();
+        database.setDown(false);
+        environment.advance(Duration.ofMinutes(1));
+
+        assertThat(reader.policy().getIfPresentQuietly("session")).as("ended with its row at minute thirty").isNull();
+        assertThat(reader.distributedPolicy().store().get("session")).isNull();
+    }
+
+    // a renewal refused because the row was written elsewhere (InternalRenewals#confirm): the store tells only how many
+    // renewals applied, so the versions are read, and a copy whose row no longer counts at its version falls back to
+    // its row's time. Without distribution no message replaces the copy, so without the check it would be served until
+    // its read's time, twenty minutes past its row
+    @Test
+    @SuppressWarnings("resource") // the caches closed after the test
+    void a_renewal_refused_by_a_write_elsewhere_ends_the_copy_with_its_row_without_distribution() {
+        SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
+        InMemoryDatabase database = database(environment, StoreProfile.REDIS, SEED);
+        DistributedCache<String, String> reader = unannounced(database, environment);
+        DistributedCache<String, String> writer = unannounced(database, environment);
+        reader.put("session", "first");
+        environment.advance(Duration.ofMinutes(20));
+        assertThat(reader.getIfPresent("session")).as("read: extended to minute fifty").isEqualTo("first");
+        environment.advance(Duration.ofMinutes(5));
+        writer.put("session", "second");
+
+        // the renewal due a margin before minute thirty, refused: the row has the writer's version now
+        environment.advance(Duration.ofMinutes(4).plusSeconds(30));
+        assertThat(reader.distributedStats().renewalRefusedCount()).as("refused by the write elsewhere")
+                .isPositive();
+        assertThat(reader.policy().getIfPresentQuietly("session")).as("unheard of, until its row's time")
+                .isEqualTo("first");
+        environment.advance(Duration.ofMinutes(1));
+
+        assertThat(reader.policy().getIfPresentQuietly("session")).as("ended with its row at minute thirty, not at "
+                + "fifty").isNull();
+        assertThat(reader.getIfPresent("session")).as("read again from the store").isEqualTo("second");
+    }
+
+    // a session of thirty minutes without reads (DistributedExpiry#accessing), without distribution: no instance hears
+    // of another's writes
+    private DistributedCache<String, String> unannounced(InMemoryDatabase database, SimulatedEnvironment environment) {
+        DistributedCache<String, String> cache = DistributedCaffeine.newBuilder(
+                        (Adapter<String, String>) settings -> database.openStore("cache"))
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withDistributionMode(DistributionMode.NONE)
+                .withStore(store -> store.expireEverywhereAfter(DistributedExpiry.accessing((key, value) ->
+                        Duration.ofMinutes(30))).withExecutor(Runnable::run))
+                .withCaffeine(caffeine -> caffeine.recordStats().executor(Runnable::run).ticker(environment::nanoTime))
+                .withEnvironment(environment)
+                .build();
+        closeables.add(cache);
+        return cache;
     }
 }

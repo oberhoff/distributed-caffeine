@@ -44,6 +44,16 @@ final class InternalDistributedPolicy<K, V> implements DistributedPolicy<K, V> {
     }
 
     @Override
+    public DistributionMode distributionMode() {
+        return core.distributionMode();
+    }
+
+    @Override
+    public Optional<Duration> negativeCaching() {
+        return Optional.ofNullable(core.negativeCaching());
+    }
+
+    @Override
     public Store<K, V> store() {
         return store;
     }
@@ -51,9 +61,12 @@ final class InternalDistributedPolicy<K, V> implements DistributedPolicy<K, V> {
     private final class StoreView implements Store<K, V> {
 
         // present if the cache was built with the bound
-        private final @Nullable MaximumAge maximumAge = core.hasMaximumAge() ? new MaximumAgeView() : null;
-        private final @Nullable MaximumAgePerEntry<K, V> perEntry = core.hasMaximumAgePerEntry()
-                ? (key, value, age) -> core.put(key, value, requireNonNull(age, "maximumAge cannot be null"))
+        private final @Nullable FixedExpiry everywhere = core.hasMaximumAge() && !core.maximumAgeForStoreOnly()
+                ? new FixedExpiryView() : null;
+        private final @Nullable FixedExpiry storeOnly = core.hasMaximumAge() && core.maximumAgeForStoreOnly()
+                ? new FixedExpiryView() : null;
+        private final @Nullable VariableExpiry<K, V> variably = core.hasMaximumAgePerEntry()
+                ? (key, value, duration) -> core.put(key, value, requireNonNull(duration, "duration cannot be null"))
                 : null;
         private final @Nullable MaximumSize maximumSize = core.hasMaximumSize() ? new MaximumSizeView() : null;
 
@@ -83,13 +96,18 @@ final class InternalDistributedPolicy<K, V> implements DistributedPolicy<K, V> {
         }
 
         @Override
-        public Optional<MaximumAge> maximumAge() {
-            return Optional.ofNullable(maximumAge);
+        public Optional<FixedExpiry> expireEverywhereAfterWrite() {
+            return Optional.ofNullable(everywhere);
         }
 
         @Override
-        public Optional<MaximumAgePerEntry<K, V>> maximumAgePerEntry() {
-            return Optional.ofNullable(perEntry);
+        public Optional<FixedExpiry> expireStoreOnlyAfterWrite() {
+            return Optional.ofNullable(storeOnly);
+        }
+
+        @Override
+        public Optional<VariableExpiry<K, V>> expireEverywhereVariably() {
+            return Optional.ofNullable(variably);
         }
 
         @Override
@@ -113,16 +131,16 @@ final class InternalDistributedPolicy<K, V> implements DistributedPolicy<K, V> {
         }
     }
 
-    private final class MaximumAgeView implements MaximumAge {
+    private final class FixedExpiryView implements FixedExpiry {
 
         @Override
-        public Duration getMaximumAge() {
+        public Duration getExpiresAfter() {
             return core.maximumAge();
         }
 
         @Override
-        public void setMaximumAge(Duration maximumAge) {
-            core.maximumAge(maximumAge);
+        public void setExpiresAfter(Duration duration) {
+            core.maximumAge(duration);
         }
     }
 

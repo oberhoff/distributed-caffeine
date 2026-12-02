@@ -163,6 +163,39 @@ final class RedisScripts {
             return out
             """);
 
+    // Renews rows' expiry times, silently (Store#touch): no stream entry, the write time and the sorted sets of values
+    // and dead rows left alone. KEYS[1]: the rows with an expiry time of their own, scored by it; KEYS[1 + i]: the row
+    // of touch i. ARGV per touch, 4 fields: hash, the version's high and low part, the duration in microseconds. A
+    // touch applies where the row still has the version and holds a value not past its expiry time (x): x becomes the
+    // later of its own and now plus the duration, also in the sorted set; a row without x keeps none. Idempotent but
+    // for the time, so a client library sending it again after a connection reset only renews a little later. Returns
+    // the number applied. TIME, HMGET, HSET and ZADD only, which the documented ACL grants already
+    static final RedisScript TOUCH = RedisScript.of("touch", RedisScript.Reply.INTEGER, """
+            local t = redis.call('TIME')
+            local now = tonumber(t[1]) * 1000000 + tonumber(t[2])
+            local applied = 0
+            for i = 1, #ARGV / 4 do
+              local a = (i - 1) * 4
+              local row = KEYS[1 + i]
+              local f = redis.call('HMGET', row, 's', 'vh', 'vl', 'x')
+              if f[1] == 'V' and tonumber(f[2]) == tonumber(ARGV[a + 2]) and tonumber(f[3]) == tonumber(ARGV[a + 3])
+                  then
+                local x = f[4] and tonumber(f[4])
+                if not x then
+                  applied = applied + 1
+                elseif x > now then
+                  applied = applied + 1
+                  local renewed = now + tonumber(ARGV[a + 4])
+                  if renewed > x then
+                    redis.call('HSET', row, 'x', string.format('%.0f', renewed))
+                    redis.call('ZADD', KEYS[1], string.format('%.0f', renewed), ARGV[a + 1])
+                  end
+                end
+              end
+            end
+            return applied
+            """);
+
     // Reads rows, every age from one reading of the clock: the server's now, or ARGV[3] where given (the instant of a
     // read's first chunk, for the chunks after it). KEYS: the rows. ARGV[1]: the maximum age in microseconds, ARGV[2]:
     // R for whole rows, else versions only. Returns {now, row 1, row 2, ...}, a row false where missing; a

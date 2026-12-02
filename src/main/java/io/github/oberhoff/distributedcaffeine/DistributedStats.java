@@ -218,7 +218,7 @@ public final class DistributedStats {
     }
 
     /**
-     * Returns the number of messages received for keys that reached the maximum age.
+     * Returns the number of messages received for keys that expired in the store.
      *
      * @return the count
      */
@@ -265,7 +265,7 @@ public final class DistributedStats {
     }
 
     /**
-     * Returns the number of held values dropped because the key reached the maximum age in the store.
+     * Returns the number of held values dropped because the key expired in the store.
      *
      * @return the count
      */
@@ -293,12 +293,24 @@ public final class DistributedStats {
     }
 
     /**
-     * Returns how often the arrival of messages was interrupted.
+     * Returns how often the arrival of messages was interrupted: the store's feed reporting it lost (a connection
+     * broken, polls failing too long), or the heartbeat finding it silent ({@link #silenceCount()}).
      *
      * @return the count
      */
     public long interruptionCount() {
         return value(Counter.INTERRUPTION);
+    }
+
+    /**
+     * Returns how many of the interruptions the heartbeat found: messages stopped arriving without any error reported,
+     * or two of its checks in a row were refused by the store
+     * ({@link StoreConfigurer#withHeartbeatInterval(java.time.Duration)}).
+     *
+     * @return the count
+     */
+    public long silenceCount() {
+        return value(Counter.SILENCE);
     }
 
     /**
@@ -380,8 +392,8 @@ public final class DistributedStats {
     }
 
     /**
-     * Returns the number of values this instance's maintenance expired in the store at the maximum age (announced to
-     * every instance, see {@link #expiredMessageCount()}).
+     * Returns the number of values this instance's maintenance expired in the store (announced to every instance, see
+     * {@link #expiredMessageCount()}).
      *
      * @return the count
      */
@@ -398,6 +410,48 @@ public final class DistributedStats {
      */
     public long maintenancePrunedCount() {
         return value(Counter.MAINTENANCE_PRUNED);
+    }
+
+    /**
+     * Returns the number of values whose time in the store this instance renewed after a read extended them
+     * ({@link DistributedExpiry#expireAfterRead}).
+     *
+     * @return the count
+     */
+    public long renewedCount() {
+        return value(Counter.RENEWED);
+    }
+
+    /**
+     * Returns the number of renewals the store refused: the value was written elsewhere since, which set its own time,
+     * or had expired. Normal in small numbers; many expired ones mean renewals land late.
+     *
+     * @return the count
+     */
+    public long renewalRefusedCount() {
+        return value(Counter.RENEWAL_REFUSED);
+    }
+
+    /**
+     * Returns the number of renewals that failed because the store did not answer: the copies fall back to their
+     * values' time in the store, so values read may end earlier than their reads say.
+     *
+     * @return the count
+     */
+    public long renewalFailedCount() {
+        return value(Counter.RENEWAL_FAILED);
+    }
+
+    /**
+     * Returns the number of keys a put read from the store first, to tell a creation from an update for the
+     * {@link DistributedExpiry} ({@link StoreConfigurer#expireEverywhereAfter(DistributedExpiry)}): with
+     * {@link DistributedExpiry#creating}, the keys this instance held no current copy of, with an expiry of your own
+     * every key; neither a key just found missing here.
+     *
+     * @return the count
+     */
+    public long expiryReadCount() {
+        return value(Counter.EXPIRY_READ);
     }
 
     /**
@@ -485,6 +539,7 @@ public final class DistributedStats {
                 + "populationReadCount=" + value(Counter.POPULATION_READ) + ", "
                 + "gapCount=" + value(Counter.GAP) + ", "
                 + "interruptionCount=" + value(Counter.INTERRUPTION) + ", "
+                + "silenceCount=" + value(Counter.SILENCE) + ", "
                 + "revalidatedCount=" + revalidatedCount() + ", "
                 + "revalidationKeptCount=" + value(Counter.REVALIDATION_KEPT) + ", "
                 + "revalidationDroppedCount=" + value(Counter.REVALIDATION_DROPPED) + ", "
@@ -494,6 +549,10 @@ public final class DistributedStats {
                 + "uncachedLoadCount=" + value(Counter.UNCACHED_LOAD) + ", "
                 + "clockAheadCount=" + value(Counter.CLOCK_AHEAD) + ", "
                 + "maintenanceExpiredCount=" + value(Counter.MAINTENANCE_EXPIRED) + ", "
-                + "maintenancePrunedCount=" + value(Counter.MAINTENANCE_PRUNED) + "}";
+                + "maintenancePrunedCount=" + value(Counter.MAINTENANCE_PRUNED) + ", "
+                + "renewedCount=" + value(Counter.RENEWED) + ", "
+                + "renewalRefusedCount=" + value(Counter.RENEWAL_REFUSED) + ", "
+                + "renewalFailedCount=" + value(Counter.RENEWAL_FAILED) + ", "
+                + "expiryReadCount=" + value(Counter.EXPIRY_READ) + "}";
     }
 }

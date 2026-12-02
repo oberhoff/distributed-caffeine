@@ -21,34 +21,42 @@ meaning: a value found in the store counts as a local miss and a load (see
 
 ## Distributed metrics
 
-The distributed metrics count from `distributedStats()`. Each meter's description names what it counts.
+The distributed metrics count from `distributedStats()`. Each meter's description names what it counts. The ones a
+dashboard or an alert watches are always bound; those of a feature only where the cache was built with it, so that
+none stays zero for good.
 
-| Meter                                                              | Tags                                                           | Counts                                               |
-|--------------------------------------------------------------------|----------------------------------------------------------------|------------------------------------------------------|
-| `cache.store.reads`, `cache.store.writes`                          |                                                                | store calls and their time (timers)                  |
-| `cache.store.gets`                                                 | `result`: `hit`, `miss`                                        | keys a load found in the store, or not               |
-| `cache.source.loads`                                               | `kind`: `load`, `reload`                                       | keys loaded from the source                          |
-| `cache.store.puts`, `cache.store.conditional.writes`               |                                                                | keys written unconditionally, or on the version read |
-| `cache.store.conflicts`, `cache.store.version.refusals`            |                                                                | writes that met another version                      |
-| `cache.store.failures`, `cache.store.unknown.outcomes`             |                                                                | failed store calls                                   |
-| `cache.store.calls.refused`, `cache.store.guard.opens`             |                                                                | calls held back after repeated failures              |
-| `cache.store.unreadable.rows`                                      |                                                                | rows that could not be deserialized                  |
-| `cache.messages`                                                   | `kind`: `written`, `invalidated`, `expired`, `invalidated_all` | messages received                                    |
-| `cache.messages.ignored`                                           |                                                                | messages not newer than the copy held                |
-| `cache.copies.dropped`                                             | `cause`: `written`, `invalidated`, `expired`                   | copies dropped for a change elsewhere                |
-| `cache.population.reads`                                           |                                                                | copies replaced in `UPDATE` mode                     |
-| `cache.gaps`, `cache.interruptions`                                |                                                                | messages possibly missed, delivery interrupted       |
-| `cache.revalidations`                                              | `result`: `kept`, `dropped`                                    | copies checked against the store                     |
-| `cache.negative.hits`, `cache.loads.uncached`, `cache.clock.ahead` |                                                                | as the distributed stats of the same names           |
-| `cache.store.maintenance`                                          | `kind`: `expired`, `pruned`                                    | values the instance's maintenance removed            |
-| `cache.synchronization.state`                                      | `state`: `synchronized`, `degraded`, `closed`                  | 1 for the current state, 0 for the others (gauges)   |
-| `cache.store.size`                                                 |                                                                | estimated number of values in the store (gauge)      |
+| Meter                                             | Tags                                                           | Counts                                             | Bound                          |
+|---------------------------------------------------|----------------------------------------------------------------|----------------------------------------------------|--------------------------------|
+| `cache.synchronization.state`                     | `state`: `synchronized`, `degraded`, `closed`                  | 1 for the current state, 0 for the others (gauges) | always                         |
+| `cache.store.size`                                |                                                                | estimated number of values in the store (gauge)    | always                         |
+| `cache.store.reads`, `cache.store.writes`         |                                                                | store calls and their time (timers)                | always                         |
+| `cache.store.gets`                                | `result`: `hit`, `miss`                                        | keys a load found in the store, or not             | always                         |
+| `cache.source.loads`                              | `kind`: `load`, `reload`                                       | keys loaded from the source                        | always                         |
+| `cache.store.failures`, `cache.store.guard.opens` |                                                                | failed store calls, calls held back after them     | always                         |
+| `cache.store.unreadable.rows`                     |                                                                | rows that could not be deserialized                | always                         |
+| `cache.clock.ahead`                               |                                                                | versions more than a minute ahead of the clock     | always                         |
+| `cache.messages`                                  | `kind`: `written`, `invalidated`, `expired`, `invalidated_all` | messages received                                  | with distribution              |
+| `cache.copies.dropped`                            | `cause`: `written`, `invalidated`, `expired`                   | copies dropped for a change elsewhere              | with distribution              |
+| `cache.gaps`                                      |                                                                | messages possibly missed                           | with distribution              |
+| `cache.interruptions`                             | `cause`: `lost`, `silent`                                      | delivery reported lost, or found silent            | with distribution              |
+| `cache.population.reads`                          |                                                                | copies replaced                                    | in `UPDATE` mode               |
+| `cache.negative.hits`                             |                                                                | loads answered by negative caching                 | with negative caching          |
+| `cache.store.maintenance`                         | `kind`: `expired`, `pruned`                                    | values the instance's maintenance removed          | with an expiry, a maximum size |
+| `cache.store.renewals`                            | `result`: `renewed`, `refused`, `failed`                       | values' times renewed after reads                  | with a `DistributedExpiry`     |
+| `cache.store.expiry.reads`                        |                                                                | keys a put read first for the `DistributedExpiry`  | with a `DistributedExpiry`     |
+
+`cache.interruptions` tells the two causes apart: `lost` where the store's feed reported it (a connection broken,
+polls failing too long), `silent` where the heartbeat found it (messages stopped arriving without an error, or its
+checks were refused), which points at a connection left hanging.
+
+The other counts explain what happened rather than show it, and have no meter: unconditional and conditional writes,
+conflicts, version refusals, unknown outcomes, refused calls, ignored messages, revalidations and uncached loads. Read
+them from `distributedStats()` where needed.
 
 The counts are recorded only if the cache records stats (`recordStats()`), as with Caffeine. Without it, the distributed
 counts are not bound, only `cache.synchronization.state` and `cache.store.size`, and Micrometer logs a warning about its
-own meters. Every meter carries the tag
-`cache` with the cache's name. `cache.synchronization.state` serves alerts, for example on
-`cache.synchronization.state{state="degraded"} == 1`.
+own meters. Every meter carries the tag `cache` with the cache's name. `cache.synchronization.state` serves alerts,
+for example on `cache.synchronization.state{state="degraded"} == 1`.
 
 `cache.store.size` is `store().estimatedSize()`. A scrape takes the last count from memory, so it never waits for the
 store, and refreshes it in the background for the next scrape. So a scrape reports the count as of about the previous

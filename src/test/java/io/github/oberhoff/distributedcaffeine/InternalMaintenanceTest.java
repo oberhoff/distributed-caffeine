@@ -102,7 +102,7 @@ class InternalMaintenanceTest {
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
                 .withDistributionMode(DistributionMode.NONE)
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(10L * rows)
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(10L * rows)
                         .withMaintenanceInterval(Duration.ofMillis(100)))
                 .build();
         closeables.add(cache);

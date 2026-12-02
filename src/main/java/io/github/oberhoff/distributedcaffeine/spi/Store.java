@@ -192,6 +192,22 @@ public interface Store extends AutoCloseable {
     WriteResult write(Collection<Write> writes);
 
     /**
+     * Renews value rows' expiry times, silently (VISION.md, "The silent touch"): for each touch, where the row still
+     * has the touch's version ({@link Touch#version()}), holds a value ({@link State#VALUE}) and is not past its expiry
+     * time, its expiry time becomes the later of its own and the store's time now plus the touch's duration, so that
+     * touches of several instances, in either order, never shorten each other's. Nothing else changes: not the
+     * version, not the write time (so that the maximum age still counts from the last write), not the key or the
+     * value. Announces nothing, and a polling store does not see it as a change. A row without an expiry time never
+     * expires on its own and keeps none; the touch counts as applied. A touch of another version, a tombstone, an
+     * expired row or a missing one is refused and changes nothing; a refused touch needs nothing done, so only the
+     * count of applied ones is returned. Atomic per row, as {@link #write} is.
+     *
+     * @param touches the touches, at most one per hash, never a reserved row
+     * @return the number of touches applied
+     */
+    int touch(Collection<Touch> touches);
+
+    /**
      * Writes the {@link #CONTROL_HASH control row} backdated (VISION.md, "Refill while serving"): as {@link #write}
      * writes an advancing value, announced the same way, but with the write time the later of the row's current one
      * and the last instant of the store's resolution before {@code before}, decided and written as one step, so that

@@ -18,6 +18,7 @@ package io.github.oberhoff.distributedcaffeine;
 import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -103,21 +104,50 @@ class InternalHeartbeatTest {
         assertThat(resumed).hasValue(1);
     }
 
+    // the guard open: no beat is asked for, and the store being down is the guard's business
     @Test
-    void no_beat_while_the_store_does_not_answer_and_so_no_silence() {
-        InternalHeartbeat failing = new InternalHeartbeat(new InternalVersion(), beat -> {
-            throw new IllegalStateException("store down");
-        }, silenced::incrementAndGet, resumed::incrementAndGet);
+    void no_beat_while_the_guard_is_open_and_so_no_silence() {
         InternalHeartbeat unasked = new InternalHeartbeat(new InternalVersion(), beat -> 0, silenced::incrementAndGet,
                 resumed::incrementAndGet);
 
-        failing.tick();
-        failing.tick();
+        unasked.tick();
         unasked.tick();
         unasked.tick();
 
-        assertThat(failing.isSilent()).isFalse();
         assertThat(unasked.isSilent()).isFalse();
         assertThat(silenced).hasValue(0);
+    }
+
+    // a beat failing proves nothing: once, it may be a passing failure; twice in a row, the feed's health cannot be
+    // proven, and it counts as a missed beat (the guard does not see these failures). The next announcement resumes it
+    @Test
+    void two_beats_failing_in_a_row_silence_the_feed_one_does_not() {
+        AtomicBoolean failing = new AtomicBoolean();
+        InternalHeartbeat flaky = new InternalHeartbeat(new InternalVersion(), beat -> {
+            if (failing.get()) {
+                throw new IllegalStateException("refused");
+            }
+            version.set(beat);
+            return beat;
+        }, silenced::incrementAndGet, resumed::incrementAndGet);
+
+        failing.set(true);
+        flaky.tick();
+        failing.set(false);
+        flaky.tick();
+        flaky.received(version.get());
+        flaky.tick();
+        assertThat(flaky.isSilent()).as("one failure").isFalse();
+
+        flaky.received(version.get());
+        failing.set(true);
+        flaky.tick();
+        flaky.tick();
+        assertThat(flaky.isSilent()).as("two in a row").isTrue();
+        assertThat(silenced).hasValue(1);
+
+        flaky.received(version.get() + 1);
+        assertThat(flaky.isSilent()).isFalse();
+        assertThat(resumed).hasValue(1);
     }
 }

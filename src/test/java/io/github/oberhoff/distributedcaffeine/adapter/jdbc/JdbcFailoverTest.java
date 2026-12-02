@@ -88,7 +88,7 @@ abstract class JdbcFailoverTest {
                         .withValueSerializer(StringSerializer.ofString()))
                 .withHashProvider((key, hasher) -> TestHashes.of(key))
                 .withCaffeine(CaffeineConfigurer::recordStats)
-                .withStore(store -> store.withMaximumAge(Duration.ofHours(1)).withMaximumSize(1_000)
+                .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1)).withMaximumSize(1_000)
                         .withPollInterval(Duration.ofMillis(100)).withOperationTimeout(Duration.ofSeconds(3)))
                 .build();
         closeables.add(cache);

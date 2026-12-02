@@ -168,6 +168,17 @@ final class InternalStoreGuard {
                 failure.isRetryable());
     }
 
+    // the longest a call through the guard takes before it returns or fails: every attempt up to the operation timeout,
+    // and the back-offs between them at their longest (see backoff), for a caller that must be done by a deadline
+    // (InternalRenewals)
+    static Duration longestCall(Duration operationTimeout) {
+        long backoffs = 0;
+        for (int attempt = 1; attempt < ATTEMPTS; attempt++) {
+            backoffs += BACKOFF_MILLIS * attempt + BACKOFF_MILLIS;
+        }
+        return operationTimeout.multipliedBy(ATTEMPTS).plusMillis(backoffs);
+    }
+
     private void backoff(int attempt, boolean unknown) {
         try {
             environment.sleep(Duration.ofMillis(BACKOFF_MILLIS * attempt + environment.random(BACKOFF_MILLIS)));

@@ -25,6 +25,7 @@ import org.jspecify.annotations.Nullable;
 import java.time.Duration;
 import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * The expiry of the local level (CaffeineConfigurer#caffeine), on its wrapped keys and values: the user's Expiry, or
@@ -35,7 +36,7 @@ import java.util.concurrent.TimeUnit;
  * already old would live up to twice the maximum age after the write, and with DistributionMode.NONE, or a message lost
  * unnoticed, that copy is served all along. A read never lengthens a copy beyond. The bound is late by the time between
  * the store's read and the install, a round trip at most. A row with a maximum age of its own
- * (StoreConfigurer#withMaximumAgePerEntry) caps its copies the same way at it (InternalValue#lifetime).
+ * (StoreConfigurer#expireEverywhereAfter) caps its copies the same way at it (InternalValue#lifetime).
  *
  * @author Andreas Oberhoff
  */
@@ -63,6 +64,15 @@ final class InternalExpiry<K, V> implements Expiry<InternalKey<K>, InternalValue
     private volatile long unconfirmedMaximumAge;
     private volatile long afterWrite;
     private volatile long afterAccess;
+    // the store's expiry per entry on reads of a copy (InternalCore#accessed), set by the core once built; null without
+    private final AtomicReference<@Nullable Access<K, V>> reads = new AtomicReference<>();
+
+    // a read of a copy, told to the store's expiry per entry (DistributedExpiry#expireAfterRead), which may extend or
+    // cut it
+    @FunctionalInterface
+    interface Access<K, V> {
+        void read(InternalKey<K> key, InternalValue<V> value, long currentTime);
+    }
 
     // the user's Expiry
     InternalExpiry(Expiry<? super K, ? super V> expiry, Duration maximumAge, Duration unconfirmedMaximumAge,
@@ -162,6 +172,50 @@ final class InternalExpiry<K, V> implements Expiry<InternalKey<K>, InternalValue
         return ticker.read();
     }
 
+    void access(Access<K, V> access) {
+        reads.set(access);
+    }
+
+    // when the copy's row ends by its own time, as read or renewed here (Long.MAX_VALUE: none of its own)
+    static long rowEnd(InternalValue<?> value) {
+        InternalValue.Extension extension = value.extension();
+        return extension != null ? extension.rowEnd() : baseEnd(value);
+    }
+
+    // the same as read or written, before any renewal here
+    static long baseEnd(InternalValue<?> value) {
+        long lifetime = value.lifetime();
+        if (lifetime == InternalValue.NONE) {
+            return Long.MAX_VALUE;
+        }
+        return plus(value.installedAt(), Math.max(0, lifetime - value.age()));
+    }
+
+    // when the value ends by its own time: its row's, or a read's extension pending its renewal, the later
+    // (Long.MAX_VALUE: none of its own). What a read extends beyond
+    static long validEnd(InternalValue<?> value) {
+        long end = rowEnd(value);
+        return end == Long.MAX_VALUE ? end : Math.max(end, value.extendedUntil());
+    }
+
+    // the same, cut by a shorter read: when this copy goes by the value's own time
+    static long ownEnd(InternalValue<?> value) {
+        return Math.min(validEnd(value), value.cutAt());
+    }
+
+    // when this copy may be served until by the value's own time: its row's end as read, written or renewed, cut by a
+    // shorter read, never a read's extension still pending, which the store may not have yet (never late: a renewal
+    // late or lost ends the copy with its row, early; one applied raises it, InternalCore.RenewalHost#renewed)
+    static long servingEnd(InternalValue<?> value) {
+        return Math.min(rowEnd(value), value.cutAt());
+    }
+
+    // what is left of the value's time from now without a cut, the row's or a pending extension's: what a write of the
+    // key decides on, as a cut is this copy's alone (Long.MAX_VALUE: none of its own)
+    static long validLeft(InternalValue<?> value, long currentTime) {
+        return from(currentTime, validEnd(value));
+    }
+
     @Override
     public long expireAfterCreate(InternalKey<K> key, InternalValue<V> value, long currentTime) {
         value.installed(currentTime);
@@ -178,6 +232,10 @@ final class InternalExpiry<K, V> implements Expiry<InternalKey<K>, InternalValue
 
     @Override
     public long expireAfterRead(InternalKey<K> key, InternalValue<V> value, long currentTime, long currentDuration) {
+        Access<K, V> told = reads.get();
+        if (told != null) {
+            told.read(key, value, currentTime);
+        }
         if (expiry != null) {
             return capped(value, currentTime,
                     expiry.expireAfterRead(key.key(), value.value(), currentTime, currentDuration));
@@ -186,6 +244,25 @@ final class InternalExpiry<K, V> implements Expiry<InternalKey<K>, InternalValue
             value.accessed(currentTime);
         }
         return left(value, currentTime);
+    }
+
+    // the nanoseconds from now until the copy may stay after its renewal applied (InternalCore.RenewalHost#renewed), or
+    // -1 where the user's Expiry decides the copy's time, which this cannot ask again without a read: the copy then
+    // ends at the time that Expiry gave it, early at worst
+    long raised(InternalValue<?> value, long currentTime) {
+        if (expiry != null) {
+            return -1;
+        }
+        @SuppressWarnings("unchecked")
+        InternalValue<V> typed = (InternalValue<V>) value;
+        return left(typed, currentTime);
+    }
+
+    // the nanoseconds from now until the copy must go at the latest
+    long untilLatest(InternalValue<?> value, long currentTime) {
+        @SuppressWarnings("unchecked")
+        InternalValue<V> typed = (InternalValue<V>) value;
+        return from(currentTime, latestExpiry(typed));
     }
 
     // a duration from now, at most until the copy must go
@@ -208,15 +285,14 @@ final class InternalExpiry<K, V> implements Expiry<InternalKey<K>, InternalValue
         return from(currentTime, until);
     }
 
-    // when a copy must go at the latest: the store's maximum age after its row's write, or the row's own if shorter,
-    // that is its install plus what was left of it then. Computed from the age as it is now, not kept from the
-    // install, so that a maximum age set later applies to the copies held too
+    // when a copy must go at the latest: the store's maximum age after its row's write, or the value's own time if
+    // earlier (its row's as read, written or renewed, or cut by a shorter read: servingEnd), that is its
+    // install plus what was left of them then. Computed from the age as it is now, not kept from the install, so that
+    // a maximum age set later applies to the copies held too
     private long latestExpiry(InternalValue<V> value) {
         long age = value.version() == InternalVersion.UNCONFIRMED ? Math.min(maximumAge, unconfirmedMaximumAge)
                 : maximumAge;
-        long lifetime = value.lifetime();
-        long limit = lifetime == InternalValue.NONE ? age : Math.min(age, lifetime);
-        return plus(value.installedAt(), Math.max(0, limit - value.age()));
+        return Math.min(plus(value.installedAt(), Math.max(0, age - value.age())), servingEnd(value));
     }
 
     // the nanoseconds from now until then (none if passed); a saturated time stays unbounded, as Caffeine's ticker may

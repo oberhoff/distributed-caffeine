@@ -149,7 +149,7 @@ abstract class RedisRestartTests {
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
                 .withHashProvider((key, hasher) -> TestHashes.of(key))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(10_000)
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(10_000)
                         .withOperationTimeout(Duration.ofSeconds(2)).withHeartbeatInterval(Duration.ofSeconds(2)))
                 .build();
         closeables.add(cache);

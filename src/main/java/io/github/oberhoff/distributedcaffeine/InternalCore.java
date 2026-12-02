@@ -31,6 +31,7 @@ import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
+import io.github.oberhoff.distributedcaffeine.spi.Touch;
 import io.github.oberhoff.distributedcaffeine.spi.VersionsResult;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
@@ -130,10 +131,6 @@ final class InternalCore<K, V> {
     private static final Duration NOT_REACHED_WARNING_INTERVAL = Duration.ofMinutes(5);
     private static final Duration FAILED_CHECK_RETRY = Duration.ofMinutes(5);
 
-    // the hashes this thread is loading as their owner, to detect a loader requesting its own key; emptied after each
-    // load, and kept per thread to spare an allocation per load
-    @SuppressWarnings("java:S5164")
-    private static final ThreadLocal<Set<InternalKey<?>>> LOADING = ThreadLocal.withInitial(HashSet::new);
     // how often a load is attempted before it returns its value uncached (see load); the builder may raise it for the
     // linearizability tests (DistributedCaffeine#withLoadAttempts)
     static final int LOAD_ATTEMPTS = 3;
@@ -167,6 +164,11 @@ final class InternalCore<K, V> {
     // 15 MB when full), not on correctness. Caffeine evicts the least useful (one-off probes before keys asked for
     // again and again), and a forgotten absence costs a load, never a wrong answer; so not a setting
     private static final int NEGATIVE_CACHING_MAXIMUM_SIZE = 100_000;
+    // how many misses, and for how long, a put under an expiry that decides on creation remembers (misses): enough for
+    // a value computed between a miss and its put (cache-aside, as Spring's @Cacheable), bounded in memory (about 100
+    // bytes each, so about 1 MB when full); a miss forgotten costs the read it saves, never a wrong decision
+    private static final int MISSES_MAXIMUM_SIZE = 10_000;
+    private static final Duration MISSES_EXPIRY = Duration.ofSeconds(10);
 
     @SuppressWarnings("java:S112") // as Caffeine's loaders: any exception
     interface SingleLoader<K, V> {
@@ -251,12 +253,22 @@ final class InternalCore<K, V> {
     // maximumSize), read where used; whether each was bounded when built (only then can it be set)
     private volatile Duration maximumAge;
     private final boolean ageBounded;
-    // the maximum age for the store only (StoreConfigurer#withMaximumAgeForStoreOnly): a value expires in the store,
+    // the maximum age for the store only (StoreConfigurer#expireStoreOnlyAfterWrite): a value expires in the store,
     // but its copies stay here
     private final boolean maximumAgeForStoreOnly;
-    // the store's maximum age per entry (StoreConfigurer#withMaximumAgePerEntry), computed on every write of a value
-    // (valueWrite); null with the one for all values
-    private final @Nullable BiFunction<? super K, ? super V, Duration> maximumAgePerEntry;
+    // the store's expiry per entry (StoreConfigurer#expireEverywhereAfter), asked once per write decided (valueWrite):
+    // creation or update; null without one. decides: whether it needs to know which, so that a put reads first unless a
+    // trusted copy tells (putDecided), as every expiry does but DistributedExpiry#writing and #accessing, whose update
+    // and creation are the same. heldTimeTrusted: whether an update may take what is left of the value's time from a
+    // copy held here; not for an expiry of the user's, which may renew the row on reads elsewhere, silently
+    // (Store#touch), so that the copy's time falls short of the row's, and an update keeping it would cut the row short
+    // where the value is still read: such an update decides on the row read
+    private final @Nullable DistributedExpiry<? super K, ? super V> distributedExpiry;
+    private final boolean expiryDecides;
+    private final boolean heldTimeTrusted;
+    // the renewals of rows whose copies a read extended (DistributedExpiry#expireAfterRead), with the store's expiry
+    // per entry
+    private final @Nullable InternalRenewals<K> renewals;
     // L1's expiry, if it is this library's (CaffeineConfigurer#caffeine): the policy shows its fixed durations
     private final @Nullable InternalExpiry<K, V> expiry;
     private final Executor storeExecutor;
@@ -289,10 +301,18 @@ final class InternalCore<K, V> {
     private final @Nullable AsyncSingleLoader<K, V> asyncLoader;
     private final @Nullable AsyncBulkLoader<K, V> asyncBulkLoader;
     private final DistributionMode distributionMode;
+    // how long an absence is remembered, null without negative caching (DistributedPolicy#negativeCaching)
+    private final @Nullable Duration negativeCaching;
     // recent loads that found nothing, by hash, if negative caching is on
     private final @Nullable Cache<String, Boolean> absences;
-    // the synchronous loads in flight by the thread running them, and the load each waiting thread waits for, see
-    // awaitLoad
+    // recent reads of the user's that found no value in the store, by hash: the version they found (0: no row), if the
+    // store's expiry decides on creation (expiryDecides). A put of such a key decides "creation" without reading again,
+    // conditional on that version (putDecided), taking the miss out: a write elsewhere since has the write refused, and
+    // the key is read then, as without it, so nothing here needs forgetting for correctness
+    private final @Nullable Cache<String, Long> misses;
+    // the synchronous loads in flight by the thread running them, and the load each waiting thread waits for: a load's
+    // own thread asking for its key is a recursive load (getOrLoad), and a wait closing a cycle of them is not waited
+    // (awaitLoad). Entries leave with their load, so no thread keeps anything
     private final Map<InternalKey<K>, Thread> loadOwners = new ConcurrentHashMap<>();
     private final Map<Thread, InternalKey<K>> waitingFor = new ConcurrentHashMap<>();
     // the reservations (ordering rule 4; VISION.md, "Design study: L1 by invalidation and reservation"): per hash, the
@@ -359,7 +379,7 @@ final class InternalCore<K, V> {
                  InternalSerializer<V> valueSerializer,
                  Duration maximumAge,
                  boolean maximumAgeForStoreOnly,
-                 @Nullable BiFunction<? super K, ? super V, Duration> maximumAgePerEntry,
+                 @Nullable DistributedExpiry<? super K, ? super V> distributedExpiry, Duration operationTimeout,
                  Executor storeExecutor, @Nullable Duration refreshAfterWrite,
                  @Nullable Loaders<K, V> loaders,
                  DistributionMode distributionMode,
@@ -387,7 +407,14 @@ final class InternalCore<K, V> {
         this.maximumAge = requireNonNull(maximumAge);
         this.ageBounded = !maximumAge.equals(StoreConfigurer.UNBOUNDED_AGE);
         this.maximumAgeForStoreOnly = maximumAgeForStoreOnly;
-        this.maximumAgePerEntry = maximumAgePerEntry;
+        this.distributedExpiry = distributedExpiry;
+        this.expiryDecides = distributedExpiry != null
+                && !(distributedExpiry instanceof InternalDistributedExpiry.Writing)
+                && !(distributedExpiry instanceof InternalDistributedExpiry.Accessing);
+        this.heldTimeTrusted = distributedExpiry == null
+                || distributedExpiry instanceof InternalDistributedExpiry.Writing
+                || distributedExpiry instanceof InternalDistributedExpiry.Creating
+                || distributedExpiry instanceof InternalDistributedExpiry.Accessing;
         this.expiry = expiry;
         this.storeExecutor = requireNonNull(storeExecutor);
         this.loader = loaders == null ? null : loaders.single();
@@ -403,12 +430,21 @@ final class InternalCore<K, V> {
         this.asyncLoader = loaders == null ? null : loaders.asyncSingle();
         this.asyncBulkLoader = loaders == null ? null : asyncBulkLoader(loaders);
         this.distributionMode = requireNonNull(distributionMode);
+        this.negativeCaching = negativeCachingExpiry;
         this.maximumSize = maximumSize;
         this.sizeBounded = maximumSize != StoreConfigurer.UNBOUNDED_SIZE;
         this.maintenanceInterval = requireNonNull(maintenanceInterval);
         this.sizeCountInterval = requireNonNull(sizeCountInterval);
         this.pruneGrace = requireNonNull(pruneGrace);
         this.heartbeatInterval = requireNonNull(heartbeatInterval);
+        // the store's expiry per entry on reads: told by L1's expiry, which always is this library's with it
+        // (CaffeineConfigurer#caffeine)
+        if (distributedExpiry != null && expiry != null) {
+            this.renewals = new InternalRenewals<>(new RenewalHost(), operationTimeout);
+            expiry.access(this::accessed);
+        } else {
+            this.renewals = null;
+        }
         // on the store executor and the environment's time, as the rest of the core: Caffeine's defaults (the common
         // pool, System.nanoTime) would escape a simulation (found by InternalInterleavingTest: a thread of the common
         // pool outside its control)
@@ -416,6 +452,10 @@ final class InternalCore<K, V> {
                 : Caffeine.newBuilder().expireAfterWrite(negativeCachingExpiry)
                 .maximumSize(NEGATIVE_CACHING_MAXIMUM_SIZE).executor(storeExecutor).ticker(environment::nanoTime)
                 .build();
+        this.misses = expiryDecides
+                ? Caffeine.newBuilder().expireAfterWrite(MISSES_EXPIRY).maximumSize(MISSES_MAXIMUM_SIZE)
+                .executor(storeExecutor).ticker(environment::nanoTime).build()
+                : null;
         // subscribed before the first read, so every change after it reaches this instance
         if (distributionMode == DistributionMode.NONE) {
             this.delivery = null;
@@ -456,6 +496,10 @@ final class InternalCore<K, V> {
     }
 
     void close() {
+        InternalRenewals<K> pendingRenewals = renewals;
+        if (pendingRenewals != null) {
+            pendingRenewals.close();
+        }
         if (closed) {
             return;
         }
@@ -505,6 +549,15 @@ final class InternalCore<K, V> {
     // whether negative caching remembers the key (tests)
     boolean remembersAbsence(K key) {
         return absences != null && absences.getIfPresent(wrap(key).hash()) != null;
+    }
+
+    // a value as the store holds it, and a key's hash (tests: what an answer's row is, InternalPropertyTest)
+    byte[] serialized(V value) {
+        return valueSerializer.serialize(value);
+    }
+
+    String hashOf(K key) {
+        return wrap(key).hash();
     }
 
     // nothing delivered left to process and no background revalidation running (tests)
@@ -574,12 +627,16 @@ final class InternalCore<K, V> {
             int readEpoch = epoch.get();
             toRead.forEach(this::reserve);
             try {
+                long sentAt = currentTime();
                 Map<String, Row> rows = readRows(hashes(toRead));
                 for (InternalKey<K> internalKey : toRead) {
                     Row row = rows.get(internalKey.hash());
                     V value = valueOf(row);
                     if (row == null || value == null) {
                         stats.increment(Counter.STORE_MISS);
+                        if (misses != null) {
+                            misses.put(internalKey.hash(), row == null ? 0L : row.version());
+                        }
                         if (row != null) {
                             // no value at the row's version: L1 may be behind it (a removal in flight here, or a row
                             // hidden at its value's version by an invalidateAll here not yet applied to L1), and no
@@ -588,7 +645,7 @@ final class InternalCore<K, V> {
                         }
                         continue;
                     }
-                    holdRead(internalKey, row, value, readEpoch);
+                    holdRead(internalKey, row, value, readEpoch, sentAt);
                     found.put(internalKey, value);
                 }
             } catch (StoreException e) {
@@ -606,12 +663,13 @@ final class InternalCore<K, V> {
     // a value found in the store, held under the version rule (hold): an absence remembered is forgotten, a refresh due
     // is started. Returns what was read, held or not (a newer value held or announced meanwhile keeps its place). The
     // caller reserved the key before the read, so that a removal or message arriving meanwhile wins
-    private InternalValue<V> holdRead(InternalKey<K> internalKey, Row row, V value, int readEpoch) {
+    private InternalValue<V> holdRead(InternalKey<K> internalKey, Row row, V value, int readEpoch, long sentAt) {
         stats.increment(Counter.STORE_HIT);
         if (remembered(internalKey.hash())) {
             forgetAbsence(internalKey.hash()); // written elsewhere while no message could tell
         }
-        InternalValue<V> read = new InternalValue<>(value, row.version(), readEpoch, row.age(), row.expiresAfter());
+        InternalValue<V> read = new InternalValue<>(value, row.version(), readEpoch, row.age(), row.expiresAfter())
+                .readSince(sentAt);
         hold(internalKey, read);
         if (needsRefresh(row.age())) {
             refreshLater(internalKey);
@@ -657,7 +715,7 @@ final class InternalCore<K, V> {
         value.bind(internalKey);
         CompletableFuture<InternalValue<V>> fresh = CompletableFuture.completedFuture(value);
         while (true) {
-            CompletableFuture<InternalValue<V>> current = l1.asMap().get(internalKey);
+            CompletableFuture<InternalValue<V>> current = peek(internalKey);
             InternalValue<V> currentValue = completedValue(current);
             if (currentValue != null) {
                 value.bindLike(currentValue); // a lookup key (population): the held value knows the key
@@ -1103,7 +1161,7 @@ final class InternalCore<K, V> {
         put(key, value, null);
     }
 
-    // with a maximum age of its own (DistributedPolicy.MaximumAgePerEntry#put), else the one per entry
+    // with a maximum age of its own (DistributedPolicy.VariableExpiry#put), else the one per entry
     void put(K key, V value, @Nullable Duration duration) {
         InternalKey<K> internalKey = wrap(key);
         requireNonNull(value, "value cannot be null");
@@ -1111,8 +1169,9 @@ final class InternalCore<K, V> {
         int writeEpoch = epoch.get();
         reserve(internalKey);
         try {
+            long sentAt = currentTime();
             Write written = requireNonNull(putValues(Map.of(internalKey, value), duration).get(internalKey.hash()));
-            commit(internalKey, InternalValue.written(value, written.version(), writeEpoch, written));
+            commit(internalKey, InternalValue.written(value, written.version(), writeEpoch, written, sentAt));
         } finally {
             release(internalKey);
         }
@@ -1146,10 +1205,11 @@ final class InternalCore<K, V> {
         int writeEpoch = epoch.get();
         values.keySet().forEach(this::reserve);
         try {
+            long sentAt = currentTime();
             Map<String, Write> written = putValues(values);
             values.forEach((internalKey, value) -> {
                 Write write = requireNonNull(written.get(internalKey.hash()));
-                commit(internalKey, InternalValue.written(value, write.version(), writeEpoch, write));
+                commit(internalKey, InternalValue.written(value, write.version(), writeEpoch, write, sentAt));
             });
         } finally {
             values.keySet().forEach(this::release);
@@ -1210,11 +1270,11 @@ final class InternalCore<K, V> {
             try {
                 current = heldOrRead(internalKey);
             } catch (StoreException e) {
-                InternalValue<V> held = completedValue(l1.asMap().get(internalKey));
+                InternalValue<V> held = completedValue(peek(internalKey));
                 if (held == null) {
                     throw e;
                 }
-                current = new Current<>(held.value(), held.version(), held.epoch(), true);
+                current = Current.held(held, held.epoch());
                 unanswered = e;
             }
             while (true) {
@@ -1249,8 +1309,8 @@ final class InternalCore<K, V> {
                         current = read;
                         continue;
                     }
-                    current = new Current<>(current.value(), read.version(), read.epoch(), false, read.age(),
-                            read.expiresAfter());
+                    current = new Current<>(current.value(), read.version(), read.epoch(), read.age(),
+                            read.expiresAfter(), read.sentAt());
                 }
                 if (newValue == current.value() && !alwaysWrite) {
                     // nothing to write, but L1 may be behind what the read found (a write in flight here): brought up
@@ -1271,13 +1331,15 @@ final class InternalCore<K, V> {
                         }
                     } else {
                         forgetAbsence(hash);
-                        Write write = valueWrite(internalKey, newValue, version);
+                        Write write = valueWrite(internalKey, newValue, version, remaining(current));
+                        long sentAt = currentTime();
                         long applied = decide(current.version() == 0 ? write.ifMissing()
                                 : write.ifVersion(current.version()));
                         if (applied != REFUSED) {
                             // at the epoch of the read: after an invalidateAll here since, the value is checked on
                             // its next read
-                            commit(internalKey, InternalValue.written(newValue, applied, current.epoch(), write));
+                            commit(internalKey, InternalValue.written(newValue, applied, current.epoch(), write,
+                                    sentAt));
                             return new Update<>(current.value(), newValue);
                         }
                     }
@@ -1314,15 +1376,16 @@ final class InternalCore<K, V> {
     // conditioned on the held version would be refused and decided again, the remapping run twice
     private Current<V> heldOrRead(InternalKey<K> internalKey) {
         int heldEpoch = epoch.get();
-        InternalValue<V> held = completedValue(l1.asMap().get(internalKey));
-        if (held != null && !maximumAgeForStoreOnly && isTrusted(held)) {
-            return new Current<>(held.value(), held.version(), heldEpoch, true);
+        InternalValue<V> held = completedValue(peek(internalKey));
+        if (held != null && !maximumAgeForStoreOnly && heldTimeTrusted && isTrusted(held)) {
+            return Current.held(held, heldEpoch);
         }
         return read(internalKey);
     }
 
     private Current<V> read(InternalKey<K> internalKey) {
         int readEpoch = epoch.get();
+        long sentAt = currentTime();
         Row row = readRows(List.of(internalKey.hash())).get(internalKey.hash());
         if (maximumAgeForStoreOnly && (row == null || row.state() == State.EXPIRED)) {
             // with the maximum age for the store only, a row the store let go of (expired, pruned to size, or an
@@ -1334,22 +1397,22 @@ final class InternalCore<K, V> {
             // five minutes (at least five intervals, since an interval is at most a minute). A removal leaves a
             // tombstone, and a row hidden by an invalidateAll reads as one; neither is taken for the held value. A row
             // deleted by an invalidateAll not heard of yet is the race accepted for updates in flight (see heldOrRead)
-            InternalValue<V> held = completedValue(l1.asMap().get(internalKey));
+            InternalValue<V> held = completedValue(peek(internalKey));
             if (held != null && held.epoch() == readEpoch && isTrusted(held)) {
-                return new Current<>(held.value(), row == null ? 0 : row.version(), readEpoch, false);
+                return new Current<>(held.value(), row == null ? 0 : row.version(), readEpoch);
             }
         }
         if (row == null) {
-            return new Current<>(null, 0, readEpoch, false);
+            return new Current<>(null, 0, readEpoch);
         }
-        return new Current<>(valueOf(row), row.version(), readEpoch, false, row.age(), row.expiresAfter());
+        return new Current<>(valueOf(row), row.version(), readEpoch, row.age(), row.expiresAfter(), sentAt);
     }
 
     private void catchUp(InternalKey<K> internalKey, Current<V> current) {
         V value = current.value();
         if (value != null) {
             hold(internalKey, new InternalValue<>(value, current.version(), current.epoch(), current.age(),
-                    current.expiresAfter()));
+                    current.expiresAfter()).readSince(current.sentAt()));
         } else if (current.version() > 0) {
             // no value at that version (a hidden row reads as a tombstone at its value's version): held at it is stale
             dropOlder(internalKey, current.version() + 1);
@@ -1361,10 +1424,23 @@ final class InternalCore<K, V> {
     // value), the epoch before it was looked at (the written value's in L1), whether it is held, and the age and own
     // expiry of its row as read (none for a held value, which keeps its own expiry)
     private record Current<V>(@Nullable V value, long version, int epoch, boolean held, Duration age,
-                              @Nullable Duration expiresAfter) {
+                              @Nullable Duration expiresAfter, @Nullable InternalValue<V> copy, long sentAt) {
 
-        Current(@Nullable V value, long version, int epoch, boolean held) {
-            this(value, version, epoch, held, Duration.ZERO, null);
+        // read from the store, or decided without a read where the store's row is known
+        Current(@Nullable V value, long version, int epoch) {
+            this(value, version, epoch, false, Duration.ZERO, null, null, Long.MAX_VALUE);
+        }
+
+        // sentAt: when the read was sent (this instance's clock), from which what is left of the row's time counts
+        Current(@Nullable V value, long version, int epoch, Duration age, @Nullable Duration expiresAfter,
+                long sentAt) {
+            this(value, version, epoch, false, age, expiresAfter, null, sentAt);
+        }
+
+        // a trusted copy held, decided on as it is (heldOrRead): its own time counted down by this instance's clock
+        static <V> Current<V> held(InternalValue<V> copy, int epoch) {
+            return new Current<>(copy.value(), copy.version(), epoch, true, Duration.ZERO, null, copy,
+                    Long.MAX_VALUE);
         }
     }
 
@@ -1466,7 +1542,7 @@ final class InternalCore<K, V> {
      */
     boolean containsKey(K key) {
         InternalKey<K> internalKey = wrap(key);
-        CompletableFuture<InternalValue<V>> held = l1.asMap().get(internalKey);
+        CompletableFuture<InternalValue<V>> held = peek(internalKey);
         if (held != null && completedValue(held) != null && confirmOrDrop(internalKey, held) != null) {
             return true;
         }
@@ -1675,15 +1751,28 @@ final class InternalCore<K, V> {
         return putValues(values, null);
     }
 
-    // duration: the maximum age of these writes, instead of the one per entry
+    // duration: the time of these writes, instead of the store's expiry's (DistributedPolicy.VariableExpiry#put). An
+    // expiry that tells creation from update decides on what each key holds (putDecided): the one documented exception
+    // to a put reading nothing
     private Map<String, Write> putValues(Map<InternalKey<K>, V> values, @Nullable Duration duration) {
+        if (expiryDecides && duration == null) {
+            try {
+                // counted as conditional writes (putDecided), not as puts, which are the unconditional ones
+                return putDecided(values);
+            } catch (StoreException e) {
+                if (e.isOutcomeUnknown()) {
+                    // as below
+                    values.keySet().forEach(internalKey -> dropOlder(internalKey, InternalVersion.ANYTHING));
+                }
+                throw e;
+            }
+        }
         Map<String, Write> writes = new LinkedHashMap<>();
         values.forEach((internalKey, value) -> {
             forgetAbsence(internalKey.hash());
-            Write write = valueWrite(internalKey, value, clock.fresh());
-            if (duration != null) {
-                write = write.expiring(storeDuration(requireNonNull(duration)));
-            }
+            Write write = duration == null ? createdWrite(internalKey, value, clock.fresh())
+                    : Write.value(internalKey.hash(), keySerializer.serialize(internalKey.key()),
+                    valueSerializer.serialize(value), clock.fresh()).expiring(storeDuration(duration));
             writes.put(internalKey.hash(), write);
         });
         try {
@@ -1697,6 +1786,89 @@ final class InternalCore<K, V> {
             throw e;
         }
         return writes;
+    }
+
+    // put and putAll under a store's expiry that tells creation from update (VISION.md, "Maximum age per entry", which
+    // operations read first): each key decided on what it holds, a trusted copy held here as it is (one round trip, as
+    // a put without it), a miss read here recently as a creation (misses, one too), the others read first in one batch
+    // (two), then written in one batch, each conditional on the version decided on. A write refused meets a write
+    // elsewhere not heard of yet: read and decided again, the expiry asked again, as for the atomic methods. An
+    // invalidateAll elsewhere not heard of yet leaves a trusted copy deciding "update" where after the cut-off it is a
+    // creation: the row gets the copy's remaining time, the value right, the race accepted for updates in flight. With
+    // an unknown outcome the keys are dropped from L1 by the caller
+    private Map<String, Write> putDecided(Map<InternalKey<K>, V> values) {
+        Map<String, Write> applied = new LinkedHashMap<>();
+        Map<InternalKey<K>, V> undecided = new LinkedHashMap<>(values);
+        values.keySet().forEach(internalKey -> forgetAbsence(internalKey.hash()));
+        for (int attempt = 1; !undecided.isEmpty(); attempt++) {
+            if (attempt > ADVANCE_ATTEMPTS) {
+                throw new StoreException("A write was refused " + ADVANCE_ATTEMPTS + " times, each time by a write "
+                        + "of the key made concurrently; it can be tried again", null, false, true);
+            }
+            Map<InternalKey<K>, Current<V>> decidedOn = new LinkedHashMap<>();
+            List<String> toRead = new ArrayList<>();
+            int readEpoch = epoch.get();
+            // a trusted copy on the first attempt only: a refusal means it is behind the store (a write elsewhere not
+            // heard of yet, or never with DistributionMode.NONE), so deciding on it again would be refused again
+            boolean first = attempt == 1;
+            undecided.keySet().forEach(internalKey -> {
+                InternalValue<V> held = first && heldTimeTrusted ? completedValue(peek(internalKey)) : null;
+                // a miss read here recently (misses): no value at its version, a creation conditional on it
+                Long missed = first && misses != null ? misses.asMap().remove(internalKey.hash()) : null;
+                if (held != null && isTrusted(held)) {
+                    decidedOn.put(internalKey, Current.held(held, readEpoch));
+                } else if (missed != null) {
+                    decidedOn.put(internalKey, new Current<>(null, missed, readEpoch));
+                } else {
+                    toRead.add(internalKey.hash());
+                }
+            });
+            if (!toRead.isEmpty()) {
+                stats.add(Counter.EXPIRY_READ, toRead.size());
+                long sentAt = currentTime();
+                Map<String, Row> rows = readRows(toRead);
+                undecided.keySet().stream().filter(internalKey -> !decidedOn.containsKey(internalKey))
+                        .forEach(internalKey -> decidedOn.put(internalKey, asCurrent(rows.get(internalKey.hash()),
+                                readEpoch, sentAt)));
+            }
+            Map<String, Write> writes = new LinkedHashMap<>();
+            for (Map.Entry<InternalKey<K>, Current<V>> decided : decidedOn.entrySet()) {
+                InternalKey<K> internalKey = decided.getKey();
+                Current<V> current = decided.getValue();
+                long version = current.version() == 0 ? clock.fresh() : clock.next(current.version());
+                Write write = valueWrite(internalKey, requireNonNull(undecided.get(internalKey)), version,
+                        remaining(current));
+                writes.put(internalKey.hash(), current.version() == 0 ? write.ifMissing()
+                        : write.ifVersion(current.version()));
+            }
+            WriteResult result = guard.put(() -> store.write(writes.values()));
+            stats.add(Counter.CONDITIONAL_WRITE, writes.size());
+            Map<InternalKey<K>, V> refused = new LinkedHashMap<>();
+            undecided.forEach((internalKey, value) -> {
+                Write write = requireNonNull(writes.get(internalKey.hash()));
+                if (result.isRefused(write)) {
+                    refused.put(internalKey, value);
+                } else {
+                    long version = result.version(write);
+                    if (version != write.version()) {
+                        clock.observe(version);
+                    }
+                    applied.put(internalKey.hash(), write.at(version));
+                }
+            });
+            stats.add(Counter.CONFLICT, refused.size());
+            undecided = refused;
+        }
+        return applied;
+    }
+
+    // what a write decides on from a row read (read, without the maximum age for the store only, which a store's
+    // expiry per entry never goes with): none, or the row's value or its absence at its version
+    private Current<V> asCurrent(@Nullable Row row, int readEpoch, long sentAt) {
+        if (row == null) {
+            return new Current<>(null, 0, readEpoch);
+        }
+        return new Current<>(valueOf(row), row.version(), readEpoch, row.age(), row.expiresAfter(), sentAt);
     }
 
     /**
@@ -1786,7 +1958,8 @@ final class InternalCore<K, V> {
         CompletableFuture<InternalValue<V>> created = owned[0];
         if (created == null) {
             if (!future.isDone()) {
-                if (LOADING.get().contains(internalKey)) {
+                // the load waited on is this thread's own, as loadOwners tells: its loader requests its own key
+                if (Thread.currentThread().equals(loadOwners.get(internalKey))) {
                     throw new IllegalStateException("Recursive load of " + internalKey);
                 }
                 return awaitLoad(internalKey, future, singleLoader);
@@ -1855,8 +2028,6 @@ final class InternalCore<K, V> {
     @SuppressWarnings({"FutureReturnValueIgnored", "ReferenceEquality", "java:S1181"})
     private void runLoad(InternalKey<K> internalKey, CompletableFuture<InternalValue<V>> owned,
                          @Nullable AsyncSingleLoader<K, V> singleLoader, Executor steps) {
-        Set<InternalKey<?>> loading = LOADING.get();
-        loading.add(internalKey);
         // reserved until the owned future completed and its value is held: a message meanwhile raises the minimum it
         // must reach, checked at the release
         reserve(internalKey);
@@ -1866,8 +2037,6 @@ final class InternalCore<K, V> {
         } catch (RuntimeException | Error e) {
             release(internalKey);
             throw e;
-        } finally {
-            loading.remove(internalKey);
         }
         result.whenComplete((loaded, failure) -> {
             try {
@@ -1894,7 +2063,7 @@ final class InternalCore<K, V> {
         }
         if (!loaded.cacheable) {
             l1.asMap().remove(internalKey, owned);
-        } else if (loaded.value != null && l1.asMap().get(internalKey) != owned) {
+        } else if (loaded.value != null && peek(internalKey) != owned) {
             // replaced while in flight (a write's commit replaces a load): the loaded value may be the newer one, read
             // from the store after that write's; held under the version rule, a removal kept
             install(internalKey, loaded.value, false, false);
@@ -2044,7 +2213,7 @@ final class InternalCore<K, V> {
         CompletableFuture<InternalValue<V>> owned = new PendingPut<>();
         // Caffeine counts no load for a future completed when put, but the held one is completed later
         boolean completedWhenPut = completedValue(valueFuture) != null;
-        CompletableFuture<InternalValue<V>> previous = l1.asMap().get(internalKey);
+        CompletableFuture<InternalValue<V>> previous = peek(internalKey);
         InternalValue<V> replaced = completedWhenPut && previous != null && previous.isDone()
                 && !previous.isCompletedExceptionally() ? previous.join() : null;
         if (replaced != null && replaced.value() == valueFuture.join()) {
@@ -2080,12 +2249,13 @@ final class InternalCore<K, V> {
                     reserve(internalKey);
                     int writeEpoch = epoch.get();
                     try {
+                        long sentAt = currentTime();
                         Write written = requireNonNull(putValues(Map.of(internalKey, value))
                                 .get(internalKey.hash()));
                         if (completedWhenPut) {
                             caffeineStats.skipLoadSuccess();
                         }
-                        owned.complete(InternalValue.written(value, written.version(), writeEpoch, written)
+                        owned.complete(InternalValue.written(value, written.version(), writeEpoch, written, sentAt)
                                 .bind(internalKey));
                     } catch (StoreException e) {
                         // a write that failed, which the caller of put cannot be told: the key is absent here, as on
@@ -2149,9 +2319,10 @@ final class InternalCore<K, V> {
         boolean checked = remembered; // an absence while the feed is down: checked against the store, as a held value
         return on(steps, () -> {
             try {
-                return new Read(readRows(List.of(hash)).get(hash), false);
+                long sentAt = currentTime();
+                return new Read(readRows(List.of(hash)).get(hash), false, sentAt);
             } catch (StoreException e) {
-                return new Read(null, true);
+                return new Read(null, true, Long.MAX_VALUE);
             }
         }).thenCompose(read -> {
             if (read.storeDown()) {
@@ -2171,7 +2342,7 @@ final class InternalCore<K, V> {
                 stats.increment(Counter.STORE_HIT);
                 return CompletableFuture.completedFuture(
                         LoadResult.cached(new InternalValue<>(found, row.version(), loadEpoch, row.age(),
-                                row.expiresAfter()), row.age()));
+                                row.expiresAfter()).readSince(read.sentAt()), row.age()));
             }
             if (checked) {
                 // the store holds no value either: the absence stands
@@ -2181,19 +2352,22 @@ final class InternalCore<K, V> {
             if (!fromSource) {
                 stats.increment(Counter.STORE_MISS);
             }
-            return attempt(internalKey, singleLoader, owned, steps, loadEpoch, row, 0, null, 0, fromSource);
+            return attempt(internalKey, singleLoader, owned, steps, loadEpoch, row, read.sentAt(), 0, null, 0,
+                    fromSource);
         });
     }
 
-    private record Read(@Nullable Row row, boolean storeDown) {
+    private record Read(@Nullable Row row, boolean storeDown, long sentAt) {
     }
 
-    // one attempt: the source, then the conditional write on what was read (the row of the previous conflict)
+    // one attempt: the source, then the conditional write on what was read (the row of the previous conflict, read
+    // when rowSentAt)
     private CompletableFuture<LoadResult<V>> attempt(InternalKey<K> internalKey,
                                                      @Nullable AsyncSingleLoader<K, V> singleLoader,
                                                      @Nullable CompletableFuture<InternalValue<V>> owned,
-                                                     Executor steps, int loadEpoch, @Nullable Row row, int attempt,
-                                                     @Nullable V lastLoaded, long lastVersion, boolean fromSource) {
+                                                     Executor steps, int loadEpoch, @Nullable Row row, long rowSentAt,
+                                                     int attempt, @Nullable V lastLoaded, long lastVersion,
+                                                     boolean fromSource) {
         if (attempt == loadAttempts) {
             stats.increment(Counter.UNCACHED_LOAD);
             return CompletableFuture.completedFuture(
@@ -2220,7 +2394,13 @@ final class InternalCore<K, V> {
                 rememberAbsence(internalKey, owned, loadEpoch);
                 return CompletableFuture.completedFuture(LoadResult.absent());
             }
-            Written<V> written = writeLoaded(internalKey, loaded, seen, loadEpoch);
+            // a load writes where the key holds no value: a creation. A refresh reads only for the version (refresh
+            // rule 1), so the row may hold a value: then it is an update, keeping what is left of the value's time
+            // with the store's expiry per entry (DistributedExpiry#expireAfterUpdate), as Caffeine's refresh is (found
+            // by the property test's lifetime from creation: a refresh restarted it)
+            Duration remaining = fromSource && distributedExpiry != null
+                    ? remaining(asCurrent(row, loadEpoch, rowSentAt)) : null;
+            Written<V> written = writeLoaded(internalKey, loaded, seen, loadEpoch, remaining);
             LoadResult<V> result = written.result();
             if (result != null) {
                 return CompletableFuture.completedFuture(result);
@@ -2228,6 +2408,7 @@ final class InternalCore<K, V> {
             // starting over: read again, for the row the next decision is based on (a conflict reports no row)
             int againEpoch = epoch.get();
             Map<String, Row> again;
+            long againSentAt = currentTime();
             try {
                 again = readRows(List.of(internalKey.hash()));
             } catch (StoreException e) {
@@ -2241,10 +2422,10 @@ final class InternalCore<K, V> {
                 // a newer value landed meanwhile: it wins
                 return CompletableFuture.completedFuture(
                         LoadResult.cached(new InternalValue<>(found, current.version(), againEpoch, current.age(),
-                                current.expiresAfter()), current.age()));
+                                current.expiresAfter()).readSince(againSentAt), current.age()));
             }
-            return attempt(internalKey, singleLoader, owned, steps, againEpoch, current, attempt + 1, loaded,
-                    written.version(), fromSource);
+            return attempt(internalKey, singleLoader, owned, steps, againEpoch, current, againSentAt, attempt + 1,
+                    loaded, written.version(), fromSource);
         }, steps);
     }
 
@@ -2253,20 +2434,23 @@ final class InternalCore<K, V> {
     }
 
     // the store step after the source: writes conditionally on the version seen (ordering rule 6), at a version above
-    // it; held at the epoch before the read. A conflict means a write or an
-    // invalidation elsewhere since the read: what was loaded may be outdated, so the load starts over
-    private Written<V> writeLoaded(InternalKey<K> internalKey, V loaded, long seen, int loadEpoch) {
+    // it; held at the epoch before the read. A conflict means a write or an invalidation elsewhere since the read: what
+    // was loaded may be outdated, so the load starts over. remaining: what is left of the value's time where the row
+    // holds one (an update, a refresh), null for a creation
+    private Written<V> writeLoaded(InternalKey<K> internalKey, V loaded, long seen, int loadEpoch,
+                                   @Nullable Duration remaining) {
         long version = seen == 0 ? clock.fresh() : clock.next(seen);
-        Write write = valueWrite(internalKey, loaded, version);
+        Write write = valueWrite(internalKey, loaded, version, remaining);
         long applied;
+        long sentAt = currentTime();
         try {
             applied = writeConditionally(seen == 0 ? write.ifMissing() : write.ifVersion(seen));
         } catch (StoreException e) {
             return new Written<>(LoadResult.cached(InternalValue.written(loaded, InternalVersion.UNCONFIRMED,
-                    UNCONFIRMED, write), Duration.ZERO), version);
+                    UNCONFIRMED, write, sentAt), Duration.ZERO), version);
         }
         if (applied != REFUSED) {
-            return new Written<>(LoadResult.cached(InternalValue.written(loaded, applied, loadEpoch, write),
+            return new Written<>(LoadResult.cached(InternalValue.written(loaded, applied, loadEpoch, write, sentAt),
                     Duration.ZERO), applied);
         }
         return new Written<>(null, version);
@@ -2287,7 +2471,7 @@ final class InternalCore<K, V> {
         String hash = internalKey.hash();
         absences.put(hash, Boolean.TRUE);
         Reservation reservation = reservations.get(hash);
-        if ((reservation != null && reservation.minimum() != Reservation.NONE) || l1.asMap().get(internalKey) != owned
+        if ((reservation != null && reservation.minimum() != Reservation.NONE) || peek(internalKey) != owned
                 || epoch.get() != loadEpoch) {
             absences.invalidate(hash);
         }
@@ -2459,7 +2643,7 @@ final class InternalCore<K, V> {
             Map<InternalKey<K>, CompletableFuture<InternalValue<V>>> keyFutures = new HashMap<>();
             if (absences != null) {
                 loading.forEach(internalKey -> {
-                    CompletableFuture<InternalValue<V>> keyFuture = l1.asMap().get(internalKey);
+                    CompletableFuture<InternalValue<V>> keyFuture = peek(internalKey);
                     if (keyFuture != null) {
                         keyFutures.put(internalKey, keyFuture);
                     }
@@ -2597,6 +2781,7 @@ final class InternalCore<K, V> {
                                              BulkOutcome<K, V> outcome) {
         int readEpoch = epoch.get();
         Map<String, Row> rows;
+        long sentAt = currentTime();
         try {
             rows = readRows(hashes(internalKeys));
         } catch (StoreException e) {
@@ -2612,7 +2797,7 @@ final class InternalCore<K, V> {
                     forgetAbsence(internalKey.hash()); // written elsewhere while no message could tell
                 }
                 result.put(internalKey, new InternalValue<>(value, row.version(), readEpoch, row.age(),
-                        row.expiresAfter()));
+                        row.expiresAfter()).readSince(sentAt));
                 if (needsRefresh(row.age())) {
                     outcome.stale().add(internalKey);
                 }
@@ -2653,7 +2838,7 @@ final class InternalCore<K, V> {
                 extras.add(internalKey);
             }
             long version = seen == null || seen == 0 ? clock.fresh() : clock.next(seen);
-            Write write = valueWrite(internalKey, value, version);
+            Write write = createdWrite(internalKey, value, version);
             write = seen == null || seen == 0 ? write.ifMissing() : write.ifVersion(seen);
             writes.add(write);
             byHash.put(internalKey.hash(), write);
@@ -2665,6 +2850,7 @@ final class InternalCore<K, V> {
         int writeEpoch = read.epoch();
         extras.forEach(this::reserve);
         Set<String> conflicts;
+        long sentAt = currentTime();
         try {
             try {
                 WriteResult outcome = writes.isEmpty() ? WriteResult.allApplied()
@@ -2677,7 +2863,7 @@ final class InternalCore<K, V> {
                     InternalKey<K> internalKey = written.get(hash);
                     if (toLoad.containsKey(internalKey)) {
                         result.put(internalKey, InternalValue.written(value, InternalVersion.UNCONFIRMED, UNCONFIRMED,
-                                requireNonNull(byHash.get(hash))));
+                                requireNonNull(byHash.get(hash)), sentAt));
                     }
                 });
                 return List.of();
@@ -2687,7 +2873,7 @@ final class InternalCore<K, V> {
             written.forEach((hash, internalKey) -> {
                 if (!conflicts.contains(hash) && !toLoad.containsKey(internalKey)) {
                     hold(internalKey, InternalValue.written(requireNonNull(values.get(hash)),
-                            requireNonNull(versions.get(hash)), writeEpoch, requireNonNull(byHash.get(hash))));
+                            requireNonNull(versions.get(hash)), writeEpoch, requireNonNull(byHash.get(hash)), sentAt));
                 }
             });
         } finally {
@@ -2704,7 +2890,7 @@ final class InternalCore<K, V> {
                 conflicting.add(internalKey);
             } else {
                 result.put(internalKey, InternalValue.written(requireNonNull(values.get(hash)),
-                        requireNonNull(versions.get(hash)), writeEpoch, requireNonNull(byHash.get(hash))));
+                        requireNonNull(versions.get(hash)), writeEpoch, requireNonNull(byHash.get(hash)), sentAt));
             }
         });
         return conflicting;
@@ -2778,7 +2964,7 @@ final class InternalCore<K, V> {
             boolean reserved = reservations.computeIfPresent(hash, (key, reservation) -> reservation.raised(version))
                     != null;
             InternalKey<K> lookup = InternalKey.lookup(hash);
-            CompletableFuture<InternalValue<V>> held = l1.asMap().get(lookup);
+            CompletableFuture<InternalValue<V>> held = peek(lookup);
             if (held != null && !held.isDone()) {
                 if (!reserved && !(held instanceof PendingPut)) {
                     // a load in flight not reserved yet (it reserves right after its future entered L1): dropped, its
@@ -2834,6 +3020,7 @@ final class InternalCore<K, V> {
         // the epoch before the read: a value read before an invalidateAll here is held untrusted
         int readEpoch = epoch.get();
         Map<String, Row> read;
+        long sentAt = currentTime();
         try {
             read = readRows(hashes);
         } catch (StoreException e) {
@@ -2847,8 +3034,8 @@ final class InternalCore<K, V> {
             if (row == null || value == null) {
                 removeIfOlder(lookup, row == null ? InternalVersion.ANYTHING : row.version());
             } else {
-                install(lookup, new InternalValue<>(value, row.version(), readEpoch, row.age(), row.expiresAfter()),
-                        false, false);
+                install(lookup, new InternalValue<>(value, row.version(), readEpoch, row.age(), row.expiresAfter())
+                        .readSince(sentAt), false, false);
             }
         }
     }
@@ -2861,10 +3048,10 @@ final class InternalCore<K, V> {
     // is still there (see runLoad)
     private void dropOlder(InternalKey<K> internalKey, long version) {
         reservations.compute(internalKey.hash(), (hash, reservation) -> {
-            CompletableFuture<InternalValue<V>> current = l1.asMap().get(internalKey);
+            CompletableFuture<InternalValue<V>> current = peek(internalKey);
             while (current != null && (!current.isDone() || isOlder(current, version))
                     && !l1.asMap().remove(internalKey, current)) {
-                current = l1.asMap().get(internalKey);
+                current = peek(internalKey);
             }
             return reservation == null ? null : reservation.raised(version);
         });
@@ -2872,9 +3059,9 @@ final class InternalCore<K, V> {
 
     // compare-and-swap like install, for the same reason
     private void removeIfOlder(InternalKey<K> lookup, long version) {
-        CompletableFuture<InternalValue<V>> current = l1.asMap().get(lookup);
+        CompletableFuture<InternalValue<V>> current = peek(lookup);
         while (current != null && isOlder(current, version) && !l1.asMap().remove(lookup, current)) {
-            current = l1.asMap().get(lookup);
+            current = peek(lookup);
         }
     }
 
@@ -3018,6 +3205,7 @@ final class InternalCore<K, V> {
     // again only after a gap
     private void silenced() {
         stats.increment(Counter.INTERRUPTION);
+        stats.increment(Counter.SILENCE);
         LOGGER.log(System.Logger.Level.WARNING, name + ": The change feed seems silent (no heartbeat arrived in time); "
                 + "it is re-established, and until then every read checks its copy against the store");
         superviseResume();
@@ -3054,6 +3242,7 @@ final class InternalCore<K, V> {
         reserve(internalKey);
         try {
             Map<String, Row> rows;
+            long sentAt = currentTime();
             try {
                 rows = readRows(List.of(internalKey.hash()));
             } catch (StoreException e) {
@@ -3063,6 +3252,7 @@ final class InternalCore<K, V> {
             if (stillStored(row, value)) {
                 stats.increment(Counter.REVALIDATION_KEPT);
                 value.confirm(current);
+                capToRow(internalKey, value, row);
                 return value;
             }
             stats.increment(Counter.REVALIDATION_DROPPED);
@@ -3073,7 +3263,7 @@ final class InternalCore<K, V> {
             // bytes at the held version, which that rule would keep (see stillStored). Where the store has no value,
             // the caller reads through as before
             V read = valueOf(row);
-            return row == null || read == null ? null : holdRead(internalKey, row, read, current);
+            return row == null || read == null ? null : holdRead(internalKey, row, read, current, sentAt);
         } finally {
             release(internalKey);
         }
@@ -3118,7 +3308,7 @@ final class InternalCore<K, V> {
     private void confirmOrDropAll(List<InternalKey<K>> internalKeys) {
         Map<InternalKey<K>, CompletableFuture<InternalValue<V>>> toCheck = new LinkedHashMap<>();
         for (InternalKey<K> internalKey : internalKeys) {
-            CompletableFuture<InternalValue<V>> held = l1.asMap().get(internalKey);
+            CompletableFuture<InternalValue<V>> held = peek(internalKey);
             InternalValue<V> value = completedValue(held);
             if (held != null && value != null && !isTrusted(value)) {
                 toCheck.put(internalKey, held);
@@ -3143,6 +3333,7 @@ final class InternalCore<K, V> {
     private Checked check(Map<InternalKey<K>, CompletableFuture<InternalValue<V>>> toCheck, int confirmingEpoch,
                           int dropBelow, boolean replace) {
         Map<String, Row> read;
+        long sentAt = currentTime();
         try {
             read = readWithControl(hashes(toCheck.keySet()));
         } catch (StoreException e) {
@@ -3163,10 +3354,11 @@ final class InternalCore<K, V> {
             if (stillStored(row, value)) {
                 stats.increment(Counter.REVALIDATION_KEPT);
                 value.confirm(confirmingEpoch);
+                capToRow(internalKey, value, row);
             } else {
                 stats.increment(Counter.REVALIDATION_DROPPED);
                 if (replace) {
-                    replaceWithRead(internalKey, row, confirmingEpoch);
+                    replaceWithRead(internalKey, row, confirmingEpoch, sentAt);
                 }
                 // dropped, unless just replaced: then the key holds another future, which this leaves alone
                 l1.asMap().remove(internalKey, held);
@@ -3180,11 +3372,11 @@ final class InternalCore<K, V> {
     // the read wins without a reservation. The rule keeps a copy at least as new, so a row at the copy's own version
     // holding other bytes (a failover that lost a write, see stillStored) replaces nothing; the caller drops the copy
     // then, as where the store has no value
-    private void replaceWithRead(InternalKey<K> internalKey, @Nullable Row row, int readEpoch) {
+    private void replaceWithRead(InternalKey<K> internalKey, @Nullable Row row, int readEpoch, long sentAt) {
         V read = valueOf(row);
         if (row != null && read != null) {
-            install(internalKey, new InternalValue<>(read, row.version(), readEpoch, row.age(), row.expiresAfter()),
-                    false, false);
+            install(internalKey, new InternalValue<>(read, row.version(), readEpoch, row.age(), row.expiresAfter())
+                    .readSince(sentAt), false, false);
         }
     }
 
@@ -3219,7 +3411,7 @@ final class InternalCore<K, V> {
             }
             Map<InternalKey<K>, CompletableFuture<InternalValue<V>>> batch = new LinkedHashMap<>();
             for (InternalKey<K> internalKey : held.subList(from, Math.min(held.size(), from + REVALIDATION_BATCH))) {
-                CompletableFuture<InternalValue<V>> future = l1.asMap().get(internalKey);
+                CompletableFuture<InternalValue<V>> future = peek(internalKey);
                 InternalValue<V> value = completedValue(future);
                 if (future != null && value != null && value.epoch() < revalidating) {
                     batch.put(internalKey, future);
@@ -3238,18 +3430,32 @@ final class InternalCore<K, V> {
         }
     }
 
-    // whether the cache was built with a maximum age, so that it can be set (DistributedPolicy.MaximumAge)
+    // whether the cache was built with a fixed expiry, so that it can be set (DistributedPolicy.FixedExpiry)
     boolean hasMaximumAge() {
         return ageBounded;
+    }
+
+    // whether the fixed expiry applies to the store only (StoreConfigurer#expireStoreOnlyAfterWrite)
+    boolean maximumAgeForStoreOnly() {
+        return maximumAgeForStoreOnly;
     }
 
     Duration maximumAge() {
         return maximumAge;
     }
 
-    // whether the cache was built with the maximum age per entry (StoreConfigurer#withMaximumAgePerEntry)
+    // whether the cache was built with the expiry per entry (StoreConfigurer#expireEverywhereAfter)
     boolean hasMaximumAgePerEntry() {
-        return maximumAgePerEntry != null;
+        return distributedExpiry != null;
+    }
+
+    DistributionMode distributionMode() {
+        return distributionMode;
+    }
+
+    // how long an absence is remembered, null without negative caching
+    @Nullable Duration negativeCaching() {
+        return negativeCaching;
     }
 
     // the store's maximum age for this instance from now on: its reads (a row at least as old counts as missing), its
@@ -3259,17 +3465,17 @@ final class InternalCore<K, V> {
     // with the age for the store only, every instance's own age is at least five heartbeat intervals, all that read()
     // relies on. The shortest age expires the values for every instance, at the cost of loads
     void maximumAge(Duration maximumAge) {
-        requireNonNull(maximumAge, "maximumAge cannot be null");
+        requireNonNull(maximumAge, "duration cannot be null");
         if (maximumAge.isNegative() || maximumAge.isZero()) {
-            throw new IllegalArgumentException("maximumAge must be positive");
+            throw new IllegalArgumentException("duration must be positive");
         }
-        // as StoreConfigurer#withMaximumAge does
+        // as StoreConfigurer#expireAfterWrite does
         Duration age = maximumAge.compareTo(StoreConfigurer.UNBOUNDED_AGE) > 0 ? StoreConfigurer.UNBOUNDED_AGE
                 : maximumAge;
         if (maximumAgeForStoreOnly) {
             Duration minimum = InternalMaintenance.storeOnlyMinimumAge(heartbeatInterval);
             if (age.compareTo(minimum) < 0) {
-                throw new IllegalArgumentException("withMaximumAgeForStoreOnly() requires a maximum age of at least "
+                throw new IllegalArgumentException("expireStoreOnlyAfterWrite requires a duration of at least "
                         + "five heartbeat intervals (" + minimum + "), not " + age);
             }
         }
@@ -3345,7 +3551,7 @@ final class InternalCore<K, V> {
                 Duration age = maximumAge;
                 long size = maximumSize;
                 int changed = guard.retrying(() -> switch (current) {
-                    case 0 -> age.equals(StoreConfigurer.UNBOUNDED_AGE) && maximumAgePerEntry == null ? 0
+                    case 0 -> age.equals(StoreConfigurer.UNBOUNDED_AGE) && distributedExpiry == null ? 0
                             : store.expire(age, expiredVersion, limit);
                     case 1 -> size == StoreConfigurer.UNBOUNDED_SIZE ? 0
                             : store.pruneToSize(size, pruneGrace, limit);
@@ -3659,15 +3865,17 @@ final class InternalCore<K, V> {
                     long version = clock.next(oldValue.version());
                     InternalValue<V> value;
                     long applied;
-                    Write write = basedOn(valueWrite(key, reloaded, version), oldValue.version());
+                    Write write = basedOn(valueWrite(key, reloaded, version,
+                            remaining(Current.held(oldValue, reloadEpoch))), oldValue.version());
+                    long sentAt = currentTime();
                     try {
                         applied = writeConditionally(write);
                     } catch (StoreException e) {
-                        return InternalValue.written(reloaded, InternalVersion.UNCONFIRMED, UNCONFIRMED, write)
+                        return InternalValue.written(reloaded, InternalVersion.UNCONFIRMED, UNCONFIRMED, write, sentAt)
                                 .bind(key);
                     }
                     if (applied != REFUSED) {
-                        value = InternalValue.written(reloaded, applied, reloadEpoch, write);
+                        value = InternalValue.written(reloaded, applied, reloadEpoch, write, sentAt);
                     } else {
                         // written or invalidated elsewhere since: the refresh answers what the store holds now, the
                         // newer value or none (none as well when the store stops answering here: the value held is
@@ -3683,7 +3891,7 @@ final class InternalCore<K, V> {
                             return null;
                         }
                         value = new InternalValue<>(found, current.version(), current.epoch(), current.age(),
-                                current.expiresAfter());
+                                current.expiresAfter()).readSince(current.sentAt());
                     }
                     commit(key, value);
                     // Caffeine gets a copy: the instance committed may be replaced in L1 before this line (a put
@@ -3692,7 +3900,7 @@ final class InternalCore<K, V> {
                     // replace it), Caffeine installs the copy, unmarked; otherwise it discards the copy as overtaken,
                     // with a REPLACED event for the copy alone, silenced
                     InternalValue<V> result = value.as(value.version(), value.epoch()).bind(key);
-                    CompletableFuture<InternalValue<V>> held = l1.asMap().get(key);
+                    CompletableFuture<InternalValue<V>> held = peek(key);
                     if (held == null || !held.isDone() || held.isCompletedExceptionally()
                             || held.join() != oldValue) {
                         result.replacementSilent(true);
@@ -3791,15 +3999,245 @@ final class InternalCore<K, V> {
 
     // helpers
 
-    // an unconditional write of a value at the given version; conditioned by the caller where it is decided on a read.
-    // With the store's maximum age per entry, the value's own, computed here and set by the store from the write
-    // (VISION.md, "Maximum age per entry")
-    private Write valueWrite(InternalKey<K> internalKey, V value, long version) {
+    // a write of a value at the given version, unconditional; conditioned by the caller where it is decided on what the
+    // key holds. With the store's expiry per entry, the value's time, decided here, once per write decided (VISION.md,
+    // "Maximum age per entry", how the core calls it): a creation where the key holds no live value (remaining null),
+    // else an update, with what is left of the value's time. The store sets it from the write
+    private Write valueWrite(InternalKey<K> internalKey, V value, long version, @Nullable Duration remaining) {
         Write write = Write.value(internalKey.hash(), keySerializer.serialize(internalKey.key()),
                 valueSerializer.serialize(value), version);
-        BiFunction<? super K, ? super V, Duration> perEntry = maximumAgePerEntry;
-        return perEntry == null ? write : write.expiring(storeDuration(requireNonNull(
-                perEntry.apply(internalKey.key(), value), "the maximum age per entry cannot be null")));
+        DistributedExpiry<? super K, ? super V> decider = distributedExpiry;
+        if (decider == null) {
+            return write;
+        }
+        Duration duration = remaining == null ? decider.expireAfterCreate(internalKey.key(), value)
+                : decider.expireAfterUpdate(internalKey.key(), value, remaining);
+        return write.expiring(storeDuration(requireNonNull(duration, "the DistributedExpiry returned null")));
+    }
+
+    // whether this thread looks at L1 for the core's own sake (peek), not for a read of the user's: Caffeine counts
+    // every lookup as a read of the entry and tells the expiry, which must not take it for an access
+    private static final ThreadLocal<Boolean> PEEKING = ThreadLocal.withInitial(() -> Boolean.FALSE);
+
+    // L1's entry for the core's own sake (what is held, before a write, an install or a removal): no access of the
+    // user's, so the store's expiry per entry is not told of it as a read (accessed). Caffeine has no quiet lookup of
+    // an asynchronous entry that keeps its future, so the lookup is marked instead
+    private @Nullable CompletableFuture<InternalValue<V>> peek(InternalKey<K> internalKey) {
+        PEEKING.set(Boolean.TRUE);
+        try {
+            return l1.asMap().get(internalKey);
+        } finally {
+            PEEKING.remove();
+        }
+    }
+
+    // a read of a copy, told to the store's expiry per entry (DistributedExpiry#expireAfterRead, called by L1's expiry
+    // on every read of it): a longer time extends the copy, carried to the store before its row's time runs out
+    // (InternalRenewals) and served once the store has it (InternalExpiry#servingEnd); a shorter one cuts this copy
+    // alone. A copy no store confirmed, or of a row without a time of its own, is left as it is; an expiry failing
+    // leaves the copy's time as it was
+    private void accessed(InternalKey<K> internalKey, InternalValue<V> value, long now) {
+        DistributedExpiry<? super K, ? super V> decider = distributedExpiry;
+        InternalRenewals<K> pendingRenewals = renewals;
+        if (decider == null || pendingRenewals == null || Boolean.TRUE.equals(PEEKING.get()) || !internalKey.hasKey()
+                || value.version() == InternalVersion.UNCONFIRMED) {
+            return;
+        }
+        // what is left is this copy's, a cut included, as Caffeine tells currentDuration; an extension reaches beyond
+        // the value's time without the cut (validEnd), which a later read with the same shorter duration does not
+        long end = InternalExpiry.ownEnd(value);
+        long valid = InternalExpiry.validEnd(value);
+        if (valid == Long.MAX_VALUE) {
+            return;
+        }
+        Duration duration;
+        try {
+            duration = storeDuration(requireNonNull(decider.expireAfterRead(internalKey.key(), value.value(),
+                    Duration.ofNanos(Math.max(0, end - now))), "the DistributedExpiry returned null"));
+        } catch (RuntimeException e) {
+            LOGGER.log(System.Logger.Level.WARNING, name + ": The DistributedExpiry failed on a read; the value's time "
+                    + "is kept", e);
+            return;
+        }
+        long nanos = InternalExpiry.nanos(duration);
+        long until = nanos > Long.MAX_VALUE - Math.max(0, now) ? Long.MAX_VALUE : now + nanos;
+        if (until > valid) {
+            // the copy extended and its renewal pending, together (InternalRenewals#extended)
+            pendingRenewals.extended(internalKey, value, until, nanos);
+        } else if (until != end) {
+            value.cut(until);
+        }
+    }
+
+    // a copy whose time was lowered (its renewal failed, or the row read ends earlier, capToRow): L1's expiry of it
+    // lowered at once to what is left of it, where the copy with this extension is still held
+    private void lowered(InternalKey<K> internalKey, InternalValue.Extension extension) {
+        InternalExpiry<K, V> local = expiry;
+        if (local == null) {
+            return;
+        }
+        l1.synchronous().policy().expireVariably().ifPresent(variable -> {
+            InternalValue<V> copy = l1.synchronous().policy().getIfPresentQuietly(internalKey);
+            if (copy == null || copy.extension() != extension) {
+                return;
+            }
+            long latest = local.untilLatest(copy, local.now());
+            variable.getExpiresAfter(internalKey, TimeUnit.NANOSECONDS).ifPresent(left ->
+                    variable.setExpiresAfter(internalKey, Math.min(left, latest), TimeUnit.NANOSECONDS));
+        });
+    }
+
+    // a copy kept by a check, against the row just read (never late): where the copy counts on a later end than the
+    // row's own, a renewal of its own the store no longer has (a failover lost the touch, and the instance hears of it
+    // as a gap, whose check keeps the copy for its version), it is capped to the row's end, as a failed renewal falls
+    // back. Only a copy a read extended: any other counts from the row it was read or written as
+    private void capToRow(InternalKey<K> internalKey, InternalValue<V> value, @Nullable Row row) {
+        InternalValue.Extension extension = value.extension();
+        if (extension == null || row == null) {
+            return;
+        }
+        Duration expiresAfter = row.expiresAfter();
+        if (expiresAfter == null) {
+            return;
+        }
+        long left = InternalExpiry.nanos(expiresAfter) - InternalExpiry.nanos(row.age().isNegative() ? Duration.ZERO
+                : row.age());
+        long now = currentTime();
+        long rowEnd;
+        if (left <= 0) {
+            rowEnd = now;
+        } else if (left > Long.MAX_VALUE - Math.max(0, now)) {
+            rowEnd = Long.MAX_VALUE;
+        } else {
+            rowEnd = now + left;
+        }
+        if (rowEnd < extension.rowEnd()) {
+            extension.cap(rowEnd);
+            lowered(internalKey, extension);
+        }
+    }
+
+    // what the renewals borrow of the core
+    private final class RenewalHost implements InternalRenewals.Host<K> {
+
+        @Override
+        public int touch(List<Touch> touches) {
+            return guard.write(() -> store.touch(touches));
+        }
+
+        @Override
+        public Map<String, Long> liveVersions(Collection<String> hashes) {
+            return readVisibleVersions(hashes);
+        }
+
+        @Override
+        public boolean superseded(InternalKey<K> internalKey, InternalValue.Extension extension) {
+            InternalValue<V> held = l1.synchronous().policy().getIfPresentQuietly(internalKey);
+            return held != null && held.version() > extension.version();
+        }
+
+        // a copy whose renewal applied: L1's expiry of it raised to its row's new end, where the copy with this
+        // extension is still held (its serving ends at its row's confirmed end, InternalExpiry#servingEnd, so without
+        // this a copy not read again would go at its row's earlier end: early, a read of the store more)
+        @Override
+        public void renewed(InternalKey<K> internalKey, InternalValue.Extension extension) {
+            InternalExpiry<K, V> local = expiry;
+            if (local == null) {
+                return;
+            }
+            l1.synchronous().policy().expireVariably().ifPresent(variable -> {
+                InternalValue<V> copy = l1.synchronous().policy().getIfPresentQuietly(internalKey);
+                if (copy == null || copy.extension() != extension) {
+                    return;
+                }
+                long raised = local.raised(copy, local.now());
+                if (raised < 0) {
+                    return;
+                }
+                variable.getExpiresAfter(internalKey, TimeUnit.NANOSECONDS).ifPresent(left -> {
+                    if (raised > left) {
+                        variable.setExpiresAfter(internalKey, raised, TimeUnit.NANOSECONDS);
+                    }
+                });
+            });
+        }
+
+        // a failed renewal: the copy held goes back to its row's time at once, as far as its own expiry allows
+        @Override
+        public void fellBack(InternalKey<K> internalKey, InternalValue.Extension extension) {
+            lowered(internalKey, extension);
+        }
+
+        @Override
+        public long now() {
+            return currentTime();
+        }
+
+        // each renewal check schedules the next while any is pending, and close() ends them: nothing to cancel
+        @Override
+        @SuppressWarnings("FutureReturnValueIgnored")
+        public void schedule(Runnable task, Duration delay) {
+            environment.schedule(() -> onStoreExecutor(task), delay);
+        }
+
+        @Override
+        public void execute(Runnable task) {
+            onStoreExecutor(task);
+        }
+
+        @Override
+        public void counted(int renewed, int refused, int failed) {
+            stats.add(Counter.RENEWED, renewed);
+            stats.add(Counter.RENEWAL_REFUSED, refused);
+            stats.add(Counter.RENEWAL_FAILED, failed);
+        }
+
+    }
+
+    // a creation: the key holds no live value
+    private Write createdWrite(InternalKey<K> internalKey, V value, long version) {
+        return valueWrite(internalKey, value, version, null);
+    }
+
+    // this instance's clock, as the copies' times and the anchoring of a write or read (sentAt) count: L1's ticker
+    // where this library expires the copies, the environment's otherwise, both in nanoseconds
+    private long currentTime() {
+        InternalExpiry<K, V> local = expiry;
+        return local != null ? local.now() : environment.nanoTime();
+    }
+
+    // what is left of a live value's own time: of a row read, its own maximum age less its age; of a copy held, as
+    // counted down by this instance's clock since it was installed (InternalExpiry#remaining). None of its own: the
+    // longest a write carries. Null where nothing is left: a creation
+    private @Nullable Duration remaining(@Nullable Duration expiresAfter, Duration age) {
+        if (expiresAfter == null) {
+            return Write.MAX_EXPIRY;
+        }
+        Duration left = expiresAfter.minus(age.isNegative() ? Duration.ZERO : age);
+        return left.isNegative() || left.isZero() ? null : left;
+    }
+
+    // the same for what an update decides on: a held copy or a row read; null for no live value
+    private @Nullable Duration remaining(Current<V> current) {
+        if (current.value() == null) {
+            return null;
+        }
+        InternalValue<V> copy = current.copy();
+        if (current.held() && copy != null) {
+            // without a cut, which is this copy's alone (InternalExpiry#validLeft)
+            long left = InternalExpiry.validLeft(copy, currentTime());
+            if (left == Long.MAX_VALUE) {
+                return Write.MAX_EXPIRY;
+            }
+            return left <= 0 ? null : Duration.ofNanos(left);
+        }
+        // of a row read: its age as the store measured it, plus the time since the read was sent (the store measured
+        // at or after it), so that an update keeping the time never adds its read's answer to it
+        Duration age = current.age();
+        if (current.sentAt() != Long.MAX_VALUE) {
+            age = age.plusNanos(Math.max(0, currentTime() - current.sentAt()));
+        }
+        return remaining(current.expiresAfter(), age);
     }
 
     // a duration of the user's taken as at least zero (expired at once) and at most the longest a write carries,

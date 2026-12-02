@@ -108,7 +108,7 @@ abstract class MongoAdapterTest {
         return DistributedCaffeine.newBuilder(adapter)
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(1_000));
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(1_000));
     }
 
     private DistributedCache<String, String> cache(Function<DistributedCaffeine<String, String>,
@@ -191,7 +191,7 @@ abstract class MongoAdapterTest {
         DistributedCache<String, Order> binary = track(DistributedCaffeine.newBuilder(
                         MongoAdapter.newBuilder(database.client, "adapter", collection + "_binary")
                                 .<String, Order>build())
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(100)).build());
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(100)).build());
         binary.put("k", new Order("o1", 3, List.of("a")));
         assertThat(requireNonNull(binary.distributedPolicy().store().get("k")).value())
                 .isEqualTo(new Order("o1", 3, List.of("a")));
@@ -201,7 +201,7 @@ abstract class MongoAdapterTest {
                                 .<String, Order>build())
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(new JacksonSerializer<>(Order.class, true)))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(100)).build());
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(100)).build());
         json.put("k", new Order("$o2", 5, List.of("$x", "y")));
         assertThat(requireNonNull(json.distributedPolicy().store().get("k")).value())
                 .isEqualTo(new Order("$o2", 5, List.of("$x", "y")));
@@ -532,7 +532,7 @@ abstract class MongoAdapterTest {
                         adapter().build())
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(1_000)
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(1_000)
                         .withHeartbeatInterval(Duration.ofMillis(300)))
                 .withCaffeine(CaffeineConfigurer::recordStats)
                 .build());

@@ -18,6 +18,7 @@ package io.github.oberhoff.distributedcaffeine.testing;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
 import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
+import io.github.oberhoff.distributedcaffeine.spi.Touch;
 import io.github.oberhoff.distributedcaffeine.spi.VersionsResult;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
@@ -61,6 +62,11 @@ public class StorageOnlyStore implements Store {
     @Override
     public long countValues(Duration maxAge) {
         return delegate.countValues(maxAge);
+    }
+
+    @Override
+    public int touch(Collection<Touch> touches) {
+        return delegate.touch(touches);
     }
 
     @Override

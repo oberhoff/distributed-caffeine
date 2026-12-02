@@ -207,7 +207,7 @@ class MigrationExperimentTest {
     private DistributedCache<String, String> newCache() {
         DistributedCache<String, String> cache = DistributedCaffeine.<String, String>newBuilder(
                         MongoAdapter.newBuilder(requireClient(), DATABASE, COLLECTION).withSchemaReset().build())
-                .withStore(store -> store.withMaximumAge(Duration.ofHours(1)).withMaximumSize(1_000))
+                .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1)).withMaximumSize(1_000))
                 .build();
         closeables.add(cache);
         return cache;

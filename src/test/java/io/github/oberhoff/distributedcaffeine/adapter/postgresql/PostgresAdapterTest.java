@@ -99,7 +99,7 @@ abstract class PostgresAdapterTest {
         return DistributedCaffeine.newBuilder(adapter)
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(1_000));
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(1_000));
     }
 
     private DistributedCache<String, String> cache(Function<DistributedCaffeine<String, String>,
@@ -241,7 +241,7 @@ abstract class PostgresAdapterTest {
         DistributedCache<String, Order> binary = track(DistributedCaffeine.newBuilder(
                         PostgresAdapter.newBuilder(database.dataSource, "adapter", table + "_binary")
                                 .withListenerDataSource(database.listener).<String, Order>build())
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(100)).build());
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(100)).build());
         binary.put("k", new Order("o1", 3));
         assertThat(requireNonNull(binary.distributedPolicy().store().get("k")).value()).isEqualTo(new Order("o1", 3));
 
@@ -251,7 +251,7 @@ abstract class PostgresAdapterTest {
                                 .withListenerDataSource(database.listener).<String, Order>build())
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(new JacksonSerializer<>(Order.class, true)))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(100)).build());
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(100)).build());
         json.put("k", new Order("o2", 5));
         assertThat(requireNonNull(json.distributedPolicy().store().get("k")).value()).isEqualTo(new Order("o2", 5));
         assertThat(columnType(table + "_json", "value")).isEqualTo("jsonb");
@@ -518,7 +518,7 @@ abstract class PostgresAdapterTest {
                         database.dataSource, "adapter", table).withListenerDataSource(database.listener)
                         .<String, byte[]>build())
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(100));
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(100));
         assertThatThrownBy(binary::build)
                 .isInstanceOf(StoreException.class).hasMessageContaining("column value is text, expected bytea");
     }

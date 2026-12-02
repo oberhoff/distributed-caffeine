@@ -80,7 +80,7 @@ public abstract class AbstractLinearizabilityTest {
                 .withStore(store -> store.withExecutor(Runnable::run))
                 .withCaffeine(caffeine -> caffeine.executor(Runnable::run))
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(LONG).withMaximumSize(1_000).withMaintenanceInterval(LONG))
+                        .expireEverywhereAfterWrite(LONG).withMaximumSize(1_000).withMaintenanceInterval(LONG))
                 // above the writes a scenario holds, so that no load runs out of attempts: a load met by a removal on
                 // every attempt returns its value uncached (DistributedLoadingCache#get), the one documented
                 // exception, which a sequential map cannot express; it is tested on its own (InternalCoreTest)

@@ -71,7 +71,7 @@ abstract class MongoOplogTest {
                         MongoAdapter.newBuilder(client, "oplog", collection).build())
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(1_000))
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(1_000))
                 .withCaffeine(CaffeineConfigurer::recordStats)
                 .withDistributionMode(mode)
                 .build();

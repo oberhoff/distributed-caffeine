@@ -117,6 +117,22 @@ public abstract class ChangeFeedContractTest extends AbstractContractTest {
     }
 
     @Test
+    void contract1_a_touch_announces_nothing() {
+        Store writer = open();
+        long version = written(writer, entry("h1", "v1").expiring(Duration.ofMinutes(1)));
+        RecordingListener observer = new RecordingListener();
+        subscribe(open(), observer);
+
+        assertThat(writer.touch(List.of(new Touch("h1", version, Duration.ofHours(1))))).isEqualTo(1);
+        assertThat(writer.touch(List.of(new Touch("h1", version + 1, Duration.ofHours(1))))).as("refused").isZero();
+
+        assertThat(observer.settle(QUIET)).isEmpty();
+        long next = written(writer, ifVersion(entry("h1", "v2"), version));
+        assertThat(observer.await(messages -> !messages.isEmpty(), TIMEOUT)).as("the next write, as usual")
+                .containsExactly(new Change(Change.Kind.WRITTEN, "h1", next));
+    }
+
+    @Test
     void contract1_pruning_deletes_silently() {
         Store writer = open();
         for (int i = 0; i < 10; i++) {

@@ -57,7 +57,7 @@ abstract class PostgresNotifyQueueTest {
                                 .withListenerDataSource(database.listener).build())
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(Duration.ofHours(1)).withMaximumSize(1_000))
+                .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1)).withMaximumSize(1_000))
                 .build()) {
             // a session of another application, not of the pool: when it ends, its backend ends
             Connection stuck = java.sql.DriverManager.getConnection(database.jdbcUrl(), PostgresTestDatabase.USER,

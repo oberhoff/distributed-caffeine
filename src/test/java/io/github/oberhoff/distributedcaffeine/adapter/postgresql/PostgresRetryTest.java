@@ -130,7 +130,7 @@ abstract class PostgresRetryTest {
                                 .withListenerDataSource(database.listener).build())
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(10_000))
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(10_000))
                 .build();
         executions.set(0);
         return cache;

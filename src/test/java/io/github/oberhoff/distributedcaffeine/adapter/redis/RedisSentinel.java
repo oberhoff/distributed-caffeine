@@ -428,7 +428,23 @@ final class RedisSentinel implements RedisTopology, AutoCloseable {
         } catch (RuntimeException e) {
             described.append("Sentinel: ").append(e.getMessage());
         }
+        // who was primary when, from the logs (VISION.md, "Open work": a row lost on both nodes after a pause, the
+        // nodes in sync, Sentinel without TILT)
+        described.append("; Sentinel's events: ").append(events(nodes.get(2).getLogs(), "[+-](switch-master|sdown|odown"
+                + "|tilt|convert-to-slave|failover|try-failover|elected|promoted|reboot|role)"));
+        for (int node = 0; node < 2; node++) {
+            described.append("; node ").append(node).append("'s events: ").append(events(nodes.get(node).getLogs(),
+                    "(?i)(MASTER MODE|replicaof|Connecting to MASTER|MASTER <-> REPLICA sync: (Finished|Flushing)"
+                            + "|Full resync|PSYNC|Setting secondary replication ID|Discarding previously cached)"));
+        }
         return described.toString();
+    }
+
+    // a log's lines matching the pattern, the last 25
+    private static String events(String log, String pattern) {
+        java.util.regex.Pattern matching = java.util.regex.Pattern.compile(pattern);
+        List<String> lines = log.lines().filter(line -> matching.matcher(line).find()).toList();
+        return String.join(" | ", lines.subList(Math.max(0, lines.size() - 25), lines.size()));
     }
 
     private static void require(BooleanSupplier condition, String what) {

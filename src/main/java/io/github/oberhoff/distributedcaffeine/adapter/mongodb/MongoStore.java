@@ -55,6 +55,7 @@ import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
 import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.spi.Touch;
 import io.github.oberhoff.distributedcaffeine.spi.VersionsResult;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
@@ -304,6 +305,49 @@ final class MongoStore implements Store, ChangeFeed {
     }
 
     // writes
+
+    // the silent renewal (Store#touch): the server's time read once ($$NOW, from the marker document, as the count reads
+    // it), then an unordered bulk write of classic updates, no upsert, the condition in each filter (the version, a
+    // value, not past its expiry time), $max moving the expiry time to the later of its own and that time plus the
+    // duration. Not an update pipeline: MongoDB before 5.0 logs a pipeline's update as the whole document, which the
+    // change stream then reports as more than the expiry time, so the watchers would take a renewal for a write (found
+    // on MongoDB 4.4.0). A classic $max is logged as an update of the expiry time alone, which the change stream's
+    // pipeline passes over (MongoWatcher), and one finding the time later already writes nothing. A document without an
+    // expiry time (never expiring on its own) is matched by a model of its own that changes nothing ($max of the
+    // version to itself), so that it counts as applied without getting one. The count is of the documents matched, a
+    // bulk result's counts being all a touch needs. Milliseconds, as BSON dates count: the duration rounded up
+    @Override
+    public int touch(Collection<Touch> touches) {
+        if (touches.isEmpty()) {
+            return 0;
+        }
+        return run(Kind.WRITE, session -> {
+            BsonDateTime now = null;
+            for (BsonDocument document : collection.aggregate(session, List.of(
+                    Aggregates.match(Filters.eq("_id", new BsonString(MongoLocation.MARKER_ID))),
+                    Aggregates.project(new BsonDocument("now", new BsonString(NOW)))))) {
+                now = document.getDateTime("now");
+            }
+            if (now == null) {
+                throw new StoreException("The schema marker of " + collection.getNamespace() + " is missing, so the "
+                        + "store's time cannot be read", null, false, false);
+            }
+            List<UpdateOneModel<BsonDocument>> models = new ArrayList<>();
+            for (Touch touch : touches) {
+                Bson current = Filters.and(Filters.eq("_id", location.id(touch.hash())),
+                        Filters.eq(FIELD_VERSION, touch.version()), Filters.eq(FIELD_STATE, State.VALUE.name()));
+                long millis = touch.expiresAfter().toMillis()
+                        + (touch.expiresAfter().toNanos() % 1_000_000 == 0 ? 0 : 1);
+                long until = millis > Long.MAX_VALUE - now.getValue() ? Long.MAX_VALUE : now.getValue() + millis;
+                models.add(new UpdateOneModel<>(Filters.and(current, Filters.type(FIELD_EXPIRE_TIME,
+                        BsonType.DATE_TIME), Filters.gt(FIELD_EXPIRE_TIME, now)),
+                        Updates.max(FIELD_EXPIRE_TIME, new BsonDateTime(until))));
+                models.add(new UpdateOneModel<>(Filters.and(current, Filters.exists(FIELD_EXPIRE_TIME, false)),
+                        Updates.max(FIELD_VERSION, touch.version())));
+            }
+            return collection.bulkWrite(session, models, new BulkWriteOptions().ordered(false)).getMatchedCount();
+        });
+    }
 
     // a single write assigning, a batch one updateOne per key, in the order of the hashes, so that concurrent batches
     // meet in the same order

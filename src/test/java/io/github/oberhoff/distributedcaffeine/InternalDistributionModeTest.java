@@ -85,7 +85,7 @@ class InternalDistributionModeTest {
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(MAXIMUM_AGE).withMaximumSize(1_000));
+                        .expireEverywhereAfterWrite(MAXIMUM_AGE).withMaximumSize(1_000));
     }
 
     private <C extends AutoCloseable> C track(C closeable) {

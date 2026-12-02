@@ -42,8 +42,8 @@ import static java.util.Objects.requireNonNullElseGet;
  * share a store (second level, L2). Behind both is the source, where values come from: the loader or mapping function,
  * if the cache has one; otherwise values enter only through writes such as {@code put}. The two levels split the work:
  * <ul>
- *     <li><b>The store holds the values.</b> Its maximum age decides how long a value is valid; its maximum size, how
- *     many values it keeps.</li>
+ *     <li><b>The store holds the values.</b> Its expiry decides how long a value is valid; its maximum size, how many
+ *     values it keeps.</li>
  *     <li><b>Each instance holds copies.</b> Caffeine's expiry and eviction decide which copies it keeps and for how
  *     long, by default never beyond their values' validity.</li>
  *     <li><b>Without a copy, an instance asks the store,</b> and only if the store has no valid value, the
@@ -60,17 +60,17 @@ import static java.util.Objects.requireNonNullElseGet;
  * </ul>
  * <b>Important:</b> Expiry and eviction work differently than in a plain Caffeine cache:
  * <ul>
- *     <li><b>The store's maximum age ends a value's validity everywhere.</b> It counts from the value's write to the
- *     store, one for all values or one per entry: the store stops serving the value, every instance drops its copy at
- *     the same moment, no matter when it got the copy and in every distribution mode, and the next read goes to the
- *     source. Without a maximum age (the default), a value stays valid until it is overwritten or removed.</li>
+ *     <li><b>The store's expiry ends a value's validity everywhere.</b> It counts from the value's write to the store,
+ *     one for all values or one per entry: the store stops serving the value, every instance drops its copy at the same
+ *     moment, no matter when it got the copy and in every distribution mode, and the next read goes to the source.
+ *     Without an expiry (the default), a value stays valid until it is overwritten or removed.</li>
  *     <li><b>The store's maximum size acts on the store alone.</b> The store removes the values written longest ago,
  *     without telling the instances: their copies stay, and only an instance without a copy loads the value from the
  *     source again.</li>
  *     <li><b>Caffeine's expiry and eviction act on this instance's copies alone.</b> They decide only how long this
  *     instance keeps a copy: a copy that goes leaves the store's value and the other instances' copies untouched, and
  *     the next read on this instance finds the value in the store again, not in the source. To have values loaded from
- *     the source again after a while, set the store's maximum age.</li>
+ *     the source again after a while, set the store's expiry.</li>
  * </ul>
  * <pre>{@code
  * DistributedLoadingCache<Key, Value> cache = DistributedCaffeine.newBuilder(adapter)
@@ -78,7 +78,7 @@ import static java.util.Objects.requireNonNullElseGet;
  *                 .expireAfterWrite(Duration.ofMinutes(5)) // kept 5 minutes, then read from the store again
  *                 .maximumSize(10_000)) // at most 10,000 copies
  *         .withStore(store -> store // the shared values
- *                 .withMaximumAge(Duration.ofHours(1)) // valid an hour after each write, on every instance
+ *                 .expireEverywhereAfterWrite(Duration.ofHours(1)) // valid an hour after each write, everywhere
  *                 .withMaximumSize(1_000_000)) // at most 1,000,000 values
  *         .build(key -> loadExpensiveValue(key));
  * }</pre>
@@ -378,26 +378,19 @@ public final class DistributedCaffeine<K, V> {
     private void validateLocalExpiry(String name, @Nullable Duration duration) {
         Duration maximumAge = store().maximumAge();
         if (duration != null && duration.compareTo(maximumAge) > 0) {
-            throw new IllegalStateException(name + " (" + duration + ") is longer than the store's maximum age ("
+            throw new IllegalStateException(name + " (" + duration + ") is longer than expireEverywhereAfterWrite ("
                     + maximumAge + "), which decides how long a value is valid: shorten it, or use "
-                    + "withMaximumAgeForStoreOnly() for local copies meant to outlive the store's values");
+                    + "expireStoreOnlyAfterWrite for local copies meant to outlive the store's values");
         }
     }
 
-    // the maximum age for the store only (StoreConfigurer#withMaximumAgeForStoreOnly)
+    // the expiry in the store only (StoreConfigurer#expireStoreOnlyAfterWrite). Its trust rules rest on the store
+    // letting go of no row younger than one time for all since its write, which an expiry per entry would break: the
+    // configurer takes only one of the expiries
     private void validateStoreOnly() {
-        // its trust rules rest on the store letting go of no row younger than one age for all since its write, which
-        // a maximum age per entry breaks
-        if (store().maximumAgePerEntry() != null) {
-            throw new IllegalStateException("withMaximumAgeForStoreOnly() requires withMaximumAge(...), not "
-                    + "withMaximumAgePerEntry(...)");
-        }
-        if (store().unboundedAge()) {
-            throw new IllegalStateException("withMaximumAgeForStoreOnly() requires withMaximumAge(...)");
-        }
         // without messages every held value counts as trusted, which the atomic methods rely on (InternalCore#read)
         if (distributionMode() == DistributionMode.NONE) {
-            throw new IllegalStateException("withMaximumAgeForStoreOnly() requires distribution, not "
+            throw new IllegalStateException("expireStoreOnlyAfterWrite requires distribution, not "
                     + "DistributionMode.NONE");
         }
         // a trusted holder knows of every write well before the store lets go of its row (InternalCore#read): a
@@ -406,14 +399,14 @@ public final class DistributedCaffeine<K, V> {
         // side, the setting the user chose: with the default interval, at least 50 seconds
         Duration heartbeat = store().heartbeatInterval();
         if (heartbeat.compareTo(InternalMaintenance.STORE_ONLY_HEARTBEAT_LIMIT) > 0) {
-            throw new IllegalStateException("withMaximumAgeForStoreOnly() requires a heartbeat interval of at most "
+            throw new IllegalStateException("expireStoreOnlyAfterWrite requires a heartbeat interval of at most "
                     + InternalMaintenance.STORE_ONLY_HEARTBEAT_LIMIT + ", not " + heartbeat);
         }
         Duration minimum = InternalMaintenance.storeOnlyMinimumAge(heartbeat);
         if (store().maximumAge().compareTo(minimum) < 0) {
-            throw new IllegalStateException("withMaximumAgeForStoreOnly() requires a maximum age of at least five "
+            throw new IllegalStateException("expireStoreOnlyAfterWrite requires a duration of at least five "
                     + "heartbeat intervals (" + minimum + "), not " + store().maximumAge()
-                    + ": set a longer maximum age or a shorter heartbeat interval");
+                    + ": set a longer duration or a shorter heartbeat interval");
         }
     }
 
@@ -477,9 +470,10 @@ public final class DistributedCaffeine<K, V> {
             boolean forStoreOnly = store().maximumAgeForStoreOnly();
             return new InternalCore<>(name, created,
                     caffeine.caffeine(forStoreOnly ? StoreConfigurer.UNBOUNDED_AGE : store().maximumAge(),
-                            store().maximumAge(), store().maximumAgePerEntry() != null),
+                            store().maximumAge(), store().expiry() != null),
                     caffeine.internalExpiry(), new InternalHasher<>(hashProvider), keySerializer,
-                    valueSerializer, store().maximumAge(), forStoreOnly, store().maximumAgePerEntry(), executor,
+                    valueSerializer, store().maximumAge(), forStoreOnly, store().expiry(), store().operationTimeout(),
+                    executor,
                     caffeine.refreshAfterWrite(),
                     loaders, distributionMode(), negativeCachingExpiry, store().maximumSize(),
                     store().maintenanceInterval(), store().sizeCountInterval(),

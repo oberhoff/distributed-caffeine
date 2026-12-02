@@ -60,6 +60,11 @@ class InternalRefillTest {
     }
 
     private DistributedCache<String, String> cache(UnaryOperator<DistributedCaffeine<String, String>> configuration) {
+        return cache(configuration, store -> store.expireEverywhereAfterWrite(Duration.ofHours(1)));
+    }
+
+    private DistributedCache<String, String> cache(UnaryOperator<DistributedCaffeine<String, String>> configuration,
+                                                   UnaryOperator<StoreConfigurer<String, String>> expiry) {
         InMemoryDatabase opened = database;
         Adapter<String, String> adapter = settings -> opened.openStore("cache");
         DistributedCache<String, String> cache = configuration.apply(
@@ -67,8 +72,7 @@ class InternalRefillTest {
                                 .withSerializers(serializers -> serializers
                                         .withKeySerializer(StringSerializer.ofString())
                                         .withValueSerializer(StringSerializer.ofString()))
-                                .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                                        .withMaximumAge(Duration.ofHours(1))))
+                                .withStore(store -> expiry.apply(store.withPollInterval(Duration.ofMillis(10)))))
                 .build();
         closeables.add(cache);
         return cache;
@@ -277,10 +281,10 @@ class InternalRefillTest {
 
     @Test
     void with_the_maximum_age_for_the_store_only_the_hidden_copies_go_too() {
-        DistributedCache<String, String> refiller = cache(builder -> builder
-                .withStore(StoreConfigurer::withMaximumAgeForStoreOnly));
-        DistributedCache<String, String> holder = cache(builder -> builder
-                .withStore(StoreConfigurer::withMaximumAgeForStoreOnly));
+        UnaryOperator<StoreConfigurer<String, String>> storeOnly =
+                store -> store.expireStoreOnlyAfterWrite(Duration.ofHours(1));
+        DistributedCache<String, String> refiller = cache(UnaryOperator.identity(), storeOnly);
+        DistributedCache<String, String> holder = cache(UnaryOperator.identity(), storeOnly);
         refiller.put("gone", "old");
         assertThat(holder.getIfPresent("gone")).isEqualTo("old");
         pause(20);

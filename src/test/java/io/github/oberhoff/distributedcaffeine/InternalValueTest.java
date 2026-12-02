@@ -15,6 +15,7 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.spi.Write;
 import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 
@@ -46,5 +47,22 @@ class InternalValueTest {
         assertThat(new InternalValue<>("v", InternalVersion.UNCONFIRMED, 0).version()).isZero();
         assertThatThrownBy(() -> new InternalValue<>("v", -1L, 0)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new InternalValue<>(null, 1L, 0)).isInstanceOf(NullPointerException.class);
+    }
+
+    // the store starts a row's time when it applies the write, after the write was sent: the copy counts from the
+    // sending, so that it ends no later than its row however long the answer took; a cut is the copy's alone, and what
+    // an update decides on goes without it
+    @Test
+    void a_written_copy_counts_from_the_sending_and_an_update_decides_without_a_cut() {
+        Write write = Write.value("h", new byte[0], new byte[0], 1).expiring(java.time.Duration.ofSeconds(10));
+        InternalValue<String> copy = InternalValue.written("v", 1, 0, write, 1_000);
+        copy.installed(5_000);
+
+        assertThat(InternalExpiry.rowEnd(copy)).as("from the sending").isEqualTo(1_000 + 10_000_000_000L);
+
+        copy.cut(2_000);
+        assertThat(InternalExpiry.ownEnd(copy)).as("the copy cut").isEqualTo(2_000);
+        assertThat(InternalExpiry.validLeft(copy, 1_500)).as("the row's time for an update")
+                .isEqualTo(10_000_000_000L - 500);
     }
 }

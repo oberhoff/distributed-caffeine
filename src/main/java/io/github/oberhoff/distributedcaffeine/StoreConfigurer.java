@@ -20,13 +20,12 @@ import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
 import java.util.concurrent.Executor;
-import java.util.function.BiFunction;
 
 import static java.util.Objects.requireNonNull;
 
 /**
- * The bounds of the shared store and how the cache works with it. Every setting is optional: without a maximum age or
- * a maximum size the store is unbounded in that respect, as a Caffeine cache is without its bounds; every other setting
+ * The bounds of the shared store and how the cache works with it. Every setting is optional: without an expiry or a
+ * maximum size the store is unbounded in that respect, as a Caffeine cache is without its bounds; every other setting
  * has a default that suits most uses.
  *
  * @param <K> the key type
@@ -39,14 +38,15 @@ public final class StoreConfigurer<K, V> {
     static final Duration DEFAULT_SIZE_COUNT_INTERVAL = Duration.ofMinutes(1);
     static final Duration DEFAULT_HEARTBEAT_INTERVAL = Duration.ofSeconds(10);
     static final Duration DEFAULT_POLL_INTERVAL = Duration.ofSeconds(1);
-    // the maximum age without one set, and the largest one taken (a larger one is lowered to it): the largest duration
-    // in nanoseconds a long holds, about 292 years, which the core and the stores compute with (Duration#toNanos)
+    // the store's expiry without one set, and the largest one taken (a larger one is lowered to it): the largest
+    // duration in nanoseconds a long holds, about 292 years, which the core and the stores compute with
+    // (Duration#toNanos)
     static final Duration UNBOUNDED_AGE = Duration.ofNanos(Long.MAX_VALUE);
     // the maximum size without one set: no size pruning
     static final long UNBOUNDED_SIZE = -1;
 
     private @Nullable Duration maximumAge;
-    private @Nullable BiFunction<K, V, Duration> maximumAgePerEntry;
+    private @Nullable DistributedExpiry<K, V> expiry;
     private long maximumSize = UNBOUNDED_SIZE;
     private boolean maximumAgeForStoreOnly;
     private Duration operationTimeout = StoreSettings.DEFAULT_OPERATION_TIMEOUT;
@@ -61,72 +61,119 @@ public final class StoreConfigurer<K, V> {
     }
 
     /**
-     * Sets how long a value is valid, counted from its write by the store's clock: the time after which a read calls
-     * the source again. The store never returns an older value, and every instance drops its copy of it at that age,
-     * however its own expiry is set and whatever the distribution mode, also if a change never reaches the instance, so
-     * an outdated copy is served no longer than that (unless {@link #withMaximumAgeForStoreOnly()}). A local
-     * {@code expireAfterWrite} or {@code expireAfterAccess} longer than it fails the build. Maintenance removes the
-     * value from the store within about one maintenance interval after. Without a local expiry set
-     * ({@code expireAfterWrite} or {@code expireAfter}), the local copies expire at the maximum age, and
-     * {@code policy().expireAfterWrite()} shows it. Adjustable at runtime through
-     * {@link DistributedPolicy.Store#maximumAge()}.
-     * May not be combined with {@link #withMaximumAgePerEntry(BiFunction)}.
-     * Optional: unbounded by default, as with {@code ChronoUnit.FOREVER.getDuration()}.
+     * Sets how long a value is valid, counted from its write by the store's clock, everywhere: the store and every
+     * instance's copies. A read after that calls the source again. The store never returns an older value, and every
+     * instance drops its copy of it at that age, however its own expiry is set and whatever the distribution mode, also
+     * if a change never reaches the instance, so an outdated copy is served no longer than that. As Caffeine's {@code
+     * expireAfterWrite}, every write sets the time anew. A local {@code expireAfterWrite} or {@code expireAfterAccess}
+     * longer than it fails the build. Maintenance removes the value from the store within about one maintenance
+     * interval after. Without a local expiry set ({@code expireAfterWrite} or {@code expireAfter}), the local copies
+     * expire at this time, and {@code policy().expireAfterWrite()} shows it. Adjustable at runtime through {@link
+     * DistributedPolicy.Store#expireEverywhereAfterWrite()}. Not with {@link #expireStoreOnlyAfterWrite(Duration)};
+     * with {@link #expireEverywhereAfter(DistributedExpiry)}, the outer bound of its times. Optional: none by default,
+     * as with {@code ChronoUnit.FOREVER.getDuration()}.
      *
-     * @param maximumAge the maximum age (positive)
+     * @param duration how long a value is valid after its write (positive)
      * @return this configurer
+     * @throws IllegalStateException if an expiry was set already
      */
-    public StoreConfigurer<K, V> withMaximumAge(Duration maximumAge) {
-        requireNonNull(maximumAge, "maximumAge cannot be null");
-        if (maximumAge.isNegative() || maximumAge.isZero()) {
-            throw new IllegalArgumentException("maximumAge must be positive");
+    public StoreConfigurer<K, V> expireEverywhereAfterWrite(Duration duration) {
+        return expireAfterWrite("expireEverywhereAfterWrite", duration, false);
+    }
+
+    /**
+     * Sets how long a value is valid in the store only, counted from its write by the store's clock: a value expires in
+     * the store as set, but the local copies expire as their Caffeine expiry says, not bounded by it, and the store's
+     * expiry does not drop them. A miss reads the store as before, so a value written or loaded elsewhere within the
+     * time is taken from it; later, a miss calls the source. For local copies meant to live longer than the store
+     * should keep values. Nothing bounds how long a copy is served if a change never reaches its instance and the loss
+     * goes unnoticed; once a loss is noticed, copies whose values expired in the store are dropped. The atomic {@code
+     * asMap()} methods stay atomic across instances, at one read more. Requires distribution (not {@link
+     * DistributionMode#NONE}) and a time of at least five heartbeat intervals: 50 seconds with the default interval,
+     * shorter with a shorter one. Values written in the last three heartbeat intervals are kept beyond the maximum
+     * size. Adjustable at runtime through {@link DistributedPolicy.Store#expireStoreOnlyAfterWrite()}. Not with {@link
+     * #expireEverywhereAfterWrite(Duration)} or {@link #expireEverywhereAfter(DistributedExpiry)}. Optional: none by
+     * default.
+     *
+     * @param duration how long a value is valid in the store after its write (positive, at least five heartbeat
+     *                 intervals, checked when the cache is built)
+     * @return this configurer
+     * @throws IllegalStateException if an expiry was set already
+     */
+    public StoreConfigurer<K, V> expireStoreOnlyAfterWrite(Duration duration) {
+        return expireAfterWrite("expireStoreOnlyAfterWrite", duration, true);
+    }
+
+    private StoreConfigurer<K, V> expireAfterWrite(String name, Duration duration, boolean storeOnly) {
+        requireNonNull(duration, "duration cannot be null");
+        if (duration.isNegative() || duration.isZero()) {
+            throw new IllegalArgumentException("duration must be positive");
         }
-        if (this.maximumAge != null) {
-            throw new IllegalStateException("maximumAge was already set to " + this.maximumAge);
+        requireNoExpiry(name);
+        if (storeOnly && expiry != null) {
+            throw new IllegalStateException(name + " may not be used with expireEverywhereAfter");
         }
-        if (maximumAgePerEntry != null) {
-            throw new IllegalStateException("maximumAge may not be used with maximumAgePerEntry");
-        }
-        this.maximumAge = maximumAge.compareTo(UNBOUNDED_AGE) > 0 ? UNBOUNDED_AGE : maximumAge;
+        this.maximumAge = duration.compareTo(UNBOUNDED_AGE) > 0 ? UNBOUNDED_AGE : duration;
+        this.maximumAgeForStoreOnly = storeOnly;
         return this;
     }
 
     /**
-     * Sets how long each value is valid, computed from its key and value on every write and counted from that write by
-     * the store's clock, as Caffeine's {@code expireAfter(Expiry.writing(...))} is for the local copies. As with
-     * {@link #withMaximumAge(Duration)}, the store never returns an older value, and every instance drops its copy at
-     * the value's maximum age after its write at the latest, whatever the distribution mode; maintenance removes it from
-     * the store within about one maintenance interval after. Every write sets the age anew, whatever the key held
-     * before; a function changed later applies to later writes. A duration is taken as at least zero (expired at once)
-     * and at most {@code ChronoUnit.FOREVER.getDuration()}, which never expires. The function runs in the writing
-     * thread on every write of a value ({@code put}, a load, the atomic {@code asMap()} methods, a refresh) and should
-     * be fast. A lifetime counted from a value's first write rather than its last is kept in the value: its creation
-     * time, carried over by {@code asMap().compute(...)}, and the function returning what is left of it. May not be
-     * combined with {@link #withMaximumAge(Duration)} or {@link #withMaximumAgeForStoreOnly()}.
-     * Optional: none by default.
+     * Sets how long each value is valid, everywhere, decided per entry on its creation, its updates and its reads, as
+     * Caffeine's {@code expireAfter(Expiry)} is for the local copies: the store never returns a value past its time,
+     * and every instance drops its copy then at the latest, whatever the distribution mode; maintenance removes it from
+     * the store within about one maintenance interval after. See {@link DistributedExpiry} for when it is called. With
+     * {@link DistributedExpiry#writing} and {@link DistributedExpiry#accessing}, every write is written at once; with
+     * {@link DistributedExpiry#creating}, a write of a key this instance holds no current copy of, and did not just
+     * find missing, reads the store first, to tell a creation from an update; with an expiry of your own, every write
+     * does but one after such a miss. A local expiry ({@code expireAfterWrite}, {@code expireAfterAccess}, {@code
+     * expireAfter}) only makes copies leave earlier. Writes with a time of their own through {@link
+     * DistributedPolicy.Store#expireEverywhereVariably()}. May be combined with {@link
+     * #expireEverywhereAfterWrite(Duration)} as an outer bound: the earlier of the two ends a value, the fixed time
+     * counted from the value's last write, which a renewal on read does not move. Not with {@link
+     * #expireStoreOnlyAfterWrite(Duration)}. Optional: none by default.
      *
-     * @param maximumAge the maximum age of a key's value
+     * @param expiry the expiry
      * @return this configurer
-     * @throws IllegalStateException if it or a maximum age for all values was set already
+     * @throws IllegalStateException if it, or the expiry in the store only, was set already
      */
-    public StoreConfigurer<K, V> withMaximumAgePerEntry(
-            BiFunction<? super K, ? super V, Duration> maximumAge) {
-        requireNonNull(maximumAge, "maximumAge cannot be null");
-        if (maximumAgePerEntry != null) {
-            throw new IllegalStateException("maximumAgePerEntry was already set");
+    public StoreConfigurer<K, V> expireEverywhereAfter(DistributedExpiry<? super K, ? super V> expiry) {
+        requireNonNull(expiry, "expiry cannot be null");
+        if (this.expiry != null) {
+            throw new IllegalStateException("expireEverywhereAfter was already set");
         }
-        if (this.maximumAge != null) {
-            throw new IllegalStateException("maximumAgePerEntry may not be used with maximumAge");
+        if (maximumAgeForStoreOnly) {
+            throw new IllegalStateException("expireEverywhereAfter may not be used with expireStoreOnlyAfterWrite");
         }
-        maximumAgePerEntry = maximumAge::apply;
+        this.expiry = narrowed(expiry);
         return this;
+    }
+
+    // a DistributedExpiry only takes keys and values, never returns one: an expiry of supertypes of K and V is one of K
+    // and V
+    @SuppressWarnings("unchecked")
+    private static <K, V> DistributedExpiry<K, V> narrowed(DistributedExpiry<? super K, ? super V> expiry) {
+        return (DistributedExpiry<K, V>) expiry;
+    }
+
+    // the fixed expiries are one per cache, the one set named in the refusal; the expiry per entry goes with the one
+    // everywhere as its outer bound, not with the one in the store only
+    private void requireNoExpiry(String name) {
+        if (maximumAge == null) {
+            return;
+        }
+        String set = maximumAgeForStoreOnly ? "expireStoreOnlyAfterWrite" : "expireEverywhereAfterWrite";
+        if (name.equals(set)) {
+            throw new IllegalStateException(name + " was already set");
+        }
+        throw new IllegalStateException(name + " may not be used with " + set);
     }
 
     /**
      * Sets how many values the store keeps for this cache. Beyond it, the oldest writes are removed periodically,
      * without notifying the instances, which may keep their copies. Values younger than a few seconds are kept (three
-     * heartbeat intervals with {@link #withMaximumAgeForStoreOnly()}), so a cache that replaces its whole size faster
-     * than that briefly holds more. Optional: unbounded by default.
+     * heartbeat intervals with {@link #expireStoreOnlyAfterWrite(Duration)}), so a cache that replaces its whole size
+     * faster than that briefly holds more. Optional: none by default.
      *
      * @param maximumSize the maximum number of values (positive)
      * @return this configurer
@@ -139,25 +186,6 @@ public final class StoreConfigurer<K, V> {
             throw new IllegalStateException("maximumSize was already set to " + this.maximumSize);
         }
         this.maximumSize = maximumSize;
-        return this;
-    }
-
-    /**
-     * Applies the maximum age to the store only: a value expires in the store as set, but the local copies expire as
-     * their Caffeine expiry says, not bounded by it, and the store's expiry does not drop them. A miss reads the store
-     * as before, so a value written or loaded elsewhere within the maximum age is taken from it; later, a miss calls
-     * the source. For local copies meant to live longer than the store should keep values. Nothing bounds how long a
-     * copy is served if a change never reaches its instance and the loss goes unnoticed; once a loss is noticed, copies
-     * whose values expired in the store are dropped. The atomic {@code asMap()} methods stay atomic across instances,
-     * at one read more. Requires distribution (not {@link DistributionMode#NONE}) and a maximum age ({@link
-     * #withMaximumAge(Duration)}, not one per entry) of at least five heartbeat intervals: 50 seconds with the default
-     * interval, shorter with a shorter one. Values written in the last three heartbeat intervals are kept beyond the
-     * maximum size.
-     *
-     * @return this configurer
-     */
-    public StoreConfigurer<K, V> withMaximumAgeForStoreOnly() {
-        maximumAgeForStoreOnly = true;
         return this;
     }
 
@@ -207,8 +235,10 @@ public final class StoreConfigurer<K, V> {
      * Sets the executor for the cache's blocking store calls, such as virtual threads on Java 21 or later. It must run
      * each task on another thread than the submitting one (not {@code Runnable::run}). Owned and closed by the caller.
      * Optional: a pool of daemon threads by default. Once {@code distributedPolicy().store().estimatedSize()} was
-     * called, the count of the store's values runs on it too, one at a time, for up to the operation timeout
-     * ({@link #withOperationTimeout(Duration)}): an executor with very few threads waits for it meanwhile.
+     * called, the count of the store's values runs on it too, one at a time, for up to the operation timeout ({@link
+     * #withOperationTimeout(Duration)}): an executor with very few threads waits for it meanwhile. The renewals of
+     * values read under {@link DistributedExpiry#expireAfterRead} run on it too, one call at a time: an executor so
+     * busy that they wait longer than their margin delays them, and the values may then end early.
      *
      * @param executor the executor
      * @return this configurer
@@ -219,7 +249,7 @@ public final class StoreConfigurer<K, V> {
     }
 
     /**
-     * Sets how often values beyond the maximum age or size are removed from the store, with ±20 % jitter.
+     * Sets how often expired values and values beyond the maximum size are removed from the store, with ±20 % jitter.
      * Optional: 1 minute by default.
      *
      * @param maintenanceInterval the interval (positive)
@@ -254,9 +284,10 @@ public final class StoreConfigurer<K, V> {
 
     /**
      * Sets how often each instance checks that it still receives the changes made elsewhere, with ±20 % jitter. Changes
-     * can stop arriving without any error; such a silence is noticed within about two intervals, and until the changes
-     * arrive again, every read checks its copy against the store. Ignored without distribution. At most a minute with
-     * {@link #withMaximumAgeForStoreOnly()}. Optional: 10 seconds by default.
+     * can stop arriving without any error; such a silence is noticed within about two intervals, as are two checks in a
+     * row that the store refuses, and until the changes arrive again, every read checks its copy against the store.
+     * Ignored without distribution. At most a minute with {@link #expireStoreOnlyAfterWrite(Duration)}. Optional: 10
+     * seconds by default.
      *
      * @param heartbeatInterval the interval (positive)
      * @return this configurer
@@ -291,15 +322,15 @@ public final class StoreConfigurer<K, V> {
         return maximumAge != null ? maximumAge : UNBOUNDED_AGE;
     }
 
-    @Nullable BiFunction<K, V, Duration> maximumAgePerEntry() {
-        return maximumAgePerEntry;
+    @Nullable DistributedExpiry<K, V> expiry() {
+        return expiry;
     }
 
     boolean maximumAgeForStoreOnly() {
         return maximumAgeForStoreOnly;
     }
 
-    // whether no maximum age was set (maximumAge() then returns the unbounded one)
+    // whether no fixed expiry was set (maximumAge() then returns the unbounded one)
     boolean unboundedAge() {
         return maximumAge == null;
     }

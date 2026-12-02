@@ -38,6 +38,7 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.UnaryOperator;
 
 /**
  * Linearizability across two instances sharing one store (Lincheck): the operations that are atomic across instances
@@ -70,15 +71,22 @@ public abstract class AbstractTwoInstanceLinearizabilityTest {
 
     private final List<DistributedCache<String, String>> caches;
 
-    @SuppressWarnings("StaticAssignmentInConstructor") // Lincheck owns the instances: only so are the last closed
     protected AbstractTwoInstanceLinearizabilityTest() {
+        this(store -> store.expireEverywhereAfterWrite(LONG));
+    }
+
+    // expiry: the store's expiry the instances are built with (an expiry per entry deciding creation and update sends
+    // every put through its own path: decided on a trusted copy or read first, written conditionally)
+    @SuppressWarnings("StaticAssignmentInConstructor") // Lincheck owns the instances: only so are the last closed
+    protected AbstractTwoInstanceLinearizabilityTest(UnaryOperator<StoreConfigurer<String, String>> expiry) {
         closePrevious();
         InMemoryDatabase database = new InMemoryDatabase();
-        caches = List.of(open(database), open(database));
+        caches = List.of(open(database, expiry), open(database, expiry));
         previous = caches;
     }
 
-    private static DistributedCache<String, String> open(InMemoryDatabase database) {
+    private static DistributedCache<String, String> open(InMemoryDatabase database,
+                                                         UnaryOperator<StoreConfigurer<String, String>> expiry) {
         Adapter<String, String> adapter = settings -> database.openStore("cache");
         return DistributedCaffeine.newBuilder(adapter)
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
@@ -91,8 +99,8 @@ public abstract class AbstractTwoInstanceLinearizabilityTest {
                 // one load Caffeine starts under its lock of the key (InternalCore.Loader#asyncLoad)
                 .withStore(store -> store.withExecutor(Runnable::run))
                 .withCaffeine(caffeine -> caffeine.executor(Runnable::run))
-                .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
-                        .withMaximumAge(LONG).withMaximumSize(1_000).withMaintenanceInterval(LONG))
+                .withStore(store -> expiry.apply(store.withPollInterval(Duration.ofMillis(10)))
+                        .withMaximumSize(1_000).withMaintenanceInterval(LONG))
                 .build();
     }
 

@@ -209,7 +209,7 @@ public final class GapBenchmark {
         return builder
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.withMaximumAge(LONG).withMaximumSize(10_000_000)
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(10_000_000)
                         .withHeartbeatInterval(LONG))
                 .withDistributionMode(mode);
     }
