@@ -18,11 +18,14 @@
         <maven.compiler.release>17</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <caffeine.sources>${project.build.directory}/caffeine-sources</caffeine.sources>
+        <!-- dependencies, required -->
         <caffeine.version>3.3.1</caffeine.version>
         <hash4j.version>0.31.0</hash4j.version>
         <fory.version>1.7.8</fory.version>
         <jspecify.version>1.0.1</jspecify.version>
-        <errorprone.annotations.version>2.50.0</errorprone.annotations.version>
+        <!-- the annotations and the compiler checking them (the errorprone profile), at one version -->
+        <errorprone.version>2.53.0</errorprone.version>
+        <!-- dependencies, optional -->
         <mongodb.version>5.15.0</mongodb.version>
         <postgresql.version>42.7.15</postgresql.version>
         <lettuce.version>7.9.0.RELEASE</lettuce.version>
@@ -30,18 +33,34 @@
         <redisson.version>4.8.0</redisson.version>
         <jackson.version>3.3.0</jackson.version>
         <spring.version>7.1.0</spring.version>
-        <springboot.version>4.2.0</springboot.version>
         <micrometer.version>1.18.0</micrometer.version>
+        <springboot.version>4.2.0</springboot.version>
+        <!-- dependencies, provided -->
         <checkerqual.version>4.4.0</checkerqual.version>
+        <jsr305.version>3.0.2</jsr305.version>
+        <!-- dependencies, test -->
         <junit.version>6.1.3</junit.version>
         <assertj.version>3.27.7</assertj.version>
         <testcontainers.version>2.0.5</testcontainers.version>
         <hikaricp.version>7.1.0</hikaricp.version>
         <mariadb.version>4.0.0</mariadb.version>
         <mysql.version>26.10.0</mysql.version>
-        <lincheck.version>3.7</lincheck.version>
+        <lincheck.version>4.0</lincheck.version>
         <jmh.version>1.37</jmh.version>
         <slf4j.version>2.0.20</slf4j.version>
+        <!-- plugins, in build order, the release's last; NullAway runs inside the compiler (the errorprone profile) -->
+        <maven-compiler-plugin.version>3.16.0</maven-compiler-plugin.version>
+        <nullaway.version>0.14.4</nullaway.version>
+        <maven-surefire-plugin.version>3.6.1</maven-surefire-plugin.version>
+        <maven-jar-plugin.version>3.5.1</maven-jar-plugin.version>
+        <maven-source-plugin.version>3.4.0</maven-source-plugin.version>
+        <maven-dependency-plugin.version>3.11.0</maven-dependency-plugin.version>
+        <maven-javadoc-plugin.version>3.12.0</maven-javadoc-plugin.version>
+        <maven-enforcer-plugin.version>3.7.0</maven-enforcer-plugin.version>
+        <jacoco-maven-plugin.version>0.8.16</jacoco-maven-plugin.version>
+        <license-maven-plugin.version>5.1.2</license-maven-plugin.version>
+        <maven-gpg-plugin.version>3.2.8</maven-gpg-plugin.version>
+        <central-publishing-maven-plugin.version>0.12.0</central-publishing-maven-plugin.version>
     </properties>
 
     <url>https://github.com/oberhoff/distributed-caffeine</url>
@@ -84,6 +103,7 @@
     </dependencyManagement>
 
     <dependencies>
+        <!-- required: what every cache needs at runtime -->
         <dependency>
             <groupId>com.github.ben-manes.caffeine</groupId>
             <artifactId>caffeine</artifactId>
@@ -100,18 +120,20 @@
             <artifactId>fory-core</artifactId>
             <version>${fory.version}</version>
         </dependency>
-        <!-- @GuardedBy and @CheckReturnValue, which Error Prone checks; Caffeine brings them too, declared here as used
-             here, at Caffeine's version, so that a user's tree holds one -->
-        <dependency>
-            <groupId>com.google.errorprone</groupId>
-            <artifactId>error_prone_annotations</artifactId>
-            <version>${errorprone.annotations.version}</version>
-        </dependency>
         <dependency>
             <groupId>org.jspecify</groupId>
             <artifactId>jspecify</artifactId>
             <version>${jspecify.version}</version>
         </dependency>
+        <!-- @GuardedBy and @CheckReturnValue, which Error Prone checks; Caffeine brings them too, declared here as used
+             here, at the version of the Error Prone that checks them -->
+        <dependency>
+            <groupId>com.google.errorprone</groupId>
+            <artifactId>error_prone_annotations</artifactId>
+            <version>${errorprone.version}</version>
+        </dependency>
+        <!-- optional: a store's driver, a serializer's or an integration's framework, needed only where used
+             (README.md, Requirements) -->
         <dependency>
             <groupId>org.mongodb</groupId>
             <artifactId>mongodb-driver-sync</artifactId>
@@ -157,13 +179,13 @@
         </dependency>
         <dependency>
             <groupId>tools.jackson.core</groupId>
-            <artifactId>jackson-core</artifactId>
+            <artifactId>jackson-databind</artifactId>
             <version>${jackson.version}</version>
             <optional>true</optional>
         </dependency>
         <dependency>
             <groupId>tools.jackson.core</groupId>
-            <artifactId>jackson-databind</artifactId>
+            <artifactId>jackson-core</artifactId>
             <version>${jackson.version}</version>
             <optional>true</optional>
         </dependency>
@@ -206,6 +228,7 @@
             <version>${springboot.version}</version>
             <optional>true</optional>
         </dependency>
+        <!-- provided: needed to compile only -->
         <!-- the PostgreSQL driver's class files name these annotations, but the driver declares them at runtime scope
              only: compiling against it, javac misses them, and its warning fails the build. Provided, so nothing of
              it reaches a user; kept current rather than at the driver's version, as the class files only name them -->
@@ -215,21 +238,9 @@
             <version>${checkerqual.version}</version>
             <scope>provided</scope>
         </dependency>
-        <!-- Spring Boot's cache metrics auto-configuration, run by the provider's test -->
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-autoconfigure</artifactId>
-            <version>${springboot.version}</version>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-test</artifactId>
-            <version>${springboot.version}</version>
-            <scope>test</scope>
-        </dependency>
-        <!-- JUnit's parts as the tests use them, rather than its aggregator, which holds no classes; the engine runs them
-             and is referenced by no test (see the dependency analysis below) -->
+        <!-- test -->
+        <!-- JUnit's parts as the tests use them, rather than its aggregator, which holds no classes; the engine runs
+             them and is referenced by no test (see the dependency analysis below) -->
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter-api</artifactId>
@@ -254,13 +265,6 @@
             <version>${junit.version}</version>
             <scope>test</scope>
         </dependency>
-        <!-- used by tests only, which spring-boot-cache (optional) brings at compile scope -->
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot</artifactId>
-            <version>${springboot.version}</version>
-            <scope>test</scope>
-        </dependency>
         <!-- for the listener recording failed tests per test JVM (testing.FailureLog), which the workflows report -->
         <dependency>
             <groupId>org.junit.platform</groupId>
@@ -274,6 +278,27 @@
             <version>${assertj.version}</version>
             <scope>test</scope>
         </dependency>
+        <!-- used by tests only, which spring-boot-cache (optional) brings at compile scope -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot</artifactId>
+            <version>${springboot.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <!-- Spring Boot's cache metrics auto-configuration, run by the provider's test -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-autoconfigure</artifactId>
+            <version>${springboot.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-test</artifactId>
+            <version>${springboot.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <!-- the adapters' tests: the stores in containers, and a connection pool for the SQL stores' data sources -->
         <dependency>
             <groupId>org.testcontainers</groupId>
             <artifactId>testcontainers</artifactId>
@@ -330,9 +355,9 @@
             <scope>test</scope>
         </dependency>
         <!-- linearizability of the operations under concurrency: stress runs and model checking. It brings ASM 9.9.1,
-             which IDEs flag for known vulnerabilities; keep it: Lincheck 3.7's model checking fails with ASM 9.11.1
-             (Caffeine's classes no longer initialize under its instrumentation, tried 2026-11-08), and ASM runs in the
-             tests only, on the classes under test, never as part of the library -->
+             which IDEs flag for known vulnerabilities; keep it: Lincheck's model checking failed with ASM 9.11.1
+             (3.7: Caffeine's classes no longer initialize under its instrumentation, tried 2026-11-08; 4.0 brings
+             9.9.1 still), and ASM runs in the tests only, on the classes under test, never as part of the library -->
         <dependency>
             <groupId>org.jetbrains.lincheck</groupId>
             <artifactId>lincheck</artifactId>
@@ -366,7 +391,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>
-                <version>3.16.0</version>
+                <version>${maven-compiler-plugin.version}</version>
                 <executions>
                     <!-- JMH generates its benchmark classes with an annotation processor, which compilers since
                          JDK 23 only run when asked to -->
@@ -387,7 +412,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
-                <version>3.6.1</version>
+                <version>${maven-surefire-plugin.version}</version>
                 <configuration>
                     <!-- a plain class path, so that forked JMH benchmark JVMs find the test classes -->
                     <useManifestOnlyJar>false</useManifestOnlyJar>
@@ -403,7 +428,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-jar-plugin</artifactId>
-                <version>3.5.1</version>
+                <version>${maven-jar-plugin.version}</version>
                 <configuration>
                     <archive>
                         <manifestEntries>
@@ -415,7 +440,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-source-plugin</artifactId>
-                <version>3.4.0</version>
+                <version>${maven-source-plugin.version}</version>
                 <executions>
                     <execution>
                         <id>attach-sources</id>
@@ -428,7 +453,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-dependency-plugin</artifactId>
-                <version>3.11.0</version>
+                <version>${maven-dependency-plugin.version}</version>
                 <executions>
                     <!-- Caffeine's sources for the Javadoc tool, which copies Caffeine's text into {@inheritDoc}
                          only from its sources, not from its classes -->
@@ -452,9 +477,10 @@
                             </artifactItems>
                         </configuration>
                     </execution>
-                    <!-- what the code uses is declared here, at the scope it needs: the build fails on a class used from
-                         a dependency only another one brings, and on one only the tests use at a wider scope. Not on
-                         one declared and never referenced, as the runtime-only ones below are; each exception named -->
+                    <!-- what the code uses is declared here, at the scope it needs: the build fails on a class used
+                         from a dependency only another one brings, and on one only the tests use at a wider scope. Not
+                         on one declared and never referenced, as the runtime-only ones below are; each exception named
+                         (an item's element name is free; <dependency> keeps the lines short) -->
                     <execution>
                         <id>analyze-dependencies</id>
                         <phase>verify</phase>
@@ -465,23 +491,23 @@
                             <failOnWarning>true</failOnWarning>
                             <ignoredUsedUndeclaredDependencies>
                                 <!-- Lettuce's and Redisson's: Netty's modules must stay at one version, theirs -->
-                                <ignoredUsedUndeclaredDependency>io.netty:netty-common</ignoredUsedUndeclaredDependency>
+                                <dependency>io.netty:netty-common</dependency>
                                 <!-- Testcontainers': declared here, its version would override Testcontainers' own -->
-                                <ignoredUsedUndeclaredDependency>com.github.docker-java:docker-java-api</ignoredUsedUndeclaredDependency>
+                                <dependency>com.github.docker-java:docker-java-api</dependency>
                             </ignoredUsedUndeclaredDependencies>
                             <ignoredNonTestScopedDependencies>
                                 <!-- the tests reach it through Lettuce's and Redisson's types, which bring it -->
-                                <ignoredNonTestScopedDependency>io.netty:netty-common</ignoredNonTestScopedDependency>
+                                <dependency>io.netty:netty-common</dependency>
                             </ignoredNonTestScopedDependencies>
                             <ignoredUnusedDeclaredDependencies>
                                 <!-- annotations in the drivers' class files, which javac and Error Prone read -->
-                                <ignoredUnusedDeclaredDependency>org.checkerframework:checker-qual</ignoredUnusedDeclaredDependency>
-                                <ignoredUnusedDeclaredDependency>com.google.code.findbugs:jsr305</ignoredUnusedDeclaredDependency>
-                                <!-- loaded at runtime, referenced by no class: the test engine, a JDBC driver, a logging
-                                     binding -->
-                                <ignoredUnusedDeclaredDependency>org.junit.jupiter:junit-jupiter-engine</ignoredUnusedDeclaredDependency>
-                                <ignoredUnusedDeclaredDependency>com.mysql:mysql-connector-j</ignoredUnusedDeclaredDependency>
-                                <ignoredUnusedDeclaredDependency>org.slf4j:slf4j-jdk-platform-logging</ignoredUnusedDeclaredDependency>
+                                <dependency>org.checkerframework:checker-qual</dependency>
+                                <dependency>com.google.code.findbugs:jsr305</dependency>
+                                <!-- loaded at runtime, referenced by no class: the test engine, a JDBC driver, a
+                                     logging binding -->
+                                <dependency>org.junit.jupiter:junit-jupiter-engine</dependency>
+                                <dependency>com.mysql:mysql-connector-j</dependency>
+                                <dependency>org.slf4j:slf4j-jdk-platform-logging</dependency>
                             </ignoredUnusedDeclaredDependencies>
                         </configuration>
                     </execution>
@@ -490,7 +516,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-javadoc-plugin</artifactId>
-                <version>3.12.0</version>
+                <version>${maven-javadoc-plugin.version}</version>
                 <configuration>
                     <!-- Caffeine's sources are read for {@inheritDoc}, not documented; its own Javadoc is linked -->
                     <sourcepath>${project.build.sourceDirectory}${path.separator}${caffeine.sources}</sourcepath>
@@ -511,7 +537,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-enforcer-plugin</artifactId>
-                <version>3.7.0</version>
+                <version>${maven-enforcer-plugin.version}</version>
                 <executions>
                     <execution>
                         <id>enforce-maven-version</id>
@@ -532,7 +558,7 @@
             <plugin>
                 <groupId>org.jacoco</groupId>
                 <artifactId>jacoco-maven-plugin</artifactId>
-                <version>0.8.16</version>
+                <version>${jacoco-maven-plugin.version}</version>
                 <executions>
                     <execution>
                         <id>prepare-agent</id>
@@ -551,7 +577,7 @@
             <plugin>
                 <groupId>com.mycila</groupId>
                 <artifactId>license-maven-plugin</artifactId>
-                <version>5.1.2</version>
+                <version>${license-maven-plugin.version}</version>
                 <executions>
                     <execution>
                         <id>format-license</id>
@@ -584,7 +610,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-gpg-plugin</artifactId>
-                <version>3.2.8</version>
+                <version>${maven-gpg-plugin.version}</version>
                 <executions>
                     <execution>
                         <id>sign-artifacts</id>
@@ -604,7 +630,7 @@
             <plugin>
                 <groupId>org.sonatype.central</groupId>
                 <artifactId>central-publishing-maven-plugin</artifactId>
-                <version>0.12.0</version>
+                <version>${central-publishing-maven-plugin.version}</version>
                 <extensions>true</extensions>
                 <configuration>
                     <publishingServerId>central</publishingServerId>
@@ -666,7 +692,7 @@
                 <dependency>
                     <groupId>com.google.code.findbugs</groupId>
                     <artifactId>jsr305</artifactId>
-                    <version>3.0.2</version>
+                    <version>${jsr305.version}</version>
                     <scope>provided</scope>
                 </dependency>
             </dependencies>
@@ -675,7 +701,7 @@
                     <plugin>
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-enforcer-plugin</artifactId>
-                        <version>3.7.0</version>
+                        <version>${maven-enforcer-plugin.version}</version>
                         <executions>
                             <execution>
                                 <id>enforce-java-version</id>
@@ -699,7 +725,7 @@
                     <plugin>
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-compiler-plugin</artifactId>
-                        <version>3.16.0</version>
+                        <version>${maven-compiler-plugin.version}</version>
                         <executions>
                             <execution>
                                 <id>default-compile</id>
@@ -726,12 +752,12 @@
                                         <path>
                                             <groupId>com.google.errorprone</groupId>
                                             <artifactId>error_prone_core</artifactId>
-                                            <version>2.53.0</version>
+                                            <version>${errorprone.version}</version>
                                         </path>
                                         <path>
                                             <groupId>com.uber.nullaway</groupId>
                                             <artifactId>nullaway</artifactId>
-                                            <version>0.14.4</version>
+                                            <version>${nullaway.version}</version>
                                         </path>
                                     </annotationProcessorPaths>
                                 </configuration>
@@ -761,12 +787,12 @@
                                         <path>
                                             <groupId>com.google.errorprone</groupId>
                                             <artifactId>error_prone_core</artifactId>
-                                            <version>2.53.0</version>
+                                            <version>${errorprone.version}</version>
                                         </path>
                                         <path>
                                             <groupId>com.uber.nullaway</groupId>
                                             <artifactId>nullaway</artifactId>
-                                            <version>0.14.4</version>
+                                            <version>${nullaway.version}</version>
                                         </path>
                                         <path>
                                             <groupId>org.openjdk.jmh</groupId>

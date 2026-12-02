@@ -20,11 +20,13 @@ import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.ShardedScenarios;
 import io.github.oberhoff.distributedcaffeine.testing.TestHashes;
+import org.jetbrains.lincheck.Lincheck;
+import org.jetbrains.lincheck.LincheckSettings;
+import org.jetbrains.lincheck.LincheckSettings.TestingStrategy.ModelChecking;
+import org.jetbrains.lincheck.LincheckSettings.TestingStrategy.Stress;
 import org.jetbrains.lincheck.datastructures.IntGen;
-import org.jetbrains.lincheck.datastructures.ModelCheckingOptions;
 import org.jetbrains.lincheck.datastructures.Operation;
 import org.jetbrains.lincheck.datastructures.Param;
-import org.jetbrains.lincheck.datastructures.StressOptions;
 import org.jetbrains.lincheck.datastructures.Validate;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -198,16 +200,19 @@ public abstract class AbstractLinearizabilityTest {
     void model_checking() {
         // more on request, to hunt a rare interleaving (-Dlincheck.iterations=…), and a shard of them, to check them
         // in parallel jobs (-Dlincheck.shard=k/n)
-        ShardedScenarios.options(new ModelCheckingOptions(), Integer.getInteger("lincheck.iterations", 10))
-                .invocationsPerIteration(500)
-                .threads(3).actorsPerThread(3)
-                .sequentialSpecification(model()).check(getClass());
+        LincheckSettings settings = new LincheckSettings().strategy(new ModelChecking());
+        settings.getScenarioGeneration().invocationsPerScenario(500).threads(3).operationsPerThread(3)
+                .sequentialSpecification(model());
+        Lincheck.runConcurrentTest(ShardedScenarios.shard(settings, Integer.getInteger("lincheck.iterations", 10)),
+                getClass());
     }
 
     @Test
     void stress() {
-        new StressOptions().iterations(50).invocationsPerIteration(1_000).threads(3).actorsPerThread(3)
-                .sequentialSpecification(model()).check(getClass());
+        LincheckSettings settings = new LincheckSettings().strategy(new Stress());
+        settings.getScenarioGeneration().randomScenarios(50).invocationsPerScenario(1_000).threads(3)
+                .operationsPerThread(3).sequentialSpecification(model());
+        Lincheck.runConcurrentTest(settings, getClass());
     }
 
     /**

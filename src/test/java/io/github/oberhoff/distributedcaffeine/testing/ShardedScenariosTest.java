@@ -18,10 +18,9 @@ package io.github.oberhoff.distributedcaffeine.testing;
 import io.github.oberhoff.distributedcaffeine.InternalLinearizabilityInvalidateAllTest;
 import io.github.oberhoff.distributedcaffeine.InternalLinearizabilityTest;
 import io.github.oberhoff.distributedcaffeine.InternalLinearizabilityTwoInstancesTest;
-import org.jetbrains.kotlinx.lincheck.CTestStructure;
-import org.jetbrains.lincheck.datastructures.CTestConfiguration;
-import org.jetbrains.lincheck.datastructures.ModelCheckingOptions;
+import org.jetbrains.lincheck.LincheckSettings;
 import org.jetbrains.lincheck.datastructures.ParameterGenerator;
+import org.jetbrains.lincheck.scenario.ConcurrentTestStructure;
 import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -61,19 +60,19 @@ class ShardedScenariosTest {
     @ParameterizedTest
     @ValueSource(strings = {"", "1", "0/3", "4/3", "1/0", "a/b", "1/3/1"})
     void a_malformed_shard_is_refused(String shard) {
-        ModelCheckingOptions options = new ModelCheckingOptions();
-        assertThatThrownBy(() -> ShardedScenarios.options(options, ITERATIONS, shard))
+        LincheckSettings settings = new LincheckSettings();
+        assertThatThrownBy(() -> ShardedScenarios.shard(settings, ITERATIONS, shard))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
-    // as Lincheck's iteration loop draws them (LinChecker.checkImpl), from a structure of its own per run
+    // as Lincheck's iteration loop draws them (ExecutionScenarioChecker), from a structure of its own per run
     private static List<String> scenarios(Class<?> testClass, String shard) {
-        CTestConfiguration configuration = ShardedScenarios.options(new ModelCheckingOptions(), ITERATIONS, shard)
-                .threads(3).actorsPerThread(3).createTestConfigurations(testClass);
-        CTestStructure structure = CTestStructure.getFromTestClass(testClass);
-        ShardedScenarios generator = new ShardedScenarios(configuration, structure, structure.randomProvider);
+        LincheckSettings settings = ShardedScenarios.shard(new LincheckSettings(), ITERATIONS, shard);
+        settings.getScenarioGeneration().threads(3).operationsPerThread(3);
+        ConcurrentTestStructure structure = ConcurrentTestStructure.getFromTestClass(testClass);
+        ShardedScenarios generator = new ShardedScenarios(settings, structure, structure.randomProvider);
         List<String> scenarios = new ArrayList<>();
-        for (int i = 0; i < configuration.getIterations(); i++) {
+        for (int i = 0; i < settings.getScenarioGeneration().getRandomScenarios(); i++) {
             scenarios.add(generator.nextExecution().toString());
             structure.parameterGenerators.forEach(ParameterGenerator::reset);
         }

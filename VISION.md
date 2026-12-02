@@ -7257,14 +7257,14 @@ What follows for the plan:
 *Since 2026-10-24.*
 
 **Static: `@GuardedBy`** (Error Prone's check; its annotations, `error_prone_annotations`, which Caffeine brings too,
-declared in the POM since 2026-12-02, at Caffeine's version) on the lock-guarded state of `InternalStoreGuard`, the
-poller, `MongoClusterTime`, `MongoWatcher` and `PostgresListener`, and on the helpers that run under a lock. A
-registration's `generation`/`lost` are guarded by its watcher's or session's lock, which the check cannot express: a
-comment says so. Found and fixed: `MongoWatcher.Watcher.register` read the watcher's `generation` without its lock (a
-registration during a reopen could get an old one), and the watching thread wrote `resumeToken` without the lock that a
-reopen on another thread reads it under (now only the current cursor's position, locked).
+declared in the POM since 2026-12-02, at the version of the Error Prone compiler) on the lock-guarded state of
+`InternalStoreGuard`, the poller, `MongoClusterTime`, `MongoWatcher` and `PostgresListener`, and on the helpers that run
+under a lock. A registration's `generation`/`lost` are guarded by its watcher's or session's lock, which the check
+cannot express: a comment says so. Found and fixed: `MongoWatcher.Watcher.register` read the watcher's `generation`
+without its lock (a registration during a reopen could get an old one), and the watching thread wrote `resumeToken`
+without the lock that a reopen on another thread reads it under (now only the current cursor's position, locked).
 
-**Dynamic: Lincheck** (3.7, test scope; `AbstractLinearizabilityTest`): one instance without background threads
+**Dynamic: Lincheck** (4.0, test scope; `AbstractLinearizabilityTest`): one instance without background threads
 (`DistributionMode.NONE`, store and Caffeine tasks on the caller, the key as its hash since model checking does not
 support hash4j's `VarHandle`s), its operations from 3 threads against a plain map with a loader. Stress mode in every
 build (seconds), model checking on request (`-Dmodelchecking=true`, about 3 minutes). `invalidateAll` only on one key:
