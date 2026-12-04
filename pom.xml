@@ -34,6 +34,7 @@
         <jackson.version>3.3.0</jackson.version>
         <spring.version>7.1.0</spring.version>
         <micrometer.version>1.18.0</micrometer.version>
+        <opentelemetry.version>1.68.0</opentelemetry.version>
         <springboot.version>4.2.0</springboot.version>
         <!-- dependencies, provided -->
         <checkerqual.version>4.4.0</checkerqual.version>
@@ -228,6 +229,13 @@
             <version>${springboot.version}</version>
             <optional>true</optional>
         </dependency>
+        <!-- for the OpenTelemetry integration (VISION.md, Integrations) -->
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-api</artifactId>
+            <version>${opentelemetry.version}</version>
+            <optional>true</optional>
+        </dependency>
         <!-- provided: needed to compile only -->
         <!-- the PostgreSQL driver's class files name these annotations, but the driver declares them at runtime scope
              only: compiling against it, javac misses them, and its warning fails the build. Provided, so nothing of
@@ -270,6 +278,31 @@
             <groupId>org.junit.platform</groupId>
             <artifactId>junit-platform-launcher</artifactId>
             <version>${junit.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <!-- OpenTelemetry's SDK and its in-memory reader, which collect the integration's instruments -->
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-sdk</artifactId>
+            <version>${opentelemetry.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-sdk-common</artifactId>
+            <version>${opentelemetry.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-sdk-metrics</artifactId>
+            <version>${opentelemetry.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-sdk-testing</artifactId>
+            <version>${opentelemetry.version}</version>
             <scope>test</scope>
         </dependency>
         <dependency>
@@ -431,6 +464,10 @@
                 <version>${maven-jar-plugin.version}</version>
                 <configuration>
                     <archive>
+                        <!-- Implementation-Version among them, the OpenTelemetry integration's instrumentation version -->
+                        <manifest>
+                            <addDefaultImplementationEntries>true</addDefaultImplementationEntries>
+                        </manifest>
                         <manifestEntries>
                             <Automatic-Module-Name>io.github.oberhoff.distributedcaffeine</Automatic-Module-Name>
                         </manifestEntries>

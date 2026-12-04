@@ -135,8 +135,8 @@ binds the caches known at startup, so the caches to monitor are best fixed with 
 
 ## Versions
 
-* The manager: `org.springframework:spring-context-support` 6.2 or newer, that is Spring Framework 6.2 or newer and
-  Spring Boot 3.4 or newer. It builds on `CaffeineCacheManager`'s protected methods for creating caches, which it
-  overrides.
+* The manager: `org.springframework:spring-context-support` 6.2.14 or newer, that is Spring Framework 6.2.14 or newer
+  and Spring Boot 3.4.12, 3.5.8 or newer. It builds on `CaffeineCacheManager`'s protected methods for creating caches,
+  which it overrides, and closes the caches `resetCaches()` drops, a method Spring added in 6.2.14.
 * The metrics provider: `org.springframework.boot:spring-boot-cache` 4 or newer, that is Spring Boot 4, and
   `io.micrometer:micrometer-core` 1.14 or newer.

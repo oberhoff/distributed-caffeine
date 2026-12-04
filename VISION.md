@@ -562,9 +562,6 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   2026-11-23, the user's decision; its design paused 2026-12-01, see "Paused"): only if a user asks for JCache itself,
   with its per-instance parts documented. Jakarta EE, without a cache standard of its own, is the one framework left
   without an integration until then. When taken up, a spike against the TCK first, for the complete list of gaps;
-- **an OpenTelemetry integration** in `...integration.opentelemetry`: the same metrics through OpenTelemetry's metrics
-  API, for applications without Micrometer (Micrometer reaches OpenTelemetry through its OTLP registry already); on
-  demand;
 - **CockroachDB** (planned 2026-11-02, see "CockroachDB adapter (planned, not built)"): the first distributed SQL
   database, chosen as the best fit (a native feed, versions assigned in one statement, no loss of committed writes on
   failover, PostgreSQL's wire protocol);
@@ -5953,10 +5950,13 @@ Redis and none of the other gains.
   store), as does `resetCaches`; values are serialized; in an outage, writes fail with `StoreException`, so a plain
   `@Cacheable` fails on its write after a miss unless a `CacheErrorHandler` logs it, while `@Cacheable(sync = true)`
   loads through the cache and keeps working (tested in `DistributedCaffeineCacheManagerTest`).
-- **Spring versions:** 6.2 or newer (Spring Boot 3.4 on); the build compiles and tests against the latest (7.0),
-  and 6.2 passed the Spring tests by hand (`-Dspring.version=6.2.19`, 2026-11-20), since the overridden methods are
-  protected API, not a formal SPI. No nightly job on 6.2 (the user's choice, 2026-11-20): CI and the nightly use the
-  newest Spring; the oldest is checked by hand when the integration changes.
+- **Spring versions:** 6.2.14 or newer (Spring Boot 3.4.12 and 3.5.8 on); the build compiles and tests against the
+  latest (7.0). 6.2.14 is the first with `resetCaches()`, which the manager overrides: 6.2.0 to 6.2.13 do not compile
+  it (found 2026-12-04, when the nightly check of the oldest versions was set up; the README said 6.2 until then, as
+  the check by hand had used 6.2.19). The overridden methods are protected API, not a formal SPI, so the oldest is
+  tested nightly since 2026-12-04 (the user's decision, replacing the check by hand of 2026-11-20): the job "Test
+  integrations, oldest versions" (nightly-full-matrix-tests.yml) compiles against 6.2.14 and runs the Spring tests
+  but the provider's.
 
 **Rejected:** a separate `CacheManager` from scratch (it would redo what `CaffeineCacheManager` does, and differ from
 it); `SimpleCacheManager` with hand-built caches as the documented way (no caches by name, nobody closes them);
@@ -5974,7 +5974,12 @@ One binder for all of a cache's metrics, in `...integration.micrometer`, `microm
   half forgotten, tags guaranteed to match, and no code of ours for the local part. The local part is Micrometer's
   `CaffeineCacheMetrics` on the cache as it is (a `DistributedCache` is a Caffeine `Cache`), so dashboards built for
   Caffeine work unchanged and follow Micrometer's changes.
-- **Names:** under `cache.`, as Micrometer's cache meters, with the tag `cache`. A tag where its values partition one
+- **Names:** under `cache.`, as Micrometer's cache meters, with the tag `cache`. Micrometer's binders put their
+  implementation's own meters there too (checked 2026-12-04 in its source: Hazelcast's `cache.partition.gets`,
+  `cache.near.requests`, `cache.entries`; Ehcache's `cache.xa.commits`, `cache.local.offheap.size`), none under a
+  library prefix; libraries outside that family prefix theirs (`hikaricp.connections`, `lettuce.command.completion`).
+  Micrometer's naming docs say nothing on prefixes. So no `distributed_caffeine.` prefix here, unlike the
+  OpenTelemetry integration. A tag where its values partition one
   count that sums sensibly (`cache.store.gets` by `result`, `cache.messages` by `kind`, `cache.copies.dropped` by
   `cause`, `cache.revalidations` by `result`, `cache.source.loads` and `cache.store.maintenance` by `kind`); a name of
   its own otherwise. Store reads and writes are function timers (count and total time). `revalidatedCount` has no
@@ -6006,8 +6011,68 @@ with `setCacheNames`. Spring Boot 4 only: the interface moved from `spring-boot-
 (`org.springframework.boot.actuate.metrics.cache`) to `spring-boot-cache` (`org.springframework.boot.cache.metrics`)
 in 4.0, and one class cannot implement both. A bean rather than an auto-configuration of ours (the user's decision,
 2026-11-28): the application decides whether its caches report the distributed metrics, as it declares the manager.
-The Spring 6.2 check by hand (`-Dspring.version=6.2.19`) leaves out the provider's test, as Spring Boot 4 needs
-Spring 7.
+The nightly check on Spring 6.2.14 leaves out the provider's test, as Spring Boot 4 needs Spring 7.
+
+**OpenTelemetry: `DistributedCaffeineTelemetry`.**
+
+*Built 2026-12-04 (the user's decision, lifting "on demand"). Tested on OpenTelemetry 1.68 and 1.15, the first with
+`Meter.batchCallback`; 1.15 nightly, with Micrometer 1.14 and Spring 6.2.14, in the job "Test integrations, oldest
+versions" (nightly-full-matrix-tests.yml), compiled against them as OpenTelemetry's library guide advises.*
+
+All of a cache's metrics through OpenTelemetry's metrics API, in `...integration.opentelemetry`, `opentelemetry-api`
+optional: `DistributedCaffeineTelemetry.monitor(openTelemetry, cache, "products", attributes)`, for
+`DistributedCache` and `DistributedAsyncCache` (its synchronous view), returning the registration. For applications
+using OpenTelemetry without Micrometer; with Micrometer, its OTLP registry carries the Micrometer integration's meters
+there. Shaped after OpenTelemetry's guidelines and its own libraries where they differ from Micrometer (checked
+2026-12-04, the user's request, against: the semantic conventions' naming and metrics guidelines, the hardware and
+Kubernetes conventions, the attribute registry and the conventions' model, the metrics API, the telemetry schemas, the
+library instrumentation guide, the Java instrumentation's `RuntimeTelemetry`, OSHI and HikariCP modules, and
+FusionCache, the one cache library found with OpenTelemetry metrics of its own).
+- **The library's own namespace, `distributed_caffeine.`** (the user's decision, 2026-12-04, replacing `cache.`): the
+  naming guidelines ask a name outside the conventions to start with the system's name, and advise against an official
+  namespace as a prefix. `cache` is none yet, but an open proposal (semantic-conventions #1747, cache operations)
+  introduces `cache.*` attributes. No cache found with OpenTelemetry metrics uses a generic `cache.*` (checked
+  2026-12-04): FusionCache prefixes all of its names (`fusioncache.cache.hit`, `fusioncache.cache.name`, the shape of
+  our `distributed_caffeine.cache.name`), the Collector's receivers theirs (`redis.keyspace.hits`,
+  `memcached.operations` with hit and miss as an attribute, as ours), foyer its Prometheus names (`foyer_`), and
+  go-redis follows the database conventions (`db.client.connections.*`). Snake case for the two words, as the guidelines write multi-word parts. The price: other
+  names than on the Micrometer path. The local metrics under `distributed_caffeine.cache.`, the store's under
+  `distributed_caffeine.store.`, the rest directly under the prefix; `cache.copies.dropped` becomes
+  `distributed_caffeine.copy.drops`, as namespaces stay singular.
+- **The same tiers as the Micrometer integration:** always, by feature, none for the counts that explain rather than
+  show. The tags become attributes in the namespace: `distributed_caffeine.cache.name`, `distributed_caffeine.result`,
+  `distributed_caffeine.kind`, `distributed_caffeine.cause`, and `distributed_caffeine.synchronization.state`, the
+  metric's own name, as the Kubernetes conventions name a state attribute after its metric
+  (`k8s.pod.status.phase`). `DistributedCaffeineTelemetryTest` checks the same sets of instruments as the Micrometer
+  test (with the two time instruments), whose check that every count is decided covers both.
+- **Asynchronous instruments, one batch callback** (`Meter.batchCallback`, as the HikariCP module registers its pool's
+  instruments): one snapshot per collection (`distributedStats()` and `stats()` summed once each), so that related
+  values agree (a call count and its time), one registration to close, and nothing recorded on the cache's path, as
+  with Micrometer's function meters. It raises the minimum from 1.14 to 1.15. The spec forbids duplicate observations
+  across callbacks, so the Javadoc asks for one registration per cache under its own name or attributes.
+- **Store call times as counters of their own** (`distributed_caffeine.store.read.time` and `.write.time`, in
+  seconds): OpenTelemetry's asynchronous instruments have no timer and no histogram. `.time` is the guidelines' name
+  for a growing total time; `.duration` is kept for histograms.
+- **The local metrics of our own,** from Caffeine's `stats()` (gets, loads and their time, evictions and their weight,
+  the size), as OpenTelemetry has no instrumentation of Caffeine to reuse. Micrometer's `cache.puts`, which counts
+  loads, has no counterpart.
+- **Units** as OpenTelemetry's conventions write them: `s`, and singular annotations, `{call}`, `{key}` and the others.
+- **By additivity,** as the guidelines, the conventions and the OSHI and HikariCP modules choose the instrument:
+  up-down counters for the copies (`distributed_caffeine.cache.size`, adding up across instances) and the state
+  (`distributed_caffeine.synchronization.state`, unit `{instance}`: every state reported at each collection, 1 for the
+  current one, so that the sum counts the instances in each, as the hardware conventions' `hw.status` and the
+  Kubernetes `k8s.pod.status.phase` do), a gauge for the store's size (`distributed_caffeine.store.size`, the same
+  shared count on every instance).
+- **The store's size** has no value where Micrometer's gauge reports NaN: an asynchronous instrument may record nothing.
+- **A registration to close,** as OpenTelemetry's `RuntimeTelemetry` and its OSHI metrics hand back: `monitor` returns
+  it, and its `close()` unregisters every instrument, once (the SDK logs a second close). The cache's `close()` does not
+  call it, so the meters answer with the last counts until then, as with Micrometer. The callbacks also hold the cache
+  through a `WeakReference` and report nothing once it is collected.
+- **The scope** is the Maven group's name with the library's version, read from the jar's manifest
+  (`Implementation-Version`, which the jar plugin now adds); none when run from the classes. **No schema URL:** it
+  names a version of the semantic conventions, which these names do not follow, and a schema of our own serves
+  renames between versions, nothing to describe before 1.0. `RuntimeTelemetry` sets one for its conventional `jvm.*`
+  metrics; FusionCache, with names of its own, none. Set it once conventional cache names are adopted.
 
 **Which framework through which integration** (checked 2026-11-18, their documentation; EclipseLink and Cayenne
 added 2026-11-28 from knowledge, see below):
@@ -8286,6 +8351,9 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
   read in every mode and in the background pass in `UPDATE` mode only;
 - **built 2026-11-28** (see "Integrations", "Micrometer"): the Micrometer integration, one combined binder
   (`DistributedCaffeineMetrics`) and a Spring Boot provider beside the manager;
+- **built 2026-12-04** (see "Integrations", "OpenTelemetry"): the OpenTelemetry integration
+  (`DistributedCaffeineTelemetry`), the Micrometer integration's tiers through OpenTelemetry's metrics API, under the
+  library's own namespace;
 - **built 2026-11-28** (see "Inspection API", "The store's entries"): a scan of all of a cache's rows (noted 2026-11-20
   from the JCache draft), `Store.scan` paged by key on every store and `store().entries()`, weakly consistent, at least
   once on Redis;

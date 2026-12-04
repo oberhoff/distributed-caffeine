@@ -454,10 +454,11 @@ An integration connects the caches to a framework, so that the framework builds,
 own. The framework is an optional dependency, like the drivers; each integration's details say what it covers and which
 versions it needs:
 
-| Framework  | Integration                                                                      | Details                                                                                                         |
-|------------|----------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------|
-| Spring     | `DistributedCaffeineCacheManager`, `DistributedCaffeineCacheMeterBinderProvider` | [Spring integration](src/main/java/io/github/oberhoff/distributedcaffeine/integration/spring/README.md)         |
-| Micrometer | `DistributedCaffeineMetrics`                                                     | [Micrometer integration](src/main/java/io/github/oberhoff/distributedcaffeine/integration/micrometer/README.md) |
+| Framework     | Integration                                                                      | Details                                                                                                               |
+|---------------|----------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------|
+| Spring        | `DistributedCaffeineCacheManager`, `DistributedCaffeineCacheMeterBinderProvider` | [Spring integration](src/main/java/io/github/oberhoff/distributedcaffeine/integration/spring/README.md)               |
+| Micrometer    | `DistributedCaffeineMetrics`                                                     | [Micrometer integration](src/main/java/io/github/oberhoff/distributedcaffeine/integration/micrometer/README.md)       |
+| OpenTelemetry | `DistributedCaffeineTelemetry`                                                   | [OpenTelemetry integration](src/main/java/io/github/oberhoff/distributedcaffeine/integration/opentelemetry/README.md) |
 
 ### Settings by goal
 

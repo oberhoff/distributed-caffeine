@@ -182,6 +182,12 @@ jobs:
           - name: Test in-memory, postgresql-stepping
             tests: "!%regex[.*(IntegrationTest|jmh_generated).*]"
             flags: -Dinmemory.profile=postgresql-stepping
+          # the integrations compiled and tested against the oldest versions their READMEs name, as OpenTelemetry's
+          # library guide advises (the build itself uses the latest); the Spring tests but the metrics provider's,
+          # which needs Spring Boot 4 and so Spring 7
+          - name: Test integrations, oldest versions
+            tests: "DistributedCaffeineTelemetryTest,DistributedCaffeineMetricsTest,io.github.oberhoff.distributedcaffeine.integration.spring.*Test,!DistributedCaffeineCacheMeterBinderProviderTest"
+            flags: -Dopentelemetry.version=1.15.0 -Dmicrometer.version=1.14.0 -Dspring.version=6.2.14
           # a store major of about 15 min or more in two jobs: its heaviest topologies (MongoDB: the three-node replica
           # sets, the only ones with the failover suite; the others: the latest image, the only one with every suite) and
           # the rest of the major, by exclusion, so a topology added later runs in the rest without a change here
