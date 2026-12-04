@@ -72,4 +72,4 @@ registered.
 
 ## Versions
 
-`io.micrometer:micrometer-core` 1.14 or newer (see [Requirements](../../../../../../../../../README.md#requirements)).
+`io.micrometer:micrometer-core` 1.14 or newer.

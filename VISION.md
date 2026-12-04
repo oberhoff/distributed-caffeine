@@ -133,8 +133,9 @@ The rules every change follows, beside the frame of "Positioning and the complex
    method that lets the core do the work for every adapter), it is proposed instead of worked around.
 4. **Code comments explain the critical parts and the hard-won decisions,** so that the code reads without this
    document.
-5. **Driver versions are named in the README's Requirements only** (majors or minors). Exception messages name the
-   artifact without a version; server version floors in a refusal ("Redis 6.2 or later") may stay.
+5. **Driver versions are named in the README's Requirements only** (majors or minors), the frameworks' versions of an
+   integration in that integration's README only ("Versions"), which the Requirements point to. Exception messages
+   name the artifact without a version; server version floors in a refusal ("Redis 6.2 or later") may stay.
 6. **Before a change is done:** it compiles once with Error Prone (`-Werror`), the Javadoc builds, SonarQube reports no
    issue (a false positive suppressed with `@SuppressWarnings("java:S…")` and a reason), and IntelliJ's inspections
    are clean, the global ones included (unused declarations across the project and the like), which only a run of

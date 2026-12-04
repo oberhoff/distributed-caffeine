@@ -135,7 +135,8 @@ binds the caches known at startup, so the caches to monitor are best fixed with 
 
 ## Versions
 
-Spring Framework 6.2 or newer, that is Spring Boot 3.4 or newer (see
-[Requirements](../../../../../../../../../README.md#requirements)). The manager builds on `CaffeineCacheManager`'s
-protected methods for creating caches, which it overrides. The metrics provider needs Spring Boot 4
-(`org.springframework.boot:spring-boot-cache`) and `io.micrometer:micrometer-core`.
+* The manager: `org.springframework:spring-context-support` 6.2 or newer, that is Spring Framework 6.2 or newer and
+  Spring Boot 3.4 or newer. It builds on `CaffeineCacheManager`'s protected methods for creating caches, which it
+  overrides.
+* The metrics provider: `org.springframework.boot:spring-boot-cache` 4 or newer, that is Spring Boot 4, and
+  `io.micrometer:micrometer-core` 1.14 or newer.

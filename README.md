@@ -77,7 +77,7 @@ DistributedLoadingCache<UUID, Value> cache = DistributedCaffeine.newBuilder(adap
         .withCaffeine(caffeine -> caffeine // each instance's copies
                 .maximumSize(10_000)) // at most 10,000 copies
         .withStore(store -> store // the shared values
-                .expireEverywhereAfterWrite(Duration.ofHours(1))) // valid an hour after each write, on every instance
+                .expireEverywhereAfterWrite(Duration.ofHours(1))) // valid an hour after each write, everywhere
         .build(key -> loadExpensiveValue(key)); // called on a miss in both
 
 Value value = cache.get(key); // local cache, then the store, then the loader
@@ -450,9 +450,9 @@ distributed stats count these values as `storeHitCount`, and the calls to the so
 
 ### Integrations
 
-An integration connects the caches to a framework. The Spring integration makes Spring build its caches as distributed
-ones, so that code using Spring's caching stays as it is. The Micrometer integration reports each cache's local and
-distributed metrics. The framework is an optional dependency, like the drivers (see [Requirements](#requirements)):
+An integration connects the caches to a framework, so that the framework builds, uses or monitors them as it does its
+own. The framework is an optional dependency, like the drivers; each integration's details say what it covers and which
+versions it needs:
 
 | Framework  | Integration                                                                      | Details                                                                                                         |
 |------------|----------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------|
@@ -634,12 +634,10 @@ serves the value no longer after its time, and every instance drops its copy the
     * MariaDB 10.2 or newer with `org.mariadb.jdbc:mariadb-java-client` (3 or newer).
     * MySQL 5.7 or newer with `com.mysql:mysql-connector-j` (8 or newer) or `org.mariadb.jdbc:mariadb-java-client` (3.1
       or newer).
-* Only if `JacksonSerializer` is used: `tools.jackson.core:jackson-databind` (3 or newer) on the classpath, an optional
-  dependency like the drivers.
-* Only if `DistributedCaffeineCacheManager` is used: `org.springframework:spring-context-support` (6.2 or newer), an
-  optional dependency like the drivers.
-* Only if `DistributedCaffeineMetrics` is used: `io.micrometer:micrometer-core` (1.14 or newer), an optional dependency
-  like the drivers; for its Spring Boot provider, `org.springframework.boot:spring-boot-cache` (4 or newer) as well.
+* Only if `JacksonSerializer` is used: `tools.jackson.core:jackson-databind` (3 or newer) on the classpath, optional
+  like the drivers.
+* Only if an integration is used: its framework's dependencies, in the versions its details name (see
+  [Integrations](#integrations)), optional like the drivers.
 
 ## Installation
 
