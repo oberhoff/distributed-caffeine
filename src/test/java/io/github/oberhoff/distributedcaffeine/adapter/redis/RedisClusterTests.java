@@ -59,7 +59,8 @@ abstract class RedisClusterTests {
         @Override
         protected Outage outage() {
             return new RedisOutage(() -> cluster.ownClient(RedisOutage.Library.LETTUCE), cluster::containers,
-                    cluster.losesPrimary() ? cluster::withoutPrimary : null, false, cluster::describe);
+                    cluster.losesPrimary() ? cluster::withoutPrimary : null, false, cluster::describe,
+                    cluster::awaitSettled);
         }
     }
 
@@ -69,7 +70,8 @@ abstract class RedisClusterTests {
         @Override
         protected Outage outage() {
             return new RedisOutage(() -> cluster.ownClient(RedisOutage.Library.JEDIS), cluster::containers,
-                    cluster.losesPrimary() ? cluster::withoutPrimary : null, true, cluster::describe);
+                    cluster.losesPrimary() ? cluster::withoutPrimary : null, true, cluster::describe,
+                    cluster::awaitSettled);
         }
     }
 
@@ -79,7 +81,8 @@ abstract class RedisClusterTests {
         @Override
         protected Outage outage() {
             return new RedisOutage(() -> cluster.ownClient(RedisOutage.Library.REDISSON), cluster::containers,
-                    cluster.losesPrimary() ? cluster::withoutPrimary : null, false, cluster::describe);
+                    cluster.losesPrimary() ? cluster::withoutPrimary : null, false, cluster::describe,
+                    cluster::awaitSettled);
         }
     }
 

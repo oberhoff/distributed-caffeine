@@ -43,6 +43,13 @@ interface RedisTopology {
     void awaitInSync(String key);
 
     /**
+     * Waits until the topology has settled after a pause of every node: a failover the pause set off finished (see
+     * {@code AdapterOutageTest.Outage#awaitSettled}). Nothing to wait for unless the topology says otherwise.
+     */
+    default void awaitSettled() {
+    }
+
+    /**
      * Makes the replica primary, once it has everything (nothing lost), and waits until the old primary serves as its
      * replica.
      *

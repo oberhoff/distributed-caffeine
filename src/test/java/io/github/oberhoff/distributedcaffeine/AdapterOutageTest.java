@@ -111,6 +111,8 @@ public abstract class AdapterOutageTest {
     private DistributedCache<String, String> other(Outage outage) {
         DistributedCache<String, String> other = build(outage.adapter(), false);
         put(other, "held", "stored", CONNECT);
+        // on every node before the pause: a failover it sets off would lose the value otherwise
+        outage.awaitSettled();
         return other;
     }
 
@@ -144,6 +146,7 @@ public abstract class AdapterOutageTest {
             started = buildWithout(outage.adapter());
             startsDegraded(started);
         }
+        outage.awaitSettled();
 
         recovers(other, started, CONNECT, () -> outage.describe("held"));
     }
@@ -169,6 +172,7 @@ public abstract class AdapterOutageTest {
                 Awaiting.pause(250);
             }
         }
+        outage.awaitSettled();
 
         recovers(other, started, CONNECT, () -> outage.describe("held"));
     }
@@ -180,6 +184,8 @@ public abstract class AdapterOutageTest {
             Adapter<String, String> adapter = outage.adapter();
             failsAsRetryable(() -> build(adapter, true));
         }
+        // for the tests after it on the same topology
+        outage.awaitSettled();
     }
 
     // stopped as a restart for an update does it, on its data and at its addresses, as the restart suites do it to
@@ -283,6 +289,17 @@ public abstract class AdapterOutageTest {
         PausedContainers pause();
 
         /**
+         * Waits until the topology has settled after a pause: a failover the pause set off finished, so that a write
+         * goes to the store's primary and stays there. Behind Sentinel, a primary frozen past Sentinel's down-after
+         * time is failed over once the pause ends, and stays a primary itself until Sentinel turns it into the new
+         * one's replica, about ten seconds later: a write it takes meanwhile is acknowledged and then lost, as Redis
+         * replicates asynchronously (found 2026-12-07: a test waited a minute for a change Redis had lost). Nothing to
+         * wait for elsewhere.
+         */
+        default void awaitSettled() {
+        }
+
+        /**
          * Returns whether {@link #stop()} is supported.
          *
          * @return whether the topology can be stopped and started at its addresses
@@ -324,7 +341,7 @@ public abstract class AdapterOutageTest {
          * Describes the store's state for a failure: for a topology of several servers, each server's role and
          * replication and its copy of the key's row.
          *
-         * @param key the cache's key, its own hash
+         * @param key the cache's key, not its hash
          * @return the description; empty where there is nothing to add
          */
         default String describe(String key) {

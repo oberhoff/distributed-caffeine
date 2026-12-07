@@ -19,6 +19,7 @@ import io.github.oberhoff.distributedcaffeine.AdapterOutageTest.Interruption;
 import io.github.oberhoff.distributedcaffeine.AdapterOutageTest.Outage;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.testing.PausedContainers;
+import io.github.oberhoff.distributedcaffeine.testing.TestHashes;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.testcontainers.containers.GenericContainer;
@@ -66,6 +67,7 @@ final class RedisOutage implements Outage {
     private final Supplier<List<GenericContainer<?>>> containers;
     private final @Nullable Function<String, Interruption> withoutPrimary;
     private final Function<String, String> describe;
+    private final Runnable settle;
     private final List<Client> opened = new ArrayList<>();
     // clients created before any outage, for a library that cannot create them during one
     private final Deque<Client> created = new ArrayDeque<>();
@@ -73,14 +75,15 @@ final class RedisOutage implements Outage {
     // withoutPrimary: given a key of the cache's slot, its primary lost until closed; null where not supported.
     // createdBefore: the library's clients cannot be created while the servers are out, so the two a test uses (the
     // other instance's and the started one's) are created now. describe: the topology's description of a row's shard
-    // (RedisTopology#describe)
+    // (RedisTopology#describe). settle: waits until the topology has settled after a pause (RedisTopology#awaitSettled)
     RedisOutage(Supplier<Client> clients, Supplier<List<GenericContainer<?>>> containers,
                 @Nullable Function<String, Interruption> withoutPrimary, boolean createdBefore,
-                Function<String, String> describe) {
+                Function<String, String> describe, Runnable settle) {
         this.clients = clients;
         this.containers = containers;
         this.withoutPrimary = withoutPrimary;
         this.describe = describe;
+        this.settle = settle;
         if (createdBefore) {
             for (int i = 0; i < 2; i++) {
                 Client client = clients.get();
@@ -119,8 +122,16 @@ final class RedisOutage implements Outage {
     }
 
     @Override
+    public void awaitSettled() {
+        settle.run();
+    }
+
+    @Override
     public String describe(String key) {
-        return describe.apply(new RedisKeys(name, RedisAdapter.DEFAULT_DISCRIMINATOR).row(key));
+        // the row is stored under the key's hash: the key itself named a row that never exists, so every node seemed
+        // to have lost it (found 2026-12-07: a write Sentinel's split brain lost read as the whole row lost)
+        return describe.apply(new RedisKeys(name, RedisAdapter.DEFAULT_DISCRIMINATOR)
+                .row(TestHashes.of(key).toHex()));
     }
 
     @Override

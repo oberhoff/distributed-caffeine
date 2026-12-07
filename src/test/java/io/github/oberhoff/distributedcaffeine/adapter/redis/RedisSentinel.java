@@ -72,6 +72,8 @@ final class RedisSentinel implements RedisTopology, AutoCloseable {
 
     static final String PRIMARY = "primary";
     private static final Duration FAILOVER = Duration.ofSeconds(60);
+    // longer than Sentinel's down-after time (a second here), so that a failover a pause set off has started
+    private static final Duration SETTLED = Duration.ofSeconds(2);
 
     final String image;
     final ClientResources resources = ClientResources.builder()
@@ -265,21 +267,48 @@ final class RedisSentinel implements RedisTopology, AutoCloseable {
     }
 
     private void awaitInSync() {
+        require(() -> inSync(primary()), "the replica in sync with the primary");
+    }
+
+    private boolean inSync(int primary) {
+        Map<String, String> leading = replication(primary);
+        Map<String, String> following = replication(1 - primary);
+        if (!"up".equals(following.get("master_link_status"))) {
+            return false;
+        }
+        // Dragonfly reports no offsets, but its replicas' state and lag on the primary
+        if (leading.get("master_repl_offset") == null) {
+            String described = String.valueOf(leading.get("slave0"));
+            return described.contains("state=online") && described.contains("lag=0");
+        }
+        return Long.parseLong(following.getOrDefault("master_repl_offset", "-1"))
+                >= Long.parseLong(leading.get("master_repl_offset"));
+    }
+
+    // after a pause of every node: the primary Sentinel names the only one, the other its replica in sync, and so for
+    // longer than Sentinel's down-after time, as a failover the pause set off starts only once Sentinel runs again.
+    // Until Sentinel turns the old primary into the new one's replica, both take writes, and the old one's are lost
+    @Override
+    public void awaitSettled() {
+        long[] since = {0};
         require(() -> {
-            int primary = primary();
-            Map<String, String> leading = replication(primary);
-            Map<String, String> following = replication(1 - primary);
-            if (!"up".equals(following.get("master_link_status"))) {
+            boolean settled;
+            try {
+                int primary = primary();
+                settled = "master".equals(role(primary)) && "slave".equals(role(1 - primary)) && inSync(primary);
+            } catch (RuntimeException e) {
+                settled = false;
+            }
+            if (!settled) {
+                since[0] = 0;
                 return false;
             }
-            // Dragonfly reports no offsets, but its replicas' state and lag on the primary
-            if (leading.get("master_repl_offset") == null) {
-                String described = String.valueOf(leading.get("slave0"));
-                return described.contains("state=online") && described.contains("lag=0");
+            long now = System.nanoTime();
+            if (since[0] == 0) {
+                since[0] = now;
             }
-            return Long.parseLong(following.getOrDefault("master_repl_offset", "-1"))
-                    >= Long.parseLong(leading.get("master_repl_offset"));
-        }, "the replica in sync with the primary");
+            return now - since[0] >= SETTLED.toNanos();
+        }, "one primary, as Sentinel names it, its replica in sync, for " + SETTLED.toSeconds() + " s on end");
     }
 
     private Map<String, String> replication(int node) {
