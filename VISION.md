@@ -192,7 +192,11 @@ acted on if it recurs. Done items move to History ("Built from the list of later
   primary; no path for either was found in the code (every way of the reader after the failover skips a number or
   breaks its read; the heartbeat, every 2 s here, finds a silent reader within seconds; reads after a role change are
   redirected to the new primary). The failure now tells which: the copy held, the store's value, the state and the
-  stats (gaps, interruptions, revalidations kept and dropped). Next: looped locally on Redis 6.2 Cluster.
+  stats (gaps, interruptions, revalidations kept and dropped). Looped locally on 2026-12-07 (develop e21406e, Redis 6.2
+  latest Cluster, Jedis): 796 runs green in two loops side by side, the second as load (which brought the Sentinel
+  outage test's failure out within 40 runs, see History). The failing nightly ran code from before 2026-12-04's
+  heartbeat rule (two failed beats count as a missed one), which may cover the second way above: a cache left on a
+  node that answers reads but takes no writes (not shown for this test). If it recurs: the failure's data first.
   The same night's MongoDB 4 and 6 three-node jobs failed before any test, Maven Central not answering for
   `central-publishing-maven-plugin`.
 - **MongoDB 9.0.4 three-node, `without_a_majority_writes_fail_within_the_timeout_and_resume_once_it_is_back`**
