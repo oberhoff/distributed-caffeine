@@ -176,26 +176,24 @@ acted on if it recurs. Done items move to History ("Built from the list of later
 
 ### Robustness
 
-*Next:* none decided (an `invalidateAll` during a load built 2026-12-05, see History).
+*Next:*
+- **A Lettuce client timing out the feed's blocking read** (found 2026-12-07, chasing the Sentinel outage test, see
+  History): `LettuceConnection#readAsync` bounds an `XREAD` by the cache's timeout plus the block time (1 s), but
+  Lettuce's own command timeout fires first where it is at most the block time (the tests' clients: 1 s), so every
+  read finding nothing for a second fails as a timeout: the feed reported lost, resumed and a gap revalidated every
+  few seconds while nothing is written. Correct (every gap checks what is held), but noise and needless store reads;
+  a user setting Lettuce's timeout to a second or less gets the same. To decide: a block time below the client's
+  timeout (read from its options), a per-command timeout for the read where Lettuce allows one, or a warning. Jedis
+  and Redisson to be checked for the same.
 
 *Watch:*
 - **MySQL 26 latest, `CaffeineParity`** (nightly 2026-11-23, run 45136195621): seeds 7 and 8 lost a key after a
   conditional write; green on rerun, not reproduced locally in 7 runs on the same 26.10.0 image with JDK 25. If it
   recurs: reproduce on JDK 17, the nightly's.
-- **Valkey 7.2 Sentinel, `LettuceOutages.a_paused_store_starts_the_cache_without_it_which_connects_once_it_answers`**
-  (nightly 2026-11-24, run 45374218328): after the pause Sentinel failed over, both nodes lost the row, and the started
-  cache served its copy 60 s with no gap or silence noticed; not reproduced locally (the topology twice, all three
-  clients green). Seen again locally on Redis 8 latest Sentinel (2026-12-03, Lettuce): after the pause Sentinel
-  promoted the other node, both nodes at the same offset without the row, the started cache still holding "stored"
-  after the other one's put; green in two reruns. Unexplained: the heartbeat's next entry on the new primary should
-  skip a number and report a gap. A third time in the nightly of 2026-12-02 (run 46925637289, develop 5527766): Valkey 9
-  Sentinel, the same state (both nodes at one offset without the row, node 1 primary). Three times in ten days, twice on
-  Valkey: no longer a one-off. Locally 11 runs on Redis 8 green (the outage class 5 times, the whole topology 3 times);
-  the failure now names the role events of Sentinel's and the nodes' logs. Next: reproduce on Valkey 9 (looped), then
-  trace the reader's positions, the heartbeat and the resume on that path.
 - **Redis 6.2 Cluster, `JedisFailover.a_write_lost_with_a_clock_ahead_never_shadows_the_later_ones_below_it`**
   (nightly 2026-12-02, run 46925637289): "converges on kept, last lost", a cache keeping the write the failover lost.
-  The same family as the Sentinel item above (a write lost by Redis, a cache not noticing), first seen. Read at the
+  First seen. Not the Sentinel outage test's misreading (see History, 2026-12-07): this test describes the row under
+  its hash. Read at the
   desk (2026-12-04): `converges` reads (`getIfPresent`), so the cache answered the lost value as a trusted copy for 60
   s; an unconfirmed one would have been checked and dropped (`check` drops a copy whose version the store lacks, also
   above the store's). So either no gap reached it after the failover, or a check confirmed the copy against the old
@@ -1574,7 +1572,8 @@ change. Only a heartbeat notices that, and it sits in the core, so that no adapt
 - **No beat while the store guard is open:** the store being down is the guard's business, not the feed's. **Two beats
   failing in a row** (the guard closed) count as a missed one (decided 2026-12-04, revising "a store that does not
   answer is the guard's business"): a beat bypasses the guard, which so never saw these failures, and a cache whose
-  beats fail cannot prove its feed's health. Found from the Redis Sentinel item in "Open work": a cache left on a node
+  beats fail cannot prove its feed's health. Found while chasing a Redis Sentinel test failure (later explained as the
+  test's own, see History, 2026-12-07): a cache left on a node
   that takes no writes, its reads answering and its reader receiving nothing, stayed `SYNCHRONIZED` and served a value
   its store had lost (`InternalSimulationTest#a_silent_feed_is_found_also_while_the_beats_fail`, which failed before).
 - **Beats are invisible:** neither applied to L1 nor counted in the message stats.
@@ -9097,6 +9096,22 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
   for the other two bounds: `absences` already admits by W-TinyLFU, so a scan of one-off keys does not push out absences
   asked for again; `misses` is used once and only where a put decides, and merging it into `absences` would turn every
   miss into a negative hit;
+- **explained 2026-12-07** (from *Watch*): the Sentinel outage test
+  `LettuceOutages.a_paused_store_starts_the_cache_without_it_which_connects_once_it_answers`, failed in the nightly on
+  Valkey 7.2 (2026-11-24) and Valkey 9 (2026-12-02) and once locally on Redis 8: the test's error, not the cache's.
+  Pausing every container for a second sets off a failover once Sentinel runs again (down-after one second), and
+  Sentinel turns the old primary into the new one's replica only about ten seconds later: meanwhile both take writes.
+  The other instance's put went to the old primary, was acknowledged, and was lost in its resynchronisation, as Redis
+  replicates asynchronously; the store kept "stored", both caches converged on it (the other dropping its lost write at
+  its next check), and the test waited a minute for the lost change to reach the started one. What hid it: the failure
+  described the row under the key (`…:r:held`), which never exists, where rows are stored under the key's hash, so
+  every failure showed both nodes without the row and read as a cache serving a value its store had lost. Found by
+  looping the test on Valkey 9 beside a second loop as load (1 failure in about 40 runs, the code before 2026-12-04's
+  heartbeat rule failing as often) with the checks' reads logged: every check read the stored value. Fixed in the
+  tests: the description hashes the key (`RedisOutage#describe`), and `Outage#awaitSettled` waits after each pause,
+  and before it once the value is put, for one primary as Sentinel names it, its replica in sync, for two seconds on
+  end (`RedisSentinel#awaitSettled`; nothing to wait for in a cluster). Found with it: a Lettuce client timing out
+  the feed's blocking read (see "Open work");
 - **built 2026-12-05** (decided with the user the same day, from the Hibernate design): an `invalidateAll` during a
   load counts as a removal of the key (see "Narrowing the race by the epoch" in "`invalidateAll` by the store's
   time"). Loads, refreshes, bulk loads and the atomic map methods compare a count of clears (`InternalCore#clears`)
