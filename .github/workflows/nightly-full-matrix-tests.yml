@@ -87,9 +87,39 @@ jobs:
           path: nightly-marker
           key: nightly-tested-${{ steps.head.outputs.sha }}
 
+  # the Maven repository resolved once, before the groups start (common/maven-dependencies): the groups restore it and
+  # download nothing, which keeps a change of pom.xml from sending some 75 jobs to Maven Central at once (rate-limited,
+  # HTTP 429, in the nightlies of 2026-12-02 and 2026-12-05)
+  dependencies:
+    name: Resolve the dependencies
+    needs: changes
+    if: needs.changes.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      key: ${{ steps.maven.outputs.key }}
+    steps:
+      - name: Checkout the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.changes.outputs.sha }}
+          persist-credentials: false
+      - name: Set up JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - name: Resolve the dependencies
+        id: maven
+        uses: ./.github/workflows/common/maven-dependencies
+        with:
+          purpose: nightly
+          # the groups' goals, one small test class for Surefire's providers
+          goals: -DskipErrorProne test -Dtest=ShardedScenariosTest
+
   group:
     name: ${{ matrix.name }}
-    needs: changes
+    needs: [ changes, dependencies ]
     if: needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
     # most jobs take up to about 25 min on a slow day, a hanging test ending here; a job naming a timeout of its own
@@ -309,7 +339,11 @@ jobs:
         with:
           java-version: '17'
           distribution: 'temurin'
-          cache: maven
+      - name: Restore the Maven repository
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: ${{ needs.dependencies.outputs.key }}
       - name: Run the group
         # no failIfNoSpecifiedTests=false: a group whose pattern matches no test (a typo, or a branch without these
         # tests) fails instead of passing with nothing tested. Single quotes: in double quotes bash expands the nested

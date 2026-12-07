@@ -1,0 +1,53 @@
+name: Maven dependencies
+description: >-
+  Fills the Maven repository cache once per run, for the matrix jobs to restore read-only. A run of many jobs that each
+  downloaded from Maven Central after a change of pom.xml met its rate limit (HTTP 429, the nightly of 2026-12-05 and
+  2026-12-02), and setup-java's own cache, saved by whichever job ended first, could keep the partial repository of a
+  job that failed while downloading, under the key every later job then hit. Here one job resolves, and saves only
+  after the build succeeded; a cache found under the key is used as it is. Needs the repository checked out and the JDK
+  set up (without setup-java's cache).
+
+inputs:
+  purpose:
+    description: >-
+      The workflow's name in the key, as each workflow resolves with its own JDK and goals (CI with Error Prone, the
+      nightly without), and a run reads only the caches of its own branch and the default branch
+    required: true
+  goals:
+    description: >-
+      The Maven arguments that resolve everything the workflow's jobs use: the goals of its heaviest job, with one small
+      test class, so that Surefire's providers are resolved too
+    required: true
+
+outputs:
+  key:
+    description: The cache key, for the matrix jobs' actions/cache/restore
+    value: ${{ steps.key.outputs.key }}
+
+runs:
+  using: composite
+  steps:
+    - name: Compute the key
+      id: key
+      shell: bash
+      run: echo "key=maven-${{ inputs.purpose }}-${{ runner.os }}-${{ hashFiles('**/pom.xml') }}" >> "$GITHUB_OUTPUT"
+    - name: Restore the repository
+      id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.m2/repository
+        key: ${{ steps.key.outputs.key }}
+    - name: Resolve the dependencies
+      if: steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        GOALS: ${{ inputs.goals }}
+      # word splitting on purpose: GOALS holds several arguments, none with spaces
+      run: mvn -B $GOALS
+    # reached only after a successful build: a failed one saves nothing
+    - name: Save the repository
+      if: steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.m2/repository
+        key: ${{ steps.key.outputs.key }}
