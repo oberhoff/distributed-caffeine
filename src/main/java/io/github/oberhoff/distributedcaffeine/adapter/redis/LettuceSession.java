@@ -115,7 +115,7 @@ final class LettuceSession implements RedisSession {
         @Override
         public Map<String, List<Entry>> read(Map<String, String> afterIds, Duration block, int count) {
             XReadArgs.StreamOffset<byte[]>[] offsets = offsets(afterIds, block);
-            return entries(connection.run("XREAD", block,
+            return entries(connection.run("XREAD", block, offsets[0].getName(),
                     async -> async.xread(XReadArgs.Builder.block(block).count(count), offsets)));
         }
 
@@ -124,7 +124,7 @@ final class LettuceSession implements RedisSession {
         public CompletableFuture<Map<String, List<Entry>>> readAsync(Map<String, String> afterIds, Duration block,
                                                                      int count) {
             XReadArgs.StreamOffset<byte[]>[] offsets = offsets(afterIds, block);
-            return connection.readAsync(block,
+            return connection.readAsync(block, offsets[0].getName(),
                             async -> async.xread(XReadArgs.Builder.block(block).count(count), offsets))
                     .thenApply(Reader::entries);
         }

@@ -17,6 +17,7 @@ package io.github.oberhoff.distributedcaffeine.adapter.redis;
 
 import com.github.dockerjava.api.model.Ulimit;
 import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisURI;
 import io.lettuce.core.api.StatefulRedisConnection;
 import org.jspecify.annotations.NullMarked;
 import org.redisson.Redisson;
@@ -24,7 +25,9 @@ import org.redisson.api.RedissonClient;
 import org.redisson.config.Config;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
+import redis.clients.jedis.DefaultJedisClientConfig;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -85,6 +88,31 @@ final class RedisTestServer implements AutoCloseable {
         this.admin = client.connect();
         this.jedis = redis.clients.jedis.RedisClient.create(host(), port());
         this.redisson = redisson(host(), port());
+    }
+
+    // a client of its own, of the given library, whose commands time out after the given time, closed by the caller
+    RedisOutage.Client ownClient(RedisOutage.Library library, Duration timeout) {
+        return switch (library) {
+            case LETTUCE -> {
+                RedisClient own = RedisClient.create(RedisURI.builder().withHost(host()).withPort(port())
+                        .withTimeout(timeout).build());
+                yield new RedisOutage.Client(LettuceRedis.of(own), own::shutdown);
+            }
+            case JEDIS -> {
+                redis.clients.jedis.RedisClient own = redis.clients.jedis.RedisClient.builder()
+                        .hostAndPort(host(), port())
+                        .clientConfig(DefaultJedisClientConfig.builder()
+                                .connectionTimeoutMillis(1_000).socketTimeoutMillis((int) timeout.toMillis()).build())
+                        .build();
+                yield new RedisOutage.Client(JedisRedis.of(own), own);
+            }
+            case REDISSON -> {
+                Config config = new Config();
+                config.useSingleServer().setAddress("redis://" + host() + ":" + port()).setTimeout((int) timeout.toMillis());
+                RedissonClient own = Redisson.create(config);
+                yield new RedisOutage.Client(RedissonRedis.of(own), own::shutdown);
+            }
+        };
     }
 
     // a Redisson client of a single server, on Redisson's defaults

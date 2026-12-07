@@ -21,8 +21,9 @@ The client and its options (URI, TLS, credentials) stay the application's; what 
 again. Each command is bounded by the cache's operation timeout, also where caches with different timeouts share a
 client.
 
-* Lettuce: The cache opens connections of its own through the client. In a cluster, Lettuce follows slot moves and
-  failovers through adaptive topology refresh, on by default.
+* Lettuce: The cache opens connections of its own through the client. On the one it listens for changes on, it raises
+  Lettuce's command timeout above its own wait for changes, so a short timeout on the client does not cut that wait
+  short. In a cluster, Lettuce follows slot moves and failovers through adaptive topology refresh, on by default.
 * Jedis: The cache borrows a connection from the client's pool per command, and holds one for as long as it listens for
   changes, so the pool needs one connection more (in a cluster, the pool of the node holding the keyspace). A command
   whose connection broke, such as one the server closed while it sat in the pool after a restart, is sent once more on

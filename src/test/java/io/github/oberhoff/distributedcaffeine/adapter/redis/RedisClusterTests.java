@@ -26,6 +26,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.TestInstance;
 
+import java.time.Duration;
+
 /**
  * The suites on a cluster of one Redis, Valkey or Dragonfly image (the subclass names it): both contracts and the
  * failover of a cache's primary through each client library (not on Dragonfly, whose control plane fails over), the
@@ -104,6 +106,11 @@ abstract class RedisClusterTests {
     class ChangeFeedContract extends RedisChangeFeedContractTest {
 
         @Override
+        protected RedisOutage.Client clientTimingOutAfter(Duration timeout) {
+            return cluster.ownClient(RedisOutage.Library.LETTUCE, timeout);
+        }
+
+        @Override
         protected RedisClusterCommands<String, String> admin() {
             return cluster.admin.sync();
         }
@@ -159,6 +166,11 @@ abstract class RedisClusterTests {
     class JedisChangeFeedContract extends RedisChangeFeedContractTest {
 
         @Override
+        protected RedisOutage.Client clientTimingOutAfter(Duration timeout) {
+            return cluster.ownClient(RedisOutage.Library.JEDIS, timeout);
+        }
+
+        @Override
         protected RedisClusterCommands<String, String> admin() {
             return cluster.admin.sync();
         }
@@ -185,6 +197,11 @@ abstract class RedisClusterTests {
 
     @Nested
     class RedissonChangeFeedContract extends RedisChangeFeedContractTest {
+
+        @Override
+        protected RedisOutage.Client clientTimingOutAfter(Duration timeout) {
+            return cluster.ownClient(RedisOutage.Library.REDISSON, timeout);
+        }
 
         @Override
         protected RedisClusterCommands<String, String> admin() {

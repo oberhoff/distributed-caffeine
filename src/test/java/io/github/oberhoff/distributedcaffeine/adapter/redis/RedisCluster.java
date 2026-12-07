@@ -898,11 +898,16 @@ final class RedisCluster implements RedisTopology, AutoCloseable {
     // mapping the addresses the cluster reports as the shared ones do (Lettuce's through their resources, which its
     // shutdown leaves running); Redisson's connecting on first use, so that it can be created while the nodes are out
     RedisOutage.Client ownClient(RedisOutage.Library library) {
+        return ownClient(library, Duration.ofSeconds(1));
+    }
+
+    // the same, its commands timing out after the given time
+    RedisOutage.Client ownClient(RedisOutage.Library library, Duration timeout) {
         return switch (library) {
             case LETTUCE -> {
                 io.lettuce.core.cluster.RedisClusterClient own = io.lettuce.core.cluster.RedisClusterClient.create(
                         resources, RedisURI.builder().withHost("127.0.0.1").withPort(ports.get(0))
-                                .withTimeout(Duration.ofSeconds(1)).build());
+                                .withTimeout(timeout).build());
                 own.setOptions(ClusterClientOptions.builder()
                         .socketOptions(SocketOptions.builder().connectTimeout(Duration.ofSeconds(1)).build()).build());
                 yield new RedisOutage.Client(LettuceRedis.of(own), own::shutdown);
@@ -911,7 +916,7 @@ final class RedisCluster implements RedisTopology, AutoCloseable {
                 RedisClusterClient own = RedisClusterClient.builder()
                         .nodes(Set.of(new redis.clients.jedis.HostAndPort("127.0.0.1", ports.get(0))))
                         .clientConfig(DefaultJedisClientConfig.builder()
-                                .connectionTimeoutMillis(1_000).socketTimeoutMillis(1_000)
+                                .connectionTimeoutMillis(1_000).socketTimeoutMillis((int) timeout.toMillis())
                                 .hostAndPortMapper(address -> new redis.clients.jedis.HostAndPort("127.0.0.1",
                                         address.getPort()))
                                 .build())
@@ -924,7 +929,7 @@ final class RedisCluster implements RedisTopology, AutoCloseable {
                         .addNodeAddress("redis://127.0.0.1:" + ports.get(0))
                         .setScanInterval(1_000)
                         .setConnectTimeout(1_000)
-                        .setTimeout(1_000)
+                        .setTimeout((int) timeout.toMillis())
                         .setNatMapper(address -> new org.redisson.misc.RedisURI(address.getScheme(), "127.0.0.1",
                                 address.getPort()));
                 RedissonClient own = Redisson.create(config);

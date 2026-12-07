@@ -176,15 +176,7 @@ acted on if it recurs. Done items move to History ("Built from the list of later
 
 ### Robustness
 
-*Next:*
-- **A Lettuce client timing out the feed's blocking read** (found 2026-12-07, chasing the Sentinel outage test, see
-  History): `LettuceConnection#readAsync` bounds an `XREAD` by the cache's timeout plus the block time (1 s), but
-  Lettuce's own command timeout fires first where it is at most the block time (the tests' clients: 1 s), so every
-  read finding nothing for a second fails as a timeout: the feed reported lost, resumed and a gap revalidated every
-  few seconds while nothing is written. Correct (every gap checks what is held), but noise and needless store reads;
-  a user setting Lettuce's timeout to a second or less gets the same. To decide: a block time below the client's
-  timeout (read from its options), a per-command timeout for the read where Lettuce allows one, or a warning. Jedis
-  and Redisson to be checked for the same.
+*Next:* none decided (a Lettuce client timing out the feed's blocking read built 2026-12-07, see History).
 
 *Watch:*
 - **MySQL 26 latest, `CaffeineParity`** (nightly 2026-11-23, run 45136195621): seeds 7 and 8 lost a key after a
@@ -9096,6 +9088,20 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
   for the other two bounds: `absences` already admits by W-TinyLFU, so a scan of one-off keys does not push out absences
   asked for again; `misses` is used once and only where a put decides, and merging it into `absences` would turn every
   miss into a negative hit;
+- **built 2026-12-07** (found with the Sentinel outage test below, decided with the user): a Lettuce client whose
+  command timeout is no longer than the feed's block time (1 s) no longer fails the feed's reads. Lettuce times a
+  command out by the connection's own setting, the client's, before the bound `LettuceConnection` keeps (the cache's
+  timeout plus the block time), so a read finding nothing for a second failed as a timeout: the delivery reported
+  lost, resumed and a gap revalidated every few seconds while nothing was written (the tests' clients of Sentinel and
+  of a cluster, at 1 s). Correct, but noise and needless store reads. Now a blocking command raises the timeout of
+  its connection beyond that bound (`LettuceConnection#outlast`, on every command, as a connection opened anew has
+  the client's again), and in a cluster also of the node connection the command is routed to (the slot's primary,
+  by host and port), which times it out by its own setting; both are the reader's own. Chosen over a block time
+  below the client's timeout (more reads while idle, and a timeout of milliseconds would still fail them) and a
+  warning (the noise stays). Jedis and Redisson were not affected: their blocking reads already wait the block time
+  out. Tested by `RedisChangeFeedContractTest#a_client_timing_out_within_the_block_time_reads_a_quiet_stream_without_a_loss`
+  (a client at 500 ms, five quiet seconds, per library on a single server and a cluster), which failed for Lettuce
+  on both before. The README's Lettuce note says so;
 - **explained 2026-12-07** (from *Watch*): the Sentinel outage test
   `LettuceOutages.a_paused_store_starts_the_cache_without_it_which_connects_once_it_answers`, failed in the nightly on
   Valkey 7.2 (2026-11-24) and Valkey 9 (2026-12-02) and once locally on Redis 8: the test's error, not the cache's.
@@ -9111,7 +9117,7 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
   tests: the description hashes the key (`RedisOutage#describe`), and `Outage#awaitSettled` waits after each pause,
   and before it once the value is put, for one primary as Sentinel names it, its replica in sync, for two seconds on
   end (`RedisSentinel#awaitSettled`; nothing to wait for in a cluster). Found with it: a Lettuce client timing out
-  the feed's blocking read (see "Open work");
+  the feed's blocking read (built the same day, see above);
 - **built 2026-12-05** (decided with the user the same day, from the Hibernate design): an `invalidateAll` during a
   load counts as a removal of the key (see "Narrowing the race by the epoch" in "`invalidateAll` by the store's
   time"). Loads, refreshes, bulk loads and the atomic map methods compare a count of clears (`InternalCore#clears`)

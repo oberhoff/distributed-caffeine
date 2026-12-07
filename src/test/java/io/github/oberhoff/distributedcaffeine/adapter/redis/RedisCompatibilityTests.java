@@ -22,6 +22,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.TestInstance;
 
+import java.time.Duration;
+
 /**
  * The suites where versions differ, on one Redis or Valkey image (the subclass names it): each client library's
  * binding, the storage and change feed contracts over each, and the store's own tests (Lua, streams, error replies and
@@ -194,6 +196,11 @@ abstract class RedisCompatibilityTests {
     class ChangeFeedContract extends RedisChangeFeedContractTest {
 
         @Override
+        protected RedisOutage.Client clientTimingOutAfter(Duration timeout) {
+            return server.ownClient(RedisOutage.Library.LETTUCE, timeout);
+        }
+
+        @Override
         protected RedisClusterCommands<String, String> admin() {
             return server.admin.sync();
         }
@@ -222,6 +229,11 @@ abstract class RedisCompatibilityTests {
     class JedisChangeFeedContract extends RedisChangeFeedContractTest {
 
         @Override
+        protected RedisOutage.Client clientTimingOutAfter(Duration timeout) {
+            return server.ownClient(RedisOutage.Library.JEDIS, timeout);
+        }
+
+        @Override
         protected RedisClusterCommands<String, String> admin() {
             return server.admin.sync();
         }
@@ -248,6 +260,11 @@ abstract class RedisCompatibilityTests {
 
     @Nested
     class RedissonChangeFeedContract extends RedisChangeFeedContractTest {
+
+        @Override
+        protected RedisOutage.Client clientTimingOutAfter(Duration timeout) {
+            return server.ownClient(RedisOutage.Library.REDISSON, timeout);
+        }
 
         @Override
         protected RedisClusterCommands<String, String> admin() {

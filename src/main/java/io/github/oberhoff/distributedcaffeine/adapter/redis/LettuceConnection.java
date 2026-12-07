@@ -19,6 +19,7 @@ import io.github.oberhoff.distributedcaffeine.adapter.redis.RedisCommandExceptio
 import io.lettuce.core.RedisCommandExecutionException;
 import io.lettuce.core.RedisCommandTimeoutException;
 import io.lettuce.core.RedisFuture;
+import io.lettuce.core.RedisURI;
 import io.lettuce.core.api.StatefulConnection;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.cluster.SlotHash;
@@ -50,6 +51,10 @@ import java.util.function.Supplier;
  */
 final class LettuceConnection implements AutoCloseable {
 
+    // how far Lettuce's own timeout is set beyond the bound kept here on a connection a blocking command runs on, so
+    // that the bound decides
+    private static final Duration BEYOND = Duration.ofSeconds(1);
+
     private final Supplier<StatefulConnection<byte[], byte[]>> opener;
     private final Duration timeout;
     // a ReentrantLock rather than a monitor: a connect under it waits up to the connect timeout, and on Java 21 to 23 a
@@ -78,6 +83,10 @@ final class LettuceConnection implements AutoCloseable {
     <T extends @Nullable Object> T run(String what, Duration extra, byte @Nullable [] key,
                                        Function<RedisClusterAsyncCommands<byte[], byte[]>, RedisFuture<T>> command) {
         StatefulConnection<byte[], byte[]> used = connection(what);
+        Duration bound = timeout.plus(extra);
+        if (!extra.isZero()) {
+            outlast(used, bound, key);
+        }
         RedisFuture<T> future;
         try {
             RedisClusterAsyncCommands<byte[], byte[]> commands = async(used);
@@ -91,7 +100,6 @@ final class LettuceConnection implements AutoCloseable {
         } catch (RuntimeException e) {
             throw classified(what, e, used);
         }
-        Duration bound = timeout.plus(extra);
         try {
             return future.get(bound.toNanos(), TimeUnit.NANOSECONDS);
         } catch (TimeoutException e) {
@@ -109,7 +117,7 @@ final class LettuceConnection implements AutoCloseable {
 
     // a blocking read without a thread waiting for the answer: the future completes, on Lettuce's threads, with the
     // answer or with the command's failure classified, a timeout dropping the connection as above
-    <T extends @Nullable Object> CompletableFuture<T> readAsync(Duration block,
+    <T extends @Nullable Object> CompletableFuture<T> readAsync(Duration block, byte[] key,
                                                                 Function<RedisClusterAsyncCommands<byte[], byte[]>,
                                                                         RedisFuture<T>> command) {
         String what = "XREAD";
@@ -120,12 +128,13 @@ final class LettuceConnection implements AutoCloseable {
         } catch (RedisCommandException e) {
             return CompletableFuture.failedFuture(e);
         }
+        Duration bound = timeout.plus(block);
+        outlast(used, bound, key);
         try {
             future = command.apply(async(used));
         } catch (RuntimeException e) {
             return CompletableFuture.failedFuture(classified(what, e, used));
         }
-        Duration bound = timeout.plus(block);
         CompletableFuture<T> bounded = future.toCompletableFuture().orTimeout(bound.toNanos(), TimeUnit.NANOSECONDS);
         return bounded.handle((answer, failure) -> {
             if (failure == null) {
@@ -140,6 +149,41 @@ final class LettuceConnection implements AutoCloseable {
             }
             throw classified(what, cause, used);
         });
+    }
+
+    // a blocking command's connection (the feed's reader, a connection of its own): Lettuce's own timeout, the client's,
+    // may be no longer than the block time, and then fails every read that finds nothing for that long (found
+    // 2026-12-07: a client's 1 s against the feed's 1 s block, its delivery reported lost and a gap revalidated every
+    // few seconds while nothing was written). Raised beyond the bound kept here, which decides instead; checked on
+    // every command, as a connection opened anew has the client's again. A cluster connection hands the command to its
+    // connection to the node serving the key's slot, which times it out by its own setting: raised there too (the
+    // reader's cluster connection is its own, and so are its node connections)
+    private void outlast(StatefulConnection<byte[], byte[]> used, Duration bound, byte @Nullable [] key) {
+        Duration beyond = bound.plus(BEYOND);
+        raise(used, beyond);
+        if (key != null && used instanceof StatefulRedisClusterConnection<byte[], byte[]> cluster) {
+            RedisClusterNode primary = cluster.getPartitions().getMasterBySlot(SlotHash.getSlot(key));
+            if (primary == null) {
+                return;
+            }
+            RedisURI uri = primary.getUri();
+            try {
+                // the connection the command is routed by (a slot's primary, by host and port); opened now if new,
+                // as the command would open it
+                raise(cluster.getConnectionAsync(uri.getHost(), uri.getPort())
+                        .get(timeout.toNanos(), TimeUnit.NANOSECONDS), beyond);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (ExecutionException | TimeoutException | RuntimeException e) {
+                // the command fails on it as well, and is classified there (a node no longer in the cluster too)
+            }
+        }
+    }
+
+    private static void raise(StatefulConnection<byte[], byte[]> connection, Duration beyond) {
+        if (connection.getTimeout().compareTo(beyond) < 0) {
+            connection.setTimeout(beyond);
+        }
     }
 
     // the commands of either kind of connection: a cluster connection's route by key, the others' go to its server
