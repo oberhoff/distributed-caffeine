@@ -334,7 +334,12 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
 - **The Linux baseline:** `EndToEndBenchmark`, `MissBenchmark` and the per-store experiments on Linux, the store on a
   host of its own (a real network), against plain Caffeine as the floor; with a contention scenario for batches
   (concurrent `putAll`s on overlapping keys, for the MongoDB items) and threads rising past the pool's size (for read
-  coalescing). It replaces the Docker Desktop numbers every item below was judged on.
+  coalescing). It replaces the Docker Desktop numbers every item below was judged on. Runs on GitHub's runners
+  (decided 2026-12-07; the one Linux host at hand, 1 core and 1 GB, is too small): `linux-baseline.yml`, by hand,
+  one runner per group (in-memory with plain Caffeine, PostgreSQL, MongoDB, MariaDB and MySQL, the Redis servers),
+  each running its classes several times, as neighbours on shared hardware vary: compare medians. Docker runs on
+  Linux there, without Docker Desktop's VM; the store and the JVM share the runner's 4 cores, so not a real network
+  yet. A host of its own for the store only if these numbers are too noisy to decide the items below.
 
 *Measure first:*
 - **the renewals' scan of every pending key** (`InternalRenewals#check`, recorded 2026-12-03): once a second, each
@@ -376,7 +381,10 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   is the bound; under moderate load a read waits for the one in flight first, which can be slower than its own
   round trip; a new core mechanism (the complexity budget), and each queued read keeps its own epoch and
   reservation. Measure first, off Docker Desktop: throughput and p99 of store reads with the threads rising past
-  the pool's size. The writes' counterpart is write combining (below);
+  the pool's size. If built, per client and table rather than per cache, the discriminator in the batched read:
+  with many caches on one store (a region per entity in Hibernate, a cache per name in Spring) concurrent misses
+  spread over the caches, and a queue per cache rarely has company (noted 2026-12-07, from `ManyCachesExperiment`).
+  The writes' counterpart is write combining (below);
 - write combining: concurrent single-key writes of one instance gathered into one batched store call, the writes'
   counterpart of read coalescing (above); only with a measured gap;
 - striping the core's read-write lock between the atomic map operations and `invalidateAll` (recorded 2026-10-28):
@@ -529,6 +537,50 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
     held, with today's `asMap()` tests as the reference.
 
 *On demand:*
+- **One poll per table, not per cache** (MariaDB, MySQL; planned 2026-12-07, on demand since the same day, the
+  user's decision: built with the Hibernate integration, or when a user reports many caches on MariaDB or MySQL).
+  Measured by `ManyCachesExperiment` (one instance, idle, 60 s; counts, not timings, so not waiting for the
+  baseline): every cache costs about 0.15
+  store calls/s on every store (a heartbeat every 10 s, three maintenance calls a minute), plus on a polled store one
+  scan per second of its own, 1.15 calls/s in all. With 200 caches: 30 calls/s on PostgreSQL, MongoDB and Redis,
+  231 on MariaDB (430 statements/s, before the scan became one statement). Threads, heap (about 11 KB per cache),
+  CPU and build time stay flat on every store. Redis's 245 commands/s are the scripts' own, counted one by one
+  (`INFO commandstats`, checked the same day): a heartbeat is one `EVALSHA` running `TIME`, `GET` and `SET` of the
+  request key, `HMGET`, `HSET`, `HDEL`, `INCR` and `XADD`, all O(1), and wakes the stream reader once (`XREAD`);
+  nothing to cut. The caches of a table read the same rows by discriminator, so one
+  scan can serve them all, as one feed connection per database serves the others (see "Connection sharing").
+  The server's CPU (the container's cgroup, Docker Desktop, after the scan became one statement): at 200 caches
+  MariaDB 111 ms/s (11 % of a core) against PostgreSQL's 28 ms/s, the difference the polls, about 0.4 to 0.5 ms per
+  idle scan. Worked out from it: 20 caches on 3 instances, about 3 % of a core (1 % with one poll per table); 200
+  caches on 10 instances, about 1.1 cores (0.3). Only the second is felt, and it is Hibernate's scale (a region per
+  entity), itself on demand.
+  - *SPI* (`ChangeScan`, two defaults, nothing changes for a store that uses neither): `scanGroup()`, a key equal
+    for stores one call can scan together (`null`: polled alone), and `changedWithin(Map<ChangeScan, Duration>)`,
+    the scans of a group in one call, each store's changes by its own window (default: each scan in turn).
+  - *Core* (`InternalPollingStore`): a group per key, one schedule and one call per interval, the results handed
+    to each subscription, which keeps everything else of its own (its last poll, failures, loss after the grace,
+    the changes delivered); reference-counted, the schedule ending with the last close; a lost subscription left
+    out until resumed. The key holds what decides when and where a poll runs: the poll interval, the overlap, the
+    store executor and the environment; caches differing in any of them poll apart. Mixed intervals in one group
+    (ticking at the fastest, a cache taken whenever due before the next tick) only if asked for.
+  - *Adapter* (`JdbcStore`): the group is the data source (by identity), the table and the operation timeout; one
+    statement with the group's discriminators in an `IN` list (the `(discriminator, write_time)` index serves one
+    range per discriminator; without the filter, no index on `write_time` alone), from the widest window, rows
+    filtered per store by their age, handed to every store of a discriminator (tests run instances of one cache in
+    one JVM), with the control rows and the server's identity.
+  - *Failure:* a failed group scan fails every member's poll, another server answering is a gap for every member:
+    the rule of a shared feed connection. A member joined after a failover takes a needless gap, holding nothing.
+  - *Guarantee:* each cache gets the changes, gaps and losses it gets polling alone, as soon; only the statements
+    change (200 caches: one scan per second per instance instead of 200).
+  - *No setting, neither opt-in nor opt-out* (decided 2026-12-07, as for connection sharing): nothing a cache can
+    observe changes, so there is nothing to choose; a cache with a data source, executor or timeout of its own polls
+    alone.
+  - *Tests:* `ChangeScanContractTest` for the group scan (own rows only, each by its own window, control rows) on
+    MariaDB, MySQL and the in-memory store; `InternalPollingStore` on simulated time (a member joining mid-group
+    with its own window, one lost member not stopping the others, the last close ending the schedule, a failed
+    group scan a gap for every member); grouping in the in-memory store's polled profile, so that
+    `InternalPropertyTest` (all three profiles) and the deterministic simulation run the shared path; the JDBC
+    suites (latest, oldest images, replication with failover); `ManyCachesExperiment` again, before and after.
 - **MongoDB's reactive-streams driver** was not measured against the sync driver (PostgreSQL's R2DBC was, and lost
   for statements). If it is reconsidered, measure it like the removed `PostgresJdbcVersusR2dbcExperimentTest`
   (writes, conditional writes, batched reads, same replica set) and check its dependencies; the SPI stays blocking
@@ -6493,7 +6545,11 @@ hashing) and likely 3,000–4,000 of tests (the three layers below). Weeks, not 
 - **Many regions** (to measure first, since it may change "one cache per region"): Hibernate makes a region per cached
   entity class by default, 50–200 caches in a usual application. Tables are shared between caches (a discriminator per
   cache) and listening connections per database (see "Connection sharing: always per database"), but each cache's
-  own costs (its heartbeat, maintenance, feed subscription and worker) times a hundred and more are unmeasured.
+  own costs (its heartbeat, maintenance, feed subscription and worker) times a hundred and more were unmeasured.
+  Measured 2026-12-07 (`ManyCachesExperiment`, see "Open work", Performance, "One poll per table"): one cache per
+  region holds; threads, heap and CPU stay flat, the store's idle load grows by about 0.15 calls/s per cache and
+  instance, and by one scan per second on MariaDB and MySQL until their caches share a poll per table, which is
+  built with this integration.
 - **The store's clock as an offset:** `markStore()` reads it once; an offset renewed periodically is new code, in the
   integration or in the core.
 - **Serialization of Hibernate's entries:** `ForySerializer` without class registration, to be tested with real
@@ -9092,6 +9148,16 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
   for the other two bounds: `absences` already admits by W-TinyLFU, so a scan of one-off keys does not push out absences
   asked for again; `misses` is used once and only where a put decides, and merging it into `absences` would turn every
   miss into a negative hit;
+- **built 2026-12-07** (found with `ManyCachesExperiment`, decided with the user, the first step before "One poll per
+  table, not per cache"): a MariaDB or MySQL poll is one statement instead of two. `JdbcStore#scanRowsWrittenWithin`
+  read the clock and the server's identity first (`SELECT UTC_TIMESTAMP(6), @@server_id`), then scanned from that
+  time; with 200 idle caches the two statements per poll were 400 of MariaDB's 430 statements/s. Now the window starts
+  at the statement's own reading of the clock (`DATE_SUB(UTC_TIMESTAMP(6), INTERVAL ? MICROSECOND)`, constant within a
+  statement), and the server's identity comes in a last row of its own (`UNION ALL SELECT NULL, …, @@server_id`), so
+  that a scan finding no change still reports it; that row is told by its NULL id, not its position. The failover
+  check is unchanged, made after the scan instead of before it. Verified: MariaDB 13 latest and its replication with
+  failover, MariaDB 10.2.31 (the oldest on ARM), MySQL 5.7.29, MySQL 26 latest and its replication through MariaDB
+  Connector/J (the failover detected as before), Error Prone;
 - **built 2026-12-07** (found with the Sentinel outage test below, decided with the user): a Lettuce client whose
   command timeout is no longer than the feed's block time (1 s) no longer fails the feed's reads. Lettuce times a
   command out by the connection's own setting, the client's, before the bound `LettuceConnection` keeps (the cache's

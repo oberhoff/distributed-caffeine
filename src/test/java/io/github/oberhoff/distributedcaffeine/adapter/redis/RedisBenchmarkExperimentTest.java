@@ -20,11 +20,15 @@ import io.github.oberhoff.distributedcaffeine.GapBenchmark;
 import io.github.oberhoff.distributedcaffeine.MissBenchmark;
 import io.github.oberhoff.distributedcaffeine.RefillBenchmark;
 import io.github.oberhoff.distributedcaffeine.StoreDeadlineBenchmark;
+import io.github.oberhoff.distributedcaffeine.experiments.ManyCachesExperiment;
+import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.function.Function;
 
 /**
@@ -133,6 +137,46 @@ class RedisBenchmarkExperimentTest {
         try (RedisTestServer server = new RedisTestServer("redis:8");
              RedisCacheBackend backend = new RedisCacheBackend(LettuceRedis.of(server.client))) {
             MissBenchmark.run("Redis 8 through Lettuce (single server, local container)", backend);
+        }
+    }
+
+    // one driver for every cache, so that they share its stream reader; the server's commands, the experiment's own
+    // included
+    @Test
+    void measures_many_caches_on_one_store_on_redis_through_lettuce() throws Exception {
+        try (RedisTestServer server = new RedisTestServer("redis:8")) {
+            RedisDriver driver = LettuceRedis.of(server.client);
+            String keyspace = RedisTestServer.freshName();
+            ManyCachesExperiment.run("Redis 8 through Lettuce (single server, local container)",
+                    new ManyCachesExperiment.Backend() {
+                        @Override
+                        public Adapter<String, String> adapter(String discriminator) {
+                            return RedisAdapter.newBuilder(driver, keyspace).withDiscriminator(discriminator).build();
+                        }
+
+                        @Override
+                        public long serverOperations() {
+                            return server.admin.sync().info("stats").lines()
+                                    .filter(line -> line.startsWith("total_commands_processed:"))
+                                    .mapToLong(line -> Long.parseLong(line.substring(line.indexOf(':') + 1).trim()))
+                                    .sum();
+                        }
+
+                        // the commands by name; INFO counts those a script runs one by one, so EVALSHA and the
+                        // commands inside it both appear
+                        @Override
+                        public Map<String, Long> serverOperationsByKind() {
+                            Map<String, Long> calls = new HashMap<>();
+                            server.admin.sync().info("commandstats").lines()
+                                    .filter(line -> line.startsWith("cmdstat_"))
+                                    .forEach(line -> {
+                                        String name = line.substring("cmdstat_".length(), line.indexOf(':'));
+                                        String rest = line.substring(line.indexOf("calls=") + "calls=".length());
+                                        calls.put(name, Long.parseLong(rest.substring(0, rest.indexOf(','))));
+                                    });
+                            return calls;
+                        }
+                    }, 0, 1, 50, 100, 200);
         }
     }
 }

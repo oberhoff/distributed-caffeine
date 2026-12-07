@@ -20,6 +20,8 @@ import io.github.oberhoff.distributedcaffeine.GapBenchmark;
 import io.github.oberhoff.distributedcaffeine.MissBenchmark;
 import io.github.oberhoff.distributedcaffeine.RefillBenchmark;
 import io.github.oberhoff.distributedcaffeine.StoreDeadlineBenchmark;
+import io.github.oberhoff.distributedcaffeine.experiments.ManyCachesExperiment;
+import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -75,6 +77,35 @@ class PostgresBenchmarkExperimentTest {
         try (PostgresTestDatabase ignored = PostgresTestDatabase.start("postgres:18", PostgresTopology.SINGLE_SERVER);
              PostgresCacheBackend backend = new PostgresCacheBackend()) {
             MissBenchmark.run("PostgreSQL 18 (single server, local container)", backend);
+        }
+    }
+
+    // the server's transactions: every statement of the caches is one, the listener's reads are none
+    @Test
+    void measures_many_caches_on_one_store() throws Exception {
+        try (PostgresTestDatabase database =
+                PostgresTestDatabase.start("postgres:18", PostgresTopology.SINGLE_SERVER)) {
+            String table = PostgresTestDatabase.freshTable();
+            ManyCachesExperiment.run("PostgreSQL 18 (single server, local container)",
+                    new ManyCachesExperiment.Backend() {
+                        @Override
+                        public Adapter<String, String> adapter(String discriminator) {
+                            return PostgresAdapter.newBuilder(database.dataSource, "suite", table)
+                                    .withListenerDataSource(database.listener).withDiscriminator(discriminator)
+                                    .build();
+                        }
+
+                        @Override
+                        public long serverOperations() {
+                            return ManyCachesExperiment.queryLong(database.dataSource,
+                                    "SELECT sum(xact_commit + xact_rollback) FROM pg_stat_database");
+                        }
+
+                        @Override
+                        public long serverCpuMicros() {
+                            return ManyCachesExperiment.cgroupCpuMicros(database.allContainers().get(0));
+                        }
+                    }, 0, 1, 50, 100, 200);
         }
     }
 }

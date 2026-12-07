@@ -559,37 +559,53 @@ final class JdbcStore extends PrimitiveStore {
     // the server's identity: a scan answered by another server than the last (a failover, which with asynchronous
     // replication, MySQL's and MariaDB's default, may lose writes the caches learned of) fails once, which the core
     // takes as a gap (VISION.md, "MariaDB and MySQL", step 4): what caches hold is checked against the store, also
-    // keys the new server has no row of, which no scan could report
+    // keys the new server has no row of, which no scan could report.
+    // One statement per poll, as every cache polls on its own every second (ManyCachesExperiment: two statements per
+    // poll were 87 % of an idle MariaDB's load with 200 caches): the window's start from the statement's own reading
+    // of the clock (constant within a statement, unlike SYSDATE()), and the server's identity in a last row of its
+    // own, so that a scan finding no change still reports it. That row is told by its NULL id (no row has one), not
+    // by its position, which UNION ALL does not promise
     @Override
     protected List<PrimitiveStore.Head> scanRowsWrittenWithin(Duration within) {
         return run(Kind.READ, connection -> {
-            Instant now;
-            try (PreparedStatement statement = prepare(connection, "SELECT " + dialect.now + ", " + dialect.server);
-                 ResultSet resultSet = statement.executeQuery()) {
-                resultSet.next();
-                now = dialect.time(resultSet, 1);
-                String answering = resultSet.getString(2);
-                String before = server;
-                server = answering;
-                if (!before.equals(answering)) {
-                    throw new StoreException("Another server answers for " + table + " (server_id " + before + ", now "
-                            + answering + "): changes may have been missed", null, false, true);
-                }
-            }
             // the control row whatever its write time (ChangeScan: a backdated one is stamped before every window),
             // by its primary key in a second part rather than an OR, which would leave both indexes unused
-            String select = "SELECT id, state, version, write_time, %s, expire_time FROM %s WHERE discriminator = ? AND "
-                    .formatted(dialect.now, table);
-            String sql = select + "write_time > ? UNION ALL " + select + "id = ? AND write_time <= ?";
-            Object from = dialect.parameter(now.minus(within.toNanos() / 1_000, ChronoUnit.MICROS));
+            String select = "SELECT id, state, version, write_time, %s, expire_time, NULL FROM %s "
+                    .formatted(dialect.now, table) + "WHERE discriminator = ? AND ";
+            String from = "DATE_SUB(%s, INTERVAL ? MICROSECOND)".formatted(dialect.now);
+            String sql = select + "write_time > " + from + " UNION ALL " + select + "id = ? AND write_time <= " + from
+                    + " UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, " + dialect.server;
+            long micros = within.toNanos() / 1_000;
+            List<PrimitiveStore.Head> heads = new ArrayList<>();
+            String answering = null;
             try (PreparedStatement statement = prepare(connection, sql)) {
                 statement.setString(1, discriminator);
-                statement.setObject(2, from);
+                statement.setLong(2, micros);
                 statement.setString(3, discriminator);
                 statement.setString(4, Store.CONTROL_HASH);
-                statement.setObject(5, from);
-                return heads(statement);
+                statement.setLong(5, micros);
+                try (ResultSet resultSet = statement.executeQuery()) {
+                    while (resultSet.next()) {
+                        String id = resultSet.getString(1);
+                        if (id == null) {
+                            answering = resultSet.getString(7);
+                        } else {
+                            heads.add(new PrimitiveStore.Head(id, State.valueOf(resultSet.getString(2)),
+                                    resultSet.getLong(3), age(resultSet, 4, 5), expiresAfter(resultSet, 4, 6)));
+                        }
+                    }
+                }
             }
+            if (answering == null) {
+                throw new StoreException("The scan of " + table + " returned no server_id", null, false, true);
+            }
+            String before = server;
+            server = answering;
+            if (!before.equals(answering)) {
+                throw new StoreException("Another server answers for " + table + " (server_id " + before + ", now "
+                        + answering + "): changes may have been missed", null, false, true);
+            }
+            return heads;
         });
     }
 

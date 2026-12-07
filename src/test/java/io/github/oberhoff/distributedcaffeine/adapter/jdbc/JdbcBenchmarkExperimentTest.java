@@ -18,6 +18,8 @@ package io.github.oberhoff.distributedcaffeine.adapter.jdbc;
 import io.github.oberhoff.distributedcaffeine.EndToEndBenchmark;
 import io.github.oberhoff.distributedcaffeine.MissBenchmark;
 import io.github.oberhoff.distributedcaffeine.StoreDeadlineBenchmark;
+import io.github.oberhoff.distributedcaffeine.experiments.ManyCachesExperiment;
+import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -64,6 +66,33 @@ class JdbcBenchmarkExperimentTest {
         try (JdbcTestDatabase ignored = JdbcTestDatabase.start("mariadb:13", JdbcTestDatabase.MARIADB_CONNECTOR_J);
              JdbcCacheBackend backend = new JdbcCacheBackend()) {
             MissBenchmark.run("MariaDB 13 (single server, local container)", backend);
+        }
+    }
+
+    // polled: every cache scans on its own; the server's statements (Questions), the experiment's own included
+    @Test
+    void measures_many_caches_on_one_store_on_mariadb() throws Exception {
+        try (JdbcTestDatabase ignored = JdbcTestDatabase.start("mariadb:13", JdbcTestDatabase.MARIADB_CONNECTOR_J)) {
+            String table = JdbcTestDatabase.freshTable();
+            ManyCachesExperiment.run("MariaDB 13 (single server, local container, polled)",
+                    new ManyCachesExperiment.Backend() {
+                        @Override
+                        public Adapter<String, String> adapter(String discriminator) {
+                            return JdbcTestDatabase.adapter(JdbcTestDatabase.dataSource(), table, discriminator);
+                        }
+
+                        @Override
+                        public long serverOperations() {
+                            return ManyCachesExperiment.queryLong(JdbcTestDatabase.dataSource(),
+                                    "SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_STATUS "
+                                            + "WHERE VARIABLE_NAME = 'QUESTIONS'");
+                        }
+
+                        @Override
+                        public long serverCpuMicros() {
+                            return ManyCachesExperiment.cgroupCpuMicros(JdbcTestDatabase.container());
+                        }
+                    }, 0, 1, 50, 100, 200);
         }
     }
 }

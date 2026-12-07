@@ -20,6 +20,9 @@ import io.github.oberhoff.distributedcaffeine.GapBenchmark;
 import io.github.oberhoff.distributedcaffeine.MissBenchmark;
 import io.github.oberhoff.distributedcaffeine.RefillBenchmark;
 import io.github.oberhoff.distributedcaffeine.StoreDeadlineBenchmark;
+import io.github.oberhoff.distributedcaffeine.experiments.ManyCachesExperiment;
+import io.github.oberhoff.distributedcaffeine.spi.Adapter;
+import org.bson.Document;
 import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -77,6 +80,33 @@ class MongoBenchmarkExperimentTest {
         try (MongoTestDatabase ignored = MongoTestDatabase.start("mongo:9", MongoTopology.SINGLE_NODE_REPLICA_SET);
              MongoCacheBackend backend = new MongoCacheBackend()) {
             MissBenchmark.run("MongoDB 9 (single-node replica set, local container)", backend);
+        }
+    }
+
+    // the server's operations (opcounters: the change stream's getMores among them), the experiment's own included
+    @Test
+    void measures_many_caches_on_one_store() throws Exception {
+        try (MongoTestDatabase database = MongoTestDatabase.start("mongo:9", MongoTopology.SINGLE_NODE_REPLICA_SET)) {
+            String collection = MongoTestDatabase.freshCollection();
+            ManyCachesExperiment.run("MongoDB 9 (single-node replica set, local container)",
+                    new ManyCachesExperiment.Backend() {
+                        @Override
+                        public Adapter<String, String> adapter(String discriminator) {
+                            return MongoAdapter.newBuilder(database.client, "suite", collection)
+                                    .withDiscriminator(discriminator).build();
+                        }
+
+                        @Override
+                        public long serverOperations() {
+                            Document counters = database.client.getDatabase("admin")
+                                    .runCommand(new Document("serverStatus", 1)).get("opcounters", Document.class);
+                            long sum = 0;
+                            for (Object value : counters.values()) {
+                                sum += ((Number) value).longValue();
+                            }
+                            return sum;
+                        }
+                    }, 1, 50, 100, 200);
         }
     }
 }

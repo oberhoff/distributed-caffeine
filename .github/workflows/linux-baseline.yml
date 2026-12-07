@@ -1,0 +1,133 @@
+name: Linux Baseline
+
+# the performance baseline on Linux (VISION.md, "Open work", Performance, "The Linux baseline"): the benchmarks and
+# per-store experiments (-Dexperiments) on GitHub's runners, where Docker runs on Linux itself, without the VM and port
+# forwarding of Docker Desktop that every earlier number went through. One runner per group, so that the groups do not
+# share cores; each group runs its classes several times, since neighbours on shared hardware make single runs vary:
+# compare the medians. The database and the JVM share the runner's cores (4 on a public repository). By hand only: the
+# tables are in the job logs and in the artifact of each group
+on:
+  # develop unless another branch, tag or commit is given, whichever branch the dialog's "Use workflow from" shows
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The branch, tag or commit to measure
+        default: develop
+      runs:
+        description: How often each group runs its classes (compare the medians)
+        default: '3'
+      jdk:
+        description: The JDK to run on
+        default: '25'
+
+permissions:
+  contents: read
+
+jobs:
+  # the Maven repository resolved once, before the groups start (common/maven-dependencies)
+  dependencies:
+    name: Resolve the dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      key: ${{ steps.maven.outputs.key }}
+    steps:
+      - name: Checkout the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Set up the JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version: ${{ inputs.jdk }}
+          distribution: 'temurin'
+      - name: Resolve the dependencies
+        id: maven
+        uses: ./.github/workflows/common/maven-dependencies
+        with:
+          purpose: baseline-${{ inputs.jdk }}
+          # the groups' goals, one small test class for Surefire's providers
+          goals: -DskipErrorProne test -Dtest=ShardedScenariosTest
+
+  group:
+    name: ${{ matrix.name }}
+    needs: dependencies
+    runs-on: ubuntu-latest
+    # a run of the Redis group takes about an hour; GitHub ends any job after six
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # the floor: plain Caffeine against the wrappers on the hit path, and the core on the in-memory store
+          - name: Baseline in-memory and plain Caffeine
+            tests: "InMemoryBenchmarkExperimentTest,HitPathBenchmarkTest,HitPathAsyncBenchmarkTest"
+          - name: Baseline PostgreSQL
+            tests: "PostgresBenchmarkExperimentTest"
+          - name: Baseline MongoDB
+            tests: "MongoBenchmarkExperimentTest"
+          - name: Baseline MariaDB and MySQL
+            tests: "JdbcBenchmarkExperimentTest"
+          - name: Baseline Redis, Valkey, Dragonfly and Kvrocks
+            tests: "RedisBenchmarkExperimentTest"
+    steps:
+      - name: Checkout the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Set up the JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version: ${{ inputs.jdk }}
+          distribution: 'temurin'
+      - name: Restore the Maven repository
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: ${{ needs.dependencies.outputs.key }}
+      # what the numbers were measured on, as runners differ between runs
+      - name: Describe the runner
+        run: |
+          {
+            echo "### ${{ matrix.name }}"
+            echo
+            echo "- commit: $(git rev-parse HEAD), JDK ${{ inputs.jdk }}, ${{ inputs.runs }} runs"
+            echo "- CPU: $(nproc) x $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)"
+            echo "- memory: $(free -g | awk '/^Mem:/{print $2}') GB"
+            echo "- kernel: $(uname -r), Docker $(docker version --format '{{.Server.Version}}')"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Compile
+        run: mvn -B -q -DskipErrorProne test-compile
+      # each run's output in a file of its own; a failed run does not stop the others. Single quotes: the test pattern
+      # is passed as it is
+      - name: Run the benchmarks
+        env:
+          RUNS: ${{ inputs.runs }}
+        run: |
+          mkdir -p baseline
+          failed=0
+          for run in $(seq 1 "$RUNS"); do
+            echo "::group::Run ${run} of ${RUNS}"
+            if ! mvn -B -DskipErrorProne -Dexperiments=true test '-Dtest=${{ matrix.tests }}' \
+                2>&1 | tee "baseline/run-${run}.log"; then
+              failed=1
+            fi
+            echo "::endgroup::"
+            # PIPESTATUS is lost after the if: read the result from the log
+            if ! grep -q "BUILD SUCCESS" "baseline/run-${run}.log"; then
+              failed=1
+              echo "- run ${run}: failed" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- run ${run}: done" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          exit "$failed"
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: baseline-${{ strategy.job-index }}
+          path: baseline/
+          retention-days: 90
