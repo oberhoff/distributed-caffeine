@@ -87,7 +87,7 @@ public final class MySqlAdapter<K, V> implements Adapter<K, V> {
 
     @Override
     public Store createStore(StoreSettings settings) {
-        String server = JdbcStore.ensure(dataSource, Dialect.MYSQL, tableName, discriminator,
+        JdbcStore.Server server = JdbcStore.ensure(dataSource, Dialect.MYSQL, tableName, discriminator,
                 settings.operationTimeout());
         return new JdbcStore(dataSource, Dialect.MYSQL, server, tableName, discriminator,
                 settings.operationTimeout());

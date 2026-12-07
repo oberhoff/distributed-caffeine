@@ -23,6 +23,8 @@ import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreMarker;
 import io.github.oberhoff.distributedcaffeine.spi.Touch;
+import io.github.oberhoff.distributedcaffeine.spi.Write;
+import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
 import org.jspecify.annotations.Nullable;
 
 import javax.sql.DataSource;
@@ -49,9 +51,14 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -83,12 +90,21 @@ final class JdbcStore extends PrimitiveStore {
     static final String MARKER = StoreMarker.CURRENT;
 
     private static final int CHUNK = 1_000;
+    // an insert of rows (advanceRow, insertRow, write): the table formatted into it, then the rows, each the values
+    // of ROW with the write time and the expiry time formatted in
+    private static final String INSERT = "INSERT INTO %s (discriminator, id, k, v, state, version, write_time, "
+            + "expire_time) VALUES ";
+    private static final String ROW = "(?, ?, ?, ?, ?, ?, %s, %s)";
+    // the keys' and values' bytes of one batch statement at most (write)
+    private static final int BATCH_BYTES = 1 << 20;
 
     private final DataSource dataSource;
     private final Dialect dialect;
     // the identity of the server the last scan reached (Dialect#server), from the schema's check before the first
     // scan
     private volatile String server;
+    // whether an upsert names the row it proposes by a row alias rather than VALUES(column) (Dialect#rowAlias)
+    private final boolean rowAlias;
     private final String table;
     private final String discriminator;
     private final Duration timeout;
@@ -97,11 +113,12 @@ final class JdbcStore extends PrimitiveStore {
     // server: the identity the schema's check found (ensure)
     @SuppressWarnings("java:S2637")
     // every field is assigned here, the volatile server included
-    JdbcStore(DataSource dataSource, Dialect dialect, String server, String table, String discriminator,
+    JdbcStore(DataSource dataSource, Dialect dialect, Server server, String table, String discriminator,
               Duration timeout) {
         this.dataSource = dataSource;
         this.dialect = dialect;
-        this.server = server;
+        this.server = server.id();
+        this.rowAlias = dialect.rowAlias(server.version());
         this.table = table;
         this.discriminator = discriminator;
         this.timeout = timeout;
@@ -179,9 +196,23 @@ final class JdbcStore extends PrimitiveStore {
         String floor() {
             return major + "." + minor;
         }
+
+        // whether a server's VERSION() takes a row alias in INSERT ... ON DUPLICATE KEY UPDATE: MySQL 8.0.19 and later,
+        // where VALUES(column) is deprecated since 8.0.20. MariaDB has no row alias and keeps VALUES() as its own
+        // form, as MySQL before 8.0.19. A failover never goes back: a MySQL replica runs its source's version or later
+        boolean rowAlias(String version) {
+            Matcher matcher = RELEASE.matcher(version);
+            if (this != MYSQL || !matcher.lookingAt()) {
+                return false;
+            }
+            int foundMajor = Integer.parseInt(matcher.group(1));
+            return foundMajor > 8 || (foundMajor == 8 && (Integer.parseInt(matcher.group(2)) > 0
+                    || Integer.parseInt(matcher.group(3)) >= 19));
+        }
     }
 
     private static final Pattern VERSION = Pattern.compile("(\\d+)\\.(\\d+)");
+    private static final Pattern RELEASE = Pattern.compile("(\\d+)\\.(\\d+)\\.(\\d+)");
 
     private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z_]\\w{0,50}");
 
@@ -217,7 +248,11 @@ final class JdbcStore extends PrimitiveStore {
         return dialect.product + " " + table + "/" + discriminator;
     }
 
-    static String ensure(DataSource dataSource, Dialect dialect, String table, String discriminator, Duration timeout) {
+    // the server the schema's check reached: its identity (Dialect#server) and VERSION()
+    record Server(String id, String version) {
+    }
+
+    static Server ensure(DataSource dataSource, Dialect dialect, String table, String discriminator, Duration timeout) {
         try (Connection connection = dataSource.getConnection()) {
             int previousTimeout = bound(connection, timeout);
             try (Statement statement = connection.createStatement()) {
@@ -233,7 +268,7 @@ final class JdbcStore extends PrimitiveStore {
         }
     }
 
-    private static String ensure(Connection connection, Statement statement, Dialect dialect, String table, String name)
+    private static Server ensure(Connection connection, Statement statement, Dialect dialect, String table, String name)
             throws SQLException {
         String version;
         String server;
@@ -283,7 +318,7 @@ final class JdbcStore extends PrimitiveStore {
         if (exists(connection, table)) {
             requireMarker(connection, dialect, table);
             checkIndex(connection, table, name);
-            return server;
+            return new Server(server, version);
         }
         try {
             statement.execute(ddl(dialect, table));
@@ -295,7 +330,7 @@ final class JdbcStore extends PrimitiveStore {
                         + "). Where the user may not create tables, create it with:\n" + ddl(dialect, table), e, false);
             }
         }
-        return server;
+        return new Server(server, version);
     }
 
     // the table with its index and the schema marker in one statement, so that another instance starting at the same
@@ -650,6 +685,144 @@ final class JdbcStore extends PrimitiveStore {
     // writes: each statement conditional by itself, committed as it runs (run); whether a conditional one applied is
     // its update count
 
+    // a batch of advancing writes (putAll, invalidateAll of keys) in one transaction per chunk, three statements
+    // whatever its size, instead of a primitive per key, each committed (and flushed to disk) by itself: a putAll of
+    // 100 took 50 ms on MariaDB 13 and 88 ms on MySQL 26 that way, against 1.5 ms on PostgreSQL (the Linux baseline,
+    // VISION.md "Performance: the baseline on Linux"). A single write keeps the primitive, one statement where the row
+    // exists; a batch with conditional writes too, which have no multi-row form here. A chunk failing after earlier
+    // ones committed has its outcome unknown, as PrimitiveStore's loop
+    @Override
+    public WriteResult write(Collection<Write> writes) {
+        if (writes.size() < 2 || !writes.stream().allMatch(Write::isAdvance)) {
+            return super.write(writes);
+        }
+        // in the order of their hashes, as the primitives' loop, so that concurrent batches lock rows in one order
+        List<Write> ordered = new ArrayList<>(writes);
+        ordered.sort(Comparator.comparing(Write::hash));
+        Set<String> refused = new LinkedHashSet<>();
+        int from = 0;
+        while (from < ordered.size()) {
+            List<Write> chunk = ordered.subList(from, chunkEnd(ordered, from));
+            try {
+                refused.addAll(advanceChunk(chunk));
+            } catch (StoreException e) {
+                throw from == 0 ? e : e.afterPartlyApplied();
+            }
+            from += chunk.size();
+        }
+        return WriteResult.refused(refused);
+    }
+
+    // a chunk of up to CHUNK rows and BATCH_BYTES of keys and values, at least one row: a statement stays well below
+    // max_allowed_packet (4 MB on MySQL 5.7, the smallest default)
+    private static int chunkEnd(List<Write> writes, int from) {
+        int end = from;
+        long bytes = 0;
+        while (end < writes.size() && end - from < CHUNK) {
+            Write write = writes.get(end);
+            bytes += length(write.key()) + length(write.value());
+            if (bytes > BATCH_BYTES && end > from) {
+                break;
+            }
+            end++;
+        }
+        return end;
+    }
+
+    private static int length(byte @Nullable [] bytes) {
+        return bytes == null ? 0 : bytes.length;
+    }
+
+    // one chunk. First the stored versions: a write at a version no larger is refused, as the primitive refuses it,
+    // and stays refused, as a version only grows. Then the others in their transaction (run, Kind.BATCH): one upsert,
+    // each column guarded by the version, so that a row written meanwhile by another instance at a larger version
+    // keeps it (INSERT ... ON DUPLICATE KEY UPDATE, MariaDB's and MySQL's own; no portable SQL upserts, see
+    // advanceRow). Its update count cannot tell an insert from a refusal (with found rows, the drivers' default, both
+    // count 1), so the versions are read once more: a row carrying the write's version took it, as no other write
+    // carries that version, and a row it changed is locked until the commit.
+    // The first read outside the transaction: in it, a consistent read before the upsert would fix the transaction's
+    // snapshot, and on MariaDB with innodb_snapshot_isolation (on by default in newer versions, MariaDB 13 among
+    // them) the upsert then fails on every row another batch committed after it (1020, "Record has changed since
+    // last read"). Within the transaction the read comes after the upsert, its snapshot showing its own changes
+    private Set<String> advanceChunk(List<Write> chunk) {
+        Map<String, Long> stored = run(Kind.READ, connection -> versions(connection, chunk));
+        Set<String> refused = new LinkedHashSet<>();
+        List<Write> pending = new ArrayList<>(chunk.size());
+        for (Write write : chunk) {
+            Long version = stored.get(write.hash());
+            if (version != null && version >= write.version()) {
+                refused.add(write.hash());
+            } else {
+                pending.add(write);
+            }
+        }
+        if (pending.isEmpty()) {
+            return refused;
+        }
+        Map<String, Long> written = run(Kind.BATCH, connection -> {
+            upsert(connection, pending);
+            return versions(connection, pending);
+        });
+        for (Write write : pending) {
+            if (!Long.valueOf(write.version()).equals(written.get(write.hash()))) {
+                refused.add(write.hash());
+            }
+        }
+        return refused;
+    }
+
+    private Map<String, Long> versions(Connection connection, List<Write> writes) throws SQLException {
+        String sql = "SELECT id, version FROM %s WHERE discriminator = ? AND id IN (%s)".formatted(table,
+                String.join(", ", Collections.nCopies(writes.size(), "?")));
+        Map<String, Long> versions = new HashMap<>();
+        try (PreparedStatement statement = prepare(connection, sql)) {
+            statement.setString(1, discriminator);
+            for (int i = 0; i < writes.size(); i++) {
+                statement.setString(i + 2, writes.get(i).hash());
+            }
+            try (ResultSet resultSet = statement.executeQuery()) {
+                while (resultSet.next()) {
+                    versions.put(resultSet.getString(1), resultSet.getLong(2));
+                }
+            }
+        }
+        return versions;
+    }
+
+    // the rows as advanceRow writes them, the write time the statement's one reading of the clock. ON DUPLICATE KEY
+    // UPDATE assigns left to right, each assignment seeing the ones before it: version goes last, so that every guard
+    // compares the stored version. The stored columns named by the table, the proposed ones by the row alias where
+    // the server takes one, else by VALUES(column) (Dialect#rowAlias), so that no server runs a deprecated form
+    private void upsert(Connection connection, List<Write> writes) throws SQLException {
+        String alias = table + "_new";
+        UnaryOperator<String> proposed = column -> rowAlias ? alias + "." + column
+                : "VALUES(" + column + ")";
+        String guard = "%s.version < %s".formatted(table, proposed.apply("version"));
+        StringBuilder assignments = new StringBuilder();
+        for (String column : List.of("k", "v", "state", "write_time", "expire_time", "version")) {
+            String value = column.equals("k") ? "COALESCE(%s, %s.k)".formatted(proposed.apply("k"), table)
+                    : proposed.apply(column);
+            assignments.append(assignments.isEmpty() ? "" : ", ").append("%1$s = IF(%2$s, %3$s, %4$s.%1$s)"
+                    .formatted(column, guard, value, table));
+        }
+        String row = ROW.formatted(dialect.now, expiryTime());
+        String sql = INSERT.formatted(table) + String.join(", ", Collections.nCopies(writes.size(), row))
+                + (rowAlias ? " AS " + alias : "") + " ON DUPLICATE KEY UPDATE " + assignments;
+        try (PreparedStatement statement = prepare(connection, sql)) {
+            int next = 1;
+            for (Write write : writes) {
+                statement.setString(next, discriminator);
+                statement.setString(next + 1, write.hash());
+                bind(statement, next + 2, write.key(), write.value(),
+                        write.isTombstone() ? State.TOMBSTONE : State.VALUE);
+                statement.setLong(next + 5, write.version());
+                bindMicros(statement, next + 6, write.expiresAfter());
+                next += 7;
+            }
+            statement.executeUpdate();
+        }
+    }
+
     // UPDATE over a smaller version (the version only grows), and INSERT where no row matched; a row already there,
     // inserted meanwhile by another instance, refuses the insert, and the update decides once more (no portable SQL
     // upserts: MERGE is not MariaDB's, ON DUPLICATE KEY not the standard's). A null key
@@ -673,9 +846,7 @@ final class JdbcStore extends PrimitiveStore {
         String update = ("UPDATE %s SET k = COALESCE(?, k), v = ?, state = ?, version = ?, write_time = %s, "
                 + "expire_time = %s WHERE discriminator = ? AND id = ? AND version < ?")
                 .formatted(table, writeTime == null ? dialect.now : "GREATEST(write_time, ?)", expiryTime());
-        String insert = ("INSERT INTO %s (discriminator, id, k, v, state, version, write_time, expire_time) VALUES "
-                + "(?, ?, ?, ?, ?, ?, %s, %s)")
-                .formatted(table, writeTime == null ? dialect.now : "?", expiryTime());
+        String insert = INSERT.formatted(table) + ROW.formatted(writeTime == null ? dialect.now : "?", expiryTime());
         Advance row = new Advance(hash, key, value, state, version, writeTime, expiresAfter);
         return run(Kind.WRITE, connection -> {
             if (updated(connection, update, row)) {
@@ -752,8 +923,7 @@ final class JdbcStore extends PrimitiveStore {
     @Override
     protected boolean insertRow(String hash, long version, byte @Nullable [] key, byte @Nullable [] value,
                                 State state, @Nullable Duration expiresAfter) {
-        String sql = ("INSERT INTO %s (discriminator, id, k, v, state, version, write_time, expire_time) VALUES "
-                + "(?, ?, ?, ?, ?, ?, %s, %s)").formatted(table, dialect.now, expiryTime());
+        String sql = INSERT.formatted(table) + ROW.formatted(dialect.now, expiryTime());
         try {
             return run(Kind.INSERT, connection -> {
                 try (PreparedStatement statement = prepare(connection, sql)) {
@@ -857,8 +1027,9 @@ final class JdbcStore extends PrimitiveStore {
         }
     }
 
+    // BATCH: a write of several statements in one transaction (write)
     private enum Kind {
-        READ, WRITE, INSERT
+        READ, WRITE, INSERT, BATCH
     }
 
     @FunctionalInterface
@@ -924,8 +1095,23 @@ final class JdbcStore extends PrimitiveStore {
         // session usable for the next, unlike PostgreSQL's aborted transaction. In auto-commit, each commits as it
         // runs: one round trip per statement, instead of two more to switch auto-commit off and on and one to
         // commit (measured: a put 874 µs on MariaDB 13 before, VISION.md "MariaDB and MySQL", step 6)
-        if (autoCommit) {
+        if (autoCommit && kind != Kind.BATCH) {
             return work.run(connection);
+        }
+        // a batch needs its transaction: its statements decide together (write). Two round trips more to switch
+        // auto-commit off and on, one per chunk, not per row; the connection goes back in auto-commit as it came
+        if (autoCommit) {
+            connection.setAutoCommit(false);
+            try {
+                T result = work.run(connection);
+                connection.commit();
+                return result;
+            } catch (SQLException | RuntimeException e) {
+                rollbackQuietly(connection);
+                throw e;
+            } finally {
+                autoCommitQuietly(connection);
+            }
         }
         // a connection that came within a transaction: the write in it, ended, as before
         try {
@@ -976,6 +1162,16 @@ final class JdbcStore extends PrimitiveStore {
             connection.rollback();
         } catch (SQLException ignored) {
             // the connection is broken: the write did not commit, or its outcome is unknown, as classified
+        }
+    }
+
+    // back in auto-commit after a batch; failing only on a broken connection, which the data source discards, and
+    // the batch's own outcome (committed, or the failure as classified) stands
+    private static void autoCommitQuietly(Connection connection) {
+        try {
+            connection.setAutoCommit(true);
+        } catch (SQLException ignored) {
+            // the connection is broken
         }
     }
 
@@ -1040,11 +1236,12 @@ final class JdbcStore extends PrimitiveStore {
 
     // rolled back by the server, so certainly not applied, and worth another attempt: a deadlock (1213), a lock
     // wait timeout (1205; the store rolls back what the server left of the transaction), a write refused by a
-    // read-only server (1290: a primary demoted by a failover, or a replica reached before the address moved)
+    // read-only server (1290: a primary demoted by a failover, or a replica reached before the address moved), a row
+    // changed after the transaction's snapshot (1020, MariaDB's innodb_snapshot_isolation; the store rolls back)
     static boolean rejected(SQLException e) {
         int code = e.getErrorCode();
         return e instanceof SQLTransactionRollbackException || sqlStateClass(e, "40") || code == 1213 || code == 1205
-                || code == 1290;
+                || code == 1290 || code == 1020;
     }
 
     // the connection broke: SQLState class 08, or a class saying so

@@ -24,6 +24,7 @@ import io.github.oberhoff.distributedcaffeine.experiments.ManyCachesExperiment;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import org.bson.Document;
 import org.jspecify.annotations.NullMarked;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -85,6 +86,7 @@ class MongoBenchmarkExperimentTest {
 
     // the server's operations (opcounters: the change stream's getMores among them), the experiment's own included
     @Test
+    @Tag(ManyCachesExperiment.TAG)
     void measures_many_caches_on_one_store() throws Exception {
         try (MongoTestDatabase database = MongoTestDatabase.start("mongo:9", MongoTopology.SINGLE_NODE_REPLICA_SET)) {
             String collection = MongoTestDatabase.freshCollection();

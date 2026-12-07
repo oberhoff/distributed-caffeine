@@ -21,6 +21,7 @@ import io.github.oberhoff.distributedcaffeine.StoreDeadlineBenchmark;
 import io.github.oberhoff.distributedcaffeine.experiments.ManyCachesExperiment;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import org.jspecify.annotations.NullMarked;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -71,6 +72,7 @@ class JdbcBenchmarkExperimentTest {
 
     // polled: every cache scans on its own; the server's statements (Questions), the experiment's own included
     @Test
+    @Tag(ManyCachesExperiment.TAG)
     void measures_many_caches_on_one_store_on_mariadb() throws Exception {
         try (JdbcTestDatabase ignored = JdbcTestDatabase.start("mariadb:13", JdbcTestDatabase.MARIADB_CONNECTOR_J)) {
             String table = JdbcTestDatabase.freshTable();

@@ -28,6 +28,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -48,7 +49,9 @@ import java.util.function.Supplier;
 /**
  * The library end to end on a backend, for the performance part (VISION.md, "Performance: the baseline"): per
  * operation the latency (p50, p99) and the store calls it costs (reads and writes from the stats), the propagation
- * of a write to another instance, and the throughput of a mix on several threads. Run by an experiment per store;
+ * of a write to another instance, the throughput of a mix on several threads, contention of two instances on hot keys
+ * (concurrent batches among it), and store reads with the threads rising past a pool's size. Run by an experiment per
+ * store;
  * local containers have almost no network latency, so the store calls per operation tell what a network adds.
  *
  * @author Andreas Oberhoff
@@ -248,6 +251,7 @@ public final class EndToEndBenchmark {
         table.append(propagation(writer, reader));
         table.append(throughput(writer, reader));
         table.append(contention(writer, reader));
+        table.append(readScaling(reader));
         return table.toString();
     }
 
@@ -334,10 +338,11 @@ public final class EndToEndBenchmark {
         table.append("|").append("-".repeat(42)).append("|").append("-".repeat(12)).append("|")
                 .append("-".repeat(14)).append("|").append("-".repeat(17)).append("|").append("-".repeat(18))
                 .append("|").append("-".repeat(24)).append("|\n");
-        table.append(contend("1 hot key, 80 % gets / 20 % puts", first, second, fresh(1), 8, false));
-        table.append(contend("10 hot keys, 80 % gets / 20 % puts", first, second, fresh(10), 8, false));
-        table.append(contend("1 hot key, 50 % gets / 50 % puts", first, second, fresh(1), 5, false));
-        table.append(contend("1 key, compute (increment) only", first, second, fresh(1), 0, true));
+        table.append(contend("1 hot key, 80 % gets / 20 % puts", first, second, fresh(1), 8, Mode.MIX));
+        table.append(contend("10 hot keys, 80 % gets / 20 % puts", first, second, fresh(10), 8, Mode.MIX));
+        table.append(contend("1 hot key, 50 % gets / 50 % puts", first, second, fresh(1), 5, Mode.MIX));
+        table.append(contend("1 key, compute (increment) only", first, second, fresh(1), 0, Mode.COMPUTE));
+        table.append(contend("10 hot keys, putAll of all 10 only", first, second, fresh(10), 0, Mode.PUT_ALL));
         table.append(String.format(Locale.ROOT, "%nwhere the store reads come from, and what messages did (counts in "
                 + "the 5 s, both instances)%n%n| %-40s | %8s | %8s | %10s | %8s | %8s | %11s | %8s | %8s | %8s "
                 + "| %8s |%n",
@@ -347,11 +352,19 @@ public final class EndToEndBenchmark {
         return table.toString();
     }
 
+    // what each thread does: gets and puts (getsOutOfTen gets), compute increments, or putAll of every hot key, in
+    // an order of its own (concurrent batches on overlapping keys, for the stores' batch writes: VISION.md, "Open
+    // work", Performance; its ops are batches)
+    private enum Mode {
+        MIX, COMPUTE, PUT_ALL
+    }
+
     // shut down in finally: an ExecutorService is AutoCloseable only from Java 19; the sleeps are the measuring windows
     @SuppressWarnings({"resource", "java:S2925"})
     private String contend(String scenario, DistributedCache<String, String> first,
                            DistributedCache<String, String> second, List<String> hotKeys, int getsOutOfTen,
-                           boolean compute) throws Exception {
+                           Mode mode) throws Exception {
+        boolean compute = mode == Mode.COMPUTE;
         hotKeys.forEach(key -> first.put(key, "0"));
         hotKeys.forEach(key -> sink = second.getIfPresent(key));
         AtomicBoolean running = new AtomicBoolean(true);
@@ -370,6 +383,12 @@ public final class EndToEndBenchmark {
                         if (compute) {
                             cache.asMap().compute(key, (k, v) -> v == null ? "1"
                                     : String.valueOf(Long.parseLong(v) + 1));
+                        } else if (mode == Mode.PUT_ALL) {
+                            List<String> order = new ArrayList<>(hotKeys);
+                            Collections.shuffle(order, random);
+                            Map<String, String> batch = new LinkedHashMap<>();
+                            order.forEach(each -> batch.put(each, String.valueOf(random.nextInt(1_000))));
+                            cache.putAll(batch);
                         } else if (random.nextInt(10) < getsOutOfTen) {
                             sink = cache.getIfPresent(key);
                             if (measuring.get()) {
@@ -416,7 +435,7 @@ public final class EndToEndBenchmark {
             double computes = compute ? (double) operations.get() : 0;
             return String.format(Locale.ROOT, "| %-40s | %,10d | %12s | %15s | %16s | %22s |%n", scenario,
                     operations.get() / 5,
-                    compute ? "-" : String.format(Locale.ROOT, "%.1f %%", 100.0 * hits.hitRate()),
+                    mode == Mode.MIX ? String.format(Locale.ROOT, "%.1f %%", 100.0 * hits.hitRate()) : "-",
                     compute || getCount == 0 ? "-"
                             : String.format(Locale.ROOT, "%.2f", (double) store.storeReadCount() / getCount),
                     compute ? String.format(Locale.ROOT, "%.2f", store.conflictCount() / computes) : "-",
@@ -425,5 +444,76 @@ public final class EndToEndBenchmark {
         } finally {
             threads.shutdownNow();
         }
+    }
+
+    // store reads with the threads rising past the pool's size (for read coalescing: VISION.md, "Open work",
+    // Performance): getIfPresent of keys no store holds, each a store read of which L1 keeps nothing, on one instance,
+    // 3 s per step after a warm-up. Each thread keeps its latencies (the first SAMPLES of the window)
+    private static final int SAMPLES = 50_000;
+
+    // shut down in finally: an ExecutorService is AutoCloseable only from Java 19; the sleeps are the measuring windows
+    @SuppressWarnings({"resource", "java:S2925"})
+    private String readScaling(DistributedCache<String, String> cache) throws Exception {
+        StringBuilder table = new StringBuilder(String.format(Locale.ROOT,
+                "%nstore reads, threads rising (getIfPresent of keys never written, one instance, 3 s each)%n%n"
+                        + "| %7s | %10s | %9s | %9s | %15s |%n", "threads", "ops/s", "p50 µs", "p99 µs",
+                "store reads/get"));
+        table.append("|").append("-".repeat(9)).append("|").append("-".repeat(12)).append("|")
+                .append("-".repeat(11)).append("|").append("-".repeat(11)).append("|").append("-".repeat(17))
+                .append("|\n");
+        for (int threadCount : new int[]{1, 2, 4, 8, 16, 32, 64}) {
+            AtomicBoolean running = new AtomicBoolean(true);
+            AtomicBoolean measuring = new AtomicBoolean();
+            long[][] latencies = new long[threadCount][SAMPLES];
+            int[] taken = new int[threadCount];
+            AtomicLong operations = new AtomicLong();
+            ExecutorService threads = Executors.newFixedThreadPool(threadCount);
+            try {
+                List<Future<?>> futures = new ArrayList<>();
+                for (int t = 0; t < threadCount; t++) {
+                    int thread = t;
+                    futures.add(threads.submit(() -> {
+                        ThreadLocalRandom random = ThreadLocalRandom.current();
+                        while (running.get()) {
+                            String key = "absent-" + random.nextLong();
+                            long start = System.nanoTime();
+                            sink = cache.getIfPresent(key);
+                            long nanos = System.nanoTime() - start;
+                            if (measuring.get()) {
+                                operations.incrementAndGet();
+                                if (taken[thread] < SAMPLES) {
+                                    latencies[thread][taken[thread]++] = nanos;
+                                }
+                            }
+                        }
+                    }));
+                }
+                Thread.sleep(500);
+                DistributedStats before = cache.distributedStats();
+                measuring.set(true);
+                Thread.sleep(3_000);
+                measuring.set(false);
+                long reads = cache.distributedStats().minus(before).storeReadCount();
+                long done = operations.get();
+                running.set(false);
+                for (Future<?> future : futures) {
+                    future.get(30, TimeUnit.SECONDS);
+                }
+                long[] all = new long[Arrays.stream(taken).sum()];
+                int at = 0;
+                for (int t = 0; t < threadCount; t++) {
+                    System.arraycopy(latencies[t], 0, all, at, taken[t]);
+                    at += taken[t];
+                }
+                Arrays.sort(all);
+                table.append(String.format(Locale.ROOT, "| %7d | %,10d | %9.1f | %9.1f | %15.2f |%n", threadCount,
+                        done / 3, all.length == 0 ? 0 : all[all.length / 2] / 1_000.0,
+                        all.length == 0 ? 0 : all[all.length * 99 / 100] / 1_000.0,
+                        done == 0 ? 0 : (double) reads / done));
+            } finally {
+                threads.shutdownNow();
+            }
+        }
+        return table.toString();
     }
 }

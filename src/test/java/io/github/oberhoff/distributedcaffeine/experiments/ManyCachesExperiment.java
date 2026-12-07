@@ -67,6 +67,12 @@ import java.util.concurrent.atomic.LongAdder;
 @SuppressWarnings({"java:S2925", "java:S106", "JavaPrintToLogpoint"})
 public final class ManyCachesExperiment {
 
+    /**
+     * The JUnit tag of the stores' tests running it, which the Linux baseline leaves out ({@code -DexcludedGroups}): it
+     * counts calls, which the platform does not change, and takes about 6.5 minutes per store.
+     */
+    public static final String TAG = "many-caches";
+
     private static final Duration SETTLE = Duration.ofSeconds(15);
     private static final Duration WINDOW = Duration.ofSeconds(Long.getLong("many.window", 60));
 

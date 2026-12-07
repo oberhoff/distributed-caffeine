@@ -68,6 +68,76 @@ public abstract class StoreContractTest extends AbstractContractTest {
                 .containsExactly("h1");
     }
 
+    // a batch of advances, as putAll writes one: each refused or applied as by itself (stores may write a batch other
+    // than one key at a time, the JDBC store in one statement)
+    @Test
+    void contract1_a_batch_of_advances_applies_each_only_above_its_stored_version() {
+        assumeFalse(fixture.assigns(5), "an assigning store refuses no advance");
+        Store writer = open();
+        Store reader = open();
+        long base = nextVersion();
+        writer.write(List.of(Write.value("below", bytes("kb"), bytes("b0"), base),
+                Write.value("equal", bytes("ke"), bytes("e0"), base),
+                Write.value("above", bytes("ka"), bytes("a0"), base + 100),
+                Write.value("removed", bytes("kr"), bytes("r0"), base)));
+
+        Set<String> refused = writer.write(List.of(
+                Write.value("below", bytes("kb"), bytes("b1"), base + 10),
+                Write.value("equal", bytes("ke"), bytes("e1"), base),
+                Write.value("above", bytes("ka"), bytes("a1"), base + 10),
+                Write.value("new", bytes("kn"), bytes("n1"), base + 10),
+                Write.tombstone("removed", base + 10))).refused();
+
+        assertThat(refused).containsExactlyInAnyOrder("equal", "above");
+        Map<String, Row> rows = reader.read(List.of("below", "equal", "above", "new", "removed"), LONG);
+        assertThat(value(rows.get("below"))).isEqualTo("b1");
+        assertThat(rows.get("below").version()).isEqualTo(base + 10);
+        assertThat(value(rows.get("equal"))).as("untouched").isEqualTo("e0");
+        assertThat(value(rows.get("above"))).as("untouched").isEqualTo("a0");
+        assertThat(rows.get("above").version()).isEqualTo(base + 100);
+        assertThat(value(rows.get("new"))).isEqualTo("n1");
+        assertThat(rows.get("removed").state()).isEqualTo(State.TOMBSTONE);
+        assertThat(rows.get("removed").version()).isEqualTo(base + 10);
+    }
+
+    // a batch larger than a store's chunks, by count and by bytes (3 MB of values), refused per key across them
+    @Test
+    void contract1_a_large_batch_of_advances_applies_each_only_above_its_stored_version() {
+        assumeFalse(fixture.assigns(1_500), "an assigning store refuses no advance");
+        Store writer = open();
+        byte[] large = new byte[2_048];
+        long base = nextVersion();
+        List<Write> first = new ArrayList<>();
+        for (int i = 0; i < 1_500; i++) {
+            first.add(Write.value("h" + i, bytes("k" + i), large, base + 2L * i));
+        }
+        assertThat(writer.write(first).refused()).isEmpty();
+
+        // every third key below its stored version, the others above
+        List<Write> second = new ArrayList<>();
+        Set<String> below = new java.util.HashSet<>();
+        for (int i = 0; i < 1_500; i++) {
+            boolean refusedOne = i % 3 == 0;
+            if (refusedOne) {
+                below.add("h" + i);
+            }
+            second.add(Write.value("h" + i, bytes("k" + i), bytes("v" + i), base + 2L * i + (refusedOne ? -1 : 1)));
+        }
+        assertThat(writer.write(second).refused()).isEqualTo(below);
+
+        Map<String, Row> rows = writer.read(second.stream().map(Write::hash).toList(), LONG);
+        for (Write write : second) {
+            Row row = rows.get(write.hash());
+            boolean refusedOne = below.contains(write.hash());
+            assertThat(row.version()).as(write.hash()).isEqualTo(write.version() + (refusedOne ? 1 : 0));
+            assertThat(row.value()).as(write.hash()).isEqualTo(refusedOne ? large : write.value());
+        }
+    }
+
+    private static byte[] bytes(String text) {
+        return text.getBytes(StandardCharsets.UTF_8);
+    }
+
     @Test
     void contract1_an_assigning_store_applies_every_advance_above_the_stored_version() {
         assumeTrue(fixture.assigns(1), "a store applying advances conditionally: see the test above");
@@ -224,6 +294,56 @@ public abstract class StoreContractTest extends AbstractContractTest {
         int winners = race(8, store -> applied(store, ifVersion(tombstone("h1"), version)) ? 1 : 0);
 
         assertThat(winners).isEqualTo(1);
+    }
+
+    // concurrent batches of advances on the same keys, each at versions of its own, in an order of its own: every key
+    // ends at the largest version written, and the batch that wrote it was told so. A store may reject a batch as a
+    // whole (a deadlock between them, certainly not applied, retryable): it is tried again, as the core does
+    @Test
+    void contract4_concurrent_batches_of_advances_on_the_same_keys_end_at_the_largest_version() throws Exception {
+        assumeFalse(fixture.assigns(20), "an assigning store refuses no advance");
+        List<String> hashes = IntStream.range(0, 20).mapToObj(i -> "h" + i).toList();
+        Map<String, Long> largest = new java.util.concurrent.ConcurrentHashMap<>();
+        Map<String, Long> confirmed = new java.util.concurrent.ConcurrentHashMap<>();
+        race(6, store -> {
+            List<Write> batch = new ArrayList<>();
+            List<String> order = new ArrayList<>(hashes);
+            java.util.Collections.shuffle(order);
+            for (String hash : order) {
+                long version = nextVersion();
+                largest.merge(hash, version, Math::max);
+                batch.add(Write.value(hash, bytes("k-" + hash), bytes(Long.toString(version)), version));
+            }
+            for (int round = 0; round < 3; round++) {
+                // a few rounds, each racer above the others' earlier ones now and then
+                Set<String> refused = writeRetrying(store, batch);
+                for (Write write : batch) {
+                    if (!refused.contains(write.hash())) {
+                        confirmed.merge(write.hash(), write.version(), Math::max);
+                    }
+                }
+            }
+            return 0;
+        });
+
+        Map<String, Row> rows = open().read(hashes, LONG);
+        for (String hash : hashes) {
+            assertThat(rows.get(hash).version()).as(hash + ": the largest version").isEqualTo(largest.get(hash));
+            assertThat(value(rows.get(hash))).as(hash).isEqualTo(Long.toString(largest.get(hash)));
+            assertThat(confirmed).as(hash + ": its writer told so").containsEntry(hash, largest.get(hash));
+        }
+    }
+
+    private static Set<String> writeRetrying(Store store, List<Write> batch) {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return store.write(batch).refused();
+            } catch (StoreException e) {
+                if (!e.isRetryable() || e.isOutcomeUnknown() || attempt == 20) {
+                    throw e;
+                }
+            }
+        }
     }
 
     // contract point 5: maintenance is idempotent when run on several instances concurrently

@@ -23,6 +23,7 @@ import io.github.oberhoff.distributedcaffeine.StoreDeadlineBenchmark;
 import io.github.oberhoff.distributedcaffeine.experiments.ManyCachesExperiment;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import org.jspecify.annotations.NullMarked;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -82,6 +83,7 @@ class PostgresBenchmarkExperimentTest {
 
     // the server's transactions: every statement of the caches is one, the listener's reads are none
     @Test
+    @Tag(ManyCachesExperiment.TAG)
     void measures_many_caches_on_one_store() throws Exception {
         try (PostgresTestDatabase database =
                 PostgresTestDatabase.start("postgres:18", PostgresTopology.SINGLE_SERVER)) {

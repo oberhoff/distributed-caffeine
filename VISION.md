@@ -331,15 +331,23 @@ acted on if it recurs. Done items move to History ("Built from the list of later
 After the Linux baseline (see "Performance: the baseline"), each only if measured worth it.
 
 *Next:*
-- **The Linux baseline:** `EndToEndBenchmark`, `MissBenchmark` and the per-store experiments on Linux, the store on a
-  host of its own (a real network), against plain Caffeine as the floor; with a contention scenario for batches
-  (concurrent `putAll`s on overlapping keys, for the MongoDB items) and threads rising past the pool's size (for read
-  coalescing). It replaces the Docker Desktop numbers every item below was judged on. Runs on GitHub's runners
-  (decided 2026-12-07; the one Linux host at hand, 1 core and 1 GB, is too small): `linux-baseline.yml`, by hand,
-  one runner per group (in-memory with plain Caffeine, PostgreSQL, MongoDB, MariaDB and MySQL, the Redis servers),
-  each running its classes several times, as neighbours on shared hardware vary: compare medians. Docker runs on
-  Linux there, without Docker Desktop's VM; the store and the JVM share the runner's 4 cores, so not a real network
-  yet. A host of its own for the store only if these numbers are too noisy to decide the items below.
+- **The Linux baseline:** `EndToEndBenchmark`, `MissBenchmark` and the per-store experiments on Linux, against plain
+  Caffeine as the floor. Runs on GitHub's runners (decided 2026-12-07; the one Linux host at hand, 1 core and 2 GB, is
+  too small): `linux-baseline.yml`, by hand, one runner per group (in-memory with plain Caffeine, PostgreSQL, MongoDB,
+  MariaDB and MySQL, the Redis servers), each running its classes several times, as neighbours on shared hardware
+  vary: compare medians. Docker runs on Linux there, without Docker Desktop's VM; the store and the JVM share the
+  runner's 4 cores, so not a real network yet. First run 2026-12-07 (see "Performance: the baseline on Linux"):
+  quiet enough to decide on (most medians within 1–7 %), so no host of its own for the store for now. It decided the
+  MariaDB and MySQL batch upsert (built, see History) and explained the Docker Desktop stall and MongoDB's write
+  latency. Since then (2026-12-07, not yet run on Linux): the two scenarios the items below waited for, in
+  `EndToEndBenchmark` (contention: "10 hot keys, `putAll` of all 10 only", concurrent batches on overlapping keys;
+  and "store reads, threads rising", `getIfPresent` of keys never written on 1 to 64 threads, ops/s, p50, p99), and
+  the workflow running each repetition on a runner of its own, without `ManyCachesExperiment` (JUnit tag
+  `many-caches`; it counts calls, which Linux does not change): about 40 minutes instead of 1.5 hours. Next: run it,
+  and decide the items below with its numbers. On Docker Desktop the threads rising already show the pool: MariaDB's
+  store reads stop growing at 16 threads (about 30,000/s), p99 from 1.1 ms there to 26 ms at 64 threads (MySQL 41
+  ms). Open in it: concurrent batches of 10 hot keys counted 91 % of their writes refused on MariaDB 13 and 10 % on
+  MySQL 26 (`versionRefusalCount`, same throughput, about 750 batches/s); not yet explained.
 
 *Measure first:*
 - **the renewals' scan of every pending key** (`InternalRenewals#check`, recorded 2026-12-03): once a second, each
@@ -350,28 +358,19 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   second (a key due in a second already processed would need clamping against the check's progress, a race);
 - MongoDB batches, two options (recorded 2026-10-31, for later; performance, so after the robustness work). A
   `putAll` is one unordered bulk write of `updateOne` upserts at the proposed versions, one round trip (step 5:
-  45.9 ms for 100 keys with 16 concurrent single writes before, about 19 ms now, of which the constant ~16 ms
-  Docker Desktop stall above a few KB is probably most; to confirm on Linux or a native server). A bulk write
+  45.9 ms for 100 keys with 16 concurrent single writes before, about 19 ms on Docker Desktop; 13 ms on the Linux
+  baseline, without the stall: the server's work on the 100 upserts, not the journal's flush). A bulk write
   returns no documents, so it cannot assign. Both only if measured worth it:
   - **refused keys retried in the store as single writes**: after the bulk write, each advance it refused is
     written again by `findOneAndUpdate`, which assigns and is never refused; one round trip per refused key
     instead of the core's read and write, and a MongoDB `putAll` never refused. Costs a second write path in
     `MongoStore#write` and a partly applied batch when the follow-ups fail. Worth it only if concurrent `putAll`s
-    on overlapping keys refuse measurably (a contention scenario for batches is missing from the benchmark);
+    on overlapping keys refuse measurably (the benchmark's batch contention scenario, since 2026-12-07);
   - **large batches split into bulk writes in parallel** over the pool's connections: a batch is per row already
     (profile `mongodb`), so the guarantees stay; costs a thread pool or the asynchronous driver, a chunk size, and
-    a batch failing in some chunks only. Worth it only if a batch measures server-bound off Docker Desktop;
-- a native upsert in the JDBC adapter's MariaDB dialect (recorded 2026-11-01, for later; performance, no new
-  guarantee). Today an upsert is portable SQL: `UPDATE ... WHERE version < ?`, then an `INSERT` where no row
-  matched, and the `UPDATE` again when that insert finds the row inserted meanwhile (up to three statements in
-  one transaction, one round trip each plus the commit, `JdbcStore#advanceRow`). MariaDB does it in one: `INSERT ... ON DUPLICATE KEY UPDATE` with
-  every column guarded by `IF(version < VALUES(version), ...)` (assignments apply left to right, so `version`
-  goes last, or the guards compare against the new value). Several rows per statement for a batch would follow
-  the same way (`PostgresStore` batches already). The correctness is the same either way: versions are the
-  core's, the condition sits in the statement, nothing is read back (so `RETURNING`, MariaDB 10.5+, adds
-  nothing). It fits as an optional upsert template in `Dialect`, `STANDARD` keeping the portable path, and costs a
-  second write path to test. Only if measured worth it: how often the duplicate path runs under contention, and
-  what the round trips cost off Docker Desktop;
+    a batch failing in some chunks only. Worth it only if a batch measures server-bound off Docker Desktop: it does
+    on Linux (13 ms for 100, the server's work), so it gains where the server has idle cores, which a contention
+    scenario for batches would show;
 - coalescing concurrent store reads (recorded 2026-11-18, for later; performance, only if measured worth it):
   while a read of the cache is in flight, the single-key reads arriving on other threads (misses, read-throughs,
   revalidations on read) queue, and go as one batched `read` when it returns. Opportunistic, no batching window, so
@@ -7922,7 +7921,7 @@ store call is 1.3 to 4 ms.
 - **Single reads differ little** (190 to 325 µs): the stores differ in writes, batches and contention. The core's own
   costs are negligible against a store's round trip.
 - **Batches of 100 at about 15 to 20 ms** on most stores are mostly the Docker Desktop stall below, not the stores;
-  the Linux baseline (see "Open work") tells them apart.
+  the Linux baseline tells them apart (see "Performance: the baseline on Linux").
 
 - **Fixed: PostgreSQL's reads by key scanned the whole cache.** With statistics behind a table that grew fast (the
   planner estimated 127 rows of 60,300), it took the discriminator's prefix of the maintenance index and filtered
@@ -7934,7 +7933,70 @@ store call is 1.3 to 4 ms.
   MongoDB's `getAll` from 0.5 ms (25 ids) to 16 ms (50, 75 and 100 alike), only after a burst of large writes, and the
   server is idle meanwhile (every session `ClientRead`, the listener not behind, the notification queue empty) while the
   client waits on its socket; a fresh store after the instances closed is fast again. Both drivers set `TCP_NODELAY`.
-  The signature of a stall in the forwarding between the host and Docker's VM; to confirm on Linux or a native database.
+  The signature of a stall in the forwarding between the host and Docker's VM; confirmed on Linux (below): no stall
+  there, batches of 100 at 0.9 to 3.4 ms where the store does them in one statement or pipeline.
+
+### Performance: the baseline on Linux
+
+*Measured 2026-12-07 (`linux-baseline.yml`, the commit of that day), each number the median of 3 runs.*
+
+The same benchmarks on GitHub's runners (`ubuntu-latest`, 4 cores, 16 GB, JDK 25): Docker on Linux itself, without
+Docker Desktop's VM, one runner per group (in-memory, PostgreSQL, MongoDB, MariaDB and MySQL, the Redis servers), the
+store and the JVM sharing the runner's cores. The three runs of a group agree within 1–7 % for most numbers; MongoDB's
+contention within 20–55 %, and Dragonfly on its defaults not at all (50/50: 176, 723 and 5,947 ops/s). A run takes
+12 to 31 minutes per group.
+
+| ops/s                                     | 8 threads | 1 hot key | 10 hot keys | 1 hot key, 50/50 |
+|-------------------------------------------|-----------|-----------|-------------|------------------|
+| MariaDB 13                                | 42,225    | 15,249    | 37,827      | 6,099            |
+| Redis 8, Lettuce                          | 34,803    | 54,196    | 35,039      | 22,235           |
+| Valkey 9, Lettuce                         | 33,855    | 51,406    | 33,908      | 21,155           |
+| Dragonfly 2.0.2, `--lock_on_hashtags`     | 32,961    | 49,232    | 32,347      | 19,888           |
+| Redis 8, Jedis                            | 31,706    | 49,548    | 32,032      | 19,937           |
+| Redis 8, Redisson                         | 29,531    | 46,668    | 30,353      | 18,739           |
+| PostgreSQL 18                             | 25,432    | 21,356    | 26,463      | 8,656            |
+| MySQL 26                                  | 21,847    | 9,694     | 20,761      | 3,928            |
+| Kvrocks 2.17.0, Lettuce                   | 14,008    | 18,984    | 13,702      | 7,472            |
+| MongoDB 9 (single-node replica set)       | 13,850    | 12,524    | 9,153       | 5,135            |
+| Dragonfly 2.0.2, defaults                 | 11,667    | 13,531    | 11,373      | 723              |
+| in memory (the core alone)                | 2,149,656 | 2,086,781 | 2,357,393   | 1,040,301        |
+
+| p50, µs                 | `getIfPresent` | miss  | `put` | `compute` hot | `putIfAbsent` | `getAll` 100 | `putAll` 100 | propagation |
+|-------------------------|----------------|-------|-------|---------------|---------------|--------------|--------------|-------------|
+| Redis 8, Lettuce        | 216            | 557   | 333   | 329           | 205           | 1,037        | 2,822        | 337         |
+| Redis 8, Jedis          | 245            | 604   | 271   | 283           | 168           | 968          | 2,279        | 317         |
+| Redis 8, Redisson       | 283            | 608   | 354   | 342           | 210           | 1,133        | 3,370        | 358         |
+| Valkey 9                | 216            | 560   | 336   | 337           | 205           | 1,064        | 3,184        | 343         |
+| Dragonfly, hashtags     | 214            | 563   | 327   | 325           | 201           | 938          | 2,861        | 387         |
+| Dragonfly, defaults     | 313            | 889   | 584   | 588           | 256           | 3,373        | 17,512       | 656         |
+| Kvrocks                 | 247            | 681   | 437   | 459           | 252           | 2,029        | 7,599        | 467         |
+| PostgreSQL 18           | 242            | 595   | 275   | 293           | 84            | 867          | 1,488        | 329         |
+| MariaDB 13              | 256            | 536   | 496   | 335           | 244           | 1,177        | 50,530       | ~1 s (poll) |
+| MySQL 26                | 415            | 975   | 876   | 644           | 298           | 1,490        | 88,352       | ~1 s (poll) |
+| MongoDB 9               | 470            | 1,998 | 1,000 | 1,001         | 323           | 1,422        | 13,025       | 1,497       |
+| in memory               | 17             | 55    | 7     | 8             | 4             | 330          | 184          | –           |
+
+`invalidateAll` takes 10.6 to 12 ms on every store (the clock allowance, as above).
+
+- **The order holds, the throughput is lower:** 4 shared cores against the M3 Pro's 12, so the faster the store, the
+  more it loses (Redis through Lettuce 60,455 → 34,803 ops/s, MariaDB 58,342 → 42,225, PostgreSQL 27,776 →
+  25,432). Absolute numbers compare only within one of these tables.
+- **Batches are fast where the store takes them at once:** PostgreSQL, the Redis family and every `getAll`, 0.9 to 3.4
+  ms for 100 keys. The Docker Desktop numbers of 15 to 20 ms were the stall above.
+- **MariaDB's and MySQL's `putAll` are slow by themselves:** about 0.5 and 0.9 ms per key, slower than on Docker
+  Desktop (42 and 73 ms). A batch is written row by row, up to three statements per row (`JdbcStore#advanceRow`):
+  the native upsert in "Open work" (Performance) is measured worth it; built the same day (History): on Docker
+  Desktop 42.4 → 2.7 ms on MariaDB 13 and 72.6 → 4.0 ms on MySQL 26.
+- **MongoDB's writes wait for the journal's flush to disk:** a `put`, a hot `compute` and an `invalidate` are 1.0 ms
+  in every run (429 µs on Docker Desktop, whose VM flushes almost for free), a miss 2.0 ms (one write). The cause,
+  measured with pymongo on a 1-core Linux server (2026-12-07): `w:1` 0.55 ms, `w:1, j:true`, `majority` and
+  `majority, j:true` all about 2.0 ms; on a single-node replica set `majority` waits for the journal anyway. On that
+  same disk PostgreSQL's commit flush costs 0.36 ms (`synchronous_commit` off 161 µs, on 519 µs), MongoDB's about
+  1.5 ms. The price of the store contract's durability (point 3; `MongoSchema#database`): nothing in the adapter
+  to cut. Concurrent writes share a flush, so it costs latency, not throughput.
+- **MongoDB's `putAll` of 100 is the server's work:** 13 ms on the runner; on the 1-core server 11.3 ms with `w:1`
+  and 13.8 ms journaled, so the 100 upserts, not the flush. For "large batches split into bulk writes in parallel"
+  in "Open work".
 
 ### Catching up after a gap
 
@@ -9148,6 +9210,25 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
   for the other two bounds: `absences` already admits by W-TinyLFU, so a scan of one-off keys does not push out absences
   asked for again; `misses` is used once and only where a put decides, and merging it into `absences` would turn every
   miss into a negative hit;
+- **built 2026-12-07** (measured on the Linux baseline, decided with the user): a MariaDB or MySQL batch of advancing
+  writes (`putAll`, `invalidateAll` of keys) is a transaction of three statements per chunk (1,000 rows or 1 MB of keys
+  and values) instead of a primitive per key, each committed and flushed by itself (`JdbcStore#write`): the stored
+  versions read first, outside the transaction (an equal or larger one refuses, as the primitive does, and stays
+  refused, as versions only grow); then one `INSERT ... ON DUPLICATE KEY UPDATE`, every column guarded by `version <`
+  the proposed one, version assigned last; then the versions read again in the transaction, a row carrying the write's
+  version having taken it (the update count cannot tell an insert from a refusal with found rows, the drivers'
+  default). The first read sits outside the transaction because MariaDB's `innodb_snapshot_isolation` (on in MariaDB
+  13) fails an upsert on a row changed after the transaction's snapshot (1020, found by the concurrent batch test;
+  now also classified as rolled back, retryable). The proposed row is named by a row alias on MySQL 8.0.19 and later
+  and by `VALUES(column)` elsewhere (MariaDB's own form; deprecated on MySQL since 8.0.20), from the server's version
+  at the schema's check (`Dialect#rowAlias`; a failover never goes to an older MySQL), so that no server runs a
+  deprecated form. Single and conditional writes keep the primitives (a put of a held key is one statement already).
+  `putAll` of 100 on Docker Desktop: MariaDB 13 42.4 → 2.7 ms, MySQL 26 72.6 → 4.0 ms. New contract tests for every
+  store: a batch of advances mixing smaller, equal and larger stored versions, a new key and a tombstone; one beyond
+  the chunks by count and bytes (1,500 rows, 3 MB); six concurrent batches on the same keys ending at the largest
+  version, its writer told so. Verified: the store contract on MariaDB 13, 11 and 10.2.31, MySQL 26 (both drivers),
+  8.0.19 and 5.7.29 (8.0.11 does not run on ARM), the new tests on PostgreSQL 18, MongoDB 9, Redis 8 and in memory,
+  Error Prone;
 - **built 2026-12-07** (found with `ManyCachesExperiment`, decided with the user, the first step before "One poll per
   table, not per cache"): a MariaDB or MySQL poll is one statement instead of two. `JdbcStore#scanRowsWrittenWithin`
   read the clock and the server's identity first (`SELECT UTC_TIMESTAMP(6), @@server_id`), then scanned from that

@@ -23,6 +23,7 @@ import io.github.oberhoff.distributedcaffeine.StoreDeadlineBenchmark;
 import io.github.oberhoff.distributedcaffeine.experiments.ManyCachesExperiment;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import org.jspecify.annotations.NullMarked;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -143,6 +144,7 @@ class RedisBenchmarkExperimentTest {
     // one driver for every cache, so that they share its stream reader; the server's commands, the experiment's own
     // included
     @Test
+    @Tag(ManyCachesExperiment.TAG)
     void measures_many_caches_on_one_store_on_redis_through_lettuce() throws Exception {
         try (RedisTestServer server = new RedisTestServer("redis:8")) {
             RedisDriver driver = LettuceRedis.of(server.client);

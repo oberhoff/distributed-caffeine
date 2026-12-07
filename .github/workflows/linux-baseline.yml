@@ -1,11 +1,12 @@
 name: Linux Baseline
 
-# the performance baseline on Linux (VISION.md, "Open work", Performance, "The Linux baseline"): the benchmarks and
-# per-store experiments (-Dexperiments) on GitHub's runners, where Docker runs on Linux itself, without the VM and port
-# forwarding of Docker Desktop that every earlier number went through. One runner per group, so that the groups do not
-# share cores; each group runs its classes several times, since neighbours on shared hardware make single runs vary:
-# compare the medians. The database and the JVM share the runner's cores (4 on a public repository). By hand only: the
-# tables are in the job logs and in the artifact of each group
+# the performance baseline on Linux (VISION.md, "Open work", Performance, "The Linux baseline"; the numbers in
+# "Performance: the baseline on Linux"): the benchmarks and per-store experiments (-Dexperiments) on GitHub's runners,
+# where Docker runs on Linux itself, without the VM and port forwarding of Docker Desktop that every earlier number went
+# through. One runner per group and run, so that neither groups nor runs share cores, and the runs land on different
+# hardware: neighbours on shared hardware make single runs vary, so compare the medians. The database and the JVM share
+# the runner's cores (4 on a public repository). Without ManyCachesExperiment (JUnit tag many-caches): it counts calls,
+# which Linux does not change. By hand only: the tables are in the job logs and in the artifact of each job
 on:
   # develop unless another branch, tag or commit is given, whichever branch the dialog's "Use workflow from" shows
   workflow_dispatch:
@@ -14,7 +15,7 @@ on:
         description: The branch, tag or commit to measure
         default: develop
       runs:
-        description: How often each group runs its classes (compare the medians)
+        description: How often each group runs, each run on a runner of its own (1 to 4; compare the medians)
         default: '3'
       jdk:
         description: The JDK to run on
@@ -24,14 +25,27 @@ permissions:
   contents: read
 
 jobs:
-  # the Maven repository resolved once, before the groups start (common/maven-dependencies)
+  # the Maven repository resolved once, before the groups start (common/maven-dependencies); and the runs as a list
+  # for the matrix
   dependencies:
     name: Resolve the dependencies
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
       key: ${{ steps.maven.outputs.key }}
+      runs: ${{ steps.runs.outputs.runs }}
     steps:
+      # at most 4: 5 groups times 4 runs is GitHub's limit of 20 jobs at once on a free plan
+      - name: List the runs
+        id: runs
+        env:
+          RUNS: ${{ inputs.runs }}
+        run: |
+          if ! [[ "$RUNS" =~ ^[1-4]$ ]]; then
+            echo "::error::runs must be 1 to 4, not '$RUNS'"
+            exit 1
+          fi
+          echo "runs=[$(seq -s, 1 "$RUNS")]" >> "$GITHUB_OUTPUT"
       - name: Checkout the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,25 +65,31 @@ jobs:
           goals: -DskipErrorProne test -Dtest=ShardedScenariosTest
 
   group:
-    name: ${{ matrix.name }}
+    name: ${{ matrix.group.name }} (run ${{ matrix.run }})
     needs: dependencies
     runs-on: ubuntu-latest
-    # a run of the Redis group takes about an hour; GitHub ends any job after six
-    timeout-minutes: 350
+    # a run of the slowest group took 31 minutes (2026-12-07); GitHub ends any job after six hours
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        include:
+        run: ${{ fromJSON(needs.dependencies.outputs.runs) }}
+        group:
           # the floor: plain Caffeine against the wrappers on the hit path, and the core on the in-memory store
           - name: Baseline in-memory and plain Caffeine
+            id: in-memory
             tests: "InMemoryBenchmarkExperimentTest,HitPathBenchmarkTest,HitPathAsyncBenchmarkTest"
           - name: Baseline PostgreSQL
+            id: postgresql
             tests: "PostgresBenchmarkExperimentTest"
           - name: Baseline MongoDB
+            id: mongodb
             tests: "MongoBenchmarkExperimentTest"
           - name: Baseline MariaDB and MySQL
+            id: mariadb-mysql
             tests: "JdbcBenchmarkExperimentTest"
           - name: Baseline Redis, Valkey, Dragonfly and Kvrocks
+            id: redis
             tests: "RedisBenchmarkExperimentTest"
     steps:
       - name: Checkout the commit
@@ -91,43 +111,26 @@ jobs:
       - name: Describe the runner
         run: |
           {
-            echo "### ${{ matrix.name }}"
+            echo "### ${{ matrix.group.name }}, run ${{ matrix.run }}"
             echo
-            echo "- commit: $(git rev-parse HEAD), JDK ${{ inputs.jdk }}, ${{ inputs.runs }} runs"
+            echo "- commit: $(git rev-parse HEAD), JDK ${{ inputs.jdk }}"
             echo "- CPU: $(nproc) x $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)"
             echo "- memory: $(free -g | awk '/^Mem:/{print $2}') GB"
             echo "- kernel: $(uname -r), Docker $(docker version --format '{{.Server.Version}}')"
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Compile
         run: mvn -B -q -DskipErrorProne test-compile
-      # each run's output in a file of its own; a failed run does not stop the others. Single quotes: the test pattern
-      # is passed as it is
+      # the output in a file for the artifact as well. Single quotes: the test pattern is passed as it is
       - name: Run the benchmarks
-        env:
-          RUNS: ${{ inputs.runs }}
         run: |
           mkdir -p baseline
-          failed=0
-          for run in $(seq 1 "$RUNS"); do
-            echo "::group::Run ${run} of ${RUNS}"
-            if ! mvn -B -DskipErrorProne -Dexperiments=true test '-Dtest=${{ matrix.tests }}' \
-                2>&1 | tee "baseline/run-${run}.log"; then
-              failed=1
-            fi
-            echo "::endgroup::"
-            # PIPESTATUS is lost after the if: read the result from the log
-            if ! grep -q "BUILD SUCCESS" "baseline/run-${run}.log"; then
-              failed=1
-              echo "- run ${run}: failed" >> "$GITHUB_STEP_SUMMARY"
-            else
-              echo "- run ${run}: done" >> "$GITHUB_STEP_SUMMARY"
-            fi
-          done
-          exit "$failed"
-      - name: Upload the logs
+          mvn -B -DskipErrorProne -Dexperiments=true -DexcludedGroups=many-caches test \
+              '-Dtest=${{ matrix.group.tests }}' 2>&1 | tee baseline/run.log
+          grep -q "BUILD SUCCESS" baseline/run.log
+      - name: Upload the log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: baseline-${{ strategy.job-index }}
+          name: baseline-${{ matrix.group.id }}-run-${{ matrix.run }}
           path: baseline/
           retention-days: 90
