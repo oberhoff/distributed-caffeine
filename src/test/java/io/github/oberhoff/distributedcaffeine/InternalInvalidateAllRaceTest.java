@@ -15,9 +15,11 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import com.github.benmanes.caffeine.cache.CacheLoader;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
+import io.github.oberhoff.distributedcaffeine.testing.Awaiting;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -28,8 +30,10 @@ import org.junit.jupiter.api.Timeout;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -58,13 +62,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 class InternalInvalidateAllRaceTest {
 
     private static final Duration LONG = Duration.ofHours(1);
-    // the race these tests close is accepted, as the industry accepts it for loads: a load or an update that read
-    // before another instance's invalidateAll and writes after it survives it (VISION.md, "invalidateAll
-    // by the store's time, hidden on read", the repair tried and reverted 2026-11-05). A log of decisions repairs those
-    // that read exactly, but not those decided on a held value (when it was written against the unheard invalidateAll
-    // is unknown); closing it needs a read per operation or a check of the control row in the store's write
-    private static final String RACE_ACCEPTED = "racing loads and updates are accepted until their repair (VISION.md, "
-            + "build plan, Later)";
+    // the race the disabled tests close is accepted, as the industry accepts it for loads: a load or an update that
+    // read before another instance's invalidateAll and writes after it survives it when the invalidateAll's message
+    // reaches this instance only after the write (VISION.md, "invalidateAll by the store's time, hidden on read", the
+    // repair tried and reverted 2026-11-05). They run the invalidateAll inside the store's conditional write, before any
+    // message can arrive; closing that needs a check of the control row in the store's write (option C). Heard of
+    // before the write, an invalidateAll counts as a removal of the key and the race is closed (the tests "heard of
+    // before the write" below; VISION.md, "Narrowing the race by the epoch")
+    private static final String RACE_ACCEPTED = "racing loads and updates whose invalidateAll is heard of only after "
+            + "their write are accepted (VISION.md, \"Narrowing the race by the epoch\")";
 
     private final InMemoryDatabase database = new InMemoryDatabase();
     private final CacheBackend backend = CacheBackend.of(database);
@@ -101,6 +107,19 @@ class InternalInvalidateAllRaceTest {
 
     private DistributedCache<String, String> plain() {
         return track(builder().build());
+    }
+
+    // with stats, to tell when another instance's invalidateAll has been heard of here
+    private DistributedCaffeine<String, String> recording() {
+        return builder().withCaffeine(caffeine -> caffeine.recordStats());
+    }
+
+    // another instance's invalidateAll, run where the race is wanted, returning once this instance has heard of it
+    private static void invalidateAllHeardBy(DistributedCache<String, String> other,
+                                             DistributedCache<String, String> hearing) {
+        long heard = hearing.distributedStats().invalidatedAllMessageCount();
+        other.invalidateAll();
+        Awaiting.await(() -> hearing.distributedStats().invalidatedAllMessageCount() > heard);
     }
 
     // the next conditional write pauses for the source to change (if given) and the other instance's invalidateAll
@@ -325,6 +344,192 @@ class InternalInvalidateAllRaceTest {
 
         assertThat(load.get(10, TimeUnit.SECONDS)).as("the load's own").isEqualTo("old");
         assertThat(stored(other)).as("hidden by its basis").isNull();
+    }
+
+    // heard of before the write: the invalidateAll counts as a removal of the key, so nothing from before it stays
+    // (VISION.md, "Narrowing the race by the epoch")
+
+    @Test
+    void a_load_racing_an_invalidate_all_heard_of_before_its_write_leaves_no_value_from_before_it() {
+        AtomicBoolean raced = new AtomicBoolean();
+        List<DistributedCache<String, String>> caches = new ArrayList<>();
+        DistributedLoadingCache<String, String> loader = track(recording().build(key -> {
+            String read = source.get(key);
+            if (raced.compareAndSet(false, true)) {
+                source.put(key, "new");
+                invalidateAllHeardBy(caches.get(0), caches.get(1));
+            }
+            return read;
+        }));
+        DistributedCache<String, String> other = plain();
+        caches.add(other);
+        caches.add(loader);
+        source.put("k", "old");
+
+        String loaded = loader.get("k");
+
+        assertThat(raced).as("the invalidateAll ran between the read and the write").isTrue();
+        assertThat(stored(other)).isIn(null, "new");
+        assertThat(loaded).as("loaded again after the invalidateAll").isEqualTo("new");
+    }
+
+    @Test
+    void a_load_racing_an_own_invalidate_all_leaves_no_value_from_before_it() {
+        AtomicBoolean raced = new AtomicBoolean();
+        List<DistributedCache<String, String>> self = new ArrayList<>();
+        DistributedLoadingCache<String, String> loader = track(builder().build(key -> {
+            String read = source.get(key);
+            if (raced.compareAndSet(false, true)) {
+                source.put(key, "new");
+                self.get(0).invalidateAll();
+            }
+            return read;
+        }));
+        self.add(loader);
+        DistributedCache<String, String> other = plain();
+        source.put("k", "old");
+
+        loader.get("k");
+
+        assertThat(raced).as("the invalidateAll ran between the read and the write").isTrue();
+        assertThat(stored(other)).isIn(null, "new");
+    }
+
+    @Test
+    void a_refresh_racing_an_invalidate_all_heard_of_before_its_write_leaves_no_value_from_before_it()
+            throws Exception {
+        AtomicBoolean racing = new AtomicBoolean();
+        AtomicBoolean raced = new AtomicBoolean();
+        List<DistributedCache<String, String>> caches = new ArrayList<>();
+        DistributedLoadingCache<String, String> loader = track(recording().build(key -> {
+            String read = source.get(key);
+            if (racing.get() && raced.compareAndSet(false, true)) {
+                source.put(key, "new");
+                invalidateAllHeardBy(caches.get(0), caches.get(1));
+            }
+            return read;
+        }));
+        DistributedCache<String, String> other = plain();
+        caches.add(other);
+        caches.add(loader);
+        source.put("k", "held");
+        loader.get("k");
+        source.put("k", "old");
+        racing.set(true);
+
+        loader.refresh("k").get(10, TimeUnit.SECONDS);
+
+        assertThat(raced).as("the invalidateAll ran between the read and the write").isTrue();
+        assertThat(stored(other)).isIn(null, "new");
+    }
+
+    @Test
+    void a_compute_if_absent_racing_an_invalidate_all_heard_of_before_its_write_leaves_no_value_from_before_it() {
+        DistributedCache<String, String> computing = track(recording().build());
+        DistributedCache<String, String> other = plain();
+        source.put("k", "old");
+        AtomicBoolean raced = new AtomicBoolean();
+
+        computing.asMap().computeIfAbsent("k", key -> {
+            String read = source.get(key);
+            if (raced.compareAndSet(false, true)) {
+                source.put(key, "new");
+                invalidateAllHeardBy(other, computing);
+            }
+            return read;
+        });
+
+        assertThat(raced).as("the invalidateAll ran between the read and the write").isTrue();
+        assertThat(stored(other)).isIn(null, "new");
+    }
+
+    @Test
+    void a_compute_on_a_present_value_racing_an_invalidate_all_heard_of_before_its_write_does_not_derive_from_it() {
+        DistributedCache<String, String> computing = track(recording().build());
+        DistributedCache<String, String> other = plain();
+        other.put("k", "v");
+        AtomicBoolean raced = new AtomicBoolean();
+
+        computing.asMap().compute("k", (key, current) -> {
+            if (raced.compareAndSet(false, true)) {
+                invalidateAllHeardBy(other, computing);
+            }
+            return current + "+";
+        });
+
+        assertThat(raced).as("the invalidateAll ran between the read and the write").isTrue();
+        assertThat(stored(other)).as("computed as on an absent key").isEqualTo("null+");
+    }
+
+    @Test
+    void a_compute_if_present_racing_an_invalidate_all_heard_of_before_its_write_leaves_the_key_absent() {
+        DistributedCache<String, String> computing = track(recording().build());
+        DistributedCache<String, String> other = plain();
+        other.put("k", "v");
+        AtomicBoolean raced = new AtomicBoolean();
+
+        computing.asMap().computeIfPresent("k", (key, current) -> {
+            if (raced.compareAndSet(false, true)) {
+                invalidateAllHeardBy(other, computing);
+            }
+            return current + "+";
+        });
+
+        assertThat(raced).as("the invalidateAll ran between the read and the write").isTrue();
+        assertThat(stored(other)).isNull();
+    }
+
+    @Test
+    void a_merge_on_a_present_value_racing_an_invalidate_all_heard_of_before_its_write_does_not_derive_from_it() {
+        DistributedCache<String, String> computing = track(recording().build());
+        DistributedCache<String, String> other = plain();
+        other.put("k", "v");
+        AtomicBoolean raced = new AtomicBoolean();
+
+        computing.asMap().merge("k", "1", (current, given) -> {
+            if (raced.compareAndSet(false, true)) {
+                invalidateAllHeardBy(other, computing);
+            }
+            return current + given;
+        });
+
+        assertThat(raced).as("the invalidateAll ran between the read and the write").isTrue();
+        assertThat(stored(other)).as("the given value, as on an absent key").isEqualTo("1");
+    }
+
+    @Test
+    void a_bulk_load_racing_an_invalidate_all_heard_of_before_its_write_writes_nothing_from_before_it() {
+        AtomicBoolean raced = new AtomicBoolean();
+        List<DistributedCache<String, String>> caches = new ArrayList<>();
+        DistributedLoadingCache<String, String> loader = track(recording().build(new CacheLoader<>() {
+            @Override
+            public String load(String key) {
+                return source.get(key);
+            }
+
+            @Override
+            public Map<String, String> loadAll(Set<? extends String> keys) {
+                Map<String, String> read = new HashMap<>();
+                keys.forEach(key -> read.put(key, source.get(key)));
+                if (raced.compareAndSet(false, true)) {
+                    keys.forEach(key -> source.put(key, "new"));
+                    invalidateAllHeardBy(caches.get(0), caches.get(1));
+                }
+                return read;
+            }
+        }));
+        DistributedCache<String, String> other = plain();
+        caches.add(other);
+        caches.add(loader);
+        source.put("k", "old");
+        source.put("j", "old");
+
+        loader.getAll(List.of("k", "j"));
+
+        assertThat(raced).as("the invalidateAll ran between the read and the write").isTrue();
+        assertThat(stored(other)).as("nothing written").isNull();
+        assertThat(loader.get("k")).as("checked against the store on the next read, and loaded again")
+                .isEqualTo("new");
     }
 
     // not racing at all: decided on a value written after the invalidateAll, whose message has not arrived yet

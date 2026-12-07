@@ -276,6 +276,13 @@ final class InternalCore<K, V> {
     private volatile @Nullable Duration refreshAfterWrite;
     private final Runnable onClose;
     private final AtomicInteger epoch = new AtomicInteger();
+    // the invalidateAlls heard of here: moved by this instance's own (before its control row), by an
+    // announced one and by a gap, which may have lost one. A load, refresh or atomic operation that began before it
+    // moved writes nothing it decided on (VISION.md, "Narrowing the race by the epoch"). Not the epoch, which moves also
+    // where nothing was cleared (one allowance after an invalidateAll, to distrust what was installed meanwhile): a
+    // load straddling that would start over in vain, and Caffeine's results and stats would differ (found by the
+    // parity tests)
+    private final AtomicInteger clears = new AtomicInteger();
     // the version of the latest control row (invalidateAll) this instance applied, its own or announced: a message of
     // the control row at or below it is one already applied (a poll reports every change within its overlap again,
     // a feed may deliver twice, its own write comes back), and clearing again would drop what was decided after it
@@ -1267,6 +1274,8 @@ final class InternalCore<K, V> {
             // Without a held copy, nothing can be told about the key, and the call throws
             Current<V> current;
             @Nullable StoreException unanswered = null;
+            // the invalidateAlls heard of before what is decided on was read (or held, trusted: no invalidateAll since)
+            int decidedClears = clears.get();
             try {
                 current = heldOrRead(internalKey);
             } catch (StoreException e) {
@@ -1294,6 +1303,7 @@ final class InternalCore<K, V> {
                     // decided again. The version alone does not tell (see stillStored). While the store does not
                     // answer, a decision to write nothing stands unconfirmed
                     Current<V> read;
+                    int readClears = clears.get();
                     try {
                         read = read(internalKey);
                     } catch (StoreException e) {
@@ -1307,6 +1317,7 @@ final class InternalCore<K, V> {
                             || !sameContent(read.value(), current.value())) {
                         // written elsewhere since, or hidden by an invalidateAll (read at the same version, no value)
                         current = read;
+                        decidedClears = readClears;
                         continue;
                     }
                     current = new Current<>(current.value(), read.version(), read.epoch(), read.age(),
@@ -1319,6 +1330,15 @@ final class InternalCore<K, V> {
                     return new Update<>(current.value(), newValue);
                 }
                 try {
+                    if (clears.get() != decidedClears) {
+                        // an invalidateAll elsewhere (or a gap) since what was decided on: it writes no row per key, so
+                        // the version would not refuse the write, and a value derived from before it would outlive it.
+                        // Decided again on a fresh read, as after a conflict (VISION.md, "Narrowing the race by the
+                        // epoch"); this instance's own invalidateAll waits for the clear lock held here
+                        decidedClears = clears.get();
+                        current = read(internalKey);
+                        continue;
+                    }
                     long version = current.version() == 0 ? clock.fresh()
                             : clock.next(current.version());
                     if (newValue == null) {
@@ -1346,6 +1366,7 @@ final class InternalCore<K, V> {
                     // a write elsewhere since what was decided on: read again, for the row the next decision is
                     // based on. A value too old to count reads as expired at its version, and a row hidden by an
                     // invalidateAll as a tombstone, so the next write is conditioned on it
+                    decidedClears = clears.get();
                     current = read(internalKey);
                 } catch (StoreException e) {
                     throw failed(internalKey, newValue, e);
@@ -1615,12 +1636,18 @@ final class InternalCore<K, V> {
         Write control = Write.value(Store.CONTROL_HASH, controlBytes(keySerializer.format()),
                 controlBytes(valueSerializer.format()), clock.fresh());
         clearing.lockExclusive();
+        // before the control row, not after it: a load checking the count before its write (writeLoaded) then sees it
+        // moved unless that write is already on its way when the control row is written. A load that counted after it
+        // read the source after it too, so after whatever change the caller made before calling this
+        clears.incrementAndGet();
         try {
             // one row, whatever the size of the cache: every row written at or before it counts as missing from now
             // on, and maintenance deletes those rows (VISION.md, "invalidateAll by the store's time,
-            // hidden on read"). The atomic map operations of this instance wait for it (clearing); a load in flight
-            // that read before it and commits after it survives it, as in Caffeine, and so does whatever another
-            // instance decided before hearing of it, as in the other distributed caches
+            // hidden on read"). The atomic map operations of this instance wait for it (clearing); a load or refresh in
+            // flight here finds the count of clears moved and writes nothing it read before (writeLoaded,
+            // asyncReload), unless its write is already on its way, and so does another instance's once it heard of
+            // it; what that one decided and wrote before hearing of it survives, as in the other distributed caches
+            // (VISION.md, "Narrowing the race by the epoch")
             Map<String, Write> written = new LinkedHashMap<>(Map.of(Store.CONTROL_HASH, control));
             advance(written, false);
             // its own echo then clears nothing again (at the version the store applied it at)
@@ -2305,6 +2332,7 @@ final class InternalCore<K, V> {
                                                   boolean fromSource) {
         String hash = internalKey.hash();
         int loadEpoch = epoch.get();
+        int loadClears = clears.get();
         boolean remembered = false;
         if (fromSource) {
             // a refresh always asks the source (refresh rule 1), whose answer supersedes the absence
@@ -2352,8 +2380,8 @@ final class InternalCore<K, V> {
             if (!fromSource) {
                 stats.increment(Counter.STORE_MISS);
             }
-            return attempt(internalKey, singleLoader, owned, steps, loadEpoch, row, read.sentAt(), 0, null, 0,
-                    fromSource);
+            return attempt(internalKey, singleLoader, owned, steps, loadEpoch, loadClears, row, read.sentAt(), 0, null,
+                    0, fromSource);
         });
     }
 
@@ -2365,7 +2393,8 @@ final class InternalCore<K, V> {
     private CompletableFuture<LoadResult<V>> attempt(InternalKey<K> internalKey,
                                                      @Nullable AsyncSingleLoader<K, V> singleLoader,
                                                      @Nullable CompletableFuture<InternalValue<V>> owned,
-                                                     Executor steps, int loadEpoch, @Nullable Row row, long rowSentAt,
+                                                     Executor steps, int loadEpoch, int loadClears, @Nullable Row row,
+                                                     long rowSentAt,
                                                      int attempt, @Nullable V lastLoaded, long lastVersion,
                                                      boolean fromSource) {
         if (attempt == loadAttempts) {
@@ -2400,13 +2429,14 @@ final class InternalCore<K, V> {
             // by the property test's lifetime from creation: a refresh restarted it)
             Duration remaining = fromSource && distributedExpiry != null
                     ? remaining(asCurrent(row, loadEpoch, rowSentAt)) : null;
-            Written<V> written = writeLoaded(internalKey, loaded, seen, loadEpoch, remaining);
+            Written<V> written = writeLoaded(internalKey, loaded, seen, loadEpoch, loadClears, remaining);
             LoadResult<V> result = written.result();
             if (result != null) {
                 return CompletableFuture.completedFuture(result);
             }
             // starting over: read again, for the row the next decision is based on (a conflict reports no row)
             int againEpoch = epoch.get();
+            int againClears = clears.get();
             Map<String, Row> again;
             long againSentAt = currentTime();
             try {
@@ -2424,7 +2454,8 @@ final class InternalCore<K, V> {
                         LoadResult.cached(new InternalValue<>(found, current.version(), againEpoch, current.age(),
                                 current.expiresAfter()).readSince(againSentAt), current.age()));
             }
-            return attempt(internalKey, singleLoader, owned, steps, againEpoch, current, againSentAt, attempt + 1,
+            return attempt(internalKey, singleLoader, owned, steps, againEpoch, againClears, current, againSentAt,
+                    attempt + 1,
                     loaded, written.version(), fromSource);
         }, steps);
     }
@@ -2436,13 +2467,27 @@ final class InternalCore<K, V> {
     // the store step after the source: writes conditionally on the version seen (ordering rule 6), at a version above
     // it; held at the epoch before the read. A conflict means a write or an invalidation elsewhere since the read: what
     // was loaded may be outdated, so the load starts over. remaining: what is left of the value's time where the row
-    // holds one (an update, a refresh), null for a creation
-    private Written<V> writeLoaded(InternalKey<K> internalKey, V loaded, long seen, int loadEpoch,
+    // holds one (an update, a refresh), null for a creation.
+    // An invalidateAll since the read counts as a conflict too, as a removal of the key would (VISION.md, "Narrowing the
+    // race by the epoch"): it writes no row per key, so the condition alone lets a value loaded before it land after
+    // it, where it would outlive the invalidateAll. The epoch moved by then if the invalidateAll was this instance's or
+    // its message had arrived; one whose message is still on its way is not seen, the race left open. Checked without
+    // the clear lock: a load waiting for it could deadlock (a remapping holding the shared side waits for the load, and
+    // an invalidateAll waiting for the exclusive side for the remapping); a load refused by it could neither load again
+    // (it would spin until the invalidateAll is done: found by the model checker as a livelock) nor answer uncached (a
+    // get answering a value the cache then does not hold, after a write it did not see: found by the linearizability
+    // stress test). So this instance's own invalidateAll moves the count before its control row (see invalidateAll):
+    // only a write already on its way when the control row is written can still land after it
+    private Written<V> writeLoaded(InternalKey<K> internalKey, V loaded, long seen, int loadEpoch, int loadClears,
                                    @Nullable Duration remaining) {
         long version = seen == 0 ? clock.fresh() : clock.next(seen);
         Write write = valueWrite(internalKey, loaded, version, remaining);
         long applied;
         long sentAt = currentTime();
+        if (clears.get() != loadClears) {
+            stats.increment(Counter.CONFLICT);
+            return new Written<>(null, version);
+        }
         try {
             applied = writeConditionally(seen == 0 ? write.ifMissing() : write.ifVersion(seen));
         } catch (StoreException e) {
@@ -2768,10 +2813,10 @@ final class InternalCore<K, V> {
         });
     }
 
-    // what one read found: the values found, the version seen per key still to load, and the epoch before it (theirs
-    // in L1)
+    // what one read found: the values found, the version seen per key still to load, the epoch before it (theirs
+    // in L1) and the invalidateAlls heard of by then
     private record BulkRead<K, V>(Map<InternalKey<K>, InternalValue<V>> result, Map<InternalKey<K>, Long> toLoad,
-                                  int epoch) {
+                                  int epoch, int clears) {
     }
 
     // the store step before the source; null if the store does not answer. checked: keys remembered absent while the
@@ -2780,6 +2825,7 @@ final class InternalCore<K, V> {
     private @Nullable BulkRead<K, V> readAll(Set<InternalKey<K>> internalKeys, Set<InternalKey<K>> checked,
                                              BulkOutcome<K, V> outcome) {
         int readEpoch = epoch.get();
+        int readClears = clears.get();
         Map<String, Row> rows;
         long sentAt = currentTime();
         try {
@@ -2809,7 +2855,7 @@ final class InternalCore<K, V> {
         }
         stats.add(Counter.STORE_HIT, result.size());
         stats.add(Counter.STORE_MISS, toLoad.size());
-        return new BulkRead<>(result, toLoad, readEpoch);
+        return new BulkRead<>(result, toLoad, readEpoch, readClears);
     }
 
     // the store step after the source: one conditional write; fills the result and returns the keys to start over
@@ -2851,7 +2897,21 @@ final class InternalCore<K, V> {
         extras.forEach(this::reserve);
         Set<String> conflicts;
         long sentAt = currentTime();
+        // an invalidateAll since the read, checked as for a single load (see writeLoaded): nothing is written, the
+        // requested values go to the caller held unconfirmed, as when the store does not answer, so that the first read
+        // checks them (the store has none of them), and the extras are dropped. Not loaded again one by one, which
+        // would call the source once per key of a bulk load
         try {
+            if (clears.get() != read.clears()) {
+                stats.add(Counter.CONFLICT, values.size());
+                values.forEach((hash, value) -> {
+                    InternalKey<K> internalKey = written.get(hash);
+                    if (toLoad.containsKey(internalKey)) {
+                        result.put(internalKey, valueAt(value, InternalVersion.UNCONFIRMED, UNCONFIRMED));
+                    }
+                });
+                return List.of();
+            }
             try {
                 WriteResult outcome = writes.isEmpty() ? WriteResult.allApplied()
                         : guard.write(() -> store.write(writes));
@@ -2939,6 +2999,7 @@ final class InternalCore<K, V> {
         // full one: a read through the store (getIfPresent) installs after it read, with no future in L1 a clear would
         // remove, so a value it read before the cut-off would stay trusted (found by InternalInterleavingTest)
         epoch.incrementAndGet();
+        clears.incrementAndGet();
         revalidateAfter(store.clockAllowance(), true);
         return true;
     }
@@ -3091,6 +3152,7 @@ final class InternalCore<K, V> {
         stats.increment(Counter.GAP);
         // the epoch first: a load recording an absence after the set was cleared then sees the new epoch
         int revalidating = epoch.incrementAndGet();
+        clears.incrementAndGet();
         if (absences != null) {
             absences.invalidateAll();
         }
@@ -3850,6 +3912,7 @@ final class InternalCore<K, V> {
             stats.increment(Counter.SOURCE_RELOAD);
             // the epoch before the source, the value's in L1
             int reloadEpoch = epoch.get();
+            int reloadClears = clears.get();
             return heldFuture(call(() -> reloader.reload(key.key(), oldValue.value())).thenApplyAsync(reloaded -> {
                 if (reloaded == null) {
                     try {
@@ -3868,8 +3931,16 @@ final class InternalCore<K, V> {
                     Write write = basedOn(valueWrite(key, reloaded, version,
                             remaining(Current.held(oldValue, reloadEpoch))), oldValue.version());
                     long sentAt = currentTime();
+                    // an invalidateAll since the refresh began counts as a write elsewhere, as for a load (see
+                    // writeLoaded): it leaves the row's version as it is, so the condition alone would let the value
+                    // land after it
                     try {
-                        applied = writeConditionally(write);
+                        if (clears.get() != reloadClears) {
+                            stats.increment(Counter.CONFLICT);
+                            applied = REFUSED;
+                        } else {
+                            applied = writeConditionally(write);
+                        }
                     } catch (StoreException e) {
                         return InternalValue.written(reloaded, InternalVersion.UNCONFIRMED, UNCONFIRMED, write, sentAt)
                                 .bind(key);
