@@ -448,18 +448,6 @@ instance's store, synchronization and maintenance activity. Caffeine's stats cou
 and a load, so their `hitRate()` is the rate of local hits and their load counts and times include the store reads; the
 distributed stats count these values as `storeHitCount`, and the calls to the source alone as `sourceLoadCount`.
 
-### Integrations
-
-An integration connects the caches to a framework, so that the framework builds, uses or monitors them as it does its
-own. The framework is an optional dependency, like the drivers; each integration's details say what it covers and which
-versions it needs:
-
-| Framework     | Integration                                                                      | Details                                                                                                               |
-|---------------|----------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------|
-| Spring        | `DistributedCaffeineCacheManager`, `DistributedCaffeineCacheMeterBinderProvider` | [Spring integration](src/main/java/io/github/oberhoff/distributedcaffeine/integration/spring/README.md)               |
-| Micrometer    | `DistributedCaffeineMetrics`                                                     | [Micrometer integration](src/main/java/io/github/oberhoff/distributedcaffeine/integration/micrometer/README.md)       |
-| OpenTelemetry | `DistributedCaffeineTelemetry`                                                   | [OpenTelemetry integration](src/main/java/io/github/oberhoff/distributedcaffeine/integration/opentelemetry/README.md) |
-
 ### Settings by goal
 
 Which setting serves which goal; the rest can stay at their defaults:
@@ -486,6 +474,17 @@ Which setting serves which goal; the rest can stay at their defaults:
 Caffeine's `expireAfter(...)` can't expire a value with a validity of its own, such as a token: it drops only the local
 copy, and the next read finds the value in the store again. The store's `expireEverywhereAfter(...)` does: the store
 serves the value no longer after its time, and every instance drops its copy then.
+
+### Integrations
+
+An integration lets a framework build, use or monitor the caches like its own. The framework's dependencies are
+optional, like the drivers; each integration's details say what it covers and which versions it needs:
+
+| Framework     | Integration                                                                      | Details                                                                                                               |
+|---------------|----------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------|
+| Spring        | `DistributedCaffeineCacheManager`, `DistributedCaffeineCacheMeterBinderProvider` | [Spring integration](src/main/java/io/github/oberhoff/distributedcaffeine/integration/spring/README.md)               |
+| Micrometer    | `DistributedCaffeineMetrics`                                                     | [Micrometer integration](src/main/java/io/github/oberhoff/distributedcaffeine/integration/micrometer/README.md)       |
+| OpenTelemetry | `DistributedCaffeineTelemetry`                                                   | [OpenTelemetry integration](src/main/java/io/github/oberhoff/distributedcaffeine/integration/opentelemetry/README.md) |
 
 ## Remarks
 
@@ -529,14 +528,18 @@ serves the value no longer after its time, and every instance drops its copy the
   write only if the value they decided on is still current, and decide again otherwise.
 * **Loads:** shared within an instance only, as in Caffeine. Instances missing the same key at once each call the
   source; the value written first is kept, and the others return it.
-* **Invalidating everything:** operations still running on other instances can write after `invalidateAll()`.
+* **Invalidating everything:** an operation still running on another instance can write after `invalidateAll()` if
+  the `invalidateAll()` reaches that instance only after the write.
   <details><summary>Details</summary>
 
-  `invalidateAll()` is not atomic with operations already running on other instances. Two kinds can write their result
-  after it: a load that read the source before it, and an atomic `asMap()` method (`compute`, `merge`, `replace`, ...)
-  that decided on a value present before it. Such a result may even be older than a write made before the
-  `invalidateAll()`; it stays until the key is written again or expires in the store. Caffeine, too, leaves
-  loads in flight during `invalidateAll()` undefined.
+  On the instance that calls it, an atomic `asMap()` method is atomic with `invalidateAll()`, and a load or a refresh
+  writes nothing it based on a value from before it, unless that write was already on its way to the store. On another
+  instance the same holds once the `invalidateAll()` has reached it, usually within milliseconds. An operation there that writes
+  before then can keep its result: a load that read the source before the `invalidateAll()`, or an atomic `asMap()`
+  method (`compute`, `merge`, `replace`, ...) that decided on a value present before it. Such a result may even be older
+  than a write made before the `invalidateAll()`; it stays until the key is written again or expires in the store. With
+  `DistributionMode.NONE` the `invalidateAll()` never reaches the other instances, so this holds for all their
+  operations running at the time. Caffeine, too, leaves loads in flight during `invalidateAll()` undefined.
   </details>
 * **Refresh:** `refreshAfterWrite` counts from when an instance got its copy, so a value is refreshed at an age of up to
   twice the duration. Instances refreshing a key at once each call the loader; the first result written wins.

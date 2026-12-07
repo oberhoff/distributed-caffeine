@@ -176,6 +176,8 @@ acted on if it recurs. Done items move to History ("Built from the list of later
 
 ### Robustness
 
+*Next:* none decided (an `invalidateAll` during a load built 2026-12-05, see History).
+
 *Watch:*
 - **MySQL 26 latest, `CaffeineParity`** (nightly 2026-11-23, run 45136195621): seeds 7 and 8 lost a key after a
   conditional write; green on rerun, not reproduced locally in 7 runs on the same 26.10.0 image with JDK 25. If it
@@ -238,8 +240,9 @@ acted on if it recurs. Done items move to History ("Built from the list of later
 *Parked:*
 - the repair of loads, refreshes and atomic map methods racing `invalidateAll` (see "`invalidateAll`
   by the store's time", the repair): built and reverted 2026-11-05; options B (no hot path, a read per atomic
-  method) and C (the control row checked in the store's write, free on Redis) recorded there. Accepted until a user
-  needs it, as Caffeine (loads), Redis, Hazelcast and FusionCache accept it for loads;
+  method) and C (the control row checked in the store's write, free on Redis) recorded there. Narrowed since
+  2026-12-05 to the delivery delay (an `invalidateAll` during a load counting as a removal, see History); the rest
+  accepted until a user needs it, as Caffeine (loads), Redis, Hazelcast and FusionCache accept it for loads;
 - size pruning in place instead of a silent delete (recorded 2026-10-29, for a later discussion; the silent delete
   was kept with a grace for young rows, see "In-memory store profiles", dimension 0, which leaves only a load
   slower than the grace): a pruned row keeps a marker, no value, state expired, at
@@ -316,6 +319,11 @@ acted on if it recurs. Done items move to History ("Built from the list of later
   transaction-aware classes by name (brittle, incomplete, unusual among comparable libraries).
 
 *On demand:*
+- the property test's deterministic mode delivering messages, and running other operations, during a load's source
+  call (recorded 2026-12-05): today each operation runs to completion and messages arrive between operations, so no
+  race between a load and a message (a removal, a write or a clear elsewhere, a gap) is ever produced there, only in
+  the threaded mode, which cannot check them exactly. Would give every such race random, replayable coverage, the
+  narrowing of 2026-12-05 included; changes every seed's replay and the simulation's core, so a decision of its own;
 - Redis `WAIT` as an opt-in (recorded 2026-11-02, left as it is by the user's choice, not to be forgotten): after
   each write, wait for N replicas (`withReplicaAcknowledgement(1, timeout)`), a write fewer confirm failing as
   outcome unknown. Narrows, not closes, the window in which a failover loses acknowledged writes (MongoDB writes
@@ -552,9 +560,12 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   extension in JVM mode only, against Quarkus 4's build-time services (`CacheManagerInfo`); native images later, if at
   all (Fory generates code at runtime, and each driver has its own native configuration). Before designing it, read how
   `quarkus-redis-cache` and Redisson's extension implement the backend;
-- **a Hibernate `RegionFactory`** in `...integration.hibernate`: Hibernate's own plug-in point for its second-level
-  cache, which calls `get`, `put`, `remove` and `clear` with eternal or fixed expiry, all of which the library keeps
-  across instances; the first of the integrations per framework once asked for;
+- **a Hibernate `RegionFactory`** in `...integration.hibernate` (see "Hibernate `RegionFactory`", designed
+  2026-12-04): Hibernate's own plug-in point for its second-level cache, its soft locks one atomic `compute` each, a
+  region cleared by its `invalidateAll`; the first of the integrations per framework once asked for;
+- **the invalidation epoch** (`DistributedPolicy.Store#epoch()`, see "Hibernate `RegionFactory`", proposed
+  2026-12-05): this instance's count of clears (the core's since change 1 of "Narrowing the race by the epoch"),
+  exposed opaque, for code validating its writes against `invalidateAll`; built with the Hibernate integration, or on its own when a user asks to guard writes of their own;
 - **a Micronaut integration** in `...integration.micronaut`, once asked for (see "Integrations", "Micronaut"): a
   `SyncCache` per configured cache, built through Micronaut's compile-time annotation processor in this library's
   build, Micronaut optional;
@@ -2096,6 +2107,88 @@ complex"), the race accepted and documented in the README. To close it fully, if
   accepted); the property test's freshness oracle allows every value the source held before an `invalidateAll`; the
   README says so. Closing it: `pruneTombstones` sparing hidden rows for the prune grace, an SPI change in every
   adapter that narrows the race without ending it.
+
+**Narrowing the race by the epoch (analyzed 2026-12-05; change 1 built the same day).** Two changes to the
+core, each judged on its own merits, without the Hibernate integration that raised them (see "Hibernate
+`RegionFactory`", the invalidation epoch). The core's epoch moves on every cut-off this instance makes or learns of
+and on every gap (`invalidateAll()`, the backdated cut-off, an announced control row, `gap()`), and once more after the
+store clock's allowance, to distrust what was installed meanwhile; checked in `InternalCore`.
+
+*1. An `invalidateAll` during a load counts as a removal of the key (decided 2026-12-05, built the same day).* Until
+this change, a load whose basis an `invalidateAll` overtook still wrote: `ifMissing` (or `ifVersion`) finds the key as
+it was, an `invalidateAll` writing no row per key, so a value read from the source before it landed after it. A
+per-key removal during the load is a conflict (its tombstone refuses the write), and the load starts over, three
+attempts at most, then its value goes to the caller uncached ("The uncached load"); the near caches of Hazelcast and
+Infinispan, Redis's client-side caching and memcache's leases treat an invalidation during a fetch the same way. Now an
+`invalidateAll` since the decision's basis counts the same, in every write that decides on a basis:
+- **The count of clears** (`InternalCore#clears`): moved by this instance's own `invalidateAll` (before its control
+  row), by an announced control row and by a gap (which may have lost one). Not the epoch: it also moves where nothing
+  was cleared (one allowance after an `invalidateAll`), and a load straddling that move would start over in vain, which
+  changed results and stats against Caffeine (found by the parity tests on every store but MariaDB and MySQL). The
+  backdated cut-off of this instance does not move it: its cut-off lies before its mark, so a load writing after it
+  keeps its value anyway ("Refill while serving"); announced, it moves the count, as the message does not tell the
+  kind, restarting a few loads in vain.
+- **Loads** (`writeLoaded`, so `get` with a loader and `computeIfAbsent`): the count taken before the store read
+  compared before the conditional write; moved, the conflict path (read again, load again, uncached after the
+  attempts).
+- **Refreshes** (`asyncReload`, deciding on the held value): moved, the branch for a write elsewhere (the refresh
+  answers what the store holds now, or nothing).
+- **Bulk loads** (`writeAll`): moved, nothing is written; the requested values go to the caller held unconfirmed, as
+  when the store does not answer, so the first read checks them, and the unasked extras are dropped. Not loaded again
+  one by one, which would call the source once per key.
+- **The atomic map methods** (`update`: `compute`, `computeIfPresent`, `merge`, `replace` and their kin): the count
+  taken before the basis was read (or, for a trusted held copy, before it was found: trusted means no clear since it
+  was held) compared before the conditional write; moved, a fresh read and a new decision, as after a conflict. They
+  hold the clear lock's shared side from decision to commit already, so this instance's own `invalidateAll` falls
+  before the decision or after the write.
+- **Loads take no lock.** Three ways were tried and each failed a test: waiting for the shared side deadlocks (a
+  remapping holding it may wait for the load, and an `invalidateAll` waiting for the exclusive side blocks new shared
+  holders); taking it without waiting and loading again when refused spins until the `invalidateAll` is done (the
+  model checker's livelock); answering uncached when refused lets a `get` answer a value the cache then does not hold
+  after a write it did not see (the linearizability stress test). Hence the count moving *before* the control row:
+  a load checking it after that sees the move; one that counted after it also read the source after it.
+- **What it closes:** every race with another instance's `invalidateAll` whose message arrived before the write, and
+  with this instance's own except a load whose write is already on its way when the control row is written (a store
+  round trip). **What stays open:** that round trip, and another instance's `invalidateAll` whose message is still on
+  its way at the write (the conditional write does not read the control row; closing both is option C above). The
+  window shrinks from the whole load (the source's time and two store round trips) to the delivery delay, so the
+  guarantee stays partial, stated as such: "a load or update racing an `invalidateAll` leaves no value from before it,
+  unless the `invalidateAll` reaches this instance only after the write".
+- **Robustness:** no new thread, lock or store call, one counter; the existing conflict path with its bound of three
+  attempts, so a storm of `invalidateAll`s ends in uncached loads, as a storm of removals does. Unlike the repair of
+  2026-11-05 it never deletes or tombstones anything: it only declines a write, so no confirmed write can be lost, the
+  flaw the property test found then.
+- **Performance:** one volatile read per conditional write. Extra source calls only for loads in flight while the
+  count moves, which is rare (an `invalidateAll` or a gap) and bounded by the loads in flight.
+- **Tests:** `InternalInvalidateAllRaceTest`'s disabled tests run the other instance's `invalidateAll` inside the
+  conditional write, before its message can arrive, the case left open, so they stay disabled; the tests "heard of
+  before the write" run it inside the source or the remapping and wait until this instance heard of it (a load, this
+  instance's own `invalidateAll`, a refresh, `computeIfAbsent`, `compute`, `computeIfPresent`, `merge`, a bulk load).
+  The property test's freshness oracle still allows every value from before an `invalidateAll`: it cannot check the
+  narrowing (tried 2026-12-05, each against a mutant with the checks disabled). Its deterministic mode runs each
+  operation to completion and delivers messages between operations, so no load hears of a clear between its source
+  read and its write, the one interleaving that matters (14,700 mutant cases, none failing); its threaded mode
+  produces it but cannot tell it from the window left open (a clear between the core's check and the write), an exact
+  check failing there for nothing. The race tests force that interleaving and fail without the change.
+- **Verdict: a real improvement on its own, modest,** for every user of `invalidateAll`, at no measurable cost and
+  without new robustness risk: it makes an `invalidateAll` behave as the per-key removal already does and shrinks the
+  race to the delivery delay (a store round trip for this instance's own). The README's caveat narrows accordingly.
+
+*2. A read reporting a newer cut-off moves the epoch (not proposed on its own).* Reads carry the control row, so a
+read can reveal another instance's `invalidateAll` before its message arrives. Today that read hides the older rows
+(itself correct); the epoch moves only when the message comes. Moving it on the read too would mean applying the
+control row on a second path besides the message (clearing or revalidating L1, `controlVersion` so that the later
+message counts as applied, the kind of cut-off, the clock's allowance), in the most delicate part of the core; and
+whether a read result carries the control row's version, not only the ages compared, is to be checked.
+- **What it would gain without an epoch consumer: almost nothing.** Loads read before the source, not between source
+  and write, so it does not narrow change 1's window (only option C does). The reads that would reveal the cut-off are
+  already correct by themselves (hidden rows). Held copies are dropped by the message within the delivery delay; the
+  read would drop them a few milliseconds sooner, and only on an instance that happens to read the store in that
+  window, while hot-path reads do not read the store at all.
+- **What it gains with one:** a consumer checking the epoch after a read, as the Hibernate integration's
+  `putFromLoad` does inside its `compute`, catches a clear not yet delivered.
+- **Verdict:** a robustness risk (a second path applying control rows) for a gain only an epoch consumer sees; tied to
+  the Hibernate integration and optional there, not built on its own.
 
 **Compared.**
 
@@ -6148,7 +6241,7 @@ integrations (a Quarkus extension, native images) only on explicit demand, their
 |------------|---------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Spring     | a runtime interface (`CacheManager`, `Cache`) any bean implements                                             | light: built (`DistributedCaffeineCacheManager`), nothing special in the build                                                                               |
 | Micronaut  | caches are beans: `micronaut-cache-core`'s `SyncCache`/`AsyncCache` per named cache, found by name at runtime | light at runtime; the package compiled with Micronaut's annotation processor (its DI is resolved at compile time), Micronaut an optional dependency, one jar |
-| Hibernate  | a runtime SPI (`RegionFactory`)                                                                               | moderate: Hibernate's region and access-strategy model                                                                                                       |
+| Hibernate  | a runtime SPI (`RegionFactory`)                                                                               | heavy: access strategies of its own (Hibernate's lock is per JVM), about 2–3× Spring's code, more in tests (see "Hibernate `RegionFactory`")                 |
 | Quarkus    | build-time registration of cache backends                                                                     | an extension: a runtime and a deployment module, following Quarkus's internals                                                                               |
 | Jakarta EE | JCache only                                                                                                   | none: the JCache provider is on demand                                                                                                                       |
 
@@ -6185,6 +6278,271 @@ through its API, the same position as this library. Broad framework coverage com
 platform (Redisson: Spring, Micronaut, Quarkus; Hazelcast: Spring, Micronaut's modules, a Quarkus client extension,
 JCache), each with a team maintaining those modules; matching JetCache needs nothing more, matching them would mean
 taking on a vendor's maintenance.
+
+### Hibernate `RegionFactory` (designed 2026-12-04, not built; on demand)
+
+*Checked 2026-12-04 against the sources of Hibernate ORM 7.4.17 and 8.0.0.CR2 (the cache SPI the same in both, 8.0
+adding nullness annotations) and of the native integrations of Infinispan (`infinispan-hibernate-cache-commons`
+16.3.2), Hazelcast (`hazelcast-hibernate53` 5.2.0) and Redisson (`redisson-hibernate-7` 4.8.0); to check again
+against the Hibernate version current when it is built.* The design answers what every distributed provider must: how
+the soft locks of `READ_WRITE` stay correct across instances, how a region is cleared, which clock the timestamps
+come from, and what a transaction can rely on.
+
+**What the others do (read in their sources).**
+- **Redisson and Hazelcast** use Hibernate's support classes (`EntityReadWriteAccess` and its siblings) over a
+  `DomainDataStorageAccess` whose `putIntoCache` is a plain map put (`RMapCache#fastPut`, `IMap#put`). Their soft locks
+  are therefore atomic per JVM only (below). Both take the timestamps from a shared clock: Redisson from a Lua script
+  keeping a counter in Redis at `max(local time, last + 1)`, a round trip per `nextTimestamp()`; Hazelcast from its
+  cluster time. Redisson keeps no local copies in its Hibernate integration; Hazelcast's local region factory keeps
+  them in a Caffeine of its own (shaded) and invalidates them by messages, asynchronously.
+- **Infinispan** writes its own access delegates: no soft locks in the cache, but a `PutFromLoadValidator` per node
+  (a load registers before it reads the database and may put only if no invalidation of its key or region began
+  meanwhile; a put without registration, a "naked put", is refused when its transaction's `nextTimestamp()` is not
+  after the last invalidation's end) and invalidations sent to every node synchronously (an RPC awaiting the others'
+  answers, begun before the database is changed and ended after the commit).
+
+**Regions as caches.** One `DistributedCache` per region and kind of data (entities, collections, natural ids, query
+results, timestamps), named after the region, as the Spring integration names caches; its keys hashed with a
+`HashProvider` for Hibernate's `CacheKeyImplementation` (entity name, id, tenant), its values Hibernate's disassembled
+entries, serializable by design. Each region thereby has a control row of its own, which makes clearing it O(1).
+Distribution modes per kind: `INVALIDATE` for entities, collections, natural ids and query results (a write drops the
+other copies, the next read fetches the row); `UPDATE` for timestamps, read by every cached query and so better
+replaced than missed.
+
+**Why not Hibernate's support classes.** `RegionFactoryTemplate` builds the access strategies on a
+`DomainDataStorageAccess` (`getFromCache`, `putIntoCache`, `removeFromCache`, `evictData`, `contains`).
+`AbstractReadWriteAccess` stores the soft locks as ordinary values (`Item`, `SoftLockImpl`) and makes each
+read-check-write atomic with a `ReentrantReadWriteLock` of the JVM: across instances two of them interleave, one
+instance overwrites the other's lock, and a stale load lands over a lock. Redisson, Hazelcast and `hibernate-jcache`
+all inherit that. So this integration implements `EntityDataAccess`, `CollectionDataAccess` and `NaturalIdDataAccess`
+itself, as Infinispan does, each step one atomic map method.
+
+**The soft locks: one `compute` per step.** `asMap().compute(...)` is atomic across instances (see "`asMap()` compute
+methods read through L2"): it reads the row from the store, never from a held copy, writes conditionally on the
+version read, and on a conflict reads again and retries. Hibernate's protocol (`AbstractReadWriteAccess`,
+`EntityReadWriteAccess`) maps onto it step by step, its rules kept exactly; the values are two records of the
+integration's own, `Entry(value, version, timestamp)` and `Lock(owner, id, count, concurrent, timeout,
+unlockTimestamp, version)`:
+- **`lockItem`**, before the statement changes the row in the database: `compute` turns a missing value into a new
+  `Lock`, an `Entry` into one carrying its version, and a `Lock` into the same lock with the count raised, marked
+  concurrent and its `timeout` renewed (`nextTimestamp() + timeout`). Hibernate hands the second locker the same lock
+  (same owner and id), so either can unlock it. Readers on every instance miss from then on and go to the database,
+  and every `putFromLoad` is refused: the row in the store is the lock, whichever instance holds which copy.
+- **`afterUpdate`**, after the commit: `compute` replaces the caller's lock with the new `Entry` (timestamp
+  `nextTimestamp()`), unless the lock was taken concurrently, in which case it only lowers the count (two writers, the
+  second's value unknown to the first: the row stays a lock). **`afterInsert`** writes the `Entry` only into a missing
+  value. `insert` and `update`, inside the transaction, write nothing.
+- **`unlockItem`**, after a rollback and for collections: `compute` lowers the count; at zero the `Lock` stays, with
+  `unlockTimestamp = nextTimestamp()`. A lock that is gone or not the caller's becomes a fresh `Lock` unlocked now and
+  timing out `timeout` later (Hibernate's `handleLockExpiry`).
+- **`putFromLoad`**: `compute` writes the loaded `Entry` (timestamp: the session's caching timestamp) into a missing
+  value, an `Entry` whose version is older than the load's (an `Entry` without a version is never replaced by a load),
+  or a `Lock` that has timed out (`start > timeout`) or, released (count zero), is older than the load: by version, or
+  without one by `start > unlockTimestamp`. `start` is the session's caching timestamp, taken by
+  `CacheTransactionSynchronization#transactionJoined` when the session joins its transaction. With minimal puts and no
+  version, a present value is kept. `get` answers only an `Entry` written before `start`.
+- **`remove`** leaves a lock in place; **`removeAll`** does nothing for `READ_WRITE` (see "Clearing a region").
+- **The function may run twice** after a conflict; every step above is a pure function of the value read, as
+  `compute` requires. The lock's `count` and `concurrent` live in the stored value, not in a JVM's object, which is
+  what makes them hold across instances.
+- **A crashed instance** leaves its locks behind: they time out after `timeout` (Hibernate's default 60 s), the keys
+  answered by the database meanwhile. Lock rows expire in the store a little after their `timeout`
+  (`DistributedExpiry` per value), so none outlives its purpose.
+- **Store bounds.** A lock pruned by the store's maximum size would let a stale load in, as an evicting cache does
+  with Hibernate everywhere; regions with `READ_WRITE` run without the store's `withMaximumSize(...)`, and the
+  integration's README says so.
+
+**Timestamps from the store's clock.** Every rule above compares timestamps written on one instance (an `Entry`'s,
+a lock's `timeout` and `unlockTimestamp`) with a session start on another; with each instance's own clock the
+comparison is off by their skew, which for unversioned entities and collections decides whether a stale load lands.
+Hibernate asks of `nextTimestamp()` only that it increase (its `SimpleTimestamper`: milliseconds shifted left by 12
+bits, a counter in the low bits; the timeout 60 s in those units), and Redisson and Hazelcast both take it from a clock
+shared by the instances. Here: the store's time, read as `markStore()` reads it, kept as an offset to the instance's
+monotonic clock and renewed periodically, and `nextTimestamp()` that offset applied, never below its last value. One
+store read per renewal rather than per call (Redisson's choice), the remaining error half a round trip plus the
+drift between renewals, milliseconds against a timeout of a minute. Versioned entities (`@Version`) are decided by
+their versions regardless.
+
+**Clearing a region.** Hibernate clears a region when the application evicts it (`Cache#evictEntityData` and the
+like) and around bulk operations (an HQL `update` or `delete`, a native query naming the tables;
+`BulkOperationCleanupAction`): `lockRegion` and `removeAll` before the statement, `unlockRegion` after the
+transaction completes. For `READ_WRITE`, `lockRegion` returns nothing and `removeAll` does nothing, so the region is
+cleared once, after the completion (`unlockRegion` calls `evictAll`); `NONSTRICT_READ_WRITE` and `READ_ONLY` clear it
+before and after. Each clear is the region's `invalidateAll()`: one write of its control row, O(1) whatever the size,
+every instance's copies dropped within the delivery delay (see "`invalidateAll` by the store's time, hidden on
+read"). Two races stay open in Hibernate's design:
+- **A load racing the bulk operation:** a session that read the database before the commit and puts after the clear
+  writes a stale value. Hibernate's `get` and `putFromLoad` are separate calls, so the read of the cache and the write
+  of the load cannot be one conditional write (option C of the `invalidateAll` repair would not reach it).
+- **Locks dropped by the clear:** the cut-off hides lock rows too, so a stale load for a locked key can land.
+Both are closed by Infinispan's rule for naked puts: `putFromLoad` refuses a load whose session began before the
+region's last clear as this instance knows it (its own, or the `INVALIDATED_ALL` message of another). Open only for
+the delivery delay of the clear's message, the bound every change here has. How the instance knows it:
+
+**The invalidation epoch: an accessor in the core (proposed 2026-12-05, not built).** The core keeps a count of the
+clears this instance made or heard of (`InternalCore#clears`, built 2026-12-05 for its own loads, change 1 of
+"Narrowing the race by the epoch"): moved by its own `invalidateAll()` before the control row, by an announced control
+row and by a gap. One method on the store view exposes it, opaque and per instance as `Mark` is, a getter over state
+the core keeps anyway. Not the core's epoch, as first proposed: that also moves where nothing was cleared (once more
+after the store clock's allowance, to distrust what was installed meanwhile, and on this instance's backdated
+cut-offs), so a `putFromLoad` checking it would refuse loads in vain after every clear; the core's own loads did exactly
+that until the parity tests caught it:
+
+```java
+interface Store<K, V> {
+    /** This instance's present point in its sequence of clears (its own invalidateAll, announced ones, gaps). */
+    Epoch epoch();
+}
+
+/** A point in one instance's sequence of invalidations: opaque, never compared with another instance's. */
+interface Epoch {
+    /** Whether this instance invalidated, learned of an invalidation or missed messages since it was taken. */
+    boolean invalidatedSince();
+}
+```
+
+The integration takes the epoch in `transactionJoined` (its own `CacheTransactionSynchronization`) and checks it
+inside `putFromLoad`'s `compute` function, after the core's read, returning the current value unchanged (nothing
+written) when it moved. Its properties:
+- **No clock:** a count of events, not a time, so neither skew nor the store-clock offset enters; it replaces the
+  per-region time of the last clear.
+- **Conservative where it cannot tell:** gaps count (after lost messages the instance cannot tell whether it missed a
+  clear), and so does every announced cut-off, its message not telling a full one from a backdated one: a few loads
+  refused that could have been kept, never a stale one let through. This instance's own backdated cut-offs
+  (`invalidateAllBeforeMark`, `invalidateAllOlderThan`) do not count: their cut-off lies before the mark, so a write
+  after them keeps its value anyway ("Refill while serving").
+- **Checked after the read:** only the moment between the core's read and its conditional write stays open, and
+  nothing at all if a read reporting a newer cut-off moved the count too (to check in the code: the triggers above
+  include no read).
+- **Inside an atomic method, never a load:** `putFromLoad` checks it in its `compute`, which holds the clear lock's
+  shared side from decision to commit, so this instance's own clear falls before the check or after the write. A load
+  cannot do the same: change 1 tried three ways to let loads take the lock, and each failed a test (a deadlock with a
+  remapping waiting for the load, a livelock when refused loads loaded again, a `get` answering a value the cache did
+  not hold when refused loads answered uncached). Whatever needs a load atomic with an `invalidateAll` must get it from
+  the store (option C of the repair, the control row checked in the conditional write), not from the instance.
+- **Without it** (no core change at all): a marker key per region, written after each clear with the clear's
+  store-derived timestamp, read before each `putFromLoad` (mostly from the local copy) and compared with the session's
+  start; within the same delivery delay, at the cost of an extra key and read, and of a reserved key the integration
+  must hide from statistics, size and iteration. The integration can be built either way.
+
+**A feature of its own?** It can be built and released on its own: an interface, a method and a few lines exposing
+state the core keeps, with no dependency on Hibernate. Its general use is cache-aside code that reads a source outside
+the cache and writes the result: taking the epoch before the read and checking it in a `compute` before the write
+keeps a value read before an `invalidateAll` out of the store, the racing load that "`invalidateAll` by the store's
+time" accepts, closed for that code by its own choice. No user has asked for that, and Hibernate is its one known
+consumer, so it is built with the integration, or on its own when a user asks to guard writes of their own. The
+core's own loads use the count already: see "Narrowing the race by the epoch" in "`invalidateAll` by the store's time"
+(an `invalidateAll` during a load counting as a removal: built 2026-12-05, narrowing the race to the delivery delay
+and, for this instance's own clears, to a store round trip; a read moving the count: only with a consumer).
+
+**Local copies: the delivery window.** After a commit, another instance serves its copy of the old `Entry` until the
+invalidation reaches it (the delivery delay, milliseconds as a rule), so a session starting on it after the commit
+can read the old entity; the store itself never serves it. Hazelcast's local region factory has the same window;
+Redisson's integration has none, holding no local copies (a round trip per read); Infinispan closes it by invalidating
+synchronously, the commit waiting for every node. Synchronous delivery (writes waiting for the other instances'
+acknowledgement) is a mechanism this library does not have and the complexity budget argues against. If a user needs
+the window closed: a setting per region whose reads go to the store (Redisson's position, a key lookup still cheaper
+than the database's query), the local copies kept for the other regions.
+
+**The query cache and the timestamps region.** A query's results are stored with the session's caching timestamp
+(`QueryResultsCacheImpl`); before answering them Hibernate checks each table ("space") in the timestamps region, and
+a space updated at or after that timestamp makes the results stale. `preInvalidate` sets a space ahead
+(`nextTimestamp() + timeout`) before a statement and `invalidate` sets it back to the present after the completion:
+plain `put`s, the second lowering the first on purpose, so a "never backwards" merge would be wrong. **A space missing
+from the region counts as up to date** (`TimestampsCacheEnabledImpl#isSpaceOutOfDate`), so the timestamps region must
+never lose a row while query results that predate it live: no store maximum size and no expiry for it, and a clear of
+it followed by a clear of the query results. A missing local copy is harmless (the read goes to the store).
+
+**Transactions.** The cache never takes part in the database's transaction: `READ_WRITE` and `NONSTRICT_READ_WRITE`
+are Hibernate's asynchronous strategies, writing the cache before the statement (the lock) and after the completion
+(the value), never inside it. A rollback leaves the lock to `unlockItem`, so the old value is not served and the next
+load fills the key; a commit followed by a crash leaves the lock to its timeout. What the region keeps: no instance
+serves a value from before a committed change once the change's message reached it, and the store never holds one
+(per key exact; across a bulk operation within the delivery delay, see above).
+- **On the application's own PostgreSQL** (or MariaDB, MySQL), nothing changes: the adapter writes on connections of
+  its own, in auto-commit, and refuses one with an open transaction (`PostgresStore#requireNoTransaction`; a plain pool,
+  never a transaction-aware data source). That is what the asynchronous strategies need: the `Lock` commits at once and
+  is seen by every instance before Hibernate's `UPDATE` runs; written inside the transaction, it would stay invisible
+  to the others until the commit and protect nothing.
+- **Joining the transaction instead** (the entity row and the cache row committed together, `TRANSACTIONAL` in effect)
+  was considered and rejected, as for the adapters in general (see "A deadline of the core's own"): a rollback leaves
+  the writing instance's copy and version on a value that never existed, the others having heard of it; the cache
+  rows stay locked until the commit, and the timestamps region, one row per table updated by every writing
+  transaction, would queue the writers of a table behind each other; PostgreSQL's `now()` is the transaction's start,
+  so a long transaction's rows look older than they are against the `invalidateAll` cut-off; and it would work only
+  when the store is the very database Hibernate writes to.
+- **A pool of the cache's own** (the integration's README states it): sharing Hibernate's pool, a transaction holds its
+  connection and borrows a second for `lockItem`; with every connection held by transactions waiting for one, the pool
+  deadlocks until its connection timeout. A small separate pool, or a shared one sized with headroom.
+- **With JTA** (Jakarta EE), the container's data source enlists its connections, so the cache takes the non-JTA one
+  (`<non-jta-data-source>`) or a pool of its own; otherwise its writes inside a transaction fail loudly (the open
+  transaction refused, or the commit forbidden by the container).
+- **The same server's load:** a store in Hibernate's database still saves work (a lookup by key instead of the
+  query and its joins, most reads answered from the local copies), but misses and writes land on the server the
+  second-level cache relieves; a database of its own, even on the same server, keeps them apart.
+- **`READ_ONLY`:** `get` and `putFromLoad`, no locks; Hibernate refuses updates of the entities.
+- **`NONSTRICT_READ_WRITE`:** no locks; `update` removes the key inside the transaction and `afterUpdate` removes it
+  again after the completion; an insert caches nothing. A load racing the commit can land, as Hibernate documents.
+- **`TRANSACTIONAL`:** not offered. Hibernate's support class (`EntityTransactionalAccess`) writes the cache inside
+  the transaction (`insert`, `update`), correct only for a cache enlisted in it, which none of the stores' adapters is
+  (their connections are their own, even on the application's own PostgreSQL). Hazelcast maps the strategy onto that
+  class without enlisting, so a rolled-back change stays in its cache; Infinispan enlists for real, in its
+  transactional configuration.
+
+**Effort and open questions (estimated 2026-12-04).** Bigger than a thin integration: Spring's is 641 lines of main
+code and 1,037 of tests, Micrometer's 389 and 288, OpenTelemetry's 551 and 346. This one needs about 1,300–1,600 lines
+of main code (the `RegionFactory`; the domain data, query results and timestamps regions; access classes of its own
+for the three strategies over entities, collections and natural ids, the read-write logic in one base; the `Entry` and
+`Lock` records; the timestamper on the store's clock; the per-region record of clears; configuration per region; key
+hashing) and likely 3,000–4,000 of tests (the three layers below). Weeks, not days. Open before building:
+- **Many regions** (to measure first, since it may change "one cache per region"): Hibernate makes a region per cached
+  entity class by default, 50–200 caches in a usual application. Tables are shared between caches (a discriminator per
+  cache) and listening connections per database (see "Connection sharing: always per database"), but each cache's
+  own costs (its heartbeat, maintenance, feed subscription and worker) times a hundred and more are unmeasured.
+- **The store's clock as an offset:** `markStore()` reads it once; an offset renewed periodically is new code, in the
+  integration or in the core.
+- **Serialization of Hibernate's entries:** `ForySerializer` without class registration, to be tested with real
+  `StandardCacheEntryImpl` values and collection entries.
+
+**Tests: no TCK to pass.** Hibernate publishes none for cache providers (checked 2026-12-04 on Maven Central):
+`hibernate-testing` carries only `CachingRegionFactory`, a map-backed factory its own tests run against, and
+`hibernate-dialect-testkit` is for dialects; the JSR-107 TCK tests JCache providers, on one instance. Hibernate's cache
+tests live in its source repository; Infinispan and Hazelcast carry suites of their own (Infinispan's adapted from
+Hibernate's, with concurrency tests for stale reads across nodes; from knowledge), and the Jakarta Persistence TCK
+touches the shared cache only through `jakarta.persistence.Cache` on one instance. So the tests are ours, in three
+layers:
+1. **Hibernate's functional cache tests**, adapted to this `RegionFactory`: the access strategies, versions, minimal
+   puts, bulk operations and the query cache on one instance, Hibernate's rules kept. The nearest to a TCK.
+2. **Scenario tests across instances:** two or more `SessionFactory`s over one database and one store, on every
+   adapter's topologies, one per race the design closes: two writers locking one key, a load racing a commit, a load
+   racing a bulk clear, the lock of a crashed instance timing out, a space's row in the timestamps region never
+   missing while results that predate it live.
+3. **A property test with an oracle**, as `InternalPropertyTest`: random interleavings of transactions, loads,
+   rollbacks and clears across instances, checking the invariant of "Transactions" above (the store never holds a value
+   from before a committed change, no instance serves one once the change's message reached it); deterministic seeds
+   and simulated time make the delivery window reproducible. This layer backs the correctness claims of the comparison
+   below, which no one else's tests check.
+
+**Compared with the others** (the design against shipped products; from their sources as read above):
+
+|                                     | This design                                           | Infinispan                            | Hazelcast                                     | Redisson                               | `hibernate-jcache`     |
+|-------------------------------------|-------------------------------------------------------|---------------------------------------|-----------------------------------------------|----------------------------------------|------------------------|
+| `READ_WRITE` locks across instances | atomic (`compute` in the store)                       | atomic (validator, sync invalidation) | per JVM only                                  | per JVM only                           | per JVM only           |
+| Clearing a region                   | O(1), the control row                                 | O(n), cluster-wide                    | O(n), `evictAll`                              | O(n) in Redis                          | provider's `clear()`   |
+| Loads racing a bulk operation       | refused (Infinispan's rule)                           | refused                               | land                                          | land                                   | land                   |
+| Timestamps                          | the store's clock, an offset (ms error)               | per node, synchronous invalidation    | cluster time                                  | a Redis counter, a round trip per call | each JVM's clock       |
+| Reads                               | local copy                                            | local (invalidation mode)             | local (local factory) or the cluster          | a round trip each                      | provider's             |
+| Window after a commit               | the delivery delay; closable per region (store reads) | none (the commit waits)               | the delivery delay (local factory)            | none (no local copies)                 | provider's             |
+| Writes (`lockItem`, `afterUpdate`)  | a read and a conditional write, more on conflict      | a synchronous RPC to every node       | one put                                       | one put                                | one put                |
+| `TRANSACTIONAL`                     | not offered                                           | enlisted in JTA                       | offered, not enlisted (rollbacks stay cached) | not offered                            | not offered            |
+| To operate                          | the database already run                              | a cluster (embedded or servers)       | a cluster (embedded or servers)               | Redis                                  | the provider's         |
+| Maturity                            | not built                                             | WildFly's default                     | years in production                           | years in production                    | Hibernate's own module |
+
+Better on correctness (atomic locks, bulk races closed) and operations (no cluster, O(1) clears), on par with Infinispan
+there; worse where JTA or synchronous invalidation is needed, slower to write than a single put, and on a SQL store
+the timestamps region's row per table is a hot row (contention, and dead tuples on PostgreSQL) under query-cache-heavy
+writing, which a Redis store or an in-memory grid takes better. In short: the one `READ_WRITE` cache correct across
+instances and local-read fast, over the database already run.
 
 ### JCache provider (designed 2026-11-20, brought up to date 2026-12-01, not built; on demand since 2026-11-23)
 
@@ -8739,6 +9097,14 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
   for the other two bounds: `absences` already admits by W-TinyLFU, so a scan of one-off keys does not push out absences
   asked for again; `misses` is used once and only where a put decides, and merging it into `absences` would turn every
   miss into a negative hit;
+- **built 2026-12-05** (decided with the user the same day, from the Hibernate design): an `invalidateAll` during a
+  load counts as a removal of the key (see "Narrowing the race by the epoch" in "`invalidateAll` by the store's
+  time"). Loads, refreshes, bulk loads and the atomic map methods compare a count of clears (`InternalCore#clears`)
+  before their conditional write and take the conflict path when it moved; the race with an `invalidateAll` narrows
+  from the whole load to the delivery delay, a store round trip for this instance's own, closed only by option C.
+  Three designs failed a test on the way: the core's epoch as the count (parity tests), loads taking the clear lock
+  without waiting and loading again when refused (the model checker's livelock), and answering uncached when refused
+  (the linearizability stress test). The README's caveat narrowed with it;
 - **built 2026-12-04** (decided with the user, before its first release): the expiry per entry renamed to
   `DistributedExpiry` (and `InternalDistributedExpiry`, `InternalLinearizabilityDistributedExpiryTest`), and its
   methods no longer told a current time: `expireAfterCreate(key, value)`, `expireAfterUpdate(key, value,
