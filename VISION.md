@@ -351,6 +351,18 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   2026-12-08 (same section), a group's runs on one runner again: the reference, most medians within 2–8 %. It points
   at the topics below, the first two flaws of the measurement itself (both fixed the same day; the next run measures
   with them).
+  **What it is for from now on** (decided with the user 2026-12-08, after the fourth and fifth run): its first two
+  aims are met, a picture on Linux without Docker Desktop's VM and the bottlenecks (the topics below); the third,
+  following performance from run to run, it cannot serve: GitHub's runners came with at least four CPUs (AMD EPYC
+  7763, 9V74, 9V45, Intel Xeon 8573C and 6975P-C), and the fifth run's MongoDB group, on a faster Intel than the
+  fourth's, halved even the writes, which nothing had changed. So a change meant to affect performance is measured
+  within one run, against a yardstick in the same JVM, and only that ratio is read: the hit path against plain
+  Caffeine in one JMH run, the cache's store call against the store's own (the core's overhead), the variants of one
+  change alternating in rounds (`MongoReadPathExperimentTest`), later the alternatives on the same runner (below). Run
+  when such a change lands, not regularly. By default the experiments that serve that (`EndToEndBenchmark`, the miss
+  split, the hit path, the MongoDB read path, about half the time); those measured for decisions taken
+  (`StoreDeadlineBenchmark`, a deadline of the core's own not built; the refill; catching up after a gap) only with
+  the workflow's input `everything`.
 
 *Next, where the baseline points* (2026-12-08, the third run; in this order):
 - **The benchmarks run with JaCoCo's agent attached** (found 2026-12-08): Surefire's `argLine` carries the
@@ -417,6 +429,70 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   (Kvrocks), 6 against 2,979 (Dragonfly), the other thread counts of the same runs normal. In the fourth run Kvrocks
   did not stall, Dragonfly on its defaults did again (49 and 14 against 2,494): Dragonfly's own behaviour without
   `--lock_on_hashtags`, which its README section already advises (nothing to do in the library).
+
+*Next, after the parity test's policy variants and one poll per table* (decided with the user 2026-12-08, in this
+order; the benchmarks against the alternatives added the same day):
+- **MongoDB's propagation:** a write reaches another instance in about 1.5 ms at p50 on the Linux baseline, against
+  PostgreSQL's 0.33 ms. Part of it is the journal's flush, as change streams deliver only majority-committed writes
+  (nothing to cut: a weaker write concern makes delivery about 100 times later, see "Writes that do not wait"); how
+  the change stream cursor waits for the next event (its `getMore` round trips and their await settings) and the
+  core's handling may be the rest. Split it the way the read was (`MongoReadPathExperimentTest`): commit, cursor wait,
+  delivery to the core, applied in L1; then decide whether the adapter has anything to tune. **Investigated
+  2026-12-08** (`MongoPropagationExperimentTest`: writes as the store makes them, majority and journaled, and their
+  events on a plain change stream cursor read with `tryNext()` as `MongoWatcher` reads, the cursor awaiting 10, 100 or
+  1,000 ms per `getMore`; then the same split through two caches; locally, MongoDB 9): the event reaches the cursor
+  17–35 µs after the write returned (p99 about 200–300 µs), whatever the await time, so the server wakes the cursor
+  at the majority commit and nothing polls; with `w:1` it comes about 100 ms later (the journal's commit interval),
+  as `MongoSchema` says. Through two caches the holder drops its copy 86–91 µs after the writer's `put` returned, the
+  watcher's hand-off to the cache's worker and L1 about 60 µs of it. So the benchmark's propagation, counted from the
+  `put`'s start, is mostly the write itself (600–960 µs locally, about 1 ms on Linux: the majority commit and the
+  journal's flush, nothing to cut); after it MongoDB delivers as fast as PostgreSQL (about 55 µs on Linux). Nothing in
+  the adapter to tune. Open: Linux's third run left about 500 µs after the `put`'s return, not 90; likely the 4
+  shared cores (the server, the watcher and the worker waking on them), to measure in a run with the experiment in
+  the MongoDB group.
+- **The hit path apart from hashing:** a hit costs 137 ns against plain Caffeine's 53 (`String` keys, one thread, the
+  fourth baseline run, without JaCoCo); hashing the key into the 128-bit hash is about 33 of the 84 added
+  (`byBuiltIn` 86 ns), the core's other work on a hit the other 51: likely the trust check (epoch, feed state), the
+  `InternalValue` unwrapped, L1's variable expiry asked on every read (`InternalExpiry#expireAfterRead` and its time
+  left computed) also where neither `expireAfterAccess` nor a store expiry per entry needs it, the stats, and the
+  allocations (72 bytes per hit, 2026-11-20). Profile one hit first (JMH's allocation profiler and a CPU profiler),
+  then cut what the configuration does not need; a guess until then: 137 to 90–100 ns. Hashing itself only where its
+  bytes stay the same (the stored format is fixed: XXH3-128 over the key's natural bytes), for example a `String`
+  key encoded without a new array per call; the compatibility tests of the stored format check it. Polish rather
+  than a bottleneck (about 7 million hits per second and thread, the store paths a thousand times slower), but every
+  hit pays it. **Profiled and built 2026-12-08** (JMH with its stack and allocation profilers, `String`
+  keys, one thread, the M3 Pro, JaCoCo off; ratios to plain Caffeine in the same run): plain Caffeine 24 ns and 1 byte
+  per hit, Caffeine keyed by the 128-bit hash (`byBuiltIn`) 57 ns and 35 bytes, the cache 78 ns and 75 bytes. The
+  largest part of the core's own: every hit looked the key up twice in L1, a quiet `containsKey` first (so that
+  Caffeine's stats count an absent key once, in `readThrough`) and then Caffeine's `getIfPresent`. Now one
+  `asMap().get`, the hit counted by the core into Caffeine's stats counter as `getIfPresent` counted it, a load in
+  flight too (`InternalCore#getIfPresent`, as `getAllPresent` already counted): 57 ns, as fast as the hash alone; the
+  core suites and the parity test (stats compared after every call) unchanged. On this CPU hashing is now what a hit
+  adds, about 33 ns for a `String` key (XXH3-128 over its chars, no encoding, one `HashValue128` of 32 bytes per
+  call). Weighed and left: the hash's result object (hash4j's 128-bit methods all return one, and reimplementing
+  XXH3-128 for a fixed format is not worth it); `InternalKey`'s two rare fields (`text`, `hexString`) in a subclass, 8
+  bytes per hit and no time; a numeric key hashed through a `ByteAccess` instead of a new byte array (measured: 4.6 to
+  4.0 ns and 56 to 32 bytes per `Long` hash, the same hash on 100,000 random values and the edges; about 1 % of a hit,
+  below the 5 % set beforehand). Linux's split (51 ns of the core's own on the fourth run) to be read in the next run,
+  the hit path's ratio to plain Caffeine in it.
+- **Benchmarks against the alternatives** (recorded 2026-12-08 with the user): the `EndToEndBenchmark` scenarios (hit,
+  miss, write, propagation, contention, reads with the threads rising) run against each alternative through one small
+  interface, in the same JVM and on the same runner, so that a user choosing sees the library next to what they would
+  use instead. The comparable ones are near caches, a local cache kept current by a remote store, in this order:
+  - first on the same store, against the Redis adapter: Redisson's `RLocalCachedMap` (a local cache and Redis,
+    invalidated by pub/sub, the closest to this library) and Redis's client-side caching (`CLIENT TRACKING`, Redis 6
+    and later, through Lettuce or Jedis);
+  - then the data grids with a near cache: Hazelcast (its community edition) and Infinispan (a Hot Rod client with a
+    near cache), where the grid is the store, not a database the application runs already;
+  - as baselines: plain Redis (every read a round trip, what a local layer saves) and Caffeine with Redis pub/sub built
+    by hand (what a team writes without a library).
+  Speed alone would reward weaker guarantees, so every run reports them beside it: the time until another instance
+  sees a write (as the benchmark's propagation), whether a value is ever served after a newer write elsewhere, what
+  a reconnect loses, and whether a late write can overwrite a newer one (no versions). Each product on its documented
+  defaults or its recommended setup, said which; setup and operation (a grid to run besides the database) named too.
+  An experiment like the baselines until the results are understood; then, the licences checked before anything is
+  published (Apache 2.0 for these, as far as known), the numbers go into the adapters' READMEs, each with the
+  alternatives on its store, as relative numbers from one runner, never as absolutes.
 
 *Measure first:*
 - **the renewals' scan of every pending key** (`InternalRenewals#check`, recorded 2026-12-03): once a second, each
@@ -545,6 +621,24 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
     the load's future; the load's own echo may then drop it before the write's answer is processed; a refused write
     drops the copy instead of starting over (the caller has its value); the refill marks and the epoch apply to
     the held copy as to any;
+- **Writes that do not wait, for the synchronous API** (an opt-in, recorded 2026-12-08 with the user, not decided): a
+  `put`, `putAll` or `invalidate` updates the local copy and returns, its store write following in the background, as
+  `AsyncCache.put` already lets a caller go on before the store answers. The question behind it: where an eventually
+  consistent opt-in per adapter would buy speed. The library's knobs for that exist already (`DistributionMode.NONE`,
+  staleness bounded by the local expiry; `INVALIDATE` reading nothing after a message; the poll interval on MariaDB and
+  MySQL; the asynchronous API); this would be the one more.
+  - Gain: a write costs microseconds on the caller's path instead of a store round trip (0.3 ms on PostgreSQL, about
+    1 ms on MongoDB with its journal flush).
+  - Costs: a failed write can no longer be thrown to its caller (logged and counted, the copy dropped or kept
+    unconfirmed); another instance reads the old value a round trip longer; read-your-writes across instances, and
+    the conflict outcome of `compute`, no longer hold for these writes (the atomic `asMap()` methods would keep
+    waiting). Close to what the asynchronous API offers already, so worth it only for a user bound to the synchronous
+    one; together with write combining (above), which it would make natural.
+  - Rejected as the way to it: a weaker write concern per adapter, MongoDB's `w:1` in particular. It speeds up only
+    the writer's call (0.55 ms against about 2 ms on the 1-core host, 2026-12-07) and slows propagation instead (change
+    streams wait for the majority commit, which nothing forces then: 52 ms against 0.6 ms at p50, `MongoSchema`), and
+    a write rolled back after a failover sends no change event, so instances would keep a value the store lost until
+    its maximum age, a failure the core cannot see (unlike Redis's, which shows as a gap);
 - **Refill while serving: the calling instance's own writes after the mark kept trusted** (noted 2026-11-17). After
   `invalidateAllBeforeMark` every copy is revalidated, also the ones this instance wrote after the mark, which are
   provably kept. A copy installed after the mark may still hold a row written before it (a read by traffic during the
@@ -610,50 +704,7 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
     held, with today's `asMap()` tests as the reference.
 
 *On demand:*
-- **One poll per table, not per cache** (MariaDB, MySQL; planned 2026-12-07, on demand since the same day, the
-  user's decision: built with the Hibernate integration, or when a user reports many caches on MariaDB or MySQL).
-  Measured by `ManyCachesExperiment` (one instance, idle, 60 s; counts, not timings, so not waiting for the
-  baseline): every cache costs about 0.15
-  store calls/s on every store (a heartbeat every 10 s, three maintenance calls a minute), plus on a polled store one
-  scan per second of its own, 1.15 calls/s in all. With 200 caches: 30 calls/s on PostgreSQL, MongoDB and Redis,
-  231 on MariaDB (430 statements/s, before the scan became one statement). Threads, heap (about 11 KB per cache),
-  CPU and build time stay flat on every store. Redis's 245 commands/s are the scripts' own, counted one by one
-  (`INFO commandstats`, checked the same day): a heartbeat is one `EVALSHA` running `TIME`, `GET` and `SET` of the
-  request key, `HMGET`, `HSET`, `HDEL`, `INCR` and `XADD`, all O(1), and wakes the stream reader once (`XREAD`);
-  nothing to cut. The caches of a table read the same rows by discriminator, so one
-  scan can serve them all, as one feed connection per database serves the others (see "Connection sharing").
-  The server's CPU (the container's cgroup, Docker Desktop, after the scan became one statement): at 200 caches
-  MariaDB 111 ms/s (11 % of a core) against PostgreSQL's 28 ms/s, the difference the polls, about 0.4 to 0.5 ms per
-  idle scan. Worked out from it: 20 caches on 3 instances, about 3 % of a core (1 % with one poll per table); 200
-  caches on 10 instances, about 1.1 cores (0.3). Only the second is felt, and it is Hibernate's scale (a region per
-  entity), itself on demand.
-  - *SPI* (`ChangeScan`, two defaults, nothing changes for a store that uses neither): `scanGroup()`, a key equal
-    for stores one call can scan together (`null`: polled alone), and `changedWithin(Map<ChangeScan, Duration>)`,
-    the scans of a group in one call, each store's changes by its own window (default: each scan in turn).
-  - *Core* (`InternalPollingStore`): a group per key, one schedule and one call per interval, the results handed
-    to each subscription, which keeps everything else of its own (its last poll, failures, loss after the grace,
-    the changes delivered); reference-counted, the schedule ending with the last close; a lost subscription left
-    out until resumed. The key holds what decides when and where a poll runs: the poll interval, the overlap, the
-    store executor and the environment; caches differing in any of them poll apart. Mixed intervals in one group
-    (ticking at the fastest, a cache taken whenever due before the next tick) only if asked for.
-  - *Adapter* (`JdbcStore`): the group is the data source (by identity), the table and the operation timeout; one
-    statement with the group's discriminators in an `IN` list (the `(discriminator, write_time)` index serves one
-    range per discriminator; without the filter, no index on `write_time` alone), from the widest window, rows
-    filtered per store by their age, handed to every store of a discriminator (tests run instances of one cache in
-    one JVM), with the control rows and the server's identity.
-  - *Failure:* a failed group scan fails every member's poll, another server answering is a gap for every member:
-    the rule of a shared feed connection. A member joined after a failover takes a needless gap, holding nothing.
-  - *Guarantee:* each cache gets the changes, gaps and losses it gets polling alone, as soon; only the statements
-    change (200 caches: one scan per second per instance instead of 200).
-  - *No setting, neither opt-in nor opt-out* (decided 2026-12-07, as for connection sharing): nothing a cache can
-    observe changes, so there is nothing to choose; a cache with a data source, executor or timeout of its own polls
-    alone.
-  - *Tests:* `ChangeScanContractTest` for the group scan (own rows only, each by its own window, control rows) on
-    MariaDB, MySQL and the in-memory store; `InternalPollingStore` on simulated time (a member joining mid-group
-    with its own window, one lost member not stopping the others, the last close ending the schedule, a failed
-    group scan a gap for every member); grouping in the in-memory store's polled profile, so that
-    `InternalPropertyTest` (all three profiles) and the deterministic simulation run the shared path; the JDBC
-    suites (latest, oldest images, replication with failover); `ManyCachesExperiment` again, before and after.
+- **One poll per table, not per cache** (MariaDB, MySQL): built 2026-12-08, see History.
 - **MongoDB's reactive-streams driver** was not measured against the sync driver (PostgreSQL's R2DBC was, and lost
   for statements). If it is reconsidered, measure it like the removed `PostgresJdbcVersusR2dbcExperimentTest`
   (writes, conditional writes, batched reads, same replica set) and check its dependencies; the SPI stays blocking
@@ -1630,7 +1681,9 @@ session carried 30,000/s, below); on MongoDB per database is what one cursor nee
 "isolation", with no concrete case behind it.
 
 - **Sharing keys, by identity:** PostgreSQL's is the listener `DataSource`; MongoDB's is the `MongoClient` and the
-  database; Redis's is the driver, and in a cluster the keyspace.
+  database; Redis's is the driver, and in a cluster the keyspace. The polled stores, MariaDB and MySQL, share their
+  polls the same way since 2026-12-08: one statement per table, its data source and timeout, for all its caches (see
+  History, "One poll per table").
 - **One shared session / cursor / reader per key**, reference-counted in a registry; every cache has its own
   subscription with its own worker queue (coalescing hash set, generous overflow limit with drop and `onGap()`). The
   shared thread never calls into a cache, so it cannot deadlock on a cache's lock.
@@ -3098,7 +3151,19 @@ semantics of this document. Deviations exist only where the model forces them, a
   map, `stats()` and the removal events. Variants: synchronous and asynchronous loading caches (with and without a
   bulk loader), and two instances answering for one Caffeine cache in both distribution modes (global methods only).
   12 seeds × 150 calls per variant by default (`-Dparity.seeds=300` for more; 300 passed). Not compared: size
-  eviction (Caffeine's admission is randomized) and expiry (L1 on Caffeine's ticker, L2 on the store's clock).
+  eviction (Caffeine's admission is randomized) and expiry itself (L1 on Caffeine's ticker, L2 on the store's clock).
+  **The policy variants** (built 2026-12-08, after the late echo counted as an access, see History): both sides on one
+  ticker with `expireAfterWrite` and `expireAfterAccess`, time passing between the calls (at least a second, beyond
+  Caffeine's own tolerance, `EXPIRE_TOLERANCE`) but never as far as an expiry, and after every call each key's ages
+  and its place in the order of either expiry compared too. Meanwhile the cache's own background work runs between
+  and across the calls, which must change none of it: the echoes of a call's writes held back until after the next
+  call (settled in between were they never late), a revalidation of every copy (a backdated `invalidateAll` keeping
+  every value), and a gap where the store has a feed. Synchronous and asynchronous, in both distribution modes, with
+  Caffeine's fixed expiries or a variable `Expiry` whose three answers differ (each key's time left then tells which
+  was asked last, and when). The steps also wait until no key is reserved and no refresh is in flight in L1: a
+  caller's future may complete before Caffeine's own callback has timed the entry or installed the refresh (a future
+  runs its dependents latest first), a race of microseconds that the test's ticker would stretch. 100 seeds pass on
+  the in-memory store's default, PostgreSQL, MongoDB and hostile Redis profiles.
 - **Found and fixed by it:**
   - `asMap().get` counted a hit or miss (Caffeine counts nothing for `asMap()` reads);
   - `compute`, `computeIfPresent` and `merge` counted no load (Caffeine counts each remapping as a load, failed on
@@ -3115,6 +3180,10 @@ semantics of this document. Deviations exist only where the model forces them, a
   - **removal events of message-driven removals were lost** whenever L1 is Caffeine's unbounded cache (no
     `maximumSize`): it reports the key the caller passed, which for a message is a lookup key holding only the hash,
     so the listener wrapper threw and Caffeine logged and dropped the event. Each L1 value now carries its user key.
+  - by the policy variants (2026-12-08): `containsKey` and a non-matching `replace(k, old, new)` or `remove(k, value)`
+    counted as an access; a `compute`, `computeIfPresent`, `merge` or `replace` of the same instance did not count as
+    a write; a confirmed provisional copy counted as accessed again; the core's own lookups reached a user's `Expiry`
+    as reads; an async `put` of a completed future was timed as a create (see History).
 
 Known deviations, each forced by the model:
 
@@ -6619,10 +6688,10 @@ hashing) and likely 3,000–4,000 of tests (the three layers below). Weeks, not 
   entity class by default, 50–200 caches in a usual application. Tables are shared between caches (a discriminator per
   cache) and listening connections per database (see "Connection sharing: always per database"), but each cache's
   own costs (its heartbeat, maintenance, feed subscription and worker) times a hundred and more were unmeasured.
-  Measured 2026-12-07 (`ManyCachesExperiment`, see "Open work", Performance, "One poll per table"): one cache per
-  region holds; threads, heap and CPU stay flat, the store's idle load grows by about 0.15 calls/s per cache and
-  instance, and by one scan per second on MariaDB and MySQL until their caches share a poll per table, which is
-  built with this integration.
+  Measured 2026-12-07 (`ManyCachesExperiment`, see History, "One poll per table"): one cache per region holds;
+  threads, heap and CPU stay flat, and the store's idle load grows by about 0.15 calls/s per cache and instance. On
+  MariaDB and MySQL it grew by one scan per second per cache as well, until their caches shared a poll per table (built
+  2026-12-08).
 - **The store's clock as an offset:** `markStore()` reads it once; an offset renewed periodically is new code, in the
   integration or in the core.
 - **Serialization of Hibernate's entries:** `ForySerializer` without class registration, to be tested with real
@@ -9362,6 +9431,75 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
   for the other two bounds: `absences` already admits by W-TinyLFU, so a scan of one-off keys does not push out absences
   asked for again; `misses` is used once and only where a put decides, and merging it into `absences` would turn every
   miss into a negative hit;
+- **built 2026-12-08** (planned 2026-12-07, on demand until the user's decision of 2026-12-08: the polled stores were
+  the only ones without the per-database sharing every store with a feed has, "Connection sharing"): **one poll per
+  table, not per cache**, on MariaDB and MySQL. Before, every cache polled on its own, a statement per second each
+  (`ManyCachesExperiment`: 231 store calls/s at 200 caches on MariaDB against 30 on the stores with a feed, about 0.4
+  to 0.5 ms of the server's CPU per idle scan, 11 % of a core at 200 caches, 1.1 cores at 200 caches on 10 instances);
+  the caches of a table read the same rows by discriminator, so one scan serves them all. Measured after
+  (`ManyCachesExperiment`, MariaDB 13, one instance, idle, 60 s): at 200 caches 31 store calls/s (1 scan per second,
+  whatever the number of caches; the rest heartbeats and maintenance) and 25 ms/s of the server's CPU, against 231
+  calls/s and 111 ms/s before: what PostgreSQL costs (28 ms/s), the stores with a feed's 30 calls/s. Found on the way:
+  a store wrapping one of the group's that passes its group on (a decorator forwarding every method, as the
+  experiment's counting proxy) was refused by the group's call, and every poll of its cache failed; now scanned on its
+  own, through itself (`ChangeScan#changedWithin(Map)`, the contract test
+  `a_group_scan_scans_a_wrapping_scan_through_itself`).
+  - *SPI* (`ChangeScan`, two defaults, nothing changes for a store using neither): `scanGroup()`, equal for scans one
+    call can serve (`null`: polled alone), and `changedWithin(Map<ChangeScan, Duration>)`, each scan's changes by its
+    own window in one call (default: each in turn); `PrimitiveStore.changes(List<Head>)` for an adapter building them.
+  - *Core* (`InternalPollingStore.PollGroup`): the subscriptions of a group on one schedule, one call per interval,
+    its result handed to each, which keeps everything else of its own (its last poll and so its window, its failures,
+    its loss after the grace, what it delivered, its resume); reference-counted in a registry, the schedule ending with
+    the last close. The key holds what decides when and where a poll runs besides the scan's group: the poll interval,
+    the overlap, the store executor and the environment (each by identity but the durations), so caches differing in
+    any of them poll apart, one with an executor of its own alone. A scan without a group is a group of one, so every
+    polled store runs the shared path. An executor refusing ends the group, as it ended a lone poller.
+  - *Adapter* (`JdbcStore`): the group is the data source by identity, the table and the operation timeout; one
+    statement, `scanRowsWrittenWithin`'s with the group's discriminators in an `IN` list (the `(discriminator,
+    write_time)` index serves one range per discriminator) and the widest window, each store's rows then taken by its
+    own window and its control row whatever its write time, handed to every store of a discriminator. The server's
+    identity once, checked against every store's: another server answering fails the call as a whole.
+  - *Failure:* a failed group call is a failed poll of every member, another server answering a gap for every member,
+    the rule of a shared feed connection; a member joined after a failover takes a needless gap, holding nothing.
+  - *No setting* (decided 2026-12-07, as for connection sharing): nothing a cache can observe changes.
+  - *Tests:* `ChangeScanContractTest` (a group call gives each scan its own rows by its own window, the control row
+    whatever its write time; and what the scans give alone) on MariaDB and MySQL, skipped where the fixture's other
+    cache is not of the same group (the in-memory store's other cache is another table); `InternalPollingTest` (the
+    stores of one table in one call, each its own changes, no poll after the last close; one joining later polled in
+    the same call, one leaving not stopping the others; a failed group call a gap for every member); the in-memory
+    store's polled profile grouped by table (`InMemoryStore#scanGroup`), so that the property tests, the deterministic
+    simulation and every suite on that profile run the shared path; the test stores wrapping a scan
+    (`ScanOnlyStore`) forward the group call to their delegates, counting each scan, and take a change of the results
+    through a hook both paths use (`scanned`: the simulation's silenced feed). The JDBC suites: MariaDB 13 and MySQL 26
+    (latest), MySQL 5.7.29 (oldest), MariaDB 13 with replication and failover;
+- **built 2026-12-08** (found by a nightly failure, `InternalPolicyTest#emulated_fixed_expiration_behaves_as_caffeines`,
+  decided with the user): the core's work in the background no longer counts as an access of a copy. Its lookups
+  (`InternalCore#peek`, `asMap().get`) were reads to Caffeine: a message for a held key (its own echo, late, after a
+  later read of another key) moved the copy in the access order, and a revalidation after a gap extended every copy's
+  `expireAfterAccess`. Messages, checks and revalidation now read the finished value quietly
+  (`InternalCore#heldQuietly`, Caffeine's `getIfPresentQuietly`), `check` takes values, and a future is looked up only
+  to remove the copy (`removeHeld`), an access it does not outlive. A load in flight may still be looked up: Caffeine
+  times its entry anew when it completes. Rejected: a fix in the test (it would have hidden the gap) and a quiet
+  lookup of a future (Caffeine's public API has none for an asynchronous cache);
+- **built 2026-12-08** (found by the parity test's policy variants, which were built for it the same day, see "Feature
+  parity with Caffeine"): six more calls whose effect on a copy's times differed from Caffeine's. `containsKey`, and a
+  `replace(k, old, new)` or `remove(k, value)` without a match, counted as an access (Caffeine leaves the entry as it
+  is); `compute`, `computeIfPresent`, `merge` and `replace` returning or putting the same instance did not count as a
+  write (Caffeine counts it as an update, its write time and a variable `Expiry` told); and the provisional copy of an
+  async load or write, confirmed at the version the store gave it, counted as accessed again. The atomic `asMap()`
+  methods now look at the copy quietly and apply what Caffeine's method of the same name does to an unchanged entry
+  (`InternalCore.Unchanged`, a rule from the current value: `replace(k, old, new)` writes on a match and does nothing
+  otherwise); an install that keeps the copy looks quietly too (`installNow`). A write that reached no store moves the
+  copy's write time in Caffeine's sense only (`InternalValue#writtenAt`), not the time the store's maximum age counts
+  from (`installedAt`), so no copy outlives its row; a confirmed provisional copy takes over its predecessor's times
+  (`InternalValue#succeeding`). The variable variant (a user's `Expiry`) found two more: the core's own lookups
+  (`peek`) reached the user's `Expiry` as reads (a refresh's lookup of the refreshed copy), now quiet to L1's expiry
+  altogether (`InternalExpiry#expireAfterRead` leaves the copy's times while `InternalCore.peeking()`), the one call
+  that reads, `putIfAbsent` of a present key, reading for real (Caffeine asks `expireAfterRead` there too); and an
+  `AsyncCache.put` of a completed future over a held value asked `expireAfterCreate`, as the future the core holds
+  until the store gave the write its version completes later and Caffeine times a late completion as a create, where
+  Caffeine's own put updates at once: the time the replaced entry had left, read quietly before the put, now makes it
+  `expireAfterUpdate` (`InternalValue#updating`);
 - **built 2026-12-07** (measured on the Linux baseline, decided with the user): a MariaDB or MySQL batch of advancing
   writes (`putAll`, `invalidateAll` of keys) is a transaction of three statements per chunk (1,000 rows or 1 MB of keys
   and values) instead of a primitive per key, each committed and flushed by itself (`JdbcStore#write`): the stored
