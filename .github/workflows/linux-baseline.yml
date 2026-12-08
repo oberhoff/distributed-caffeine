@@ -8,7 +8,12 @@ name: Linux Baseline
 # one runner on purpose: run on runners of their own (tried 2026-12-07), they landed on three CPU generations (AMD EPYC
 # 7763, 9V74, 9V45) and differed by up to 2x, against 1-7 % on one runner. The database and the JVM share the runner's
 # cores (4 on a public repository). Without ManyCachesExperiment (JUnit tag many-caches): it counts calls, which Linux
-# does not change. By hand only: the tables are in the job logs and in the artifact of each group
+# does not change. By hand only: the tables are in the job logs and in the artifact of each group.
+# What it is for (VISION.md, "The Linux baseline", decided 2026-12-08): a change meant to affect performance, measured
+# within one run against a yardstick in the same JVM (plain Caffeine for the hit path, the store's own call, the
+# variants of one change alternating), never as absolute numbers across runs: GitHub's runners come with at least four
+# CPUs, which alone moved numbers by 2x between runs. By default the experiments that serve that; the ones measured for
+# decisions taken (a deadline of the core's own, the refill, catching up after a gap) only with "everything"
 on:
   # develop unless another branch, tag or commit is given, whichever branch the dialog's "Use workflow from" shows
   workflow_dispatch:
@@ -22,6 +27,10 @@ on:
       jdk:
         description: The JDK to run on
         default: '25'
+      everything:
+        description: Also the experiments for decisions taken (deadline, refill, gap), by default left out
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -63,22 +72,30 @@ jobs:
       fail-fast: false
       matrix:
         group:
-          # the floor: plain Caffeine against the wrappers on the hit path, and the core on the in-memory store
+          # the floor: plain Caffeine against the wrappers on the hit path, and the core on the in-memory store. tests:
+          # the default selection (Surefire's Class#method+method), all: the classes as a whole ("everything")
           - name: Baseline in-memory and plain Caffeine
             id: in-memory
-            tests: "InMemoryBenchmarkExperimentTest,HitPathBenchmarkTest,HitPathAsyncBenchmarkTest"
+            tests: "InMemoryBenchmarkExperimentTest#measures_the_operations_end_to_end+measures_a_miss_split_into_its_parts,HitPathBenchmarkTest,HitPathAsyncBenchmarkTest"
+            all: "InMemoryBenchmarkExperimentTest,HitPathBenchmarkTest,HitPathAsyncBenchmarkTest"
           - name: Baseline PostgreSQL
             id: postgresql
-            tests: "PostgresBenchmarkExperimentTest"
+            tests: "PostgresBenchmarkExperimentTest#measures_the_operations_end_to_end+measures_a_miss_split_into_its_parts"
+            all: "PostgresBenchmarkExperimentTest"
+          # with the read built up a part at a time on every major (MongoStore#READ_PROJECTION, 2026-12-08), and the
+          # propagation split at the write's return (a plain change stream cursor against the cache's delivery)
           - name: Baseline MongoDB
             id: mongodb
-            tests: "MongoBenchmarkExperimentTest"
+            tests: "MongoBenchmarkExperimentTest#measures_the_operations_end_to_end+measures_a_miss_split_into_its_parts,MongoReadPathExperimentTest,MongoPropagationExperimentTest"
+            all: "MongoBenchmarkExperimentTest,MongoReadPathExperimentTest,MongoPropagationExperimentTest"
           - name: Baseline MariaDB and MySQL
             id: mariadb-mysql
-            tests: "JdbcBenchmarkExperimentTest"
+            tests: "JdbcBenchmarkExperimentTest#measures_the_operations_end_to_end*+measures_a_miss_split_into_its_parts*"
+            all: "JdbcBenchmarkExperimentTest"
           - name: Baseline Redis, Valkey, Dragonfly and Kvrocks
             id: redis
-            tests: "RedisBenchmarkExperimentTest"
+            tests: "RedisBenchmarkExperimentTest#measures_redis*+measures_valkey*+measures_dragonfly*+measures_kvrocks*+measures_a_miss*"
+            all: "RedisBenchmarkExperimentTest"
     steps:
       - name: Checkout the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -101,27 +118,28 @@ jobs:
           {
             echo "### ${{ matrix.group.name }}"
             echo
-            echo "- commit: $(git rev-parse HEAD), JDK ${{ inputs.jdk }}, ${{ inputs.runs }} runs"
+            echo "- commit: $(git rev-parse HEAD), JDK ${{ inputs.jdk }}, ${{ inputs.runs }} runs, everything: ${{ inputs.everything }}"
             echo "- CPU: $(nproc) x $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)"
             echo "- memory: $(free -g | awk '/^Mem:/{print $2}') GB"
             echo "- kernel: $(uname -r), Docker $(docker version --format '{{.Server.Version}}')"
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Compile
         run: mvn -B -q -DskipErrorProne test-compile
-      # each run's output in a file of its own; a failed run does not stop the others. Single quotes: the test pattern
-      # is passed as it is. Without JaCoCo's agent, which the build otherwise hands to every test JVM and JMH fork: its
+      # each run's output in a file of its own; a failed run does not stop the others. The test pattern from the
+      # environment, quoted, so that the shell passes it as it is. Without JaCoCo's agent, which the build otherwise hands to every test JVM and JMH fork: its
       # probes, written from every core, distort what takes nanoseconds (found 2026-12-08: plain Caffeine's hit 74 ns
       # on one thread, 520-590 ns on four)
       - name: Run the benchmarks
         env:
           RUNS: ${{ inputs.runs }}
+          TESTS: ${{ inputs.everything && matrix.group.all || matrix.group.tests }}
         run: |
           mkdir -p baseline
           failed=0
           for run in $(seq 1 "$RUNS"); do
             echo "::group::Run ${run} of ${RUNS}"
             mvn -B -DskipErrorProne -Djacoco.skip=true -Dexperiments=true -DexcludedGroups=many-caches test \
-                '-Dtest=${{ matrix.group.tests }}' 2>&1 | tee "baseline/run-${run}.log" || true
+                "-Dtest=${TESTS}" 2>&1 | tee "baseline/run-${run}.log" || true
             echo "::endgroup::"
             # the result from the log, whatever the pipe reported
             if grep -q "BUILD SUCCESS" "baseline/run-${run}.log"; then
