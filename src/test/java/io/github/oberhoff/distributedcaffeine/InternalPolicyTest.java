@@ -36,9 +36,11 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
+import java.util.function.BooleanSupplier;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
-import java.util.function.UnaryOperator;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -196,6 +198,47 @@ class InternalPolicyTest {
         assertThat(writing.getExpiresAfter()).as("lowered to the maximum age, as configured").isEqualTo(LONG);
         assertThatThrownBy(() -> writing.setExpiresAfter(-1, TimeUnit.SECONDS))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    // the core's work in the background is no access of a copy, as in Caffeine only the user's reads and writes are:
+    // a message for it (here the echoes of the cache's own writes, held back until after the user's read) and the
+    // revalidation of every copy (after a gap, a backdated invalidateAll) leave its access time and its place in the
+    // access order as the user's reads did (found 2026-12-08: a late echo ordered a copy after a later read of
+    // another, failing the test above)
+    @Test
+    void messages_and_revalidations_are_no_access_of_a_copy() {
+        AtomicLong nanos = new AtomicLong();
+        DistributedCache<String, String> cache = track(builder().withCaffeine(caffeine -> caffeine
+                .ticker(nanos::get).expireAfterAccess(Duration.ofMinutes(5)).recordStats()).build());
+        Policy.FixedExpiration<String, String> accessing = cache.policy().expireAfterAccess().orElseThrow();
+        database.pauseDelivery();
+        cache.put("first", "v");
+        nanos.addAndGet(Duration.ofMinutes(1).toNanos());
+        cache.put("second", "v");
+        nanos.addAndGet(Duration.ofMinutes(3).toNanos());
+        assertThat(cache.getIfPresent("first")).isEqualTo("v");
+
+        database.resumeDelivery();
+        await(() -> cache.distributedStats().writtenMessageCount() >= 2);
+        assertThat(accessing.oldest(1)).as("after the messages").containsOnlyKeys("second");
+        assertThat(accessing.ageOf("second")).hasValue(Duration.ofMinutes(3));
+
+        // the pass a gap runs too, on any profile (a polled store has no gaps): every copy checked, all kept
+        cache.distributedPolicy().store().invalidateAllOlderThan(LONG);
+        await(() -> cache.distributedStats().revalidationKeptCount() >= 2);
+        assertThat(accessing.oldest(1)).as("after the revalidation").containsOnlyKeys("second");
+        assertThat(accessing.ageOf("second")).hasValue(Duration.ofMinutes(3));
+        assertThat(accessing.ageOf("first")).hasValue(Duration.ZERO);
+    }
+
+    private static void await(BooleanSupplier condition) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("condition not met within 10 s");
+            }
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+        }
     }
 
     @Test

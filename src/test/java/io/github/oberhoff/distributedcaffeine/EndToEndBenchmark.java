@@ -66,6 +66,8 @@ public final class EndToEndBenchmark {
     // where the reads' results go, so that neither Error Prone nor the JIT takes them for unused
     @SuppressWarnings("unused")
     private static volatile @Nullable Object sink;
+    // whether this JVM ran the operations once already (measure)
+    private static final AtomicBoolean WARMED_UP = new AtomicBoolean();
 
     private final CacheBackend backend;
     private final List<AutoCloseable> closeables = new ArrayList<>();
@@ -195,6 +197,34 @@ public final class EndToEndBenchmark {
     private String measure(String label) throws Exception {
         DistributedLoadingCache<String, String> writer = loading();
         DistributedLoadingCache<String, String> reader = loading();
+        if (WARMED_UP.compareAndSet(false, true)) {
+            // the JVM's first run: the operations once, unreported, so that the JIT has compiled their paths before the
+            // table is taken (measured cold, a hit held in L1 took 8-11 µs against 0.2-0.3 µs in the next run; the
+            // scenarios after the table warm up for a second each anyway)
+            operations(writer, reader);
+        }
+        List<Result> results = operations(writer, reader);
+
+        StringBuilder table = new StringBuilder("\n").append(label).append("\n\n");
+        table.append(String.format(Locale.ROOT, "| %-38s | %9s | %9s | %11s | %13s |%n", "operation", "p50 µs",
+                "p99 µs", "store calls", "store µs avg"));
+        table.append("|").append("-".repeat(40)).append("|").append("-".repeat(11)).append("|")
+                .append("-".repeat(11)).append("|").append("-".repeat(13)).append("|").append("-".repeat(15))
+                .append("|\n");
+        for (Result result : results) {
+            table.append(String.format(Locale.ROOT, "| %-38s | %9.1f | %9.1f | %11.2f | %13.1f |%n",
+                    result.operation(), result.p50(), result.p99(), result.storeCalls(), result.storeMicros()));
+        }
+        table.append(propagation(writer, reader));
+        table.append(throughput(writer, reader));
+        table.append(contention(writer, reader));
+        table.append(readScaling(reader));
+        return table.toString();
+    }
+
+    // the table's rows: each operation timed on the two instances
+    private List<Result> operations(DistributedLoadingCache<String, String> writer,
+                                    DistributedLoadingCache<String, String> reader) {
         List<Result> results = new ArrayList<>();
 
         // reads
@@ -237,22 +267,7 @@ public final class EndToEndBenchmark {
         results.add(time("invalidate", writer, OPERATIONS, i -> writer.invalidate(doomed.get(i < 0 ? OPERATIONS - 1 - i
                 : i))));
         results.add(time("invalidateAll", writer, 50, i -> writer.invalidateAll()));
-
-        StringBuilder table = new StringBuilder("\n").append(label).append("\n\n");
-        table.append(String.format(Locale.ROOT, "| %-38s | %9s | %9s | %11s | %13s |%n", "operation", "p50 µs",
-                "p99 µs", "store calls", "store µs avg"));
-        table.append("|").append("-".repeat(40)).append("|").append("-".repeat(11)).append("|")
-                .append("-".repeat(11)).append("|").append("-".repeat(13)).append("|").append("-".repeat(15))
-                .append("|\n");
-        for (Result result : results) {
-            table.append(String.format(Locale.ROOT, "| %-38s | %9.1f | %9.1f | %11.2f | %13.1f |%n",
-                    result.operation(), result.p50(), result.p99(), result.storeCalls(), result.storeMicros()));
-        }
-        table.append(propagation(writer, reader));
-        table.append(throughput(writer, reader));
-        table.append(contention(writer, reader));
-        table.append(readScaling(reader));
-        return table.toString();
+        return results;
     }
 
     // a write on one instance until the other dropped its copy (the message applied), paced so that it measures

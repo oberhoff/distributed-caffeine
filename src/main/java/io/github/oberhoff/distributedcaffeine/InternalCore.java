@@ -1330,42 +1330,40 @@ final class InternalCore<K, V> {
                     return new Update<>(current.value(), newValue);
                 }
                 try {
-                    if (clears.get() != decidedClears) {
-                        // an invalidateAll elsewhere (or a gap) since what was decided on: it writes no row per key, so
-                        // the version would not refuse the write, and a value derived from before it would outlive it.
-                        // Decided again on a fresh read, as after a conflict (VISION.md, "Narrowing the race by the
-                        // epoch"); this instance's own invalidateAll waits for the clear lock held here
-                        decidedClears = clears.get();
-                        current = read(internalKey);
-                        continue;
-                    }
-                    long version = current.version() == 0 ? clock.fresh()
-                            : clock.next(current.version());
-                    if (newValue == null) {
-                        Write tombstone = Write.tombstone(hash, version);
-                        long applied = decide(current.version() == 0 ? tombstone.ifMissing()
-                                : tombstone.ifVersion(current.version()));
-                        if (applied != REFUSED) {
-                            dropOlder(internalKey, applied);
-                            return Update.removed(current.value());
-                        }
-                    } else {
-                        forgetAbsence(hash);
-                        Write write = valueWrite(internalKey, newValue, version, remaining(current));
-                        long sentAt = currentTime();
-                        long applied = decide(current.version() == 0 ? write.ifMissing()
-                                : write.ifVersion(current.version()));
-                        if (applied != REFUSED) {
-                            // at the epoch of the read: after an invalidateAll here since, the value is checked on
-                            // its next read
-                            commit(internalKey, InternalValue.written(newValue, applied, current.epoch(), write,
-                                    sentAt));
-                            return new Update<>(current.value(), newValue);
+                    // an invalidateAll elsewhere (or a gap) since what was decided on: it writes no row per key, so the
+                    // version would not refuse the write, and a value derived from before it would outlive it. Not
+                    // written then, but decided again on a fresh read, as after a conflict (VISION.md, "Narrowing the
+                    // race by the epoch"); this instance's own invalidateAll waits for the clear lock held here
+                    if (clears.get() == decidedClears) {
+                        long version = current.version() == 0 ? clock.fresh()
+                                : clock.next(current.version());
+                        if (newValue == null) {
+                            Write tombstone = Write.tombstone(hash, version);
+                            long applied = decide(current.version() == 0 ? tombstone.ifMissing()
+                                    : tombstone.ifVersion(current.version()));
+                            if (applied != REFUSED) {
+                                dropOlder(internalKey, applied);
+                                return Update.removed(current.value());
+                            }
+                        } else {
+                            forgetAbsence(hash);
+                            Write write = valueWrite(internalKey, newValue, version, remaining(current));
+                            long sentAt = currentTime();
+                            long applied = decide(current.version() == 0 ? write.ifMissing()
+                                    : write.ifVersion(current.version()));
+                            if (applied != REFUSED) {
+                                // at the epoch of the read: after an invalidateAll here since, the value is checked
+                                // on its next read
+                                commit(internalKey, InternalValue.written(newValue, applied, current.epoch(), write,
+                                        sentAt));
+                                return new Update<>(current.value(), newValue);
+                            }
                         }
                     }
-                    // a write elsewhere since what was decided on: read again, for the row the next decision is
-                    // based on. A value too old to count reads as expired at its version, and a row hidden by an
-                    // invalidateAll as a tombstone, so the next write is conditioned on it
+                    // refused (a write elsewhere since what was decided on) or not written (an invalidateAll since):
+                    // read again, for the row the next decision is based on. A value too old to count reads as
+                    // expired at its version, and a row hidden by an invalidateAll as a tombstone, so the next write
+                    // is conditioned on it
                     decidedClears = clears.get();
                     current = read(internalKey);
                 } catch (StoreException e) {
@@ -3008,7 +3006,7 @@ final class InternalCore<K, V> {
     private void apply(List<Change> messages) {
         // read once per batch and key, whatever the number of messages for it (duplicates, several writes)
         Set<String> toRead = new LinkedHashSet<>();
-        Map<InternalKey<K>, CompletableFuture<InternalValue<V>>> toCheck = new LinkedHashMap<>();
+        Map<InternalKey<K>, InternalValue<V>> toCheck = new LinkedHashMap<>();
         for (Change message : messages) {
             clock.observe(message.version());
             if (appliedAsSignal(message) || ignoredExpiry(message)) {
@@ -3025,7 +3023,15 @@ final class InternalCore<K, V> {
             boolean reserved = reservations.computeIfPresent(hash, (key, reservation) -> reservation.raised(version))
                     != null;
             InternalKey<K> lookup = InternalKey.lookup(hash);
-            CompletableFuture<InternalValue<V>> held = peek(lookup);
+            // a message is no access of the copy: decided on the value read quietly (heldQuietly); the future is
+            // looked up only for an entry without a finished value, a load or put in flight
+            InternalValue<V> value = heldQuietly(lookup);
+            CompletableFuture<InternalValue<V>> held = value != null || !l1.asMap().containsKey(lookup) ? null
+                    : peek(lookup);
+            if (held != null && held.isDone()) {
+                // finished between the two lookups
+                value = completedValue(held);
+            }
             if (held != null && !held.isDone()) {
                 if (!reserved && !(held instanceof PendingPut)) {
                     // a load in flight not reserved yet (it reserves right after its future entered L1): dropped, its
@@ -3035,12 +3041,13 @@ final class InternalCore<K, V> {
                 // reserved: checked when its owner releases it. A put's future pending, its write not started yet,
                 // stays: the write applies above whatever version is stored, so this message announces an older
                 // one (dropping it lost the put here: found 2026-11-16, its own echo of an earlier write, late)
-            } else if (held != null && !reserved) {
+            } else if ((value != null || held != null) && !reserved) {
                 // with an operation in flight, decided when it ends (release applies the version rule): its own echo,
-                // often faster than the commit to L1, then costs neither a drop nor a population read
-                if (!isOlder(held, version)) {
+                // often faster than the commit to L1, then costs neither a drop nor a population read. Held != null
+                // here: a future that failed, older than any version
+                if (value != null && InternalVersion.atLeast(value.version(), version)) {
                     stats.increment(Counter.IGNORED_MESSAGE);
-                    if (isNewer(held, version)) {
+                    if (value.version() > version) {
                         // a message below the held version: usually an earlier write announced late (an echo of
                         // this instance's own, reordered). But a row deleted without a tombstone (evicted, pruned
                         // to size) loses its version, and a write after that applies at whatever its writer
@@ -3048,7 +3055,7 @@ final class InternalCore<K, V> {
                         // ignored, it would leave this value held for good. The store decides by the version it
                         // holds now: the same is kept, any other dropped (VISION.md, "In-memory store profiles",
                         // dimension 6)
-                        toCheck.put(lookup, held);
+                        toCheck.put(lookup, value);
                     }
                 } else if (message.kind() == Change.Kind.WRITTEN && distributionMode == DistributionMode.UPDATE) {
                     stats.increment(toRead.add(hash) ? Counter.REPLACED : Counter.IGNORED_MESSAGE);
@@ -3109,20 +3116,44 @@ final class InternalCore<K, V> {
     // is still there (see runLoad)
     private void dropOlder(InternalKey<K> internalKey, long version) {
         reservations.compute(internalKey.hash(), (hash, reservation) -> {
-            CompletableFuture<InternalValue<V>> current = peek(internalKey);
-            while (current != null && (!current.isDone() || isOlder(current, version))
-                    && !l1.asMap().remove(internalKey, current)) {
-                current = peek(internalKey);
+            // the entry kept is not looked up as an access (heldAtLeast); one that is dropped is, which it outlives
+            // by nothing
+            if (!heldAtLeast(internalKey, version)) {
+                CompletableFuture<InternalValue<V>> current = peek(internalKey);
+                while (current != null && (!current.isDone() || isOlder(current, version))
+                        && !l1.asMap().remove(internalKey, current)) {
+                    current = peek(internalKey);
+                }
             }
             return reservation == null ? null : reservation.raised(version);
         });
     }
 
-    // compare-and-swap like install, for the same reason
+    // compare-and-swap like install, for the same reason; as dropOlder, a kept entry is not looked up as an access
     private void removeIfOlder(InternalKey<K> lookup, long version) {
+        if (heldAtLeast(lookup, version)) {
+            return;
+        }
         CompletableFuture<InternalValue<V>> current = peek(lookup);
         while (current != null && isOlder(current, version) && !l1.asMap().remove(lookup, current)) {
             current = peek(lookup);
+        }
+    }
+
+    // whether L1 holds a finished value of at least the version for the key, or nothing: then neither dropOlder nor
+    // removeIfOlder has anything to remove. Read quietly (heldQuietly), as these run for messages and checks
+    private boolean heldAtLeast(InternalKey<K> internalKey, long version) {
+        InternalValue<V> value = heldQuietly(internalKey);
+        return value != null ? InternalVersion.atLeast(value.version(), version)
+                : !l1.asMap().containsKey(internalKey);
+    }
+
+    // removes the copy if L1 still holds it (a check that dropped it): its future is looked up only for the removal,
+    // as an access the copy does not outlive
+    private void removeHeld(InternalKey<K> internalKey, InternalValue<V> value) {
+        CompletableFuture<InternalValue<V>> current = peek(internalKey);
+        if (current != null && completedValue(current) == value) {
+            l1.asMap().remove(internalKey, current);
         }
     }
 
@@ -3136,13 +3167,6 @@ final class InternalCore<K, V> {
         }
         InternalValue<V> value = completedValue(future);
         return value == null || !InternalVersion.atLeast(value.version(), version);
-    }
-
-    // a completed value newer than the version: one of a write after it, or of one applied below a value held
-    // elsewhere (see apply)
-    private static <V> boolean isNewer(CompletableFuture<InternalValue<V>> future, long version) {
-        InternalValue<V> value = completedValue(future);
-        return value != null && value.version() > version;
     }
 
     // continuity lost, delivery continues: messages may have been missed. Everything held becomes unconfirmed (the
@@ -3368,12 +3392,11 @@ final class InternalCore<K, V> {
     // the same for several keys, in one query; a copy the store has a newer value for is replaced by it, as the
     // caller reads it next anyway; afterwards the dropped ones are missing from L1
     private void confirmOrDropAll(List<InternalKey<K>> internalKeys) {
-        Map<InternalKey<K>, CompletableFuture<InternalValue<V>>> toCheck = new LinkedHashMap<>();
+        Map<InternalKey<K>, InternalValue<V>> toCheck = new LinkedHashMap<>();
         for (InternalKey<K> internalKey : internalKeys) {
-            CompletableFuture<InternalValue<V>> held = peek(internalKey);
-            InternalValue<V> value = completedValue(held);
-            if (held != null && value != null && !isTrusted(value)) {
-                toCheck.put(internalKey, held);
+            InternalValue<V> value = completedValue(peek(internalKey));
+            if (value != null && !isTrusted(value)) {
+                toCheck.put(internalKey, value);
             }
         }
         // also while the guard is open, as its probe (see confirmOrDrop)
@@ -3392,8 +3415,10 @@ final class InternalCore<K, V> {
     // replace: a copy the store has a newer value for is replaced by the row read instead of dropped (replaceWithRead),
     // on a read, whose caller would read it next, and in UPDATE mode, whose messages replace copies the same way: a
     // check after a gap catches up on the messages missed, to the same effect as they would have had
-    private Checked check(Map<InternalKey<K>, CompletableFuture<InternalValue<V>>> toCheck, int confirmingEpoch,
-                          int dropBelow, boolean replace) {
+    // The copies are given as values, read quietly by the background callers: a check is no access of them (L1's future
+    // of a copy is looked up only to drop it, removeHeld)
+    private Checked check(Map<InternalKey<K>, InternalValue<V>> toCheck, int confirmingEpoch, int dropBelow,
+                          boolean replace) {
         Map<String, Row> read;
         long sentAt = currentTime();
         try {
@@ -3404,14 +3429,10 @@ final class InternalCore<K, V> {
         if (dropBelow != KEEP_ALL && isFull(read.get(Store.CONTROL_HASH))) {
             dropOlder(dropBelow);
             sizeAfterFullInvalidateAll();
-            toCheck.values().removeIf(held -> {
-                InternalValue<V> value = completedValue(held);
-                return value != null && value.epoch() < dropBelow;
-            });
+            toCheck.values().removeIf(value -> value.epoch() < dropBelow);
         }
         Map<String, Row> rows = visible(read);
-        toCheck.forEach((internalKey, held) -> {
-            InternalValue<V> value = held.join();
+        toCheck.forEach((internalKey, value) -> {
             Row row = rows.get(internalKey.hash());
             if (stillStored(row, value)) {
                 stats.increment(Counter.REVALIDATION_KEPT);
@@ -3422,8 +3443,8 @@ final class InternalCore<K, V> {
                 if (replace) {
                     replaceWithRead(internalKey, row, confirmingEpoch, sentAt);
                 }
-                // dropped, unless just replaced: then the key holds another future, which this leaves alone
-                l1.asMap().remove(internalKey, held);
+                // dropped, unless just replaced: then the key holds another value, which this leaves alone
+                removeHeld(internalKey, value);
             }
         });
         return Checked.CHECKED;
@@ -3466,17 +3487,19 @@ final class InternalCore<K, V> {
     // dropBelow until a read has told the kind (check)
     private void revalidateBatches(int revalidating, int dropBelow) {
         int dropping = dropBelow;
+        // the keys only, as values held now may be replaced before their batch: each read quietly when it comes, as a
+        // pass over every copy must not count as an access of each (moving it in the access order, extending its
+        // expireAfterAccess)
         List<InternalKey<K>> held = new ArrayList<>(l1.asMap().keySet());
         for (int from = 0; from < held.size(); from += REVALIDATION_BATCH) {
             if (closed || epoch.get() != revalidating || guard.isOpen()) {
                 return;
             }
-            Map<InternalKey<K>, CompletableFuture<InternalValue<V>>> batch = new LinkedHashMap<>();
+            Map<InternalKey<K>, InternalValue<V>> batch = new LinkedHashMap<>();
             for (InternalKey<K> internalKey : held.subList(from, Math.min(held.size(), from + REVALIDATION_BATCH))) {
-                CompletableFuture<InternalValue<V>> future = peek(internalKey);
-                InternalValue<V> value = completedValue(future);
-                if (future != null && value != null && value.epoch() < revalidating) {
-                    batch.put(internalKey, future);
+                InternalValue<V> value = heldQuietly(internalKey);
+                if (value != null && value.epoch() < revalidating) {
+                    batch.put(internalKey, value);
                 }
             }
             if (!batch.isEmpty() && check(batch, revalidating, dropping, distributionMode == DistributionMode.UPDATE)
@@ -4092,7 +4115,10 @@ final class InternalCore<K, V> {
 
     // L1's entry for the core's own sake (what is held, before a write, an install or a removal): no access of the
     // user's, so the store's expiry per entry is not told of it as a read (accessed). Caffeine has no quiet lookup of
-    // an asynchronous entry that keeps its future, so the lookup is marked instead
+    // an asynchronous entry that keeps its future, so the lookup is marked instead. Caffeine itself still counts it
+    // as a read: it moves the entry in the access order and extends a fixed expireAfterAccess. Fine within an
+    // operation of the user's on the key, and before a removal; work in the background on entries it may keep
+    // (messages, checks, revalidation) reads them with heldQuietly instead
     private @Nullable CompletableFuture<InternalValue<V>> peek(InternalKey<K> internalKey) {
         PEEKING.set(Boolean.TRUE);
         try {
@@ -4100,6 +4126,16 @@ final class InternalCore<K, V> {
         } finally {
             PEEKING.remove();
         }
+    }
+
+    // the finished value L1 holds for a key, read without counting as an access (Caffeine's quiet read, which for an
+    // asynchronous cache gives the value of a finished future only): for work in the background on entries it may
+    // keep. Counted, a message for a copy ordered it after the user's later reads, and a revalidation after a gap
+    // extended every copy's expireAfterAccess (found 2026-12-08, an echo of the instance's own write, late). Null for
+    // none, a load or put in flight, or a failed one; containsKey tells these apart, quietly too. A lookup of a load
+    // in flight may count: Caffeine sets an entry's times anew when its future completes
+    private @Nullable InternalValue<V> heldQuietly(InternalKey<K> internalKey) {
+        return l1.synchronous().policy().getIfPresentQuietly(internalKey);
     }
 
     // a read of a copy, told to the store's expiry per entry (DistributedExpiry#expireAfterRead, called by L1's expiry

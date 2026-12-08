@@ -109,7 +109,9 @@ jobs:
       - name: Compile
         run: mvn -B -q -DskipErrorProne test-compile
       # each run's output in a file of its own; a failed run does not stop the others. Single quotes: the test pattern
-      # is passed as it is
+      # is passed as it is. Without JaCoCo's agent, which the build otherwise hands to every test JVM and JMH fork: its
+      # probes, written from every core, distort what takes nanoseconds (found 2026-12-08: plain Caffeine's hit 74 ns
+      # on one thread, 520-590 ns on four)
       - name: Run the benchmarks
         env:
           RUNS: ${{ inputs.runs }}
@@ -118,7 +120,7 @@ jobs:
           failed=0
           for run in $(seq 1 "$RUNS"); do
             echo "::group::Run ${run} of ${RUNS}"
-            mvn -B -DskipErrorProne -Dexperiments=true -DexcludedGroups=many-caches test \
+            mvn -B -DskipErrorProne -Djacoco.skip=true -Dexperiments=true -DexcludedGroups=many-caches test \
                 '-Dtest=${{ matrix.group.tests }}' 2>&1 | tee "baseline/run-${run}.log" || true
             echo "::endgroup::"
             # the result from the log, whatever the pipe reported
