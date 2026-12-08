@@ -404,7 +404,19 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
 
     @Override
     public List<Change> changedWithin(Duration within) {
-        return scanRowsWrittenWithin(within).stream().map(head -> new Change(switch (head.state()) {
+        return changes(scanRowsWrittenWithin(within));
+    }
+
+    /**
+     * Returns the changes the given rows announce, as {@link #changedWithin(Duration)} reports them: a value row as
+     * written, a tombstone as invalidated, an expired row as expired, each at its version. For an adapter scanning
+     * several caches at once ({@link ChangeScan#changedWithin(Map)}).
+     *
+     * @param heads the rows
+     * @return their changes, in the same order
+     */
+    protected static List<Change> changes(List<Head> heads) {
+        return heads.stream().map(head -> new Change(switch (head.state()) {
             case VALUE -> Change.Kind.WRITTEN;
             case TOMBSTONE -> Change.Kind.INVALIDATED;
             case EXPIRED -> Change.Kind.EXPIRED;

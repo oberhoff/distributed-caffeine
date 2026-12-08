@@ -136,6 +136,13 @@ public final class InMemoryStore implements Store, ChangeFeed, ChangeScan {
         return table.changedWithin(requireNonNull(within));
     }
 
+    // the stores of one table polled together (the polled profile, ScanOnlyStore), so that the core's shared polling
+    // runs wherever the in-memory store is polled
+    @Override
+    public Object scanGroup() {
+        return table;
+    }
+
     @Override
     public ChangeSubscription subscribe(ChangeListener listener) {
         checkOpen();

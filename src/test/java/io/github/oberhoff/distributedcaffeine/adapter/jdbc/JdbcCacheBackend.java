@@ -130,12 +130,13 @@ final class JdbcCacheBackend implements CacheBackend {
             }
         }
 
+        // alone or in its group's call
         @Override
-        public List<Change> changedWithin(Duration within) {
+        protected void beforeScan() {
             if (failNextScan.compareAndSet(true, false)) {
                 throw new StoreException("A poll failed, induced by the test", null, false, true);
             }
-            return super.changedWithin(within);
+            super.beforeScan();
         }
 
         // a closed store polls no more, and waits for nothing

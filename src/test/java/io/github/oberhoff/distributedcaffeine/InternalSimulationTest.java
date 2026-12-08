@@ -178,8 +178,7 @@ class InternalSimulationTest {
         // the holder's feed goes silent, not the writer's
         DistributedCache<String, String> holder = cache(settings -> new ScanOnlyStore(database.openFeed("cache")) {
             @Override
-            public List<Change> changedWithin(Duration within) {
-                List<Change> changes = super.changedWithin(within);
+            protected List<Change> scanned(List<Change> changes) {
                 return silent.get() ? List.of() : changes;
             }
         }, environment);
@@ -216,8 +215,7 @@ class InternalSimulationTest {
         AtomicBoolean silent = new AtomicBoolean();
         DistributedCache<String, String> holder = cache(settings -> new ScanOnlyStore(database.openFeed("cache")) {
             @Override
-            public List<Change> changedWithin(Duration within) {
-                List<Change> changes = super.changedWithin(within);
+            protected List<Change> scanned(List<Change> changes) {
                 return silent.get() ? List.of() : changes;
             }
 

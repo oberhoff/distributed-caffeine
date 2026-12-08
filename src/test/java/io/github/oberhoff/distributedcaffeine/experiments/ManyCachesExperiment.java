@@ -19,6 +19,8 @@ import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
+import io.github.oberhoff.distributedcaffeine.spi.Change;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeScan;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import org.jspecify.annotations.NullMarked;
 import org.testcontainers.containers.GenericContainer;
@@ -37,6 +39,9 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -263,21 +268,56 @@ public final class ManyCachesExperiment {
         return "com.example.domain.Entity" + index;
     }
 
-    // the store, counted: every call by its method's name (a proxy with every interface the store has, feed and scan)
+    // the store behind each counting proxy, for a group's scan (ChangeScan#changedWithin(Map)), which the store makes
+    // only for scans of its own
+    private static final Map<Object, Object> UNWRAPPED = Collections.synchronizedMap(new IdentityHashMap<>());
+
+    // the store, counted: every call by its method's name (a proxy with every interface the store has, feed and scan),
+    // the object's own methods left out (a group of polled caches keeps their scans in maps). A group's scan is counted
+    // once and made by the stores behind the proxies, as one statement where they are polled together
+    @SuppressWarnings("ReferenceEquality") // a proxy equals itself only, as the store behind it compares by identity
     private static Store counted(Store store, Map<String, LongAdder> calls) {
         Set<Class<?>> interfaces = new LinkedHashSet<>();
         for (Class<?> type = store.getClass(); type != null; type = type.getSuperclass()) {
             interfaces.addAll(List.of(type.getInterfaces()));
         }
-        return (Store) Proxy.newProxyInstance(Store.class.getClassLoader(), interfaces.toArray(Class<?>[]::new),
-                (proxy, method, arguments) -> {
+        Store proxied = (Store) Proxy.newProxyInstance(Store.class.getClassLoader(),
+                interfaces.toArray(Class<?>[]::new), (proxy, method, arguments) -> {
+                    if (method.getDeclaringClass() == Object.class) {
+                        return switch (method.getName()) {
+                            case "equals" -> proxy == arguments[0];
+                            case "hashCode" -> System.identityHashCode(proxy);
+                            default -> "counted " + store;
+                        };
+                    }
                     calls.computeIfAbsent(method.getName(), name -> new LongAdder()).increment();
+                    if (method.getName().equals("changedWithin") && arguments.length == 1
+                            && arguments[0] instanceof Map<?, ?> scans) {
+                        return groupScan((ChangeScan) store, scans);
+                    }
                     try {
                         return method.invoke(store, arguments);
                     } catch (InvocationTargetException e) {
                         throw e.getCause();
                     }
                 });
+        UNWRAPPED.put(proxied, store);
+        return proxied;
+    }
+
+    // the group's scan by the stores behind the proxies, its results handed back by proxy
+    private static Map<ChangeScan, List<Change>> groupScan(ChangeScan store, Map<?, ?> scans) {
+        Map<ChangeScan, Duration> unwrapped = new LinkedHashMap<>();
+        IdentityHashMap<Object, Object> proxies = new IdentityHashMap<>();
+        scans.forEach((proxy, within) -> {
+            Object behind = UNWRAPPED.getOrDefault(proxy, proxy);
+            unwrapped.put((ChangeScan) behind, (Duration) within);
+            proxies.put(behind, proxy);
+        });
+        Map<ChangeScan, List<Change>> changes = new LinkedHashMap<>();
+        store.changedWithin(unwrapped).forEach((behind, found) ->
+                changes.put((ChangeScan) proxies.getOrDefault(behind, behind), found));
+        return changes;
     }
 
     private static long processCpuNanos() {

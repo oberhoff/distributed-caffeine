@@ -16,11 +16,15 @@
 package io.github.oberhoff.distributedcaffeine.spi;
 
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -144,5 +148,95 @@ public abstract class ChangeScanContractTest extends AbstractContractTest {
         theirs.write(List.of(tombstone("h2")));
 
         assertThat(scan.changedWithin(Duration.ofSeconds(10))).isEmpty();
+    }
+
+    // the group call (scanGroup, changedWithin(Map)): each scan gets what it gets alone
+
+    @Test
+    void a_group_scan_reports_each_scan_its_own_rows_by_its_own_window() {
+        Store mineWriter = open();
+        Store theirsWriter = openOther();
+        ChangeScan mine = scanning(open());
+        ChangeScan theirs = scanning(openOther());
+        assumeTrue(Objects.equals(mine.scanGroup(), theirs.scanGroup()), "the two caches are not scanned together");
+        mineWriter.write(List.of(entry("before", "v")));
+        long control = writtenControl(mineWriter, mineWriter.time().minus(Duration.ofHours(1)));
+        theirsWriter.write(List.of(entry("theirs-before", "v")));
+        pause(1_500);
+        mineWriter.write(List.of(entry("within", "v")));
+        theirsWriter.write(List.of(entry("theirs-within", "v")));
+        Map<ChangeScan, Duration> windows = new LinkedHashMap<>();
+        windows.put(mine, Duration.ofSeconds(1));
+        windows.put(theirs, Duration.ofSeconds(10));
+
+        Map<ChangeScan, List<Change>> changes = mine.changedWithin(windows);
+
+        // the control row whatever its write time, as alone (contract point 2); the other cache's rows by its window
+        assertThat(byHash(changes.get(mine))).containsKey("within")
+                .containsEntry(Store.CONTROL_HASH, new Change(Change.Kind.WRITTEN, Store.CONTROL_HASH, control))
+                .doesNotContainKeys("before", "theirs-before", "theirs-within");
+        assertThat(byHash(changes.get(theirs))).containsKeys("theirs-before", "theirs-within")
+                .doesNotContainKeys("before", "within", Store.CONTROL_HASH);
+    }
+
+    @Test
+    void a_group_scan_reports_what_the_scans_report_alone() {
+        Store writer = open();
+        Store theirsWriter = openOther();
+        ChangeScan mine = scanning(open());
+        ChangeScan theirs = scanning(openOther());
+        assumeTrue(Objects.equals(mine.scanGroup(), theirs.scanGroup()), "the two caches are not scanned together");
+        long value = written(writer, entry("value", "v"));
+        long tombstone = written(writer, tombstone("tombstone"));
+        long theirsValue = written(theirsWriter, entry("value", "theirs"));
+        Map<ChangeScan, Duration> windows = new LinkedHashMap<>();
+        windows.put(mine, Duration.ofSeconds(10));
+        windows.put(theirs, Duration.ofSeconds(10));
+
+        Map<ChangeScan, List<Change>> changes = theirs.changedWithin(windows);
+
+        assertThat(byHash(changes.get(mine))).containsOnly(
+                Map.entry("value", new Change(Change.Kind.WRITTEN, "value", value)),
+                Map.entry("tombstone", new Change(Change.Kind.INVALIDATED, "tombstone", tombstone)));
+        assertThat(byHash(changes.get(theirs)))
+                .containsOnly(Map.entry("value", new Change(Change.Kind.WRITTEN, "value", theirsValue)));
+        assertThat(byHash(changes.get(mine))).isEqualTo(byHash(mine.changedWithin(Duration.ofSeconds(10))));
+    }
+
+    // a store wrapping one of the group's, its group passed on (a decorator forwarding every method): scanned on its
+    // own, through itself, never refused (a refusal failed every poll of the wrapped cache: found 2026-12-08 by
+    // ManyCachesExperiment's counting wrapper)
+    @Test
+    void a_group_scan_scans_a_wrapping_scan_through_itself() {
+        Store writer = open();
+        Store theirsWriter = openOther();
+        ChangeScan mine = scanning(open());
+        ChangeScan theirs = scanning(openOther());
+        AtomicInteger throughWrapper = new AtomicInteger();
+        ChangeScan wrapper = new ChangeScan() {
+            @Override
+            public List<Change> changedWithin(Duration within) {
+                throughWrapper.incrementAndGet();
+                return mine.changedWithin(within);
+            }
+
+            @Override
+            public @Nullable Object scanGroup() {
+                return mine.scanGroup();
+            }
+        };
+        long value = written(writer, entry("value", "v"));
+        long theirsValue = written(theirsWriter, entry("value", "theirs"));
+        Map<ChangeScan, Duration> windows = new LinkedHashMap<>();
+        windows.put(wrapper, Duration.ofSeconds(10));
+        windows.put(theirs, Duration.ofSeconds(10));
+
+        Map<ChangeScan, List<Change>> changes = theirs.changedWithin(windows);
+
+        assertThat(byHash(changes.get(wrapper)))
+                .containsOnly(Map.entry("value", new Change(Change.Kind.WRITTEN, "value", value)));
+        assertThat(byHash(changes.get(theirs)))
+                .containsOnly(Map.entry("value", new Change(Change.Kind.WRITTEN, "value", theirsValue)));
+        assertThat(throughWrapper).hasValue(1);
     }
 }

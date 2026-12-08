@@ -15,6 +15,8 @@
  */
 package io.github.oberhoff.distributedcaffeine.adapter.jdbc;
 
+import io.github.oberhoff.distributedcaffeine.spi.Change;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeScan;
 import io.github.oberhoff.distributedcaffeine.spi.PrimitiveStore;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
 import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
@@ -641,6 +643,127 @@ final class JdbcStore extends PrimitiveStore {
                         + answering + "): changes may have been missed", null, false, true);
             }
             return heads;
+        });
+    }
+
+    // the caches of one table polled together (ChangeScan#scanGroup): the same data source (by identity), table and
+    // operation timeout, so that one statement on one connection, bounded alike, serves them all. Polled alone, every
+    // cache cost one statement per second of its own (ManyCachesExperiment: about 0.4 to 0.5 ms of MariaDB's CPU per
+    // idle scan, 11 % of a core at 200 caches; VISION.md, "One poll per table, not per cache")
+    @Override
+    public Object scanGroup() {
+        return new ScanGroup(new Same(dataSource), table, timeout);
+    }
+
+    private record ScanGroup(Same dataSource, String table, Duration timeout) {
+    }
+
+    // an object compared by identity: a data source is the same pool only as the same object
+    private static final class Same {
+
+        private final Object object;
+
+        Same(Object object) {
+            this.object = object;
+        }
+
+        @Override
+        @SuppressWarnings("ReferenceEquality") // the same pool only as the same object, whatever its equals
+        public boolean equals(@Nullable Object other) {
+            return other instanceof Same same && same.object == object;
+        }
+
+        @Override
+        public int hashCode() {
+            return System.identityHashCode(object);
+        }
+    }
+
+    // the scans of a group in one statement: scanRowsWrittenWithin's with the group's discriminators in an IN list (the
+    // (discriminator, write_time) index serves one range per discriminator) and the widest window, each store's rows
+    // then taken by its own window (and its control row whatever its write time) and handed to every store of a
+    // discriminator (several in one JVM: tests run instances of one cache in one). The server's identity once, checked
+    // against every store's: another server answering fails the scan as a whole, a gap for every member, as for a
+    // shared feed connection. A scan of another kind (a store wrapping one of these, its group passed on) is scanned on
+    // its own, through itself, as ChangeScan says
+    @Override
+    public Map<ChangeScan, List<Change>> changedWithin(Map<ChangeScan, Duration> scans) {
+        Object group = scanGroup();
+        Map<JdbcStore, Long> members = new LinkedHashMap<>();
+        Map<ChangeScan, List<Change>> alone = new LinkedHashMap<>();
+        long widest = 0;
+        for (Map.Entry<ChangeScan, Duration> entry : scans.entrySet()) {
+            if (entry.getKey() instanceof JdbcStore member && group.equals(member.scanGroup())) {
+                long micros = entry.getValue().toNanos() / 1_000;
+                members.put(member, micros);
+                widest = Math.max(widest, micros);
+            } else {
+                alone.put(entry.getKey(), entry.getKey().changedWithin(entry.getValue()));
+            }
+        }
+        if (members.isEmpty()) {
+            return alone;
+        }
+        Set<String> discriminators = new LinkedHashSet<>();
+        members.keySet().forEach(member -> discriminators.add(member.discriminator));
+        long window = widest;
+        return run(Kind.READ, connection -> {
+            String in = String.join(", ", Collections.nCopies(discriminators.size(), "?"));
+            String select = "SELECT discriminator, id, state, version, write_time, %s, expire_time, NULL FROM %s "
+                    .formatted(dialect.now, table) + "WHERE discriminator IN (" + in + ") AND ";
+            String from = "DATE_SUB(%s, INTERVAL ? MICROSECOND)".formatted(dialect.now);
+            String sql = select + "write_time > " + from + " UNION ALL " + select + "id = ? AND write_time <= " + from
+                    + " UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, " + dialect.server;
+            Map<String, List<PrimitiveStore.Head>> byDiscriminator = new HashMap<>();
+            String answering = null;
+            try (PreparedStatement statement = prepare(connection, sql)) {
+                int index = 1;
+                for (String each : discriminators) {
+                    statement.setString(index++, each);
+                }
+                statement.setLong(index++, window);
+                for (String each : discriminators) {
+                    statement.setString(index++, each);
+                }
+                statement.setString(index++, Store.CONTROL_HASH);
+                statement.setLong(index, window);
+                try (ResultSet resultSet = statement.executeQuery()) {
+                    while (resultSet.next()) {
+                        String id = resultSet.getString(2);
+                        if (id == null) {
+                            answering = resultSet.getString(8);
+                        } else {
+                            byDiscriminator.computeIfAbsent(resultSet.getString(1), ignored -> new ArrayList<>())
+                                    .add(new PrimitiveStore.Head(id, State.valueOf(resultSet.getString(3)),
+                                            resultSet.getLong(4), age(resultSet, 5, 6),
+                                            expiresAfter(resultSet, 5, 7)));
+                        }
+                    }
+                }
+            }
+            if (answering == null) {
+                throw new StoreException("The scan of " + table + " returned no server_id", null, false, true);
+            }
+            String before = null;
+            for (JdbcStore member : members.keySet()) {
+                if (!member.server.equals(answering)) {
+                    before = member.server;
+                }
+                member.server = answering;
+            }
+            if (before != null) {
+                throw new StoreException("Another server answers for " + table + " (server_id " + before + ", now "
+                        + answering + "): changes may have been missed", null, false, true);
+            }
+            Map<ChangeScan, List<Change>> changes = new LinkedHashMap<>(alone);
+            members.forEach((member, micros) -> {
+                Duration within = Duration.ofNanos(micros * 1_000);
+                List<PrimitiveStore.Head> own = byDiscriminator.getOrDefault(member.discriminator, List.of())
+                        .stream().filter(head -> Store.CONTROL_HASH.equals(head.hash())
+                                || head.age().compareTo(within) < 0).toList();
+                changes.put(member, changes(own));
+            });
+            return changes;
         });
     }
 

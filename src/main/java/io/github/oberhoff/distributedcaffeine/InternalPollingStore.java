@@ -64,6 +64,11 @@ import static java.util.Objects.requireNonNull;
  * instance that may have committed too late for every poll (its call slower than the overlap, or its outcome unknown)
  * is written again: its keys rewritten as they are, conditionally on their version, so that a poll finds them. Every
  * other call passes through.
+ * <p>
+ * The subscriptions whose scans one call can serve together (ChangeScan#scanGroup, such as the caches of one table of
+ * one database) poll together: one schedule and one call per interval for all of them (PollGroup), each still with its
+ * own window, its failures and its loss (VISION.md, "One poll per table, not per cache"). A scan without a group polls
+ * alone, as a group of one.
  *
  * @author Andreas Oberhoff
  */
@@ -333,8 +338,195 @@ final class InternalPollingStore implements Store, ChangeFeed {
     @Override
     public ChangeSubscription subscribe(ChangeListener listener) {
         Poller poller = new Poller(listener);
-        poller.schedule();
+        PollGroup.join(this, poller);
         return poller;
+    }
+
+    // the polling groups of the JVM, by what decides when and where a poll runs besides the scans' own group: the
+    // interval, the overlap, the store executor and the environment (each by identity but the durations). Caches
+    // differing in any of them poll apart, a cache with an executor of its own alone
+    @GuardedBy("GROUPS")
+    private static final Map<GroupKey, PollGroup> GROUPS = new HashMap<>();
+
+    private record GroupKey(Object scanGroup, Duration interval, Duration overlap, Executor executor,
+                            InternalEnvironment environment) {
+    }
+
+    // the subscriptions polled together: one schedule, one call (ChangeScan#changedWithin(Map)) per interval, its
+    // changes handed to each member, which keeps everything else of its own (its last poll, its failures, its loss
+    // after the grace, what it delivered). Reference-counted by its members: the schedule ends with the last one's close
+    private static final class PollGroup {
+
+        private final @Nullable GroupKey key;
+        private final ChangeScan scan;
+        private final Duration interval;
+        private final Executor executor;
+        private final InternalEnvironment environment;
+        // guarded by the lock: the members, by their scan; whether a poll is scheduled or running (the next one is
+        // scheduled when it ends); whether the group ended (no member left, or its executor refuses)
+        private final ReentrantLock lock = new ReentrantLock();
+        @GuardedBy("lock")
+        private final Map<ChangeScan, Poller> members = new java.util.LinkedHashMap<>();
+        @GuardedBy("lock")
+        private boolean active;
+        @GuardedBy("lock")
+        private boolean ended;
+        @GuardedBy("lock")
+        private @Nullable ScheduledFuture<?> task;
+
+        private PollGroup(@Nullable GroupKey key, InternalPollingStore store) {
+            this.key = key;
+            this.scan = store.scan;
+            this.interval = store.interval;
+            this.executor = store.executor;
+            this.environment = store.environment;
+        }
+
+        // the poller into the group of its store's scan (a new one, or alone without a scan group), polled from the
+        // group's next poll on
+        static void join(InternalPollingStore store, Poller poller) {
+            Object scanGroup = store.scan.scanGroup();
+            if (scanGroup == null) {
+                new PollGroup(null, store).add(store.scan, poller);
+                return;
+            }
+            GroupKey key = new GroupKey(scanGroup, store.interval, store.overlap, store.executor, store.environment);
+            while (true) {
+                PollGroup group;
+                synchronized (GROUPS) {
+                    group = GROUPS.computeIfAbsent(key, ignored -> new PollGroup(key, store));
+                }
+                if (group.add(store.scan, poller)) {
+                    return;
+                }
+                // ended meanwhile, its last member gone: a new group
+                synchronized (GROUPS) {
+                    GROUPS.remove(key, group);
+                }
+            }
+        }
+
+        // false if the group ended before
+        private boolean add(ChangeScan memberScan, Poller poller) {
+            lock.lock();
+            try {
+                if (ended) {
+                    return false;
+                }
+                members.put(memberScan, poller);
+                poller.group = this;
+                poller.memberScan = memberScan;
+                if (!active) {
+                    active = true;
+                    scheduleLocked();
+                }
+                return true;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        void remove(ChangeScan memberScan, Poller poller) {
+            boolean last;
+            lock.lock();
+            try {
+                members.remove(memberScan, poller);
+                last = members.isEmpty();
+                if (last) {
+                    ended = true;
+                    ScheduledFuture<?> scheduled = task;
+                    if (scheduled != null) {
+                        scheduled.cancel(false);
+                    }
+                }
+            } finally {
+                lock.unlock();
+            }
+            if (last && key != null) {
+                synchronized (GROUPS) {
+                    GROUPS.remove(key, this);
+                }
+            }
+        }
+
+        @GuardedBy("lock")
+        private void scheduleLocked() {
+            task = InternalMaintenance.schedule(environment, () -> {
+                try {
+                    executor.execute(this::poll);
+                } catch (RejectedExecutionException e) {
+                    // a closed executor ends the polling with the caches using it
+                    end();
+                }
+            }, interval);
+        }
+
+        private void end() {
+            List<Poller> left;
+            lock.lock();
+            try {
+                ended = true;
+                active = false;
+                left = new ArrayList<>(members.values());
+                members.clear();
+            } finally {
+                lock.unlock();
+            }
+            left.forEach(Poller::stop);
+            if (key != null) {
+                synchronized (GROUPS) {
+                    GROUPS.remove(key, this);
+                }
+            }
+        }
+
+        // one poll of every member that polls (not lost, not closed), each by its own window from the same start, in
+        // one call; then the next one scheduled while a member is left
+        private void poll() {
+            long start = environment.nanoTime();
+            Map<ChangeScan, Poller> polling = new java.util.LinkedHashMap<>();
+            lock.lock();
+            try {
+                polling.putAll(members);
+            } finally {
+                lock.unlock();
+            }
+            Map<ChangeScan, Duration> windows = new java.util.LinkedHashMap<>();
+            polling.forEach((memberScan, poller) -> {
+                Duration window = poller.window(start);
+                if (window != null) {
+                    windows.put(memberScan, window);
+                }
+            });
+            if (!windows.isEmpty()) {
+                Map<ChangeScan, List<Change>> changes = null;
+                RuntimeException failure = null;
+                try {
+                    changes = scan.changedWithin(windows);
+                } catch (RuntimeException e) {
+                    failure = e;
+                }
+                for (ChangeScan memberScan : windows.keySet()) {
+                    Poller poller = requireNonNull(polling.get(memberScan));
+                    if (failure != null) {
+                        poller.polled(start, null, failure);
+                    } else {
+                        List<Change> found = requireNonNull(changes).get(memberScan);
+                        poller.polled(start, found == null ? List.of() : found, null);
+                    }
+                }
+            }
+            lock.lock();
+            try {
+                if (ended || members.isEmpty()) {
+                    active = false;
+                } else {
+                    scheduleLocked();
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
     }
 
     // what a subscription tells of its polls (InternalCore#feedUp): the poller's own, or a cache's started without its
@@ -345,11 +537,13 @@ final class InternalPollingStore implements Store, ChangeFeed {
         boolean isFailing();
     }
 
-    // one subscription: polls on the store executor, one poll at a time
+    // one subscription: polled by its group on the store executor, one poll at a time
     final class Poller implements ChangeSubscription, PollStatus {
 
         private final ChangeListener listener;
-        private final AtomicReference<@Nullable ScheduledFuture<?>> task = new AtomicReference<>();
+        // the group polling it and its scan there, set as it joins (PollGroup#add)
+        private volatile @Nullable PollGroup group;
+        private volatile @Nullable ChangeScan memberScan;
         // a ReentrantLock rather than the monitor: a poll queries the store under it, and on Java 21 to 23 a virtual
         // thread (the store executor may run on them) blocked inside a monitor pins its carrier (JEP 491 lifted it in
         // 24)
@@ -384,17 +578,28 @@ final class InternalPollingStore implements Store, ChangeFeed {
             return failed;
         }
 
-        void schedule() {
-            if (!closed) {
-                task.set(InternalMaintenance.schedule(environment, () -> {
-                    if (!execute(this::poll)) {
-                        closed = true;
-                    }
-                }, interval));
+        // the window of a poll beginning now: since its last successful poll, plus the overlap; null if it does not
+        // poll (closed, or lost until resumed)
+        @Nullable Duration window(long start) {
+            lock.lock();
+            try {
+                return closed || lost ? null : Duration.ofNanos(start - polled).plus(overlap);
+            } finally {
+                lock.unlock();
             }
         }
 
-        private void poll() {
+        // the group ended without it (its executor refuses): it polls no more
+        void stop() {
+            closed = true;
+        }
+
+        // what its group's poll found for it: the changes of its scan, or the failure of the call. The control row's
+        // change too, which the core takes as an invalidateAll: in every scan, so its entry below is renewed by every
+        // poll and each of its versions delivered once. The version found by a subscription's first poll is delivered
+        // too, though it may be older than the subscription: nothing tells, and once more is safe (the core applies a
+        // version once, and revalidates)
+        void polled(long start, @Nullable List<Change> changes, @Nullable RuntimeException scanFailure) {
             List<Change> messages = new ArrayList<>();
             Throwable failure = null;
             // the failure that began a run of failed polls, logged once, as the poll succeeding again is
@@ -405,18 +610,15 @@ final class InternalPollingStore implements Store, ChangeFeed {
                 if (closed || lost) {
                     return;
                 }
-                long start = environment.nanoTime();
                 try {
-                    // the control row's change too, which the core takes as an invalidateAll: in every scan, so its
-                    // entry below is renewed by every poll and each of its versions delivered once. The version found
-                    // by a subscription's first poll is delivered too, though it may be older than the subscription:
-                    // nothing tells, and once more is safe (the core applies a version once, and revalidates)
-                    List<Change> changes = scan.changedWithin(Duration.ofNanos(start - polled).plus(overlap));
+                    if (scanFailure != null) {
+                        throw scanFailure;
+                    }
                     // a change written before the last poll's start minus the overlap is outside every later window
                     // (with twice the overlap for the clocks: the window is measured by the store's)
                     long reportable = polled - overlap.toNanos() * 2;
                     delivered.values().removeIf(entry -> entry.polled() - reportable < 0);
-                    for (Change change : changes) {
+                    for (Change change : requireNonNull(changes)) {
                         Delivered before = delivered.put(change.hash(), new Delivered(change.version(), start));
                         if (before == null || before.version() != change.version()) {
                             messages.add(change);
@@ -453,7 +655,6 @@ final class InternalPollingStore implements Store, ChangeFeed {
             if (!messages.isEmpty()) {
                 listener.onChanges(messages);
             }
-            schedule();
         }
 
         // from now on: a resume is a gap anyway; trying once, so that a store still down fails it
@@ -463,26 +664,23 @@ final class InternalPollingStore implements Store, ChangeFeed {
                 return;
             }
             probe();
-            boolean restart;
             lock.lock();
             try {
-                restart = lost;
                 lost = false;
                 polled = environment.nanoTime();
             } finally {
                 lock.unlock();
             }
-            if (restart) {
-                schedule();
-            }
         }
 
+        // leaves its group, whose schedule ends with its last member
         @Override
         public void close() {
             closed = true;
-            ScheduledFuture<?> scheduled = task.get();
-            if (scheduled != null) {
-                scheduled.cancel(false);
+            PollGroup current = group;
+            ChangeScan currentScan = memberScan;
+            if (current != null && currentScan != null) {
+                current.remove(currentScan, this);
             }
         }
 

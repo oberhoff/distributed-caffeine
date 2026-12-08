@@ -15,8 +15,12 @@
  */
 package io.github.oberhoff.distributedcaffeine.spi;
 
+import org.jspecify.annotations.Nullable;
+
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * What a store without a change feed of its own offers so that the core can poll it (VISION.md, "The polling feed"):
@@ -40,6 +44,10 @@ import java.util.List;
  *     <li><b>Own cache only:</b> the rows of the store's own cache, none of another cache's, also where several caches
  *     share a table or collection.</li>
  * </ol>
+ * <p>
+ * Several caches on one table may be polled in one call ({@link #scanGroup()}, {@link #changedWithin(Map)}): the core
+ * then polls the caches of a group on one schedule, one call per interval, and hands each its own changes. Each gets
+ * what it would get polled alone, by the same contract; only the calls change.
  *
  * @author Andreas Oberhoff
  */
@@ -57,4 +65,33 @@ public interface ChangeScan {
      *                        lost (another server answering after a failover)
      */
     List<Change> changedWithin(Duration within);
+
+    /**
+     * Returns what the scans that one call can serve together have in common, such as the database and table they
+     * read: scans returning equal groups are polled together through {@link #changedWithin(Map)}. The default,
+     * {@code null}, polls this scan alone.
+     *
+     * @return the group, compared by {@code equals}, or {@code null} to be polled alone
+     */
+    default @Nullable Object scanGroup() {
+        return null;
+    }
+
+    /**
+     * Returns the changes of several scans of this one's group ({@link #scanGroup()}), each within its own duration, as
+     * {@link #changedWithin(Duration)} of each would. A failure fails the call as a whole: the core treats it as a
+     * failed poll of every scan in it. The default calls each scan in turn; a store that can read them together, in
+     * one statement or command, overrides it, and scans any scan it cannot serve together on its own, through that
+     * scan's {@link #changedWithin(Duration)}: a store wrapping one of its own passes its group on, so that wrappers of
+     * one table are polled together, and is then handed to it as it is.
+     *
+     * @param scans the scans, this one among them, each with how far back, by the store's clock
+     * @return per scan its changes, in no particular order
+     * @throws StoreException as {@link #changedWithin(Duration)}, for the call as a whole
+     */
+    default Map<ChangeScan, List<Change>> changedWithin(Map<ChangeScan, Duration> scans) {
+        Map<ChangeScan, List<Change>> changes = new LinkedHashMap<>();
+        scans.forEach((scan, within) -> changes.put(scan, scan.changedWithin(within)));
+        return changes;
+    }
 }

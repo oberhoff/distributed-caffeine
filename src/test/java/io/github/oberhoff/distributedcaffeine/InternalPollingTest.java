@@ -18,6 +18,7 @@ package io.github.oberhoff.distributedcaffeine;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Change;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeScan;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.RecordingListener;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
@@ -43,6 +44,7 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
@@ -309,5 +311,121 @@ class InternalPollingTest {
         List<Change> messages = observer.await(received -> received.stream()
                 .anyMatch(message -> "h2".equals(message.hash())), Duration.ofSeconds(5));
         assertThat(messages).anyMatch(message -> message.kind() == Change.Kind.WRITTEN && "h2".equals(message.hash()));
+    }
+
+    // polling together (VISION.md, "One poll per table, not per cache"): the stores of one table, one call per poll
+
+    // the scan of one store of the table, counting the group's calls made through it and the single scans
+    private final class Counted implements ChangeScan {
+
+        private final InMemoryStore delegate = track(database.openFeed("cache"));
+        private final AtomicInteger groupCalls;
+        private final AtomicInteger scans;
+        private final AtomicBoolean failNext;
+
+        Counted(AtomicInteger groupCalls, AtomicInteger scans, AtomicBoolean failNext) {
+            this.groupCalls = groupCalls;
+            this.scans = scans;
+            this.failNext = failNext;
+        }
+
+        @Override
+        public List<Change> changedWithin(Duration within) {
+            scans.incrementAndGet();
+            return delegate.changedWithin(within);
+        }
+
+        @Override
+        public Object scanGroup() {
+            return delegate.scanGroup();
+        }
+
+        @Override
+        public Map<ChangeScan, List<Change>> changedWithin(Map<ChangeScan, Duration> scanned) {
+            groupCalls.incrementAndGet();
+            if (failNext.getAndSet(false)) {
+                throw new StoreException("A group scan failed, induced by the test", null, false, true);
+            }
+            return ChangeScan.super.changedWithin(scanned);
+        }
+    }
+
+    private InternalPollingStore pollingTogether(AtomicInteger groupCalls, AtomicInteger scans,
+                                                 AtomicBoolean failNext) {
+        return track(new InternalPollingStore("test", track(database.openStore("cache")),
+                new Counted(groupCalls, scans, failNext), POLL, Duration.ofMillis(20), LONG, Duration.ofMillis(20),
+                executor, InternalEnvironment.REAL));
+    }
+
+    @Test
+    void the_stores_of_one_table_are_polled_in_one_call_each_getting_its_own_changes() {
+        AtomicInteger groupCalls = new AtomicInteger();
+        AtomicInteger scans = new AtomicInteger();
+        AtomicBoolean failNext = new AtomicBoolean();
+        InternalPollingStore first = pollingTogether(groupCalls, scans, failNext);
+        InternalPollingStore second = pollingTogether(groupCalls, scans, failNext);
+        RecordingListener firstObserver = new RecordingListener();
+        RecordingListener secondObserver = new RecordingListener();
+        ChangeSubscription firstSubscription = first.subscribe(firstObserver);
+        ChangeSubscription secondSubscription = second.subscribe(secondObserver);
+
+        first.write(List.of(entry("h1", "v")));
+
+        firstObserver.await(messages -> messages.stream().anyMatch(message -> "h1".equals(message.hash())),
+                Duration.ofSeconds(5));
+        secondObserver.await(messages -> messages.stream().anyMatch(message -> "h1".equals(message.hash())),
+                Duration.ofSeconds(5));
+        pause(200);
+        firstSubscription.close();
+        secondSubscription.close();
+        pause(100); // a poll in progress ends
+        int calls = groupCalls.get();
+        assertThat(calls).as("polled at all").isPositive();
+        assertThat(scans.get()).as("each call scans both stores, no store polled on its own")
+                .isEqualTo(2 * calls);
+        pause(200);
+        assertThat(groupCalls.get()).as("no poll after the last close").isEqualTo(calls);
+    }
+
+    @Test
+    void a_store_joining_later_is_polled_in_the_same_call_and_one_leaving_does_not_stop_the_others() {
+        AtomicInteger groupCalls = new AtomicInteger();
+        AtomicInteger scans = new AtomicInteger();
+        AtomicBoolean failNext = new AtomicBoolean();
+        InternalPollingStore first = pollingTogether(groupCalls, scans, failNext);
+        InternalPollingStore second = pollingTogether(groupCalls, scans, failNext);
+        RecordingListener firstObserver = new RecordingListener();
+        RecordingListener secondObserver = new RecordingListener();
+        ChangeSubscription firstSubscription = first.subscribe(firstObserver);
+        pause(100);
+        track(second.subscribe(secondObserver));
+
+        first.write(List.of(entry("h1", "v")));
+        secondObserver.await(messages -> messages.stream().anyMatch(message -> "h1".equals(message.hash())),
+                Duration.ofSeconds(5));
+        firstSubscription.close();
+        first.write(List.of(entry("h2", "v")));
+
+        secondObserver.await(messages -> messages.stream().anyMatch(message -> "h2".equals(message.hash())),
+                Duration.ofSeconds(5));
+        assertThat(firstObserver.messages()).noneMatch(message -> "h2".equals(message.hash()));
+    }
+
+    @Test
+    void a_failed_group_scan_is_a_gap_for_every_member() {
+        AtomicInteger groupCalls = new AtomicInteger();
+        AtomicInteger scans = new AtomicInteger();
+        AtomicBoolean failNext = new AtomicBoolean();
+        InternalPollingStore first = pollingTogether(groupCalls, scans, failNext);
+        InternalPollingStore second = pollingTogether(groupCalls, scans, failNext);
+        RecordingListener firstObserver = new RecordingListener();
+        RecordingListener secondObserver = new RecordingListener();
+        track(first.subscribe(firstObserver));
+        track(second.subscribe(secondObserver));
+
+        failNext.set(true);
+
+        assertThat(firstObserver.awaitGaps(1, Duration.ofSeconds(5))).isEqualTo(1);
+        assertThat(secondObserver.awaitGaps(1, Duration.ofSeconds(5))).isEqualTo(1);
     }
 }
