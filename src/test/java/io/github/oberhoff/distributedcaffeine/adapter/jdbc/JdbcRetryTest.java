@@ -225,17 +225,52 @@ abstract class JdbcRetryTest {
         }
     }
 
-    // each row in a transaction of its own: a later row failing leaves the earlier ones written
+    // conditional writes go row by row, each committed by itself: a later row failing leaves the earlier ones written
     @Test
     void a_batch_failing_after_a_part_of_it_was_written_has_its_outcome_unknown() {
         try (Store store = store()) {
-            passingStatements.set(2); // the first row's UPDATE (finding none) and INSERT, then the second's fails
+            passingStatements.set(1); // the first row's INSERT, then the second's fails
             failingStatements.set(1);
             injected = deadlock();
 
-            assertThatThrownBy(() -> store.write(List.of(write("a", "v", 1), write("b", "v", 1))))
+            assertThatThrownBy(() -> store.write(List.of(write("a", "v", 1).ifMissing(),
+                    write("b", "v", 1).ifMissing())))
                     .isInstanceOfSatisfying(StoreException.class, e -> assertThat(e.isOutcomeUnknown()).isTrue())
                     .hasMessageContaining("part of the write");
+        }
+    }
+
+    // a batch of advances is a transaction per chunk (JdbcStore#write): a statement failing in it rolls it back whole
+    @Test
+    void a_batch_of_advances_failing_within_a_chunk_is_not_applied() {
+        try (Store store = store()) {
+            passingStatements.set(1); // the versions read before the transaction, then its upsert fails
+            failingStatements.set(1);
+            injected = deadlock();
+
+            assertFailure(() -> store.write(List.of(write("a", "v", 1), write("b", "v", 1))), false, true);
+            assertThat(store.read(List.of("a", "b"), LONG)).as("rolled back").isEmpty();
+        }
+    }
+
+    // a chunk committed before a later one failed: the batch's outcome is unknown, the first chunk's rows written
+    @Test
+    void a_batch_of_advances_failing_after_a_chunk_was_committed_has_its_outcome_unknown() {
+        try (Store store = store()) {
+            List<Write> writes = new java.util.ArrayList<>();
+            for (int i = 0; i < 1_001; i++) {
+                writes.add(write(String.format("h%04d", i), "v", 1));
+            }
+            // the first chunk of 1,000: its versions read, its upsert and the read after it; the second's versions
+            // read, then its upsert fails
+            passingStatements.set(4);
+            failingStatements.set(1);
+            injected = deadlock();
+
+            assertThatThrownBy(() -> store.write(writes))
+                    .isInstanceOfSatisfying(StoreException.class, e -> assertThat(e.isOutcomeUnknown()).isTrue())
+                    .hasMessageContaining("part of the write");
+            assertThat(store.read(List.of("h0000", "h0999", "h1000"), LONG)).containsOnlyKeys("h0000", "h0999");
         }
     }
 

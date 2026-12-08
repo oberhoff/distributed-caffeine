@@ -339,15 +339,13 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   runner's 4 cores, so not a real network yet. First run 2026-12-07 (see "Performance: the baseline on Linux"):
   quiet enough to decide on (most medians within 1–7 %), so no host of its own for the store for now. It decided the
   MariaDB and MySQL batch upsert (built, see History) and explained the Docker Desktop stall and MongoDB's write
-  latency. Since then (2026-12-07, not yet run on Linux): the two scenarios the items below waited for, in
-  `EndToEndBenchmark` (contention: "10 hot keys, `putAll` of all 10 only", concurrent batches on overlapping keys;
-  and "store reads, threads rising", `getIfPresent` of keys never written on 1 to 64 threads, ops/s, p50, p99), and
-  the workflow running each repetition on a runner of its own, without `ManyCachesExperiment` (JUnit tag
-  `many-caches`; it counts calls, which Linux does not change): about 40 minutes instead of 1.5 hours. Next: run it,
-  and decide the items below with its numbers. On Docker Desktop the threads rising already show the pool: MariaDB's
-  store reads stop growing at 16 threads (about 30,000/s), p99 from 1.1 ms there to 26 ms at 64 threads (MySQL 41
-  ms). Open in it: concurrent batches of 10 hot keys counted 91 % of their writes refused on MariaDB 13 and 10 % on
-  MySQL 26 (`versionRefusalCount`, same throughput, about 750 batches/s); not yet explained.
+  latency. Second run 2026-12-07 (same section), with the two scenarios the items below waited for, in
+  `EndToEndBenchmark`: contention "10 hot keys, `putAll` of all 10 only" (concurrent batches on overlapping keys),
+  and "store reads, threads rising" (`getIfPresent` of keys never written on 1 to 64 threads: ops/s, p50, p99). It
+  confirmed the batch upsert and measured the pools; its runs, each on a runner of its own, landed on three CPU
+  generations and differed by up to 2x, so the workflow runs a group's repetitions on one runner again (about 1 hour,
+  without `ManyCachesExperiment`, JUnit tag `many-caches`: it counts calls, which Linux does not change). Next: the
+  items below decided with these numbers, on demand.
 
 *Measure first:*
 - **the renewals' scan of every pending key** (`InternalRenewals#check`, recorded 2026-12-03): once a second, each
@@ -371,19 +369,24 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
     a batch failing in some chunks only. Worth it only if a batch measures server-bound off Docker Desktop: it does
     on Linux (13 ms for 100, the server's work), so it gains where the server has idle cores, which a contention
     scenario for batches would show;
-- coalescing concurrent store reads (recorded 2026-11-18, for later; performance, only if measured worth it):
-  while a read of the cache is in flight, the single-key reads arriving on other threads (misses, read-throughs,
-  revalidations on read) queue, and go as one batched `read` when it returns. Opportunistic, no batching window, so
-  a lone read waits for nothing; the store's batched read exists already (`getAll`). Saves round trips and pooled
-  connections where many threads read at once: the 8-thread throughput is store-bound (about 27,000 ops/s against
-  millions in memory). Doubts: a pool runs reads in parallel already, so it gains only where the pool or the network
-  is the bound; under moderate load a read waits for the one in flight first, which can be slower than its own
-  round trip; a new core mechanism (the complexity budget), and each queued read keeps its own epoch and
-  reservation. Measure first, off Docker Desktop: throughput and p99 of store reads with the threads rising past
-  the pool's size. If built, per client and table rather than per cache, the discriminator in the batched read:
-  with many caches on one store (a region per entity in Hibernate, a cache per name in Spring) concurrent misses
-  spread over the caches, and a queue per cache rarely has company (noted 2026-12-07, from `ManyCachesExperiment`).
-  The writes' counterpart is write combining (below);
+- coalescing concurrent store reads (recorded 2026-11-18, for later; performance, only if measured worth it): while a
+  read of the cache is in flight, the single-key reads arriving on other threads (misses, read-throughs, revalidations
+  on read) queue, and go as one batched `read` when it returns. Opportunistic, no batching window, so a lone read waits
+  for nothing; the store's batched read exists already (`getAll`). Saves round trips and pooled connections where many
+  threads read at once: the 8-thread throughput is store-bound (about 27,000 ops/s against millions in memory). Doubts:
+  a pool runs reads in parallel already, so it gains only where the pool or the network is the bound; under moderate
+  load a read waits for the one in flight first, which can be slower than its own round trip; a new core mechanism (the
+  complexity budget), and each queued read keeps its own epoch and reservation. Measured on the Linux baseline
+  (2026-12-07, "store reads, threads rising"): the pooled clients stop scaling at 8 to 16 threads (the benchmark's
+  pools: 16 connections for PostgreSQL, MariaDB and MySQL, Jedis's default of 8) and p99 then grows with the queue, at
+  64 threads PostgreSQL 10,600 reads/s at 37 ms, MariaDB 19,300 at 23 ms, MySQL 14,200 at 30 ms, Jedis 25,900 at 26 ms;
+  Lettuce, multiplexing one connection, keeps scaling (Redis 51,700 at 2.1 ms). MongoDB stops at 8 threads with a pool
+  of 100 (6,100 at 23 ms): its server, not the pool, on 4 shared cores. So it would help the pooled stores past their
+  pool's size, where a larger pool is the user's simpler remedy; not built until a user's load shows it. If built, per
+  client and table rather than per cache, the discriminator in the batched read: with many caches on one store (a region
+  per entity in Hibernate, a cache per name in Spring) concurrent misses spread over the caches, and a queue per cache
+  rarely has company (noted 2026-12-07, from `ManyCachesExperiment`). The writes' counterpart is write combining
+  (below);
 - write combining: concurrent single-key writes of one instance gathered into one batched store call, the writes'
   counterpart of read coalescing (above); only with a measured gap;
 - striping the core's read-write lock between the atomic map operations and `invalidateAll` (recorded 2026-10-28):
@@ -7997,6 +8000,23 @@ contention within 20–55 %, and Dragonfly on its defaults not at all (50/50: 17
 - **MongoDB's `putAll` of 100 is the server's work:** 13 ms on the runner; on the 1-core server 11.3 ms with `w:1`
   and 13.8 ms journaled, so the 100 upserts, not the flush. For "large batches split into bulk writes in parallel"
   in "Open work".
+
+*Second run 2026-12-07* (commit 7b2beb3, after the MariaDB and MySQL batch upsert; each of the 3 runs of a group on a
+runner of its own, which the workflow no longer does, see below), with two new scenarios:
+
+- **Runs on runners of their own land on different hardware:** AMD EPYC 7763 (Zen 3), 9V74 (Zen 4) and 9V45 (Zen 5)
+  in one run, the numbers of a group differing by up to 2x (MariaDB's 8 threads 34,500, 44,400 and 81,000 ops/s),
+  against 1–7 % for runs one after another on one runner. So the workflow keeps a group's runs on one runner; numbers
+  compare within a run, or as medians of runs on one runner.
+- **The batch upsert holds on Linux:** `putAll` of 100 on MariaDB 13 2.1 to 3.5 ms (50.5 before), on MySQL 26 3.7 to
+  5.9 ms (88.4 before), the range over the three CPUs.
+- **Store reads, threads rising** (`getIfPresent` of keys never written, each a store read): see "coalescing
+  concurrent store reads" in "Open work" for the numbers. The pooled clients stop at their pool's size and queue
+  past it; Lettuce keeps scaling.
+- **Concurrent `putAll`s of 10 hot keys refuse where the store compares versions:** in memory 41 % of the writes,
+  MongoDB 59 %, MySQL 50 %, MariaDB 95 %; PostgreSQL and the Redis family assign versions (none refused). A refusal
+  there is the store keeping a later write of another instance, as designed; MariaDB's share is the highest of these,
+  not an error. On Docker Desktop MariaDB had counted 91 % against MySQL's 10 %, which made it look like one.
 
 ### Catching up after a gap
 
