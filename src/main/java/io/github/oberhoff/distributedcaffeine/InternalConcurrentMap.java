@@ -15,6 +15,7 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.InternalCore.Unchanged;
 import org.jspecify.annotations.Nullable;
 
 import java.util.AbstractCollection;
@@ -83,7 +84,7 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
     @Override
     public @Nullable V put(K key, V value) {
         requireNonNull(value, VALUE_CANNOT_BE_NULL);
-        return core.update(key, (k, current) -> value, true).oldValue();
+        return core.update(key, (k, current) -> value, true, Unchanged.WRITE.always()).oldValue();
     }
 
     @Override
@@ -95,26 +96,31 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
     @SuppressWarnings("unchecked")
     public @Nullable V remove(Object key) {
         // always moves the version, also without a value: a load in flight then conflicts
-        return core.update((K) requireNonNull(key), (k, current) -> null, true).oldValue();
+        return core.update((K) requireNonNull(key), (k, current) -> null, true, Unchanged.NOTHING.always())
+                .oldValue();
     }
 
     @Override
     public @Nullable V putIfAbsent(K key, V value) {
         requireNonNull(value, VALUE_CANNOT_BE_NULL);
-        return core.update(key, (k, current) -> current != null ? current : value).oldValue();
+        return core.update(key, (k, current) -> current != null ? current : value, Unchanged.READ.always())
+                .oldValue();
     }
 
     @Override
     public @Nullable V replace(K key, V value) {
         requireNonNull(value, VALUE_CANNOT_BE_NULL);
-        return core.update(key, (k, current) -> current != null ? value : null).oldValue();
+        return core.update(key, (k, current) -> current != null ? value : null, Unchanged.WRITE.always())
+                .oldValue();
     }
 
     @Override
     public boolean replace(K key, V oldValue, V newValue) {
         requireNonNull(oldValue, "oldValue cannot be null");
         requireNonNull(newValue, "newValue cannot be null");
-        V found = core.update(key, (k, current) -> oldValue.equals(current) ? newValue : current).oldValue();
+        V found = core.update(key, (k, current) -> oldValue.equals(current) ? newValue : current,
+                current -> oldValue.equals(current) ? Unchanged.WRITE : Unchanged.NOTHING)
+                .oldValue();
         return oldValue.equals(found);
     }
 
@@ -125,7 +131,8 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
         if (value == null) {
             return false;
         }
-        V found = core.update((K) key, (k, current) -> value.equals(current) ? null : current).oldValue();
+        V found = core.update((K) key, (k, current) -> value.equals(current) ? null : current,
+                Unchanged.NOTHING.always()).oldValue();
         return value.equals(found);
     }
 
@@ -140,14 +147,16 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
                                         BiFunction<? super K, ? super V, ? extends @Nullable V> remappingFunction) {
         requireNonNull(remappingFunction, REMAPPING_FUNCTION_CANNOT_BE_NULL);
         BiFunction<K, V, @Nullable V> counted = core.countedAsLoad(remappingFunction);
-        return core.update(key, (k, current) -> current == null ? null : counted.apply(k, current)).newValue();
+        return core.update(key, (k, current) -> current == null ? null : counted.apply(k, current),
+                Unchanged.WRITE.always()).newValue();
     }
 
     @Override
     public @Nullable V compute(K key,
                                BiFunction<? super K, ? super @Nullable V, ? extends @Nullable V> remappingFunction) {
         requireNonNull(remappingFunction, REMAPPING_FUNCTION_CANNOT_BE_NULL);
-        return core.update(key, core.<K, @Nullable V>countedAsLoad(remappingFunction)::apply).newValue();
+        return core.update(key, core.<K, @Nullable V>countedAsLoad(remappingFunction)::apply,
+                Unchanged.WRITE.always()).newValue();
     }
 
     @Override
@@ -156,7 +165,7 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
         requireNonNull(value, VALUE_CANNOT_BE_NULL);
         requireNonNull(remappingFunction, REMAPPING_FUNCTION_CANNOT_BE_NULL);
         return core.update(key, (k, current) -> current == null ? value
-                : core.countedAsLoad(remappingFunction).apply(current, value)).newValue();
+                : core.countedAsLoad(remappingFunction).apply(current, value), Unchanged.WRITE.always()).newValue();
     }
 
     @Override

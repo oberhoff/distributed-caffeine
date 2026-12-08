@@ -52,8 +52,21 @@ final class InternalValue<V> {
     // how old the store's row was when it was read (Row#age, in nanoseconds, never negative): 0 for a value written
     // here, so that a copy goes at the store's maximum age after the write, not after its install (InternalExpiry)
     private final long age;
-    // when this copy was installed and last read, by Caffeine's ticker: the fixed expiry InternalExpiry emulates
+    // when this copy was installed and last read, by Caffeine's ticker: the fixed expiry InternalExpiry emulates, and
+    // the store's time counted from the install (its age then)
     private volatile long installedAt;
+    // when it was last written in Caffeine's sense (expireAfterWrite): its install, or later a compute that returned it
+    // unchanged, which Caffeine counts as an update (InternalCore#touch). Apart from installedAt, from which the store's
+    // maximum age counts: a write that reached no store moves no store time
+    private volatile long writtenAt;
+    // a rewrite asked for (rewriting): the next install by Caffeine (an update of the same copy) moves writtenAt
+    private volatile boolean rewriting;
+    // the copy this one replaces with the same value (succeeding), whose times in Caffeine's sense it takes over at its
+    // install: the same entry to Caffeine, only confirmed at another version
+    private volatile @Nullable InternalValue<?> predecessor;
+    // an update in Caffeine's sense though installed as a create (updating): the time the replaced entry had left, in
+    // nanoseconds, for the variable Expiry's expireAfterUpdate; -1 for none
+    private volatile long updatedFrom = -1;
     // when the store call it came from was sent, a write of this instance's (written) or the read that found it
     // (readSince), from which its time counts: the store measures the row at or after it, so the copy ends no later
     // than its row however long the answer and the install took; set before the copy is shared
@@ -255,9 +268,48 @@ final class InternalValue<V> {
         return accessedAt;
     }
 
+    long writtenAt() {
+        return writtenAt;
+    }
+
     void installed(long ticks) {
         installedAt = Math.min(ticks, sentAt);
+        InternalValue<?> replaced = predecessor;
+        predecessor = null;
+        if (replaced != null) {
+            writtenAt = replaced.writtenAt;
+            accessedAt = replaced.accessedAt;
+            return;
+        }
+        writtenAt = rewriting ? ticks : installedAt;
+        rewriting = false;
         accessedAt = ticks;
+    }
+
+    // installed in place of the provisional copy of the same value (InternalCore#installNow: a load or write here,
+    // confirmed at the version the store gave it): no write nor read of the entry in Caffeine's sense, so its times
+    // stay; null: none
+    void succeeding(@Nullable InternalValue<?> replaced) {
+        this.predecessor = replaced;
+    }
+
+    // Caffeine's update of this copy by itself that follows is a write of it (InternalCore#touch); false: none came
+    void rewriting(boolean rewriting) {
+        this.rewriting = rewriting;
+    }
+
+    // installed in L1 as a new entry (a held future completing: InternalCore#putAsync) where Caffeine would update the
+    // entry it replaced, which had the given time left: its Expiry is asked for an update (InternalExpiry)
+    InternalValue<V> updating(long left) {
+        this.updatedFrom = left;
+        return this;
+    }
+
+    // the time the replaced entry had left, once; -1 for none (a create)
+    long takeUpdatedFrom() {
+        long left = updatedFrom;
+        updatedFrom = -1;
+        return left;
     }
 
     void accessed(long ticks) {

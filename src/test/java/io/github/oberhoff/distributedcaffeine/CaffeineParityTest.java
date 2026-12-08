@@ -17,13 +17,16 @@ package io.github.oberhoff.distributedcaffeine;
 
 import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import com.github.benmanes.caffeine.cache.CacheLoader;
+import com.github.benmanes.caffeine.cache.Expiry;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
+import com.github.benmanes.caffeine.cache.Policy;
 import com.github.benmanes.caffeine.cache.RemovalListener;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
+import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Timeout;
@@ -45,6 +48,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
@@ -63,9 +67,16 @@ import static org.assertj.core.api.Assertions.assertThat;
  * random, with the delivery settled in between (in both distribution modes); there only the global methods are
  * compared, since views, sizes and stats are local (documented).
  * <p>
+ * The policy variants put both sides on one ticker with {@code expireAfterWrite} and {@code expireAfterAccess}, time
+ * passing between the steps but never as far as an expiry, and compare after every step what the policy shows of each
+ * key as well: its ages and its place in the order of either expiry. Meanwhile the cache's own background work runs
+ * between and across the steps, which Caffeine has none of and which must change none of it: the echoes of its
+ * writes held back until after the next call, a revalidation of every copy, and a gap.
+ * <p>
  * Not compared: size eviction (Caffeine's admission is randomized, so its victims are not reproducible) and expiry
- * (L1 expires on Caffeine's ticker, L2 on the store's clock); the documented deviations are normalized where they
- * apply: an {@code AsyncCache.getIfPresent} future completing with {@code null} counts as Caffeine's {@code null}.
+ * itself (L1 expires on Caffeine's ticker, L2 on the store's clock); the documented deviations are normalized where
+ * they apply: an {@code AsyncCache.getIfPresent} future completing with {@code null} counts as Caffeine's
+ * {@code null}.
  *
  * @author Andreas Oberhoff
  */
@@ -78,6 +89,36 @@ public class CaffeineParityTest {
     // "nul" loads null, "err" fails to load
     private static final List<String> KEYS = List.of("a", "b", "c", "nul", "err");
     private static final List<String> VALUES = List.of("v0", "v1", "v2");
+    // the policy variants' expiries, longer than a run's time (STEPS steps of at most STEP_MILLIS): nothing expires.
+    // Each step at least a second: Caffeine leaves an entry's time as it is if it moved by less (its EXPIRE_TOLERANCE),
+    // so that shorter steps compare that optimization rather than what a call counts as
+    private static final Duration WRITE_EXPIRY = Duration.ofMinutes(30);
+    private static final Duration ACCESS_EXPIRY = Duration.ofMinutes(20);
+    private static final int STEP_MILLIS = 3_000;
+    private static final int MINIMUM_STEP_MILLIS = 1_001;
+
+    // how the policy variants time the entries: Caffeine's fixed expiries, or a variable Expiry whose three answers
+    // differ, so that each key's time left tells which of them was asked last, and when
+    enum Timing {
+        NONE, FIXED, VARIABLE
+    }
+
+    private static final Expiry<String, String> VARIABLE_EXPIRY = new Expiry<>() {
+        @Override
+        public long expireAfterCreate(String key, String value, long currentTime) {
+            return Duration.ofMinutes(20).toNanos();
+        }
+
+        @Override
+        public long expireAfterUpdate(String key, String value, long currentTime, long currentDuration) {
+            return Duration.ofMinutes(25).toNanos();
+        }
+
+        @Override
+        public long expireAfterRead(String key, String value, long currentTime, long currentDuration) {
+            return Duration.ofMinutes(15).toNanos();
+        }
+    };
 
     // ---------------------------------------------------------------------------------------------------------------
     // the variants
@@ -150,6 +191,26 @@ public class CaffeineParityTest {
         for (int seed = 0; seed < SEEDS; seed++) {
             try (Pair pair = new Pair(backend(), true, 2, DistributionMode.valueOf(mode), false, true)) {
                 pair.run(seed, syncOperations(false), false);
+            }
+        }
+    }
+
+    // the policy as Caffeine's, with the cache's background work in between (found 2026-12-08: a late echo of the
+    // cache's own write, applied after a later read, counted as an access of its copy and reordered the policy)
+    @ParameterizedTest
+    @ValueSource(strings = {"sync INVALIDATE FIXED", "sync UPDATE FIXED", "async INVALIDATE FIXED",
+            "async UPDATE FIXED", "sync INVALIDATE VARIABLE", "sync UPDATE VARIABLE", "async INVALIDATE VARIABLE",
+            "async UPDATE VARIABLE"})
+    void the_policy_behaves_as_caffeines_with_the_background_work_in_between(String variant) {
+        String[] parts = variant.split(" ", -1);
+        boolean async = parts[0].equals("async");
+        DistributionMode mode = DistributionMode.valueOf(parts[1]);
+        Timing timing = Timing.valueOf(parts[2]);
+        for (int seed = 0; seed < SEEDS; seed++) {
+            try (Pair pair = new Pair(backend(), true, 1, mode, async, false, timing)) {
+                List<Operation> operations = new ArrayList<>(async ? asyncOperations(true) : List.of());
+                operations.addAll(syncOperations(true));
+                pair.run(seed, operations, true);
             }
         }
     }
@@ -653,31 +714,52 @@ public class CaffeineParityTest {
         private final CaffeineSide caffeine;
         private final List<DistributedSide> instances = new ArrayList<>();
         private final Removals distributedRemovals = new Removals();
+        // the policy variants' ticker, both sides', in nanoseconds; null in the others
+        private final @Nullable AtomicLong ticker;
+        private final Timing timing;
 
         Pair(CacheBackend backend, boolean bulkLoader, int instanceCount, DistributionMode mode, boolean async) {
             this(backend, bulkLoader, instanceCount, mode, async, false);
         }
 
+        Pair(CacheBackend backend, boolean bulkLoader, int instanceCount, DistributionMode mode, boolean async,
+             boolean deciding) {
+            this(backend, bulkLoader, instanceCount, mode, async, deciding, Timing.NONE);
+        }
+
         // deciding: the store's expiry per entry deciding creation and update (DistributedExpiry#creating), an hour, so
         // that every put is decided on a trusted copy or read first and written conditionally; nothing expires
         // meanwhile
+        // timing: both sides on one ticker, with expireAfterWrite and expireAfterAccess or a variable Expiry (the
+        // policy variants)
         Pair(CacheBackend backend, boolean bulkLoader, int instanceCount, DistributionMode mode, boolean async,
-             boolean deciding) {
+             boolean deciding, Timing timing) {
             this.backend = backend;
+            this.timing = timing;
+            this.ticker = timing == Timing.NONE ? null : new AtomicLong();
+            AtomicLong time = ticker;
             Removals caffeineRemovals = new Removals();
             // expiring at the store's maximum age, as every copy of a distributed cache does (no step lasts that long)
-            Caffeine<Object, Object> builder = Caffeine.newBuilder().recordStats().executor(Runnable::run)
-                    .expireAfterWrite(Duration.ofHours(1));
-            RemovalListener<String, String> caffeineListener = (key, value, cause) ->
-                    caffeineRemovals.add(cause + " " + key + "=" + value);
+            Caffeine<String, String> builder = Caffeine.newBuilder().recordStats().executor(Runnable::run)
+                    .<String, String>removalListener((key, value, cause) ->
+                            caffeineRemovals.add(cause + " " + key + "=" + value));
+            if (timing == Timing.VARIABLE) {
+                builder.expireAfter(VARIABLE_EXPIRY);
+            } else {
+                builder.expireAfterWrite(timing == Timing.FIXED ? WRITE_EXPIRY : Duration.ofHours(1));
+            }
+            if (timing == Timing.FIXED) {
+                builder.expireAfterAccess(ACCESS_EXPIRY);
+            }
+            if (time != null) {
+                builder.ticker(time::get);
+            }
             Loader caffeineLoader = new Loader(bulkLoader);
             if (async) {
-                AsyncLoadingCache<String, String> cache = builder.removalListener(caffeineListener)
-                        .buildAsync(caffeineLoader);
+                AsyncLoadingCache<String, String> cache = builder.buildAsync(caffeineLoader);
                 caffeine = new CaffeineSide(cache.synchronous(), cache, caffeineRemovals);
             } else {
-                caffeine = new CaffeineSide(builder.removalListener(caffeineListener).build(caffeineLoader), null,
-                        caffeineRemovals);
+                caffeine = new CaffeineSide(builder.build(caffeineLoader), null, caffeineRemovals);
             }
             Loader distributedLoader = new Loader(bulkLoader); // shared by the instances, as one source
             for (int i = 0; i < instanceCount; i++) {
@@ -691,9 +773,18 @@ public class CaffeineParityTest {
                                 : store.expireEverywhereAfterWrite(Duration.ofHours(1)))
                                 .withPollInterval(Duration.ofMillis(10)).withMaximumSize(10_000))
                         .withDistributionMode(mode)
-                        .withCaffeine(configurer -> configurer.recordStats().executor(Runnable::run)
-                                .removalListener((key, value, cause) ->
-                                        distributedRemovals.add(cause + " " + key + "=" + value)));
+                        .withCaffeine(configurer -> {
+                            CaffeineConfigurer<String, String> configured = configurer.recordStats()
+                                    .executor(Runnable::run).removalListener((key, value, cause) ->
+                                            distributedRemovals.add(cause + " " + key + "=" + value));
+                            return switch (timing) {
+                                case NONE -> configured;
+                                case FIXED -> configured.ticker(java.util.Objects.requireNonNull(time)::get)
+                                        .expireAfterWrite(WRITE_EXPIRY).expireAfterAccess(ACCESS_EXPIRY);
+                                case VARIABLE -> configured.ticker(java.util.Objects.requireNonNull(time)::get)
+                                        .expireAfter(VARIABLE_EXPIRY);
+                            };
+                        });
                 if (async) {
                     DistributedAsyncLoadingCache<String, String> cache = distributed.buildAsync(distributedLoader);
                     instances.add(new DistributedSide(cache.synchronous(), cache,
@@ -708,22 +799,52 @@ public class CaffeineParityTest {
 
         void run(int seed, List<Operation> operations, boolean compareLocal) {
             Random random = new Random(seed);
+            List<Operation> drawn = new ArrayList<>(operations);
+            if (ticker != null) {
+                drawn.addAll(background());
+            }
             List<String> history = new ArrayList<>();
+            // delivery held back over the step before (policy variants): its comparisons wait for this step's
+            boolean held = false;
+            int caffeineRemovalCount = 0;
+            int distributedRemovalCount = 0;
             for (int step = 0; step < STEPS; step++) {
-                Operation operation = operations.get(random.nextInt(operations.size()));
+                boolean hold = false;
+                if (ticker != null) {
+                    ticker.addAndGet(TimeUnit.MILLISECONDS.toNanos(MINIMUM_STEP_MILLIS
+                            + random.nextInt(STEP_MILLIS - MINIMUM_STEP_MILLIS + 1)));
+                    // the echoes of this step's writes held back until after the next step's call, on a feed of the
+                    // in-memory store: applied after a later call, as messages may be
+                    hold = !held && backend.inMemory() != null && random.nextInt(5) == 0;
+                }
+                Operation operation = drawn.get(random.nextInt(drawn.size()));
                 Named named = operation.draw.apply(random);
                 DistributedSide instance = instances.get(random.nextInt(instances.size()));
                 history.add((instances.size() > 1 ? "instance " + instances.indexOf(instance) + ": " : "")
-                        + named.description);
+                        + (hold ? "[delivery held] " : "") + named.description);
                 String where = "seed " + seed + ", step " + step + ": " + named.description
                         + "\nhistory:\n  " + String.join("\n  ", history);
 
-                int caffeineRemovalCount = caffeine.removals.size();
-                int distributedRemovalCount = distributedRemovals.size();
+                if (!held) {
+                    caffeineRemovalCount = caffeine.removals.size();
+                    distributedRemovalCount = distributedRemovals.size();
+                }
+                if (hold) {
+                    java.util.Objects.requireNonNull(backend.inMemory()).pauseDelivery();
+                }
                 Object expected = outcome(named.call, caffeine);
                 Object actual = outcome(named.call, instance);
-                settle();
                 assertThat(actual).as("result, " + where).isEqualTo(expected);
+                if (hold) {
+                    held = true;
+                    settleLocally();
+                    continue;
+                }
+                if (held) {
+                    java.util.Objects.requireNonNull(backend.inMemory()).resumeDelivery();
+                    held = false;
+                }
+                settle();
                 if (!compareLocal) {
                     continue;
                 }
@@ -739,7 +860,57 @@ public class CaffeineParityTest {
                                 + distributedRemovals.sortedFrom(0)
                                 + "\nall caffeine events: " + caffeine.removals.sortedFrom(0))
                         .isEqualTo(caffeine.removals.sortedFrom(caffeineRemovalCount));
+                if (ticker != null) {
+                    assertThat(policyOf(instance.sync(), timing)).as("policy, " + where)
+                            .isEqualTo(policyOf(caffeine.sync(), timing));
+                }
             }
+        }
+
+        // the background work of the cache (the policy variants), nothing on Caffeine's side: a revalidation of every
+        // copy (an invalidateAll that keeps every value, as no row is an hour old), and a gap where the store has a feed
+        private List<Operation> background() {
+            return List.of(
+                    global("background.revalidation", random -> new Named("[a revalidation of every copy]",
+                            side -> {
+                                if (side instanceof DistributedSide distributed) {
+                                    distributed.core().invalidateAllOlderThan(Duration.ofHours(1));
+                                }
+                                return null;
+                            })),
+                    global("background.gap", random -> new Named("[a gap]", side -> {
+                        if (side instanceof DistributedSide distributed && reportsGaps()) {
+                            // until the instance has reported it: induced, a gap may be reported a poll later, then in
+                            // the middle of a later step, whose atomic operation decides again (its function counted
+                            // again, as documented)
+                            long before = distributed.core().stats().gapCount();
+                            backend.induceGap();
+                            await(() -> distributed.core().stats().gapCount() > before);
+                        }
+                        return null;
+                    })));
+        }
+
+        // no refresh in flight in L1: Caffeine installs or removes a refresh's result in its own callback, which may
+        // run after the caller's future completed (a future runs its dependents latest first)
+        private static boolean refreshed(DistributedSide instance) {
+            return instance.core.l1().synchronous().policy().refreshes().isEmpty();
+        }
+
+        // whether the store reports an induced gap: every one but the in-memory store polled (no feed to lose
+        // anything)
+        private boolean reportsGaps() {
+            InMemoryDatabase database = backend.inMemory();
+            return database == null || database.profile().changes() != StoreProfile.Changes.SCAN;
+        }
+
+        // a step whose delivery is held back: every future of L1 settled and timed by Caffeine (the store's
+        // deliveries wait)
+        private void settleLocally() {
+            await(() -> instances.stream().allMatch(instance -> instance.core.isUnreserved() && refreshed(instance)
+                    && instance.core.l1().asMap().values().stream().allMatch(CaffeineParityTest::settled))
+                    && (caffeine.asyncCache() == null
+                    || caffeine.asyncCache().asMap().values().stream().allMatch(CaffeineParityTest::settled)));
         }
 
         // waits until every write has landed (an async put writes once its future completes), the store has delivered
@@ -750,7 +921,8 @@ public class CaffeineParityTest {
         private void settle() {
             await(() -> instances.stream().allMatch(instance -> instance.core.l1().asMap().values().stream()
                     .allMatch(CaffeineParityTest::settled)) && backend.isIdle()
-                    && instances.stream().allMatch(instance -> instance.core.isQuiescent())
+                    && instances.stream().allMatch(instance -> instance.core.isQuiescent()
+                    && instance.core.isUnreserved() && refreshed(instance))
                     && (caffeine.asyncCache() == null
                     || caffeine.asyncCache().asMap().values().stream().allMatch(CaffeineParityTest::settled)));
         }
@@ -809,6 +981,63 @@ public class CaffeineParityTest {
             cause = cause.getCause();
         }
         return cause;
+    }
+
+    // what the policy shows of the keys: per expiry its duration, every key's age, and the keys from the oldest and
+    // from the youngest, grouped by age (keys of one age, written or read in one call, have no order to compare)
+    private static List<Object> policyOf(LoadingCache<String, String> cache, Timing timing) {
+        if (timing == Timing.VARIABLE) {
+            Policy.VarExpiration<String, String> variable = cache.policy().expireVariably().orElseThrow();
+            Map<String, String> left = new TreeMap<>();
+            KEYS.forEach(key -> left.put(key, variable.getExpiresAfter(key).map(Duration::toString).orElse("-")));
+            return List.of(left, byTime(variable.oldest(KEYS.size()).keySet(), variable),
+                    byTime(variable.youngest(KEYS.size()).keySet(), variable));
+        }
+        return List.of(expirationOf(cache.policy().expireAfterWrite().orElseThrow()),
+                expirationOf(cache.policy().expireAfterAccess().orElseThrow()));
+    }
+
+    // the keys in the given order, consecutive ones with the same time left in one sorted group
+    private static List<List<String>> byTime(Collection<String> ordered, Policy.VarExpiration<String, String> variable) {
+        List<List<String>> groups = new ArrayList<>();
+        Duration groupTime = null;
+        for (String key : ordered) {
+            Duration left = variable.getExpiresAfter(key).orElse(null);
+            if (groups.isEmpty() || !java.util.Objects.equals(left, groupTime)) {
+                groups.add(new ArrayList<>());
+                groupTime = left;
+            }
+            groups.get(groups.size() - 1).add(key);
+        }
+        groups.forEach(group -> group.sort(null));
+        return groups;
+    }
+
+    private static Map<String, Object> expirationOf(Policy.FixedExpiration<String, String> expiration) {
+        Map<String, Object> shown = new LinkedHashMap<>();
+        shown.put("expiresAfter", expiration.getExpiresAfter());
+        Map<String, String> ages = new TreeMap<>();
+        KEYS.forEach(key -> ages.put(key, expiration.ageOf(key).map(Duration::toString).orElse("-")));
+        shown.put("ages", ages);
+        shown.put("oldest", byAge(expiration.oldest(KEYS.size()).keySet(), expiration));
+        shown.put("youngest", byAge(expiration.youngest(KEYS.size()).keySet(), expiration));
+        return shown;
+    }
+
+    // the keys in the given order, consecutive ones of the same age in one sorted group
+    private static List<List<String>> byAge(Collection<String> ordered, Policy.FixedExpiration<String, String> expiration) {
+        List<List<String>> groups = new ArrayList<>();
+        Duration groupAge = null;
+        for (String key : ordered) {
+            Duration age = expiration.ageOf(key).orElse(null);
+            if (groups.isEmpty() || !java.util.Objects.equals(age, groupAge)) {
+                groups.add(new ArrayList<>());
+                groupAge = age;
+            }
+            groups.get(groups.size() - 1).add(key);
+        }
+        groups.forEach(group -> group.sort(null));
+        return groups;
     }
 
     private static List<Long> statsOf(CacheStats stats) {

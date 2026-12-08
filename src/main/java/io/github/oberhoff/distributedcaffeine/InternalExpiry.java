@@ -219,8 +219,15 @@ final class InternalExpiry<K, V> implements Expiry<InternalKey<K>, InternalValue
     @Override
     public long expireAfterCreate(InternalKey<K> key, InternalValue<V> value, long currentTime) {
         value.installed(currentTime);
-        return expiry == null ? left(value, currentTime)
-                : capped(value, currentTime, expiry.expireAfterCreate(key.key(), value.value(), currentTime));
+        // a held future completing (Caffeine times its entry then as a create) for a put that Caffeine would have
+        // counted as an update of the entry it replaced (InternalValue#updating)
+        long updatedFrom = value.takeUpdatedFrom();
+        if (expiry == null) {
+            return left(value, currentTime);
+        }
+        return capped(value, currentTime, updatedFrom >= 0
+                ? expiry.expireAfterUpdate(key.key(), value.value(), currentTime, updatedFrom)
+                : expiry.expireAfterCreate(key.key(), value.value(), currentTime));
     }
 
     @Override
@@ -232,6 +239,10 @@ final class InternalExpiry<K, V> implements Expiry<InternalKey<K>, InternalValue
 
     @Override
     public long expireAfterRead(InternalKey<K> key, InternalValue<V> value, long currentTime, long currentDuration) {
+        if (InternalCore.peeking()) {
+            // the core's own lookup (InternalCore#peek): no read of the copy, its times as they are
+            return currentDuration;
+        }
         Access<K, V> told = reads.get();
         if (told != null) {
             told.read(key, value, currentTime);
@@ -276,7 +287,7 @@ final class InternalExpiry<K, V> implements Expiry<InternalKey<K>, InternalValue
         long until = latestExpiry(value);
         long write = afterWrite();
         if (write != NONE) {
-            until = Math.min(until, plus(value.installedAt(), write));
+            until = Math.min(until, plus(value.writtenAt(), write));
         }
         long access = afterAccess;
         if (access != NONE) {

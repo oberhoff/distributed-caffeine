@@ -567,6 +567,13 @@ final class InternalCore<K, V> {
         return wrap(key).hash();
     }
 
+    // no operation of a key between its reservation and its release: a load or write finishing, its value held (tests:
+    // a caller's future may complete before Caffeine's own callback has timed the entry, as a future runs its
+    // dependents latest first)
+    boolean isUnreserved() {
+        return reservations.isEmpty();
+    }
+
     // nothing delivered left to process and no background revalidation running (tests)
     boolean isQuiescent() {
         return (delivery == null || delivery.isIdle()) && revalidations.get() == 0;
@@ -587,10 +594,12 @@ final class InternalCore<K, V> {
      */
     @Nullable V getIfPresent(K key, boolean recordStats) {
         InternalKey<K> internalKey = wrap(key);
-        // looked at quietly first, so that Caffeine's stats count a held key here and any other once, in readThrough
-        CompletableFuture<InternalValue<V>> held = null;
-        if (l1.asMap().containsKey(internalKey)) {
-            held = recordStats ? l1.getIfPresent(internalKey) : l1.asMap().get(internalKey);
+        // one lookup, counted here as Caffeine's getIfPresent would count a held key (a load in flight too); any other
+        // key once, in readThrough. Before, a quiet containsKey first and then Caffeine's getIfPresent: two lookups
+        // per hit (2026-12-08, HitPathBenchmarkTest)
+        CompletableFuture<InternalValue<V>> held = l1.asMap().get(internalKey);
+        if (held != null && recordStats) {
+            caffeineStats.recordHits(1);
         }
         if (held != null) {
             if (!held.isDone()) {
@@ -722,6 +731,11 @@ final class InternalCore<K, V> {
         value.bind(internalKey);
         CompletableFuture<InternalValue<V>> fresh = CompletableFuture.completedFuture(value);
         while (true) {
+            // a copy at least as new kept, looked at quietly (heldQuietly): installing nothing is no access of it
+            InternalValue<V> kept = heldQuietly(internalKey);
+            if (kept != null && InternalVersion.atLeast(kept.version(), value.version())) {
+                return;
+            }
             CompletableFuture<InternalValue<V>> current = peek(internalKey);
             InternalValue<V> currentValue = completedValue(current);
             if (currentValue != null) {
@@ -745,9 +759,13 @@ final class InternalCore<K, V> {
             if (byItself != null) {
                 byItself.replacementSilent(true);
             }
+            // the provisional copy of a load or write here, confirmed now at its version: the same entry to Caffeine's
+            // policy, its times kept (InternalValue#succeeding). A write of the same instance again is a write
+            value.succeeding(byItself != null && byItself.version() == InternalVersion.UNCONFIRMED ? byItself : null);
             if (l1.asMap().replace(internalKey, current, fresh)) {
                 return;
             }
+            value.succeeding(null);
             if (byItself != null) {
                 byItself.replacementSilent(false);
             }
@@ -1249,20 +1267,39 @@ final class InternalCore<K, V> {
         };
     }
 
+    // what a decision to write nothing does to the held copy, as Caffeine's method of the same name does to its entry:
+    // a read (putIfAbsent on a present key), nothing (a replace or a remove whose value does not match), or a write
+    // (a replace, and compute, computeIfPresent and merge returning the same instance, which Caffeine counts as an
+    // update); decided by the method from the current value (Rule)
+    enum Unchanged {
+        READ, NOTHING, WRITE;
+
+        // the same whatever the value
+        <V> Rule<V> always() {
+            return current -> this;
+        }
+    }
+
+    @FunctionalInterface
+    interface Rule<V> {
+        Unchanged of(V current);
+    }
+
     /**
      * The atomic {@code asMap()} methods: reads the current value through L1 (if trusted) and L2, decides, writes
      * conditionally on the version read (a removal as a conditional tombstone), and on a conflict decides again on
      * what the conflict returned. Atomic across instances; the remapping may run more than once.
      */
-    Update<V> update(K key, Remapping<K, V> remapping) {
-        return update(key, remapping, false);
+    Update<V> update(K key, Remapping<K, V> remapping, Rule<V> unchanged) {
+        return update(key, remapping, false, unchanged);
     }
 
     // alwaysWrite: a value equal to the current one is written too (asMap().put renews the row), and a removal writes
     // a tombstone even where there is no value (asMap().remove(k) moves the version, so that a load in flight
-    // conflicts, as Caffeine's remove discards a load in flight)
+    // conflicts, as Caffeine's remove discards a load in flight). The held copy is looked at quietly (heldQuietly), as
+    // it decides nothing of Caffeine's policy: what the call does to it is Caffeine's (unchanged, or the write)
     @SuppressWarnings("ReferenceEquality") // the same instance returned leaves the value unchanged, as in Caffeine
-    Update<V> update(K key, Remapping<K, V> remapping, boolean alwaysWrite) {
+    Update<V> update(K key, Remapping<K, V> remapping, boolean alwaysWrite, Rule<V> unchanged) {
         InternalKey<K> internalKey = wrap(key);
         String hash = internalKey.hash();
         clearing.lockShared();
@@ -1279,7 +1316,7 @@ final class InternalCore<K, V> {
             try {
                 current = heldOrRead(internalKey);
             } catch (StoreException e) {
-                InternalValue<V> held = completedValue(peek(internalKey));
+                InternalValue<V> held = heldQuietly(internalKey);
                 if (held == null) {
                     throw e;
                 }
@@ -1292,6 +1329,7 @@ final class InternalCore<K, V> {
                     // not even a write conditioned on the held version: an untrusted copy may predate an
                     // invalidateAll, which leaves the versions of the rows it hides as they are
                     if (newValue == current.value() && !alwaysWrite) {
+                        touch(internalKey, current, unchanged);
                         return new Update<>(current.value(), newValue);
                     }
                     throw failed(internalKey, newValue, unanswered);
@@ -1308,6 +1346,7 @@ final class InternalCore<K, V> {
                         read = read(internalKey);
                     } catch (StoreException e) {
                         if (newValue == current.value() && !alwaysWrite) {
+                            touch(internalKey, current, unchanged);
                             return new Update<>(current.value(), newValue);
                         }
                         // the decision left to confirm here is a removal
@@ -1327,6 +1366,7 @@ final class InternalCore<K, V> {
                     // nothing to write, but L1 may be behind what the read found (a write in flight here): brought up
                     // to it, so that no later read here answers older
                     catchUp(internalKey, current);
+                    touch(internalKey, current, unchanged);
                     return new Update<>(current.value(), newValue);
                 }
                 try {
@@ -1395,7 +1435,7 @@ final class InternalCore<K, V> {
     // conditioned on the held version would be refused and decided again, the remapping run twice
     private Current<V> heldOrRead(InternalKey<K> internalKey) {
         int heldEpoch = epoch.get();
-        InternalValue<V> held = completedValue(peek(internalKey));
+        InternalValue<V> held = heldQuietly(internalKey);
         if (held != null && !maximumAgeForStoreOnly && heldTimeTrusted && isTrusted(held)) {
             return Current.held(held, heldEpoch);
         }
@@ -1416,7 +1456,7 @@ final class InternalCore<K, V> {
             // five minutes (at least five intervals, since an interval is at most a minute). A removal leaves a
             // tombstone, and a row hidden by an invalidateAll reads as one; neither is taken for the held value. A row
             // deleted by an invalidateAll not heard of yet is the race accepted for updates in flight (see heldOrRead)
-            InternalValue<V> held = completedValue(peek(internalKey));
+            InternalValue<V> held = heldQuietly(internalKey);
             if (held != null && held.epoch() == readEpoch && isTrusted(held)) {
                 return new Current<>(held.value(), row == null ? 0 : row.version(), readEpoch);
             }
@@ -1425,6 +1465,34 @@ final class InternalCore<K, V> {
             return new Current<>(null, 0, readEpoch);
         }
         return new Current<>(valueOf(row), row.version(), readEpoch, row.age(), row.expiresAfter(), sentAt);
+    }
+
+    // a decision to write nothing, applied to the held copy as Caffeine applies it to its entry (Unchanged); nothing
+    // where there is no value. A write: the copy replaced by itself, which Caffeine counts as an update (its write
+    // and access time, a variable Expiry told), but not as a load in the stats, as a compute on an AsyncCache's map
+    // would be; the copy's own write time moved with it (InternalValue#writtenAt), not its store time, as nothing
+    // reached the store
+    private void touch(InternalKey<K> internalKey, Current<V> current, Rule<V> rule) {
+        V currentValue = current.value();
+        Unchanged unchanged = currentValue == null ? Unchanged.NOTHING : rule.of(currentValue);
+        if (unchanged == Unchanged.NOTHING) {
+            return;
+        }
+        if (unchanged == Unchanged.READ) {
+            // a read in every sense, as Caffeine's putIfAbsent of a present key is: the expiries told
+            l1.asMap().get(internalKey);
+            return;
+        }
+        CompletableFuture<InternalValue<V>> held = peek(internalKey);
+        InternalValue<V> value = completedValue(held);
+        if (held != null && value != null) {
+            value.rewriting(true);
+            try {
+                l1.asMap().replace(internalKey, held, held);
+            } finally {
+                value.rewriting(false);
+            }
+        }
     }
 
     private void catchUp(InternalKey<K> internalKey, Current<V> current) {
@@ -1561,8 +1629,9 @@ final class InternalCore<K, V> {
      */
     boolean containsKey(K key) {
         InternalKey<K> internalKey = wrap(key);
-        CompletableFuture<InternalValue<V>> held = peek(internalKey);
-        if (held != null && completedValue(held) != null && confirmOrDrop(internalKey, held) != null) {
+        // read quietly: Caffeine's containsKey is no access of the entry
+        InternalValue<V> held = heldQuietly(internalKey);
+        if (held != null && confirmOrDrop(internalKey, held) != null) {
             return true;
         }
         if (absenceTrusted(internalKey.hash())) {
@@ -2245,6 +2314,11 @@ final class InternalCore<K, V> {
             // Caffeine reports no replacement of a completed future by one completed with the identical instance
             replaced.replacementSilent(true);
         }
+        // Caffeine updates the entry a completed future replaces at once, its Expiry told the time it had left; the held
+        // future completes later, which Caffeine would take for a create (InternalValue#updating). Read quietly
+        long updatedFrom = replaced == null ? -1 : l1.synchronous().policy().expireVariably()
+                .map(variable -> variable.getExpiresAfter(internalKey, TimeUnit.NANOSECONDS).orElse(-1))
+                .orElse(-1L);
         // not reserved while the future is pending, so that a future never completed holds no reservation: a removal
         // meanwhile drops it from L1 (dropOlder), a message leaves it (PendingPut, see apply). Reserved for the store
         // work once it completed, released whatever happens
@@ -2281,7 +2355,7 @@ final class InternalCore<K, V> {
                             caffeineStats.skipLoadSuccess();
                         }
                         owned.complete(InternalValue.written(value, written.version(), writeEpoch, written, sentAt)
-                                .bind(internalKey));
+                                .updating(updatedFrom).bind(internalKey));
                     } catch (StoreException e) {
                         // a write that failed, which the caller of put cannot be told: the key is absent here, as on
                         // the other instances (or as written, if the outcome is unknown: read from the store), so
@@ -3317,7 +3391,11 @@ final class InternalCore<K, V> {
     @SuppressWarnings("java:S2589") // a future of L1 completes with null where nothing was found (see joinHeld)
     private @Nullable InternalValue<V> confirmOrDrop(InternalKey<K> internalKey,
                                                      CompletableFuture<InternalValue<V>> held) {
-        InternalValue<V> value = joinHeld(held);
+        return confirmOrDrop(internalKey, joinHeld(held));
+    }
+
+    // the same for a value held (read quietly by a caller that is no access of it, containsKey), dropped by removeHeld
+    private @Nullable InternalValue<V> confirmOrDrop(InternalKey<K> internalKey, @Nullable InternalValue<V> value) {
         if (value == null || isTrusted(value)) {
             return value;
         }
@@ -3342,7 +3420,7 @@ final class InternalCore<K, V> {
                 return value;
             }
             stats.increment(Counter.REVALIDATION_DROPPED);
-            l1.asMap().remove(internalKey, held);
+            removeHeld(internalKey, value);
             // the row just read answers the read: held as readThrough holds it, so that the caller does not read it
             // again (it did, a second round trip for every copy changed while delivery was interrupted). Removed first
             // rather than replaced by the version rule: after a failover that lost a write, the store may hold other
@@ -4110,15 +4188,21 @@ final class InternalCore<K, V> {
     }
 
     // whether this thread looks at L1 for the core's own sake (peek), not for a read of the user's: Caffeine counts
-    // every lookup as a read of the entry and tells the expiry, which must not take it for an access
+    // every lookup as a read of the entry and asks the expiry, which must not take it for an access
     private static final ThreadLocal<Boolean> PEEKING = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
+    // whether the lookup asking L1's expiry now is a peek (InternalExpiry#expireAfterRead leaves the copy's times)
+    static boolean peeking() {
+        return PEEKING.get();
+    }
+
     // L1's entry for the core's own sake (what is held, before a write, an install or a removal): no access of the
-    // user's, so the store's expiry per entry is not told of it as a read (accessed). Caffeine has no quiet lookup of
-    // an asynchronous entry that keeps its future, so the lookup is marked instead. Caffeine itself still counts it
-    // as a read: it moves the entry in the access order and extends a fixed expireAfterAccess. Fine within an
-    // operation of the user's on the key, and before a removal; work in the background on entries it may keep
-    // (messages, checks, revalidation) reads them with heldQuietly instead
+    // user's. Caffeine has no quiet lookup of an asynchronous entry that keeps its future, so the lookup is marked
+    // instead, and L1's expiry leaves the copy's times as they are (InternalExpiry#expireAfterRead): neither the
+    // user's Expiry nor the store's expiry per entry hears of it, and the emulated fixed expiries see no access (a
+    // refresh's own lookup counted as a read of the refreshed copy: found 2026-12-08 by the parity test). Caffeine
+    // still moves the entry in its own access order, which only its size eviction reads; work in the background on
+    // entries it may keep (messages, checks, revalidation) reads them with heldQuietly instead
     private @Nullable CompletableFuture<InternalValue<V>> peek(InternalKey<K> internalKey) {
         PEEKING.set(Boolean.TRUE);
         try {

@@ -396,7 +396,7 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
         }
 
         private long since(InternalValue<V> value) {
-            return access ? value.accessedAt() : value.installedAt();
+            return access ? value.accessedAt() : value.writtenAt();
         }
 
         // the held copies by install (or last read): the times taken first, as a read may move them while sorting
