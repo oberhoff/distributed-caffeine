@@ -50,6 +50,7 @@ abstract class RedisChangeFeedContractTest extends ChangeFeedContractTest {
 
     // a client of the library under test of its own, whose commands time out after the given time; null where the
     // enclosing topology offers none
+    @SuppressWarnings("java:S1172") // a hook: the overrides use the timeout, this default has no client to give it to
     protected RedisOutage.@Nullable Client clientTimingOutAfter(Duration timeout) {
         return null;
     }

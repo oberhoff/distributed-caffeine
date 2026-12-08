@@ -25,7 +25,11 @@ client.
   Lettuce's command timeout above its own wait for changes, so a short timeout on the client does not cut that wait
   short. In a cluster, Lettuce follows slot moves and failovers through adaptive topology refresh, on by default.
 * Jedis: The cache borrows a connection from the client's pool per command, and holds one for as long as it listens for
-  changes, so the pool needs one connection more (in a cluster, the pool of the node holding the keyspace). A command
+  changes, so the pool needs one connection more (in a cluster, the pool of the node holding the keyspace). The pool's
+  size bounds how many commands run at once: past it, misses and writes wait for a free connection, and that wait adds
+  to each of them (on a 4-core host, store reads per second stopped rising at the pool's default size of 8, while
+  Lettuce, sending every thread's commands over one connection, kept rising). Size the pool for the threads that miss
+  or write at the same time. A command
   whose connection broke, such as one the server closed while it sat in the pool after a restart, is sent once more on
   another, as Lettuce and Redisson do. Its sockets block and have no write timeout: a write too large for the socket's
   buffer, such as a large `putAll`, sent to a server that vanished without closing the connection, waits until the

@@ -111,7 +111,7 @@ class InternalInvalidateAllRaceTest {
 
     // with stats, to tell when another instance's invalidateAll has been heard of here
     private DistributedCaffeine<String, String> recording() {
-        return builder().withCaffeine(caffeine -> caffeine.recordStats());
+        return builder().withCaffeine(CaffeineConfigurer::recordStats);
     }
 
     // another instance's invalidateAll, run where the race is wanted, returning once this instance has heard of it

@@ -358,8 +358,9 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   show it), so every baseline so far ran instrumented, Caffeine's classes included. The store-bound numbers barely
   move (a probe per branch against a round trip of 150 µs and more); the in-memory and hit-path numbers do: plain
   Caffeine's hit 74 ns on one thread, 520–590 ns on four (the probe arrays, shared, written from every core). **Done
-  2026-12-08:** `linux-baseline.yml` runs with `-Djacoco.skip=true`; the numbers taken before it, in-memory rows and
-  hit path, tell the order, not the size, until the next run replaces them.
+  2026-12-08:** `linux-baseline.yml` runs with `-Djacoco.skip=true`; the in-memory rows and the hit path of the
+  runs before it tell the order, not the size, the fourth run's replace them (plain Caffeine 50–60 ns on four
+  threads).
 - **The first section of each store measured cold:** a hit held in L1 has a p50 of 8–11 µs in the first section of
   every benchmark class, 0.2–0.3 µs in the next ones of the same store (`StoreDeadlineBenchmark`'s direct run, the
   same benchmark on a fresh backend): the JIT's warm-up. So the microsecond numbers of the first tables (`get` held,
@@ -368,27 +369,54 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   fixes, on the M3 Pro, the first section's hit held in L1 takes 0.2 µs (8.8 before).
 - **Store reads stop at the pool's size** (see "coalescing concurrent store reads" below): from 16 threads on
   PostgreSQL about 16,000 reads/s, MariaDB 20,000, MySQL 15,000, Jedis 17,000, Redisson 17,000–20,000, each queueing
-  past its pool, while Lettuce, multiplexing, reaches 37,600 at 64. First the cheap part: each pooled adapter's README
-  says how the pool bounds concurrent misses and what to size it by (the user's lever). Coalescing stays measure
-  first until a user's load shows it.
+  past its pool, while Lettuce, multiplexing, reaches 37,600 at 64. **Done 2026-12-08, the cheap part:** the
+  PostgreSQL and the MariaDB and MySQL READMEs ("Connection pool") and the Redis README's Jedis entry say that the
+  pool's size bounds the cache's concurrent misses and writes and what to size it by (the user's lever; every pool is
+  the application's). Coalescing stays measure first until a user's load shows it.
 - **MongoDB's reads, half of PostgreSQL's:** 2,400 reads/s on one thread (p50 410 µs against PostgreSQL's 205) and
-  about 6,000 from 8 threads on (a third of PostgreSQL's), its server bound on the 4 shared cores. Not explained
-  yet: profile the single read (the query's shape and index use, its read concern, a session per read) with
-  `explain` and the driver's command timings before anything is built on it.
+  about 6,000 from 8 threads on (a third of PostgreSQL's), its server bound on the 4 shared cores. **Profiled
+  2026-12-08** (`MongoReadPathExperimentTest`, the read built up a part at a time, and the store's read in place, on
+  the M3 Pro, so ratios only): the core and the adapter add nothing (`MongoStore#read` 219–224 µs at p50,
+  `getIfPresent` of an absent key 213–217 µs, the query alone about 220), and neither read concern majority, nor
+  `$in` over the key and the control document, nor the causally consistent session per read costs measurably. The
+  one part that does is the projection computing age, expiry and the hidden value from `$$NOW`
+  (`MongoStore#projection`): on 8 threads 17,800 reads/s without it, 12,100 with it; projecting the fields as they
+  are and `$$NOW` once, the age and expiry computed in the adapter, 14,500 (p50 220 → 203 µs). The rest is the
+  server's own work per query. So one option, small and in the adapter only: that projection, an expired value then
+  transferred and dropped by the adapter (rare: only rows past their age not yet deleted). About +20 % read
+  throughput where the server is the bound. **Built 2026-12-08** (`MongoStore#READ_PROJECTION`, `#row`; `read`,
+  `scan`, `readVersions` and pruning measure ages the same way): through the store on the M3 Pro, MongoDB 9, 8
+  threads 11,000–11,900 reads/s before, 13,900–14,400 after, p50 224–234 → 206–223 µs; the MongoDB suites green on
+  9 (single node, sharded) and 4.4.0. The next Linux baseline measures it. By version (the same
+  experiment on MongoDB 4 to 9, 8 threads, reads/s without the projection / with it / `$$NOW` only): 4 19,200 /
+  17,700 / 18,500; 5 18,700 / 17,200 / 18,200; 6 18,600 / 15,700 / 18,000; 7 18,300 / 16,900 / 17,900; 8 18,000 /
+  12,200 / 14,800; 9 17,900 / 12,000 / 14,200. So the projection costs 8 % on 4, 5 and 7, 16 % on 6, a third on 8
+  and 9, where even a projection computing nothing costs about 12 % (presumably MongoDB 8's fast path for simple
+  lookups by `_id`, not taken with a projection; not verified).
 - **Concurrent batches on MariaDB and MySQL:** of concurrent `putAll`s on 10 hot keys MariaDB refuses about 95 % of the
   writes (in memory 38–40 %, MongoDB 60–64 %, PostgreSQL and the Redis family none: they assign), and the batches per
   second vary between runs, MySQL 67 to 391, MariaDB 273 to 736 (PostgreSQL 1,400–1,900, the Redis family a steady
-  3,000–3,500). Not explained: how much is the versions alone and how much the retries of MariaDB's snapshot
-  conflicts (error 1020, rolled back and retried, then refused by the versions written meanwhile) and of deadlocks.
-  Count the split (refused by the versions, conflicts retried) before changing anything; each refusal costs a read
-  and a write.
+  3,000–3,500). **Counted 2026-12-08** (the scenario on MariaDB 13 and MySQL 26, the store's calls counted): no write
+  failed, neither a snapshot conflict (1020) nor a deadlock; every refusal is a version refusal (MariaDB 93 % of the
+  puts, MySQL 50 %), each refused key written again in the next batch. The cause: a `putAll` takes its versions from
+  the clock when it starts (`clock.fresh()`), before it waits for a pooled connection and the rows' locks, so a batch
+  of the other instance proposed later often commits first, and the earlier one is refused; the core then reads the
+  rows and writes the keys above them (`clock.beyond`), so the earlier put lands on top after all. The outcome is the
+  one a store assigning versions in commit order gives (PostgreSQL, the Redis family), at a read and a write more per
+  refused key: under this contention about twice the writes. Not a fault, and the rate is not stable between servers
+  or runs (how often batches overtake each other). An option if a user's load shows it: unconditional writes assigned
+  in the store on MariaDB and MySQL as well (`GREATEST` of the proposed version and one above the stored, in the
+  upsert), the refusal and its round trips gone; a change of the versioning profile (`jdbc`), so with the store
+  contract's tests and the model checking.
 - **MongoDB's batches:** `putAll` of 100 takes 14.0 ms in every run (the server's work, see above), and concurrent
-  `putAll`s refuse 60–64 %: the numbers the two "MongoDB batches" options below waited for. To decide which, if
-  either, is worth its cost.
+  `putAll`s refuse 60–64 %: the numbers the two "MongoDB batches" options below waited for. Recommended 2026-12-08,
+  not decided yet: neither for now. The refusals end as a store assigning versions would (see the batches on
+  MariaDB and MySQL above), and parallel bulk writes gain only where the server has idle cores, which 4 shared cores
+  cannot show; revisit with a user's load.
 - **Kvrocks and Dragonfly on its defaults stall on one thread in single runs:** 18 and 117 reads/s against 1,938
-  (Kvrocks), 6 against 2,979 (Dragonfly), the other thread counts of the same runs normal. A benchmark artifact (a
-  connection set up again, the server busy after the contention scenarios before it) until shown otherwise: look at
-  it in the next run.
+  (Kvrocks), 6 against 2,979 (Dragonfly), the other thread counts of the same runs normal. In the fourth run Kvrocks
+  did not stall, Dragonfly on its defaults did again (49 and 14 against 2,494): Dragonfly's own behaviour without
+  `--lock_on_hashtags`, which its README section already advises (nothing to do in the library).
 
 *Measure first:*
 - **the renewals' scan of every pending key** (`InternalRenewals#check`, recorded 2026-12-03): once a second, each
@@ -8106,6 +8134,21 @@ stand, the in-memory ones tell the order only.
   (PostgreSQL 205 → 229 / 276 µs, MariaDB 158 → 182 / 229, Jedis 150 → 186 / 229), its throughput 10–35 % lower;
   in memory, where a read costs about a microsecond, 1.2 million reads/s become 56,000 / 52,000. On Docker Desktop's
   12 cores it had stayed within the noise.
+
+*Fourth run 2026-12-08* (commit ad5f685, the first without JaCoCo's agent and with the benchmark's warm-up; MongoDB
+still with the read projection computed in the server). Runners again of other CPUs than in the third: in-memory,
+MariaDB and MySQL, MongoDB on AMD EPYC 7763, PostgreSQL on 9V74, the Redis servers on an Intel Xeon 6975P-C, so the
+stores' numbers compare within the run, not with the third.
+
+- **The warm-up works:** a hit held in L1 in the first section 0.4–0.7 µs (8–10 before), the in-memory store's
+  `getIfPresent` 7.5 µs (18 before).
+- **The hit path without JaCoCo** (`HitPathBenchmarkTest`, String keys): plain Caffeine 49–53 ns on one thread and
+  50–60 ns on four (520–590 with the agent), the cache 137–138 ns and 197–200 ns. Of the 85–90 ns added on one
+  thread, about 40 are hashing the key (`byHasher` 94 ns against a wrapper compared by key, 32 ns), as decided for
+  the compact hash ("The hash string costs too much on the hit path" above).
+- **Kvrocks no longer stalls** (one thread 8,500 reads/s); **Dragonfly on its defaults still does** (2,494, 49 and 14
+  reads/s on one thread in the three runs, the other thread counts normal): its own behaviour without
+  `--lock_on_hashtags` rather than the benchmark's, as the other servers of the same JVM do not stall.
 
 ### Catching up after a gap
 

@@ -155,9 +155,9 @@ class DistributedCaffeineTelemetryTest {
     @Test
     void reports_the_local_and_the_distributed_counts_side_by_side() {
         DistributedCache<String, String> cache = cache();
-        DistributedCache<String, String> other = cache();
+        DistributedCache<String, String> other = track(builder(CaffeineConfigurer::recordStats).build());
 
-        DistributedCaffeineTelemetry.monitor(openTelemetry, cache, "products", Attributes.of(REGION, "eu"));
+        track(DistributedCaffeineTelemetry.monitor(openTelemetry, cache, "products", Attributes.of(REGION, "eu")));
         other.put("k", "v");
         await(() -> cache.distributedStats().writtenMessageCount() >= 1);
         assertThat(cache.get("k", key -> "loaded")).isEqualTo("v");
@@ -182,7 +182,7 @@ class DistributedCaffeineTelemetryTest {
     @Test
     void every_instrument_is_in_the_librarys_scope_with_the_caches_name_and_the_attributes_given() {
         DistributedCache<String, String> cache = cache();
-        DistributedCaffeineTelemetry.monitor(openTelemetry, cache, "products", Attributes.of(REGION, "eu"));
+        track(DistributedCaffeineTelemetry.monitor(openTelemetry, cache, "products", Attributes.of(REGION, "eu")));
         cache.put("k", "v");
 
         Collection<MetricData> metrics = collect();
@@ -224,7 +224,7 @@ class DistributedCaffeineTelemetryTest {
                 .build());
         cache.put("k", "v");
 
-        DistributedCaffeineTelemetry.monitor(openTelemetry, cache, "products");
+        track(DistributedCaffeineTelemetry.monitor(openTelemetry, cache, "products"));
 
         // the store's size once counted: a collection reports none before
         await(() -> !points(collect(), "store.size").isEmpty());
@@ -248,7 +248,7 @@ class DistributedCaffeineTelemetryTest {
                         .expireEverywhereAfterWrite(Duration.ofHours(2)).withMaximumSize(1_000))
                 .build());
 
-        DistributedCaffeineTelemetry.monitor(openTelemetry, cache, "products");
+        track(DistributedCaffeineTelemetry.monitor(openTelemetry, cache, "products"));
 
         await(() -> !points(collect(), "store.size").isEmpty());
         Collection<MetricData> metrics = collect();
@@ -268,7 +268,7 @@ class DistributedCaffeineTelemetryTest {
         DistributedCache<String, String> cache = track(builder(caffeine -> caffeine).build());
         cache.put("k", "v");
 
-        DistributedCaffeineTelemetry.monitor(openTelemetry, cache, "products");
+        track(DistributedCaffeineTelemetry.monitor(openTelemetry, cache, "products"));
 
         await(() -> !points(collect(), "store.size").isEmpty());
         assertThat(names(collect())).containsExactlyInAnyOrder("cache.size", "synchronization.state",
@@ -278,7 +278,7 @@ class DistributedCaffeineTelemetryTest {
     @Test
     void the_instruments_answer_after_close_with_the_last_counts() {
         DistributedCache<String, String> cache = cache();
-        DistributedCaffeineTelemetry.monitor(openTelemetry, cache, "products");
+        track(DistributedCaffeineTelemetry.monitor(openTelemetry, cache, "products"));
         cache.put("k", "v");
         assertThat(cache.getIfPresent("k")).isEqualTo("v");
 
@@ -302,7 +302,7 @@ class DistributedCaffeineTelemetryTest {
         DistributedCaffeineTelemetry telemetry = DistributedCaffeineTelemetry.monitor(openTelemetry, cache,
                 "products");
         DistributedCache<String, String> another = cache();
-        DistributedCaffeineTelemetry.monitor(openTelemetry, another, "orders");
+        track(DistributedCaffeineTelemetry.monitor(openTelemetry, another, "orders"));
         assertThat(points(collect(), "store.writes")).hasSize(1);
 
         telemetry.close();
@@ -319,7 +319,7 @@ class DistributedCaffeineTelemetryTest {
     void registers_an_asynchronous_cache_through_its_synchronous_view() {
         DistributedAsyncCache<String, String> cache = track(builder(CaffeineConfigurer::recordStats).buildAsync());
 
-        DistributedCaffeineTelemetry.monitor(openTelemetry, cache, "products");
+        track(DistributedCaffeineTelemetry.monitor(openTelemetry, cache, "products"));
         cache.synchronous().put("k", "v");
 
         Collection<MetricData> metrics = collect();
@@ -330,9 +330,9 @@ class DistributedCaffeineTelemetryTest {
     @Test
     void the_stores_size_is_the_shared_count_none_at_first_and_none_once_closed() {
         DistributedCache<String, String> cache = cache();
-        DistributedCache<String, String> other = cache();
+        DistributedCache<String, String> other = track(builder(CaffeineConfigurer::recordStats).build());
         cache.putAll(Map.of("a", "1", "b", "2"));
-        DistributedCaffeineTelemetry.monitor(openTelemetry, cache, "products");
+        track(DistributedCaffeineTelemetry.monitor(openTelemetry, cache, "products"));
 
         assertThat(points(collect(), "store.size")).as("none at the first collection, which never waits")
                 .isEmpty();

@@ -763,11 +763,8 @@ final class JdbcStore extends PrimitiveStore {
             upsert(connection, pending);
             return versions(connection, pending);
         });
-        for (Write write : pending) {
-            if (!Long.valueOf(write.version()).equals(written.get(write.hash()))) {
-                refused.add(write.hash());
-            }
-        }
+        pending.stream().filter(write -> !Long.valueOf(write.version()).equals(written.get(write.hash())))
+                .map(Write::hash).forEach(refused::add);
         return refused;
     }
 

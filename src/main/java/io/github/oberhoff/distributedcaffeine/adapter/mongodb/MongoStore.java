@@ -130,16 +130,13 @@ final class MongoStore implements Store, ChangeFeed {
     // BSON's order of strings) and before every hex one, and after every hex one
     private static final String FIRST_SCAN_BOUND = "#\uffff";
     private static final String LAST_SCAN_BOUND = "\uffff";
-    // its expiry from its write time, in milliseconds; null without one
-    private static final BsonDocument EXPIRES_AFTER = Document.parse("{$subtract: ['$expireTime', '$writeTime']}")
-            .toBsonDocument();
     // the start document's field of the time read for a mark (time)
     private static final String FIELD_MARKED = "marked";
     private static final String FIELD_HASH = "_id.h";
     private static final String WRITE_TIME = "$writeTime";
-    // how long ago a document was written, by the server's clock: one $$NOW per query
-    private static final BsonDocument AGE = Document.parse("{$subtract: ['$$NOW', '$writeTime']}").toBsonDocument();
     private static final String NOW = "$$NOW";
+    // the server's time projected with a read, one $$NOW per query, which ages and expiry are measured by (row)
+    private static final String FIELD_NOW = "now";
     private static final String SUBTRACT = "$subtract";
     private static final String COND = "$cond";
     private static final String FIELD_DISCRIMINATOR = "_id.d";
@@ -194,8 +191,8 @@ final class MongoStore implements Store, ChangeFeed {
             List<BsonValue> ids = ids(hashes);
             Map<String, Row> rows = new LinkedHashMap<>();
             for (BsonDocument document : find(session, Filters.in("_id", ids), ids.size())
-                    .projection(projection(maxAge))) {
-                Row row = row(document);
+                    .projection(READ_PROJECTION)) {
+                Row row = row(document, maxAge);
                 rows.put(row.hash(), row);
             }
             return rows;
@@ -219,8 +216,8 @@ final class MongoStore implements Store, ChangeFeed {
             List<Row> rows = new ArrayList<>();
             Row control = null;
             for (BsonDocument document : find(session, filter, limit + 2).sort(Sorts.ascending("_id"))
-                    .limit(limit + 2).projection(projection(maxAge))) {
-                Row row = row(document);
+                    .limit(limit + 2).projection(READ_PROJECTION)) {
+                Row row = row(document, maxAge);
                 if (CONTROL_HASH.equals(row.hash())) {
                     control = row;
                 } else {
@@ -295,7 +292,7 @@ final class MongoStore implements Store, ChangeFeed {
             for (BsonDocument document : find(session, Filters.and(Filters.in("_id", ids),
                             Filters.eq(FIELD_STATE, State.VALUE.name()), younger(maxAge), Filters.expr(NOT_PAST)),
                             ids.size())
-                    .projection(new BsonDocument(FIELD_VERSION, new BsonInt64(1)).append("age", AGE))) {
+                    .projection(VERSION_PROJECTION)) {
                 String hash = document.getDocument("_id").getString("h").getValue();
                 versions.put(hash, document.getInt64(FIELD_VERSION).getValue());
                 ages.put(hash, age(document));
@@ -646,8 +643,7 @@ final class MongoStore implements Store, ChangeFeed {
                     Filters.and(Filters.eq(FIELD_WRITE_TIME, time), Filters.lte(FIELD_HASH, hash)));
             return deleteUnchanged(session, find(session, Filters.and(values, beyond))
                             .sort(Sorts.ascending(FIELD_WRITE_TIME, FIELD_HASH))
-                            .projection(Projections.fields(Projections.include(FIELD_VERSION),
-                                    new BsonDocument("age", AGE))),
+                            .projection(VERSION_PROJECTION),
                     document -> age(document).compareTo(minAge) >= 0, limit);
         });
     }
@@ -824,23 +820,50 @@ final class MongoStore implements Store, ChangeFeed {
         return new BsonDocument("$literal", value);
     }
 
-    // a value only if younger than the maximum age (row() reads a value document without one as expired)
-    private static BsonDocument projection(Duration maxAge) {
-        BsonDocument young = new Document("$gt", List.of(WRITE_TIME, new Document(SUBTRACT,
-                List.of(NOW, maxAge.toMillis())))).toBsonDocument();
-        BsonDocument youngValue = new BsonDocument(COND, new BsonArray(List.of(
-                new BsonDocument("$and", new BsonArray(List.of(young, NOT_PAST))), new BsonString("$" + FIELD_VALUE),
-                REMOVE)));
-        return new BsonDocument("key", new BsonInt64(1)).append(FIELD_VALUE, youngValue)
-                .append(FIELD_STATE, new BsonInt64(1)).append(FIELD_VERSION, new BsonInt64(1))
-                .append("age", AGE).append("expiresAfter", EXPIRES_AFTER);
+    // the fields as they are and the server's time, one $$NOW per query: age, expiry and whether a value is still
+    // served are computed from them here (row), not in the server. A projection computing them there cost a third of
+    // the server's reads on MongoDB 8 and 9 (17,800 reads/s without it, 12,100 with it, 14,500 with $$NOW alone on 8
+    // threads; 8 to 16 % on 4 to 7: MongoReadPathExperimentTest, 2026-12-08). The price: a value past its age or
+    // expiry, not deleted yet, is transferred and dropped here
+    private static final BsonDocument READ_PROJECTION = new BsonDocument("key", new BsonInt64(1))
+            .append(FIELD_VALUE, new BsonInt64(1)).append(FIELD_STATE, new BsonInt64(1))
+            .append(FIELD_VERSION, new BsonInt64(1)).append(FIELD_WRITE_TIME, new BsonInt64(1))
+            .append(FIELD_EXPIRE_TIME, new BsonInt64(1)).append(FIELD_NOW, new BsonString(NOW));
+    private static final BsonDocument VERSION_PROJECTION = new BsonDocument(FIELD_VERSION, new BsonInt64(1))
+            .append(FIELD_WRITE_TIME, new BsonInt64(1)).append(FIELD_NOW, new BsonString(NOW));
+
+    // how long ago the document was written by the query's $$NOW; zero without a write time (a document upserted by
+    // a conditional write that found none, whose value row() then reads as expired). Negative for a document written
+    // after the query's $$NOW (the query reads document by document), as it is, so that the ages of one query still
+    // compare like the write times (Store#read)
+    private static Duration age(BsonDocument document) {
+        BsonValue writeTime = document.get(FIELD_WRITE_TIME);
+        return writeTime != null && writeTime.isDateTime()
+                ? Duration.ofMillis(now(document) - writeTime.asDateTime().getValue()) : Duration.ZERO;
     }
 
-    private static Duration age(BsonDocument document) {
-        BsonValue age = document.get("age");
-        // negative for a document written after the query's $$NOW (the query reads document by document), as it is,
-        // so that the ages of one query still compare like the write times (Store#read)
-        return Duration.ofMillis(age != null && age.isNumber() ? age.asNumber().longValue() : 0);
+    private static long now(BsonDocument document) {
+        return document.getDateTime(FIELD_NOW).getValue();
+    }
+
+    // a value served by the query's $$NOW: younger than the maximum age (a write time after $$NOW less it, as the
+    // filters' younger), and not past an expiry time of its own (as NOT_PAST); without a write time, never
+    private static boolean served(BsonDocument document, Duration maxAge) {
+        BsonValue writeTime = document.get(FIELD_WRITE_TIME);
+        BsonValue expireTime = document.get(FIELD_EXPIRE_TIME);
+        long now = now(document);
+        return writeTime != null && writeTime.isDateTime()
+                && writeTime.asDateTime().getValue() > now - maxAge.toMillis()
+                && (expireTime == null || expireTime.isNull()
+                || (expireTime.isDateTime() && expireTime.asDateTime().getValue() > now));
+    }
+
+    // a value's own lifetime from its write (Write#expiresAfter), or null without an expiry time
+    private static @Nullable Duration expiresAfter(BsonDocument document) {
+        BsonValue writeTime = document.get(FIELD_WRITE_TIME);
+        BsonValue expireTime = document.get(FIELD_EXPIRE_TIME);
+        return writeTime != null && writeTime.isDateTime() && expireTime != null && expireTime.isDateTime()
+                ? Duration.ofMillis(expireTime.asDateTime().getValue() - writeTime.asDateTime().getValue()) : null;
     }
 
     private static Bson younger(Duration maxAge) {
@@ -848,21 +871,20 @@ final class MongoStore implements Store, ChangeFeed {
                 new Document(SUBTRACT, List.of(NOW, maxAge.toMillis())))));
     }
 
+    // a document read with READ_PROJECTION
     @SuppressWarnings("java:S4449") // the value is a nullable array (byte @Nullable []), which Sonar does not read
-    private Row row(BsonDocument document) {
+    private Row row(BsonDocument document, Duration maxAge) {
         String hash = document.getDocument("_id").getString("h").getValue();
         State stored = State.valueOf(document.getString(FIELD_STATE).getValue());
         BsonValue key = document.get("key");
         BsonValue value = document.get(FIELD_VALUE);
-        byte[] bytes = stored == State.VALUE && value != null
+        byte[] bytes = stored == State.VALUE && value != null && served(document, maxAge)
                 ? MongoLocation.fromBson(value, location.valueFormat) : null;
-        // a value projected away as too old: expired, at its version
+        // a value too old or past its own expiry: expired, at its version
         State state = stored == State.VALUE && bytes == null ? State.EXPIRED : stored;
-        BsonValue expiresAfter = document.get("expiresAfter");
         return new Row(hash, key == null || key.isNull() ? new byte[0] : MongoLocation.fromBson(key,
                 location.keyFormat), bytes, state, document.getInt64(FIELD_VERSION).getValue(), age(document),
-                expiresAfter != null && expiresAfter.isNumber() ? Duration.ofMillis(expiresAfter.asNumber().longValue())
-                        : null);
+                expiresAfter(document));
     }
 
     private List<BsonValue> ids(Collection<String> hashes) {

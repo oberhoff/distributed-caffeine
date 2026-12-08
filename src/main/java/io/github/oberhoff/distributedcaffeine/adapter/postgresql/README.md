@@ -67,6 +67,15 @@ check cannot see is a load balancer that routes every statement on its own, such
 balancing, because the check and the read may then reach different servers — the connections of the caches have to stay
 on the primary there.
 
+## Connection pool
+
+Each operation on the store borrows one connection from the data source for as long as it runs. So the pool's size
+bounds how many operations of all caches on the data source, and of the application's own queries, run at once. Past
+it, misses and writes wait for a free connection, and that wait adds to each of them: on a 4-core host, store reads
+per second stopped rising at about the pool's size (16 connections) and only grew slower past it. Size the pool for
+the threads that miss or write at the same time, plus the listening connection, within the server's
+`max_connections`.
+
 ## Timeouts
 
 The cache's operation timeout (`withOperationTimeout(...)`, 10 seconds by default) becomes the network timeout of each
