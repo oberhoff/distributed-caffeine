@@ -178,7 +178,42 @@ acted on if it recurs. Done items move to History ("Built from the list of later
 
 *Next:* none decided (a Lettuce client timing out the feed's blocking read built 2026-12-07, see History).
 
+*Nightly failures* (the ledger, kept with every nightly): each test that failed in a nightly's first attempt, counted,
+so that a failure is matched against what is known before anyone investigates it again, and a fix that recurs shows.
+Collected from the runs' annotations and, for a job without one, its log (a script outside the repository, reading
+GitHub's API). Kinds: *product*, the cache or a store wrong; *test timing*, a premise of the test a slow runner
+breaks; *test model*, the test's own model of what is right racing; *infrastructure*, no test ran. Since 2026-11-17,
+20 nightlies, 8 of them with failures in the first attempt, all green when rerun:
+
+| Since 2026-11-17 | Seen | Last | Kind | Status |
+|---|---|---|---|---|
+| Maven Central refusing the jobs' downloads (HTTP 429), no test run | 9 jobs | 12-05 | infrastructure | fixed 12-07: resolved once before the groups |
+| MongoDB 9.0.4 three-node, `without_a_majority…` (DEGRADED) | 2 | 11-28 | test timing | fixed 11-28: awaited, a second election allowed |
+| MySQL 26, `CaffeineParity`, seeds 7 and 8 | 2 | 11-23 | test model | fixed 12-08: settling waits for refreshes |
+| Valkey 9 Sentinel, `LettuceOutages.a_paused_store_starts…` | 1 | 12-02 | test timing | explained 12-07 (History) |
+| In-memory, `InternalPolicyTest.emulated_fixed_expiration…` | 1 | 12-08 | product | fixed 12-08: a late echo counted as an access |
+| MongoDB 9 sharded, `contract1_expire_announces_only_the_rows_it_expired` | 2 | 12-09 | test timing | fixed 12-09: subscribed before the writes |
+| Redis 6.2 Cluster, `JedisFailover.a_write_lost_with_a_clock_ahead…` | 1 | 12-02 | product? | watch, below |
+| PostgreSQL 9 and 12, property test, seed 4 | 2 | 12-09 | product? | watch, below; traced since 12-09 |
+
+What it showed: half the failed jobs (9 of 18) ran no test; of the 10 test failures, 6 were the tests' own (4 timing
+premises, such as a row that must stay young through a few calls or a failover finishing within a bound, and 2 of a
+test's model), 1 a product bug found and fixed, 3 possible product races still open (two tests). Since 2026-12-09 a test
+whose premise is that something stays young measures it (`Awaiting.assumeWithin`) and ends as inconclusive, skipped and
+not failed, when the runner stalled past it, instead of having its margins widened once more; the contract tests'
+young/old checks do. A row leaves the table once fixed and not seen for a month; its lesson stays in History.
+
 *Watch:*
+- **PostgreSQL 9 and 12, property test, seed 4** (nightly 2026-12-09, run 48233236307): in phase 20 an instance kept
+  `k5#380` while the store held `k5#383`, on both versions alike. Both traces: the listening session terminated (the
+  phase's fault), the three instances reconnected within 6 ms, the gap pass read k5 at 929 after the reconnect, and
+  the next write of k5 (935) committed after that read, but its notification reached none of the instances.
+  PostgreSQL documents that a new listener only gets extra notifications, never misses one, and reading the
+  reconnect, the handover of the stream and the gap pass explained nothing; not reproduced locally (single server 9.6.5,
+  12.0, 12 latest, every 12 topology, 25 repeats). The trace now names each listening connection by backend process
+  id, when its LISTENs committed, when it ended, and which connection delivered each notification from which writer
+  (`PostgresListener.observe`): if it recurs, it tells whether PostgreSQL sent the notification and our session lost
+  it, or none arrived. Green on both versions in the rerun (2026-12-09).
 - **MySQL 26 latest, `CaffeineParity`** (nightly 2026-11-23, run 45136195621): seeds 7 and 8 lost a key after a
   conditional write; green on rerun, not reproduced locally in 7 runs on the same 26.10.0 image with JDK 25. Read on
   2026-12-08: both failures followed a refresh in flight (`refresh(c)` in the async variant, `refreshAll([b, a])` a
@@ -206,8 +241,8 @@ acted on if it recurs. Done items move to History ("Built from the list of later
   The same night's MongoDB 4 and 6 three-node jobs failed before any test, Maven Central not answering for
   `central-publishing-maven-plugin`.
 - **MongoDB 9.0.4 three-node, `without_a_majority_writes_fail_within_the_timeout_and_resume_once_it_is_back`**
-  (DEGRADED; nightly 2026-11-23, green on rerun): the failover's timing. If it recurs more often, widen the test's
-  allowance for the election.
+  (DEGRADED; nightlies 2026-11-23 and 11-28, green on rerun): the failover's timing, a second election after the
+  first write succeeds interrupting the feed once more; awaited since 2026-11-28, not seen since.
 
 *In a later release:*
 - **remove the cleanup of 0.7.x documents** on MongoDB (`MongoSchema#removeOldGeneration`, its test in
