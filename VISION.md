@@ -491,51 +491,7 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   did not stall, Dragonfly on its defaults did again (49 and 14 against 2,494): Dragonfly's own behaviour without
   `--lock_on_hashtags`, which its README section already advises (nothing to do in the library).
 
-*Next, after the parity test's policy variants and one poll per table* (decided with the user 2026-12-08, in this
-order; the benchmarks against the alternatives added the same day):
-- **MongoDB's propagation:** a write reaches another instance in about 1.5 ms at p50 on the Linux baseline, against
-  PostgreSQL's 0.33 ms. Part of it is the journal's flush, as change streams deliver only majority-committed writes
-  (nothing to cut: a weaker write concern makes delivery about 100 times later, see "Writes that do not wait"); how
-  the change stream cursor waits for the next event (its `getMore` round trips and their await settings) and the
-  core's handling may be the rest. Split it the way the read was (`MongoReadPathExperimentTest`): commit, cursor wait,
-  delivery to the core, applied in L1; then decide whether the adapter has anything to tune. **Investigated
-  2026-12-08** (`MongoPropagationExperimentTest`: writes as the store makes them, majority and journaled, and their
-  events on a plain change stream cursor read with `tryNext()` as `MongoWatcher` reads, the cursor awaiting 10, 100 or
-  1,000 ms per `getMore`; then the same split through two caches; locally, MongoDB 9): the event reaches the cursor
-  17–35 µs after the write returned (p99 about 200–300 µs), whatever the await time, so the server wakes the cursor
-  at the majority commit and nothing polls; with `w:1` it comes about 100 ms later (the journal's commit interval),
-  as `MongoSchema` says. Through two caches the holder drops its copy 86–91 µs after the writer's `put` returned, the
-  watcher's hand-off to the cache's worker and L1 about 60 µs of it. So the benchmark's propagation, counted from the
-  `put`'s start, is mostly the write itself (600–960 µs locally, about 1 ms on Linux: the majority commit and the
-  journal's flush, nothing to cut); after it MongoDB delivers as fast as PostgreSQL (about 55 µs on Linux). Nothing in
-  the adapter to tune. Open: Linux's third run left about 500 µs after the `put`'s return, not 90; likely the 4
-  shared cores (the server, the watcher and the worker waking on them), to measure in a run with the experiment in
-  the MongoDB group.
-- **The hit path apart from hashing:** a hit costs 137 ns against plain Caffeine's 53 (`String` keys, one thread, the
-  fourth baseline run, without JaCoCo); hashing the key into the 128-bit hash is about 33 of the 84 added
-  (`byBuiltIn` 86 ns), the core's other work on a hit the other 51: likely the trust check (epoch, feed state), the
-  `InternalValue` unwrapped, L1's variable expiry asked on every read (`InternalExpiry#expireAfterRead` and its time
-  left computed) also where neither `expireAfterAccess` nor a store expiry per entry needs it, the stats, and the
-  allocations (72 bytes per hit, 2026-11-20). Profile one hit first (JMH's allocation profiler and a CPU profiler),
-  then cut what the configuration does not need; a guess until then: 137 to 90–100 ns. Hashing itself only where its
-  bytes stay the same (the stored format is fixed: XXH3-128 over the key's natural bytes), for example a `String`
-  key encoded without a new array per call; the compatibility tests of the stored format check it. Polish rather
-  than a bottleneck (about 7 million hits per second and thread, the store paths a thousand times slower), but every
-  hit pays it. **Profiled and built 2026-12-08** (JMH with its stack and allocation profilers, `String`
-  keys, one thread, the M3 Pro, JaCoCo off; ratios to plain Caffeine in the same run): plain Caffeine 24 ns and 1 byte
-  per hit, Caffeine keyed by the 128-bit hash (`byBuiltIn`) 57 ns and 35 bytes, the cache 78 ns and 75 bytes. The
-  largest part of the core's own: every hit looked the key up twice in L1, a quiet `containsKey` first (so that
-  Caffeine's stats count an absent key once, in `readThrough`) and then Caffeine's `getIfPresent`. Now one
-  `asMap().get`, the hit counted by the core into Caffeine's stats counter as `getIfPresent` counted it, a load in
-  flight too (`InternalCore#getIfPresent`, as `getAllPresent` already counted): 57 ns, as fast as the hash alone; the
-  core suites and the parity test (stats compared after every call) unchanged. On this CPU hashing is now what a hit
-  adds, about 33 ns for a `String` key (XXH3-128 over its chars, no encoding, one `HashValue128` of 32 bytes per
-  call). Weighed and left: the hash's result object (hash4j's 128-bit methods all return one, and reimplementing
-  XXH3-128 for a fixed format is not worth it); `InternalKey`'s two rare fields (`text`, `hexString`) in a subclass, 8
-  bytes per hit and no time; a numeric key hashed through a `ByteAccess` instead of a new byte array (measured: 4.6 to
-  4.0 ns and 56 to 32 bytes per `Long` hash, the same hash on 100,000 random values and the edges; about 1 % of a hit,
-  below the 5 % set beforehand). Linux's split (51 ns of the core's own on the fourth run) to be read in the next run,
-  the hit path's ratio to plain Caffeine in it.
+*Next* (decided with the user 2026-12-08; held back by the user on 2026-12-09, "no benchmarks yet"):
 - **Benchmarks against the alternatives** (recorded 2026-12-08 with the user): the `EndToEndBenchmark` scenarios (hit,
   miss, write, propagation, contention, reads with the threads rising) run against each alternative through one small
   interface, in the same JVM and on the same runner, so that a user choosing sees the library next to what they would
@@ -556,6 +512,11 @@ order; the benchmarks against the alternatives added the same day):
   alternatives on its store, as relative numbers from one runner, never as absolutes.
 
 *Measure first:*
+- **Two readings for the next Linux baseline run** (left from 2026-12-08, see History): MongoDB's propagation after
+  the `put`'s return (about 90 µs locally, about 500 µs in Linux's third run: likely the 4 shared cores, the server,
+  the watcher and the worker waking on them; to measure with `MongoPropagationExperimentTest` in the MongoDB group),
+  and the hit path's split on Linux (51 ns of the core's own in the fourth run, before the single lookup): its ratio
+  to plain Caffeine in the next run.
 - **the renewals' scan of every pending key** (`InternalRenewals#check`, recorded 2026-12-03): once a second, each
   check visits every key read since its last renewal to find the due ones, about 10–30 ms a second at a million active
   sessions per instance (estimated, not measured). If a measurement shows it matters, a `DelayQueue` of due times
@@ -765,7 +726,6 @@ order; the benchmarks against the alternatives added the same day):
     held, with today's `asMap()` tests as the reference.
 
 *On demand:*
-- **One poll per table, not per cache** (MariaDB, MySQL): built 2026-12-08, see History.
 - **MongoDB's reactive-streams driver** was not measured against the sync driver (PostgreSQL's R2DBC was, and lost
   for statements). If it is reconsidered, measure it like the removed `PostgresJdbcVersusR2dbcExperimentTest`
   (writes, conditional writes, batched reads, same replica set) and check its dependencies; the SPI stays blocking
@@ -9492,6 +9452,49 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
   for the other two bounds: `absences` already admits by W-TinyLFU, so a scan of one-off keys does not push out absences
   asked for again; `misses` is used once and only where a put decides, and merging it into `absences` would turn every
   miss into a negative hit;
+- **built 2026-12-08** (from *Next*, decided with the user 2026-12-08): **the hit path apart from hashing.** A hit costs
+  137 ns against plain Caffeine's 53 (`String` keys, one thread, the fourth baseline run, without JaCoCo); hashing the
+  key into the 128-bit hash is about 33 of the 84 added (`byBuiltIn` 86 ns), the core's other work on a hit the other
+  51: likely the trust check (epoch, feed state), the `InternalValue` unwrapped, L1's variable expiry asked on every
+  read (`InternalExpiry#expireAfterRead` and its time left computed) also where neither `expireAfterAccess` nor a store
+  expiry per entry needs it, the stats, and the allocations (72 bytes per hit, 2026-11-20). Profile one hit first (JMH's
+  allocation profiler and a CPU profiler), then cut what the configuration does not need; a guess until then: 137 to
+  90–100 ns. Hashing itself only where its bytes stay the same (the stored format is fixed: XXH3-128 over the key's
+  natural bytes), for example a `String` key encoded without a new array per call; the compatibility tests of the stored
+  format check it. Polish rather than a bottleneck (about 7 million hits per second and thread, the store paths a
+  thousand times slower), but every hit pays it. **Profiled and built 2026-12-08** (JMH with its stack and allocation
+  profilers, `String` keys, one thread, the M3 Pro, JaCoCo off; ratios to plain Caffeine in the same run): plain
+  Caffeine 24 ns and 1 byte per hit, Caffeine keyed by the 128-bit hash (`byBuiltIn`) 57 ns and 35 bytes, the cache 78
+  ns and 75 bytes. The largest part of the core's own: every hit looked the key up twice in L1, a quiet `containsKey`
+  first (so that Caffeine's stats count an absent key once, in `readThrough`) and then Caffeine's `getIfPresent`. Now
+  one `asMap().get`, the hit counted by the core into Caffeine's stats counter as `getIfPresent` counted it, a load in
+  flight too (`InternalCore#getIfPresent`, as `getAllPresent` already counted): 57 ns, as fast as the hash alone; the
+  core suites and the parity test (stats compared after every call) unchanged. On this CPU hashing is now what a hit
+  adds, about 33 ns for a `String` key (XXH3-128 over its chars, no encoding, one `HashValue128` of 32 bytes per call).
+  Weighed and left: the hash's result object (hash4j's 128-bit methods all return one, and reimplementing XXH3-128 for a
+  fixed format is not worth it); `InternalKey`'s two rare fields (`text`, `hexString`) in a subclass, 8 bytes per hit
+  and no time; a numeric key hashed through a `ByteAccess` instead of a new byte array (measured: 4.6 to 4.0 ns and 56
+  to 32 bytes per `Long` hash, the same hash on 100,000 random values and the edges; about 1 % of a hit, below the 5 %
+  set beforehand). Linux's split (51 ns of the core's own on the fourth run) to be read in the next run, the hit path's
+  ratio to plain Caffeine in it;
+- **investigated 2026-12-08** (from *Next*, decided with the user 2026-12-08): **MongoDB's propagation.** A write
+  reaches another instance in about 1.5 ms at p50 on the Linux baseline, against PostgreSQL's 0.33 ms. Part of it is the
+  journal's flush, as change streams deliver only majority-committed writes (nothing to cut: a weaker write concern
+  makes delivery about 100 times later, see "Writes that do not wait"); how the change stream cursor waits for the next
+  event (its `getMore` round trips and their await settings) and the core's handling may be the rest. Split it the way
+  the read was (`MongoReadPathExperimentTest`): commit, cursor wait, delivery to the core, applied in L1; then decide
+  whether the adapter has anything to tune. **Investigated 2026-12-08** (`MongoPropagationExperimentTest`: writes as the
+  store makes them, majority and journaled, and their events on a plain change stream cursor read with `tryNext()` as
+  `MongoWatcher` reads, the cursor awaiting 10, 100 or 1,000 ms per `getMore`; then the same split through two caches;
+  locally, MongoDB 9): the event reaches the cursor 17–35 µs after the write returned (p99 about 200–300 µs), whatever
+  the await time, so the server wakes the cursor at the majority commit and nothing polls; with `w:1` it comes about 100
+  ms later (the journal's commit interval), as `MongoSchema` says. Through two caches the holder drops its copy 86–91 µs
+  after the writer's `put` returned, the watcher's hand-off to the cache's worker and L1 about 60 µs of it. So the
+  benchmark's propagation, counted from the `put`'s start, is mostly the write itself (600–960 µs locally, about 1 ms on
+  Linux: the majority commit and the journal's flush, nothing to cut); after it MongoDB delivers as fast as PostgreSQL
+  (about 55 µs on Linux). Nothing in the adapter to tune. Open: Linux's third run left about 500 µs after the `put`'s
+  return, not 90; likely the 4 shared cores (the server, the watcher and the worker waking on them), to measure in a run
+  with the experiment in the MongoDB group;
 - **built 2026-12-08** (planned 2026-12-07, on demand until the user's decision of 2026-12-08: the polled stores were
   the only ones without the per-database sharing every store with a feed has, "Connection sharing"): **one poll per
   table, not per cache**, on MariaDB and MySQL. Before, every cache polled on its own, a statement per second each
