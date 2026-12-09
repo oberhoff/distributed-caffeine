@@ -137,11 +137,21 @@ The rules every change follows, beside the frame of "Positioning and the complex
    integration in that integration's README only ("Versions"), which the Requirements point to. Exception messages
    name the artifact without a version; server version floors in a refusal ("Redis 6.2 or later") may stay.
 6. **Before a change is done:** it compiles once with Error Prone (`-Werror`), the Javadoc builds, SonarQube reports no
-   issue (a false positive suppressed with `@SuppressWarnings("java:S…")` and a reason), and IntelliJ's inspections
-   are clean, the global ones included (unused declarations across the project and the like), which only a run of
-   "Inspect Code" over the project reports, not a check of the files changed.
-7. **Testing:** while working, the affected tests on the latest image of each store; the nightly full matrix on
-   GitHub is the reference run, and local matrix runs fill the gaps of a change that needs them before the nightly.
+   issue (a false positive suppressed with `@SuppressWarnings("java:S…")` and a reason), and IntelliJ's inspections are
+   clean, the global ones included (unused declarations across the project and the like), which only a run over the
+   whole project reports, not a check of the files changed. `src/test/scripts/quality-checks.sh` runs the three locally,
+   without an account anywhere: SonarQube as a local server (the `sonarqube:community` image) whose default Java profile
+   is set to "Sonar way comprehensive" (the server's own default has fewer than half its rules and misses most of what
+   the IDE's SonarQube plugin shows), IntelliJ headless next to an open IDE, in directories of its own. No configuration
+   of these tools lives in the repository; the findings accepted as known are listed in the script, each with its
+   reason.
+7. **Testing:** while working, the affected tests on the latest image of each store; the nightly full matrix on GitHub
+   is the reference run, and local matrix runs fill the gaps of a change that needs them before the nightly. Each
+   nightly's first-attempt failures go into the ledger ("Open work", Robustness, *Nightly failures*) before any is
+   investigated; a race seen only on GitHub's runners is looped locally under conditions close to theirs
+   (`ci-like-loop.sh`). A test whose premise is timing (a row that must stay young through a few calls) measures the
+   premise and ends as inconclusive when a slow runner broke it (`Awaiting.assumeWithin`), rather than having its
+   margins widened again.
 8. **Documentation for users:** the READMEs name the level every time ("the store's …", "local (Caffeine's) …"),
    keep overviews free of method lists, say a thing once (in its own section), one point per sentence, the same words
    for the same thing in the READMEs and the Javadoc. Public Javadoc says what a method does, guarantees and throws,
@@ -151,6 +161,15 @@ The rules every change follows, beside the frame of "Positioning and the complex
    notes. Two texts are kept word for word in two places: the README's opening on the Javadoc's start page
    (`src/main/javadoc/overview.html`), and the introduction's model of the two levels in the class Javadoc of
    `DistributedCaffeine`; `DocumentationTest` fails until both sides agree.
+
+**Scripts** (`src/test/scripts/`, beside the tests and outside the build; each says in its header what it does and
+how it is called):
+
+- `quality-checks.sh`: the static checks of rule 6.
+- `nightly-ledger.py`: the nightly runs' first-attempt failures by test, for the ledger (rule 7).
+- `ci-like-loop.sh`: tests looped under conditions close to the nightly's: its JDK, a runner's CPUs, the host's other
+  cores kept busy (rule 7).
+- `baseline-summary.py`: a run of `linux-baseline.yml` as medians per metric ("The Linux baseline").
 
 **With an AI agent** (any tool), the same rules, and these on top:
 
@@ -180,8 +199,8 @@ acted on if it recurs. Done items move to History ("Built from the list of later
 
 *Nightly failures* (the ledger, kept with every nightly): each test that failed in a nightly's first attempt, counted,
 so that a failure is matched against what is known before anyone investigates it again, and a fix that recurs shows.
-Collected from the runs' annotations and, for a job without one, its log (a script outside the repository, reading
-GitHub's API). Kinds: *product*, the cache or a store wrong; *test timing*, a premise of the test a slow runner
+Collected from the runs' annotations and, for a job without one, its log (`src/test/scripts/nightly-ledger.py`); a run
+deleted on GitHub drops out of its listing, so this table is the record. Kinds: *product*, the cache or a store wrong; *test timing*, a premise of the test a slow runner
 breaks; *test model*, the test's own model of what is right racing; *infrastructure*, no test ran. Since 2026-11-17,
 20 nightlies, 8 of them with failures in the first attempt, all green when rerun:
 
