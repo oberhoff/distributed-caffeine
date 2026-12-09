@@ -469,7 +469,8 @@ final class InternalCore<K, V> {
             this.subscription = null;
             this.heartbeat = null;
         } else if (store instanceof ChangeFeed feed) {
-            this.heartbeat = new InternalHeartbeat(clock, this::beat, this::silenced, this::gap);
+            this.heartbeat = new InternalHeartbeat(clock, this::beat, !(store instanceof InternalPollingStore),
+                    this::silenced, this::gap);
             this.delivery = new InternalDelivery(name, storeExecutor, this::apply, this::gap, this::lost);
             this.subscription = feed.subscribe(delivery);
             if (pending != null) {
@@ -3058,9 +3059,9 @@ final class InternalCore<K, V> {
         if (!Store.CONTROL_HASH.equals(message.hash())) {
             return false;
         }
-        // the control row written: an invalidateAll, here or elsewhere; once per version. Safe to skip one applied
-        // already: whatever L1 holds now was decided after that control row was written (a message of an earlier
-        // write is older than what is held, and a read hides the rows written before it)
+        // the control row written: an invalidateAll, here or elsewhere; once per version since the last gap (see gap).
+        // Safe to skip one applied already: whatever L1 holds now was decided after that control row was written (a
+        // message of an earlier write is older than what is held, and a read hides the rows written before it)
         if (controlVersion.getAndAccumulate(message.version(), Math::max) >= message.version()) {
             stats.increment(Counter.IGNORED_MESSAGE);
             return true;
@@ -3249,6 +3250,10 @@ final class InternalCore<K, V> {
     // is up again here, so every change after the check arrives as a message
     private void gap() {
         stats.increment(Counter.GAP);
+        // what was heard of the control row may be gone from the store's history (a failover losing it, another
+        // primary): a later invalidateAll may come at a version at or below it (a store's own sequence set back) and
+        // must still apply, so the next one is taken whatever its version; at worst an echo clears once more
+        controlVersion.set(Long.MIN_VALUE);
         // the epoch first: a load recording an absence after the set was cleared then sees the new epoch
         int revalidating = epoch.incrementAndGet();
         clears.incrementAndGet();
@@ -3908,16 +3913,27 @@ final class InternalCore<K, V> {
     }
 
     // one beat: the reserved key invalidated at the beat's version, directly (not counted as the user's write); none
-    // while the guard is open
+    // while the guard is open. Announced at the version the store applied it at (its own, where it assigns one).
+    // Refused, another instance's beat is stored at an equal or larger version, which the own one cannot count on
+    // (InternalHeartbeat: it may come from another primary): the stored version read through the commands' path, and
+    // the beat sent once more above it; refused again (a third beat in between, rare), none this interval
     private long beat(long version) {
         if (guard.isOpen()) {
             return 0;
         }
         Write beat = Write.tombstone(InternalHeartbeat.HASH, version);
         WriteResult result = store.write(List.of(beat));
-        // at the version the store applied it at (its own, where it assigns one): announced at that one. Refused, a
-        // larger one is stored, whose announcement counts as well
-        return result.isRefused(beat) ? version : result.version(beat);
+        if (!result.isRefused(beat)) {
+            return result.version(beat);
+        }
+        Row stored = store.read(List.of(InternalHeartbeat.HASH), maximumAge).get(InternalHeartbeat.HASH);
+        if (stored != null) {
+            clock.observe(stored.version());
+        }
+        Write again = Write.tombstone(InternalHeartbeat.HASH, stored != null ? clock.next(stored.version())
+                : clock.fresh());
+        result = store.write(List.of(again));
+        return result.isRefused(again) ? 0 : result.version(again);
     }
 
     private CompletableFuture<Map<InternalKey<K>, InternalValue<V>>> sourceOnly(

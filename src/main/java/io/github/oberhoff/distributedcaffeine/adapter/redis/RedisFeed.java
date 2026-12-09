@@ -58,7 +58,9 @@ import static java.util.Objects.requireNonNull;
  * A read that fails reports {@code onLost} to every subscription its reader delivers to, and the reader waits until a
  * cache asks ({@code resume()}, VISION.md, "Supervision"): the first to ask for a loss opens a new connection, and each
  * resumes from the stream's position then. A cache suspecting the reader went silent (its heartbeat) makes it open a
- * new connection too, while the others keep reading from where they were, missing nothing and told of nothing. In a
+ * new connection too, while the others keep reading from where they were, missing nothing and told of nothing; the
+ * suspecting one goes on from the stream's position, with a gap, if the stream went back behind its own (its tail
+ * lost onto a server whose clock is behind, no read failing). In a
  * cluster, a slot moving to another node fails the read the same way, and the new connection reads from the slot's
  * new owner, as the client library routes it.
  * <p>
@@ -377,6 +379,29 @@ final class RedisFeed {
                 synchronized (this) {
                     registration.position = now;
                     registration.lost = false;
+                }
+            } else {
+                // suspected silent: its position kept, unless the stream went back behind it (a failover that lost
+                // the tail onto a server whose clock is behind, with no read failing, as behind a proxy; another
+                // primary), where every later entry comes at or below it and the read after it would return none
+                // until the server's clock passed it. Then from the stream's position, with a gap for what was lost.
+                // A store not answering keeps the position, as before, so that the reader still starts for the
+                // others on it; the next silence looks again
+                RedisFeed.@Nullable Position now;
+                try {
+                    now = registration.store.position();
+                } catch (RuntimeException e) {
+                    now = null;
+                }
+                boolean behind = false;
+                synchronized (this) {
+                    if (now != null && after(registration.position.id(), now.id())) {
+                        registration.position = now;
+                        behind = true;
+                    }
+                }
+                if (behind) {
+                    registration.listener.onGap();
                 }
             }
             read();

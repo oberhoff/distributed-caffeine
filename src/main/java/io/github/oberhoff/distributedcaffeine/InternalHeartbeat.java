@@ -15,6 +15,8 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongUnaryOperator;
@@ -22,13 +24,17 @@ import java.util.function.LongUnaryOperator;
 /**
  * The heartbeat of the change feed (VISION.md, "Heartbeat"): a feed can stop delivering without any error (a silent
  * feed), and the cache would believe it is in step while it misses every change. Each instance invalidates a reserved
- * key every interval and expects the announcement before its next beat. A key's versions only grow, in commit order,
- * and per key the feed delivers in commit order, so the reserved key announced at its beat's version or a larger one
- * (another instance's later beat) proves that its own beat arrived. A beat missed makes the feed silent: what the cache
- * holds is no longer trusted. Two beats failing in a row count as a missed one: the feed's health cannot be proven, and
- * the store guard does not see the failures, as a beat bypasses it (a connection left on a node taking no writes, whose
- * reads still answer, while its reader receives nothing). The next announcement of the reserved key ends the silence
- * with a gap, since what was announced meanwhile may be lost.
+ * key every interval and expects the announcement of that very beat before its next one: its exact version, which only
+ * this beat has, since a key's versions only grow and the store refuses an equal one. A beat missed makes the feed
+ * silent: what the cache holds is no longer trusted. "It or a larger version" would not do: with two writable primaries
+ * (a split brain, a failover that left the old primary taking writes), an instance's commands may reach one and its
+ * reader the other, whose beats of other instances, at larger versions, would pass for its own while it misses every
+ * write of its own side (VISION.md, "Heartbeat", and History, 2026-12-09). A polled store keeps "or larger": a poll
+ * returns a key's latest version only, read from the commands' own data source, so a later beat there proves the own
+ * one was stored where the poll reads. Two beats failing in a row count as a missed one: the feed's health cannot be
+ * proven, and the store guard does not see the failures, as a beat bypasses it (a connection left on a node taking no
+ * writes, whose reads still answer, while its reader receives nothing). The next announcement of the reserved key ends
+ * the silence with a gap, since what was announced meanwhile may be lost.
  *
  * @author Andreas Oberhoff
  */
@@ -41,7 +47,15 @@ final class InternalHeartbeat {
     private final LongUnaryOperator beat;
     private final Runnable silenced;
     private final Runnable resumed;
+    // whether only the exact version counts (a feed of its own), or it or a larger one (polled)
+    private final boolean exact;
+    // since the last tick: the largest version announced, polled; the versions announced, with a feed of its own. The
+    // own beat's echo may arrive before its version is known here (the store answers after it committed), so arrivals
+    // are kept, at most one per beat of each instance in an interval, and cleared when the next beat goes out; so is
+    // the largest, as a beat heard before proves nothing about a later one (a beat far ahead, lost in a failover,
+    // would otherwise count for every own beat after it)
     private final AtomicLong received = new AtomicLong();
+    private final Set<Long> arrived = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean silent = new AtomicBoolean();
     // the version of the last beat sent, 0 if none was (the store did not answer, or the guard was open)
     private volatile long sent;
@@ -50,10 +64,12 @@ final class InternalHeartbeat {
 
     // clock: the cache instance's, which proposes its other versions too; beat: invalidates the reserved key at the
     // proposed version and returns the version it was announced at (the store's, where it assigns one), 0 if the store
-    // cannot be asked now (refused by a larger version counts as sent: that later beat is announced too); silenced and
-    // resumed: run once when a beat was missed, and once when the feed delivers again
-    InternalHeartbeat(InternalVersion clock, LongUnaryOperator beat, Runnable silenced, Runnable resumed) {
+    // cannot be asked now or refused it; exact: whether the feed is the store's own (not polled); silenced and resumed:
+    // run once when a beat was missed, and once when the feed delivers again
+    InternalHeartbeat(InternalVersion clock, LongUnaryOperator beat, boolean exact, Runnable silenced,
+                      Runnable resumed) {
         this.clock = clock;
+        this.exact = exact;
         this.beat = beat;
         this.silenced = silenced;
         this.resumed = resumed;
@@ -64,9 +80,15 @@ final class InternalHeartbeat {
     // beat failing a second time in a row silences the feed as a missed one would, about as soon (found: a Redis cache
     // left on a demoted node served a value its store had lost for a minute, VISION.md, "Open work")
     void tick() {
-        if (sent > received.get() && silent.compareAndSet(false, true)) {
+        long last = sent;
+        if (last != 0 && !(exact ? arrived.contains(last) : received.get() >= last)
+                && silent.compareAndSet(false, true)) {
             silenced.run();
         }
+        // before the next beat goes out, so that its echo is never cleared; one of an earlier beat arriving late is
+        // dropped, its beat already counted missed
+        arrived.clear();
+        received.set(0);
         long sentNow;
         boolean failedNow = false;
         try {
@@ -84,7 +106,11 @@ final class InternalHeartbeat {
 
     // the reserved key was announced, by this instance or another
     void received(long version) {
-        received.accumulateAndGet(version, Math::max);
+        if (exact) {
+            arrived.add(version);
+        } else {
+            received.accumulateAndGet(version, Math::max);
+        }
         if (silent.compareAndSet(true, false)) {
             resumed.run();
         }

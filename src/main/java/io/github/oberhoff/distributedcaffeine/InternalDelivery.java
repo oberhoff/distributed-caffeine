@@ -168,8 +168,10 @@ final class InternalDelivery implements ChangeListener {
      * Fallen behind: each run of batches between two markers becomes the newest message per key and kind, in version
      * order, so that pending memory follows the keys changed, not the writes. Applying it does what applying them all
      * does: a message raises the key's minimum and drops older copies (InternalCore#apply), which a newer one of the
-     * same kind does at least as far, and every observation is of the newest version (the clock, the heartbeat, the
-     * control row, applied once per version anyway). Per kind, not per key, as the kinds differ in effect (an expiry is
+     * same kind does at least as far, and every observation is of the newest version (the clock, the control row,
+     * applied once per version anyway). The heartbeat's messages stay every one: each instance expects its own beat's
+     * exact version (InternalHeartbeat), and there are at most a few per instance and interval. Per kind, not per key,
+     * as the kinds differ in effect (an expiry is
      * ignored with the maximum age for the store only, a write read or dropped). Never across a marker, so the order
      * of gaps and losses is kept. Counted messages (DistributedStats) then count the compacted ones.
      */
@@ -182,8 +184,9 @@ final class InternalDelivery implements ChangeListener {
             if (item instanceof List<?> batch) {
                 for (Object message : batch) {
                     Change change = (Change) message;
-                    run.merge(change.kind().name() + ':' + change.hash(), change,
-                            (held, next) -> next.version() >= held.version() ? next : held);
+                    String slot = InternalHeartbeat.HASH.equals(change.hash())
+                            ? change.hash() + '@' + change.version() : change.kind().name() + ':' + change.hash();
+                    run.merge(slot, change, (held, next) -> next.version() >= held.version() ? next : held);
                 }
             } else {
                 count += flush(run, compacted);
@@ -211,11 +214,26 @@ final class InternalDelivery implements ChangeListener {
     }
 
     // still too many different keys pending: the batches dropped (the markers kept, in order), a gap reported by the
-    // drain
+    // drain; the heartbeat's messages kept (see compact), so that falling behind is not taken for a silent feed as well
     @GuardedBy("lock")
     private void dropMessages() {
-        queue.removeIf(List.class::isInstance);
-        pending = 0;
+        int kept = 0;
+        Deque<Object> remaining = new ArrayDeque<>();
+        for (Object item : queue) {
+            if (item instanceof List<?> batch) {
+                List<Change> beats = batch.stream().map(Change.class::cast)
+                        .filter(change -> InternalHeartbeat.HASH.equals(change.hash())).toList();
+                if (!beats.isEmpty()) {
+                    remaining.add(beats);
+                    kept += beats.size();
+                }
+            } else {
+                remaining.add(item);
+            }
+        }
+        queue.clear();
+        queue.addAll(remaining);
+        pending = kept;
     }
 
     // the next item to deliver, consecutive batches as one (a store may deliver one message at a time, as PostgreSQL
