@@ -50,9 +50,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
+import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -386,6 +388,47 @@ abstract class PostgresAdapterTest {
         // awaited, not read once: a reconnect quicker than the write (found on GitHub) checks "old" after the gap, and
         // the write then arrives as a message, delivered asynchronously. Missed by both, "old" would stay for good
         await(() -> "written while the session was down".equals(holder.getIfPresent("k")));
+    }
+
+    // a write committed around a reconnect of the listening session reaches every instance, by its message or by the
+    // check after the gap, never by neither (watched since the property test on PostgreSQL 9 and 12, nightly
+    // 2026-12-09, seed 4: a write committed after the gap's check reached no instance, which kept its copy trusted).
+    // The session broken again and again, at varying moments, while a writer writes one key all along; a copy that
+    // missed both would stay, and the round would time out on it
+    @Test
+    void a_write_around_a_reconnect_reaches_every_instance() throws Exception {
+        DistributedCache<String, String> writer = cache(builder -> builder.withDistributionMode(DistributionMode.NONE));
+        DistributedCache<String, String> updating =
+                cache(builder -> builder.withDistributionMode(DistributionMode.UPDATE));
+        DistributedCache<String, String> invalidating = cache(Function.identity());
+        for (int round = 0; round < 30; round++) {
+            String prefix = "round " + round + ", write ";
+            writer.put("k", prefix + "before");
+            // both holding it (its message arrives asynchronously, after the previous round's value)
+            await(() -> (prefix + "before").equals(updating.getIfPresent("k")));
+            await(() -> (prefix + "before").equals(invalidating.getIfPresent("k")));
+
+            AtomicBoolean writing = new AtomicBoolean(true);
+            Thread writes = new Thread(() -> {
+                for (int i = 0; writing.get(); i++) {
+                    writer.put("k", prefix + i);
+                }
+            });
+            writes.start();
+            pause(round % 10 * 3L); // the break at varying moments of the writes
+            database.terminateListeners();
+            pause(50); // writes go on through the loss, the reconnect and the check after the gap
+            writing.set(false);
+            writes.join();
+
+            String last = requireNonNull(writer.distributedPolicy().store().get("k")).value();
+            // the updating one holds the last value; the invalidating one holds it or nothing, never an older one
+            await(() -> last.equals(updating.getIfPresent("k")));
+            await(() -> {
+                String held = invalidating.policy().getIfPresentQuietly("k");
+                return held == null || held.equals(last);
+            });
+        }
     }
 
     // schema
