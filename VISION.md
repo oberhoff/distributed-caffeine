@@ -180,7 +180,13 @@ acted on if it recurs. Done items move to History ("Built from the list of later
 
 *Watch:*
 - **MySQL 26 latest, `CaffeineParity`** (nightly 2026-11-23, run 45136195621): seeds 7 and 8 lost a key after a
-  conditional write; green on rerun, not reproduced locally in 7 runs on the same 26.10.0 image with JDK 25. If it
+  conditional write; green on rerun, not reproduced locally in 7 runs on the same 26.10.0 image with JDK 25. Read on
+  2026-12-08: both failures followed a refresh in flight (`refresh(c)` in the async variant, `refreshAll([b, a])` a
+  few steps before in the sync one), the key missing where Caffeine had it; Caffeine installs or removes a refresh's
+  result in its own callback, which may run after the caller's future completed, on the store executor here and on
+  the calling thread in the test's Caffeine, and the test's settling did not wait for it. It does since 2026-12-08
+  (no refresh in flight in L1, `CaffeineParityTest#settle`), and the original variants then passed 100 seeds on MySQL
+  26 locally (12 variants, JDK 25, the seeds 7 and 8 among them): most likely the test's race, not the cache's. If it
   recurs: reproduce on JDK 17, the nightly's.
 - **Redis 6.2 Cluster, `JedisFailover.a_write_lost_with_a_clock_ahead_never_shadows_the_later_ones_below_it`**
   (nightly 2026-12-02, run 46925637289): "converges on kept, last lost", a cache keeping the write the failover lost.
