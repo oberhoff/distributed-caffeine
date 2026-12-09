@@ -197,6 +197,14 @@ acted on if it recurs. Done items move to History ("Built from the list of later
 
 *Next:* none decided (a Lettuce client timing out the feed's blocking read built 2026-12-07, see History).
 
+*Open:*
+- **the heartbeat's exact versions** (found with the user 2026-12-09, not scheduled): with two writable primaries, an
+  instance's commands on one and its reader on the other, today's heartbeat goes on counting the other side's larger
+  beat versions as its own echo and stays quiet while the instance serves copies missing that side's writes. Expecting
+  the own beat's exact version closes it, at no runtime cost and within the two intervals. The design and what to
+  check are step 1 of "The heartbeat with many caches and instances" (Performance, *Measure first*), kept there with
+  step 2, which waits for a measurement; this step does not.
+
 *Nightly failures* (the ledger, kept with every nightly): each test that failed in a nightly's first attempt, counted,
 so that a failure is matched against what is known before anyone investigates it again, and a fix that recurs shows.
 Collected from the runs' annotations and, for a job without one, its log (`src/test/scripts/nightly-ledger.py`); a run
@@ -233,7 +241,9 @@ young/old checks do. A row leaves the table once fixed and not seen for a month;
   12.0, 12 latest, every 12 topology, 25 repeats). The trace now names each listening connection by backend process
   id, when its LISTENs committed, when it ended, and which connection delivered each notification from which writer
   (`PostgresListener.observe`): if it recurs, it tells whether PostgreSQL sent the notification and our session lost
-  it, or none arrived. Green on both versions in the rerun (2026-12-09).
+  it, or none arrived. Green on both versions in the rerun (2026-12-09), and looped close to the nightly's conditions
+  (`ci-like-loop.sh`: JDK 17, the JVM told 4 CPUs, the host's other cores busy) on 2026-12-09 for 5 h: 349 runs each
+  on 9 and 12 latest, all green.
 - **MySQL 26 latest, `CaffeineParity`** (nightly 2026-11-23, run 45136195621): seeds 7 and 8 lost a key after a
   conditional write; green on rerun, not reproduced locally in 7 runs on the same 26.10.0 image with JDK 25. Read on
   2026-12-08: both failures followed a refresh in flight (`refresh(c)` in the async variant, `refreshAll([b, a])` a
@@ -257,7 +267,9 @@ young/old checks do. A row leaves the table once fixed and not seen for a month;
   latest Cluster, Jedis): 796 runs green in two loops side by side, the second as load (which brought the Sentinel
   outage test's failure out within 40 runs, see History). The failing nightly ran code from before 2026-12-04's
   heartbeat rule (two failed beats count as a missed one), which may cover the second way above: a cache left on a
-  node that answers reads but takes no writes (not shown for this test). If it recurs: the failure's data first.
+  node that answers reads but takes no writes (not shown for this test). Looped again on 2026-12-09 close to the
+  nightly's conditions (`ci-like-loop.sh`, beside the PostgreSQL seed-4 loop): 349 runs green. If it recurs: the
+  failure's data first.
   The same night's MongoDB 4 and 6 three-node jobs failed before any test, Maven Central not answering for
   `central-publishing-maven-plugin`.
 - **MongoDB 9.0.4 three-node, `without_a_majority_writes_fail_within_the_timeout_and_resume_once_it_is_back`**
@@ -512,11 +524,45 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   alternatives on its store, as relative numbers from one runner, never as absolutes.
 
 *Measure first:*
-- **Two readings for the next Linux baseline run** (left from 2026-12-08, see History): MongoDB's propagation after
-  the `put`'s return (about 90 µs locally, about 500 µs in Linux's third run: likely the 4 shared cores, the server,
-  the watcher and the worker waking on them; to measure with `MongoPropagationExperimentTest` in the MongoDB group),
-  and the hit path's split on Linux (51 ns of the core's own in the fourth run, before the single lookup): its ratio
-  to plain Caffeine in the next run.
+- **Two readings from the Linux baseline runs** (left from 2026-12-08, see History; read in run 48268469273 on
+  2026-12-09, JDK 25, three runs each, medians):
+  - *MongoDB's propagation after the `put`'s return:* p50 847 µs (826, 974, 847), p99 5–90 ms, against about 90 µs
+    locally and about 500 µs in Linux's third run; the other stores with a feed 270–580 µs. Slower only on the
+    runner, likely its 4 shared cores (the server, the watcher and the worker waking on them). Still to measure with
+    `MongoPropagationExperimentTest` in the MongoDB group, before anything is changed for it.
+  - *The hit path against plain Caffeine* (`HitPathBenchmarkTest`, ns per hit): one thread, `Long` keys 79 against 54
+    (1.5×), `String` keys 105 against 51 (2.1×, the 51 ns of the core's own as in the fourth run); four threads,
+    `Long` 110 against 55 (2.0×), `String` 167 against 58 (2.9×). The core's share grows under contention, which
+    plain Caffeine's does not: where it goes is the next question, if the hit path is ever worked on.
+- **The heartbeat with many caches and instances** (worked out with the user 2026-12-09, not built): each instance of
+  each cache beats once per interval (`InternalHeartbeat`), and every instance of that cache receives each beat, though
+  only its sender needs it: caches × instances writes and caches × instances² deliveries per interval (50 caches on 20
+  instances at 10 s: 100 writes/s, 2,000 deliveries/s). Only the caches' part is measured (`ManyCachesExperiment`, one
+  instance, 2026-12-07). Without peers, with the store's own feed and an open SPI, the question is local to each
+  instance: does its feed deliver what its command path sees. Two steps, in this order:
+  - *Step 1, exact versions* (a robustness item, see Robustness, *Open*): an own beat counts only when its exact
+    version arrives, not "it or a larger one", which with two writable primaries takes the other side's beats for the
+    echo. No runtime cost, two intervals kept. The versions are taken as messages arrive, before `InternalDelivery`
+    compacts a backlog; polled stores keep "or larger" (a poll returns the latest version only, on the commands' own
+    data source).
+  - *Step 2, suppression with an exact read* (only once a measurement with several instances shows the deliveries
+    matter): an instance that received a beat since its last tick reads the reserved row through its command path and
+    expects that exact version among the beats received; otherwise it beats. About one beat per cache and interval:
+    deliveries linear (the example: 5 writes/s, 100 deliveries/s, 95 reads/s, as many store calls as today), and a lost
+    reserved row shows. Price: silence noticed within about three intervals instead of two (`withHeartbeatInterval`'s
+    README promise; with the maximum age for the store only, the pruning grace from three intervals to four) and a
+    less direct proof. Commands reach the primary in every adapter (checked), so the read sees what they see.
+  - *Before building either:* the guarantee stated, then the property test and model checking with a failover and two
+    writable primaries.
+  - *A limit:* an instance whose commands and reader both stay on a cut-off primary sees a consistent world; only peers
+    or a store's own means (fencing, majority reads) notice it.
+  - *Considered, not taken:* a beat per group of caches (commit order across channels, adapter-declared groups);
+    filtering others' beats on the server (still quadratic in the server); read-first (slower than step 2); a store
+    part and a feed part (the cross-check needs both; server identities are per store); a watermark over our versions
+    (ordered per key only); a refused write as the confirmation (proves only "at least"); sequences per sender, "heard
+    up to" per instance (message format, membership); the store's clock from `Row#age` (an age, not a time); fewer
+    probes or a longer interval (robustness or bounds); own echoes as beats (little saved). No heartbeat without
+    distribution.
 - **the renewals' scan of every pending key** (`InternalRenewals#check`, recorded 2026-12-03): once a second, each
   check visits every key read since its last renewal to find the due ones, about 10–30 ms a second at a million active
   sessions per instance (estimated, not measured). If a measurement shows it matters, a `DelayQueue` of due times
@@ -753,10 +799,33 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   `quarkus-redis-cache` and Redisson's extension implement the backend;
 - **a Hibernate `RegionFactory`** in `...integration.hibernate` (see "Hibernate `RegionFactory`", designed
   2026-12-04): Hibernate's own plug-in point for its second-level cache, its soft locks one atomic `compute` each, a
-  region cleared by its `invalidateAll`; the first of the integrations per framework once asked for;
-- **the invalidation epoch** (`DistributedPolicy.Store#epoch()`, see "Hibernate `RegionFactory`", proposed
-  2026-12-05): this instance's count of clears (the core's since change 1 of "Narrowing the race by the epoch"),
-  exposed opaque, for code validating its writes against `invalidateAll`; built with the Hibernate integration, or on its own when a user asks to guard writes of their own;
+  region cleared by its `invalidateAll`; the first of the integrations per framework once asked for. Its 50–200 regions
+  per application meet "The heartbeat with many caches and instances" (Performance): its measurement with several
+  instances, which decides step 2, before or with it;
+- **the invalidation epoch** (`DistributedPolicy.Store#epoch()`, see "Hibernate `RegionFactory`", proposed 2026-12-05;
+  recorded as a feature of its own with the user 2026-12-09): this instance's count of clears (the core's since change 1
+  of "Narrowing the race by the epoch"), exposed opaque, per instance as `Mark` is, a getter over state the core keeps
+  anyway. For code that loads first and writes later in two calls, where an `invalidateAll` in between lets a stale load
+  land: the epoch noted at the miss, the write refused if it moved. Hibernate's `get` and `putFromLoad`; Spring's
+  `@Cacheable` without `sync = true` (`get`, the method, `put`, on one thread, so the Spring integration can note and
+  check it without any API of the user's changing) against an `@CacheEvict(allEntries = true)`; a user's own
+  read-through by hand. Not needed where the core loads itself (`get(key, loader)`, Spring's `sync = true`, JCache's
+  read-through): it closes the window there. Open only for the delivery delay of another instance's clear, the bound
+  every change has. Built with the first integration that needs it, or when a user asks to guard writes of their own;
+- **the store's time, public** (discussed with the user 2026-12-09, for the Hibernate `RegionFactory`'s timestamps and
+  any code comparing times across instances without a clock of its own; see "Hibernate `RegionFactory`", "Timestamps
+  from the store's clock"): `DistributedPolicy.Store#time()`, the store's time as an `Instant` to compute with, read
+  with a round trip (`Store#time()`, the SPI's, which `mark()` reads already). Beside `mark()` on purpose, not merged
+  with it: a `Mark` is an opaque token bound to its cache instance, for one job (`invalidateAllBeforeMark`), so that it
+  is never compared with another clock; a getter on it would invite exactly that, and an opaque `time()` would be of no
+  use to code that subtracts and compares timestamps. Two methods, one read underneath. The integration keeps its own
+  offset from it (one per `SessionFactory`: the store's time against the midpoint of the read's round trip, Cristian's
+  algorithm, its error at most half the round trip), renewed on its own schedule; after a failover the offset is stale
+  until the next renewal, the servers' clocks normally apart by milliseconds (NTP) against Hibernate's 60 s lock
+  timeout. Weighed and left for now (complexity without a need, as the shared size count grew step by step): an offset
+  in the core, one per server shared by its caches and renewed by the heartbeat and after every gap, with a renewal of
+  its own where no cache beats (no distribution). On demand: built with the Hibernate integration, or when another needs
+  it;
 - **a Micronaut integration** in `...integration.micronaut`, once asked for (see "Integrations", "Micronaut"): a
   `SyncCache` per configured cache, built through Micronaut's compile-time annotation processor in this library's
   build, Micronaut optional;
@@ -6705,16 +6774,18 @@ of main code (the `RegionFactory`; the domain data, query results and timestamps
 for the three strategies over entities, collections and natural ids, the read-write logic in one base; the `Entry` and
 `Lock` records; the timestamper on the store's clock; the per-region record of clears; configuration per region; key
 hashing) and likely 3,000–4,000 of tests (the three layers below). Weeks, not days. Open before building:
-- **Many regions** (to measure first, since it may change "one cache per region"): Hibernate makes a region per cached
-  entity class by default, 50–200 caches in a usual application. Tables are shared between caches (a discriminator per
-  cache) and listening connections per database (see "Connection sharing: always per database"), but each cache's
-  own costs (its heartbeat, maintenance, feed subscription and worker) times a hundred and more were unmeasured.
-  Measured 2026-12-07 (`ManyCachesExperiment`, see History, "One poll per table"): one cache per region holds;
-  threads, heap and CPU stay flat, and the store's idle load grows by about 0.15 calls/s per cache and instance. On
-  MariaDB and MySQL it grew by one scan per second per cache as well, until their caches shared a poll per table (built
-  2026-12-08).
-- **The store's clock as an offset:** `markStore()` reads it once; an offset renewed periodically is new code, in the
-  integration or in the core.
+- **Many regions** (resolved: one cache per region holds, each its own discriminator in a shared table): Hibernate makes
+  a region per cached entity class by default, 50–200 caches in a usual application. Tables are shared between caches (a
+  discriminator per cache) and listening connections per database (see "Connection sharing: always per database"), but
+  each cache's own costs (its heartbeat, maintenance, feed subscription and worker) times a hundred and more were
+  unmeasured. Measured 2026-12-07 (`ManyCachesExperiment`, see History, "One poll per table"): one cache per region
+  holds; threads, heap and CPU stay flat, and the store's idle load grows by about 0.15 calls/s per cache and instance.
+  On MariaDB and MySQL it grew by one scan per second per cache as well, until their caches shared a poll per table
+  (built 2026-12-08). The heartbeat's part grows with the instances as well, quadratically in its deliveries: see "Open
+  work", Performance, "The heartbeat with many caches and instances".
+- **The store's clock as an offset:** `markStore()` reads it once; an offset renewed periodically is new code. Discussed
+  2026-12-09: kept in the integration, from a public `time()` of the store view (see "Open work", Features, "the store's
+  time, public").
 - **Serialization of Hibernate's entries:** `ForySerializer` without class registration, to be tested with real
   `StandardCacheEntryImpl` values and collection entries.
 
