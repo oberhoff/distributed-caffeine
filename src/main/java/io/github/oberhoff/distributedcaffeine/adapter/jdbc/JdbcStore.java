@@ -504,6 +504,7 @@ final class JdbcStore extends PrimitiveStore {
     }
 
     // the statement of a page (scan): up to that many value rows after the cursor, and the control row
+    @SuppressWarnings("java:S4449") // the value is a nullable array (byte @Nullable []), which Sonar does not read
     private List<Row> readPage(Connection connection, @Nullable String after, int rows) throws SQLException {
         String select = "SELECT id, k, v, state, version, write_time, %s, expire_time FROM %s WHERE discriminator = ? "
                 .formatted(dialect.now, table);
@@ -659,13 +660,7 @@ final class JdbcStore extends PrimitiveStore {
     }
 
     // an object compared by identity: a data source is the same pool only as the same object
-    private static final class Same {
-
-        private final Object object;
-
-        Same(Object object) {
-            this.object = object;
-        }
+    private record Same(Object object) {
 
         @Override
         @SuppressWarnings("ReferenceEquality") // the same pool only as the same object, whatever its equals
@@ -690,81 +685,94 @@ final class JdbcStore extends PrimitiveStore {
     public Map<ChangeScan, List<Change>> changedWithin(Map<ChangeScan, Duration> scans) {
         Object group = scanGroup();
         Map<JdbcStore, Long> members = new LinkedHashMap<>();
-        Map<ChangeScan, List<Change>> alone = new LinkedHashMap<>();
-        long widest = 0;
-        for (Map.Entry<ChangeScan, Duration> entry : scans.entrySet()) {
-            if (entry.getKey() instanceof JdbcStore member && group.equals(member.scanGroup())) {
-                long micros = entry.getValue().toNanos() / 1_000;
-                members.put(member, micros);
-                widest = Math.max(widest, micros);
+        Map<ChangeScan, List<Change>> changes = new LinkedHashMap<>();
+        scans.forEach((scan, within) -> {
+            if (scan instanceof JdbcStore member && group.equals(member.scanGroup())) {
+                members.put(member, within.toNanos() / 1_000);
             } else {
-                alone.put(entry.getKey(), entry.getKey().changedWithin(entry.getValue()));
+                changes.put(scan, scan.changedWithin(within));
             }
-        }
+        });
         if (members.isEmpty()) {
-            return alone;
+            return changes;
         }
+        long widest = members.values().stream().mapToLong(Long::longValue).max().orElse(0);
         Set<String> discriminators = new LinkedHashSet<>();
         members.keySet().forEach(member -> discriminators.add(member.discriminator));
-        long window = widest;
-        return run(Kind.READ, connection -> {
-            String in = String.join(", ", Collections.nCopies(discriminators.size(), "?"));
-            String select = "SELECT discriminator, id, state, version, write_time, %s, expire_time, NULL FROM %s "
-                    .formatted(dialect.now, table) + "WHERE discriminator IN (" + in + ") AND ";
-            String from = "DATE_SUB(%s, INTERVAL ? MICROSECOND)".formatted(dialect.now);
-            String sql = select + "write_time > " + from + " UNION ALL " + select + "id = ? AND write_time <= " + from
-                    + " UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, " + dialect.server;
-            Map<String, List<PrimitiveStore.Head>> byDiscriminator = new HashMap<>();
-            String answering = null;
-            try (PreparedStatement statement = prepare(connection, sql)) {
-                int index = 1;
-                for (String each : discriminators) {
-                    statement.setString(index++, each);
-                }
-                statement.setLong(index++, window);
-                for (String each : discriminators) {
-                    statement.setString(index++, each);
-                }
-                statement.setString(index++, Store.CONTROL_HASH);
-                statement.setLong(index, window);
-                try (ResultSet resultSet = statement.executeQuery()) {
-                    while (resultSet.next()) {
-                        String id = resultSet.getString(2);
-                        if (id == null) {
-                            answering = resultSet.getString(8);
-                        } else {
-                            byDiscriminator.computeIfAbsent(resultSet.getString(1), ignored -> new ArrayList<>())
-                                    .add(new PrimitiveStore.Head(id, State.valueOf(resultSet.getString(3)),
-                                            resultSet.getLong(4), age(resultSet, 5, 6),
-                                            expiresAfter(resultSet, 5, 7)));
-                        }
+        GroupScan scanned = run(Kind.READ, connection -> groupScan(connection, discriminators, widest));
+        answeredBy(scanned.server(), members.keySet());
+        members.forEach((member, micros) -> {
+            Duration within = Duration.ofNanos(micros * 1_000);
+            List<PrimitiveStore.Head> own = scanned.heads().getOrDefault(member.discriminator, List.of()).stream()
+                    .filter(head -> Store.CONTROL_HASH.equals(head.hash()) || head.age().compareTo(within) < 0)
+                    .toList();
+            changes.put(member, changes(own));
+        });
+        return changes;
+    }
+
+    // what a group's statement found: the rows by discriminator, and the server that answered
+    private record GroupScan(Map<String, List<PrimitiveStore.Head>> heads, String server) {
+    }
+
+    // the group's one statement, from the widest window (microseconds)
+    private GroupScan groupScan(Connection connection, Set<String> discriminators, long widest) throws SQLException {
+        String in = String.join(", ", Collections.nCopies(discriminators.size(), "?"));
+        String select = "SELECT discriminator, id, state, version, write_time, %s, expire_time, NULL FROM %s "
+                .formatted(dialect.now, table) + "WHERE discriminator IN (" + in + ") AND ";
+        String from = "DATE_SUB(%s, INTERVAL ? MICROSECOND)".formatted(dialect.now);
+        String sql = select + "write_time > " + from + " UNION ALL " + select + "id = ? AND write_time <= " + from
+                + " UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, " + dialect.server;
+        Map<String, List<PrimitiveStore.Head>> byDiscriminator = new HashMap<>();
+        String answering = null;
+        try (PreparedStatement statement = prepare(connection, sql)) {
+            int index = bindAll(statement, 1, discriminators);
+            statement.setLong(index++, widest);
+            index = bindAll(statement, index, discriminators);
+            statement.setString(index++, Store.CONTROL_HASH);
+            statement.setLong(index, widest);
+            try (ResultSet resultSet = statement.executeQuery()) {
+                while (resultSet.next()) {
+                    String id = resultSet.getString(2);
+                    if (id == null) {
+                        answering = resultSet.getString(8);
+                    } else {
+                        byDiscriminator.computeIfAbsent(resultSet.getString(1), ignored -> new ArrayList<>())
+                                .add(new PrimitiveStore.Head(id, State.valueOf(resultSet.getString(3)),
+                                        resultSet.getLong(4), age(resultSet, 5, 6), expiresAfter(resultSet, 5, 7)));
                     }
                 }
             }
-            if (answering == null) {
-                throw new StoreException("The scan of " + table + " returned no server_id", null, false, true);
+        }
+        if (answering == null) {
+            throw new StoreException("The scan of " + table + " returned no server_id", null, false, true);
+        }
+        return new GroupScan(byDiscriminator, answering);
+    }
+
+    // the values bound from the index on; returns the index after them
+    private static int bindAll(PreparedStatement statement, int from, Collection<String> values) throws SQLException {
+        int index = from;
+        for (String value : values) {
+            statement.setString(index++, value);
+        }
+        return index;
+    }
+
+    // the server that answered a group's statement, now every member's: another than a member's last fails the call
+    // as a whole, a gap for every member (scanRowsWrittenWithin's rule, once for all)
+    private void answeredBy(String answering, Collection<JdbcStore> members) {
+        String before = null;
+        for (JdbcStore member : members) {
+            if (!member.server.equals(answering)) {
+                before = member.server;
             }
-            String before = null;
-            for (JdbcStore member : members.keySet()) {
-                if (!member.server.equals(answering)) {
-                    before = member.server;
-                }
-                member.server = answering;
-            }
-            if (before != null) {
-                throw new StoreException("Another server answers for " + table + " (server_id " + before + ", now "
-                        + answering + "): changes may have been missed", null, false, true);
-            }
-            Map<ChangeScan, List<Change>> changes = new LinkedHashMap<>(alone);
-            members.forEach((member, micros) -> {
-                Duration within = Duration.ofNanos(micros * 1_000);
-                List<PrimitiveStore.Head> own = byDiscriminator.getOrDefault(member.discriminator, List.of())
-                        .stream().filter(head -> Store.CONTROL_HASH.equals(head.hash())
-                                || head.age().compareTo(within) < 0).toList();
-                changes.put(member, changes(own));
-            });
-            return changes;
-        });
+            member.server = answering;
+        }
+        if (before != null) {
+            throw new StoreException("Another server answers for " + table + " (server_id " + before + ", now "
+                    + answering + "): changes may have been missed", null, false, true);
+        }
     }
 
     private List<PrimitiveStore.Head> heads(PreparedStatement statement) throws SQLException {

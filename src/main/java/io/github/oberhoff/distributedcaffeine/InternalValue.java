@@ -59,11 +59,11 @@ final class InternalValue<V> {
     // unchanged, which Caffeine counts as an update (InternalCore#touch). Apart from installedAt, from which the store's
     // maximum age counts: a write that reached no store moves no store time
     private volatile long writtenAt;
-    // a rewrite asked for (rewriting): the next install by Caffeine (an update of the same copy) moves writtenAt
+    // asked for by rewriting: Caffeine's next install of this copy, an update of it by itself, moves writtenAt
     private volatile boolean rewriting;
-    // the copy this one replaces with the same value (succeeding), whose times in Caffeine's sense it takes over at its
-    // install: the same entry to Caffeine, only confirmed at another version
-    private volatile @Nullable InternalValue<?> predecessor;
+    // set by succeeding: the copy this one replaces with the same value, whose times in Caffeine's sense it takes over
+    // at its install, as the same entry to Caffeine, only confirmed at another version
+    private final AtomicReference<@Nullable InternalValue<?>> predecessor = new AtomicReference<>();
     // an update in Caffeine's sense though installed as a create (updating): the time the replaced entry had left, in
     // nanoseconds, for the variable Expiry's expireAfterUpdate; -1 for none
     private volatile long updatedFrom = -1;
@@ -169,11 +169,7 @@ final class InternalValue<V> {
     }
 
     InternalValue(V value, long version, int epoch) {
-        this(value, version, epoch, Duration.ZERO);
-    }
-
-    InternalValue(V value, long version, int epoch, Duration age) {
-        this(value, version, epoch, age, null);
+        this(value, version, epoch, Duration.ZERO, null);
     }
 
     // a copy of a row read, with the row's own expiry (Row#expiresAfter)
@@ -274,8 +270,7 @@ final class InternalValue<V> {
 
     void installed(long ticks) {
         installedAt = Math.min(ticks, sentAt);
-        InternalValue<?> replaced = predecessor;
-        predecessor = null;
+        InternalValue<?> replaced = predecessor.getAndSet(null);
         if (replaced != null) {
             writtenAt = replaced.writtenAt;
             accessedAt = replaced.accessedAt;
@@ -290,7 +285,7 @@ final class InternalValue<V> {
     // confirmed at the version the store gave it): no write nor read of the entry in Caffeine's sense, so its times
     // stay; null: none
     void succeeding(@Nullable InternalValue<?> replaced) {
-        this.predecessor = replaced;
+        predecessor.set(replaced);
     }
 
     // Caffeine's update of this copy by itself that follows is a write of it (InternalCore#touch); false: none came

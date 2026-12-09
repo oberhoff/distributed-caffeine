@@ -70,11 +70,11 @@ final class LettuceConnection implements AutoCloseable {
         this.timeout = timeout;
     }
 
-    // runs a command, waiting at most the timeout plus the given extra time for its answer (null where Redis answers
-    // nil, as a script may); failures classified
-    <T extends @Nullable Object> T run(String what, Duration extra,
+    // runs a command, waiting at most the timeout for its answer (null where Redis answers nil, as a script may);
+    // failures classified
+    <T extends @Nullable Object> T run(String what,
                                        Function<RedisClusterAsyncCommands<byte[], byte[]>, RedisFuture<T>> command) {
-        return run(what, extra, null, command);
+        return run(what, Duration.ZERO, null, command);
     }
 
     // the same on the primary serving the key's slot where the connection is a cluster's (a command without the key

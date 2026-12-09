@@ -323,13 +323,12 @@ final class InternalPollingStore implements Store, ChangeFeed {
         return write.expiring(left.isNegative() ? Duration.ZERO : left);
     }
 
-    // a closed executor ends the polling with the cache
-    private boolean execute(Runnable task) {
+    // a rewrite on the store executor; none once it is closed, as the cache is then (its polling group ends there too)
+    private void execute(Runnable task) {
         try {
             executor.execute(task);
-            return true;
         } catch (RejectedExecutionException e) {
-            return false;
+            // closed with the cache: nothing left to announce
         }
     }
 
@@ -350,6 +349,10 @@ final class InternalPollingStore implements Store, ChangeFeed {
 
     private record GroupKey(Object scanGroup, Duration interval, Duration overlap, Executor executor,
                             InternalEnvironment environment) {
+    }
+
+    // a subscription's place in its group: the group, and its scan there
+    private record Membership(PollGroup group, ChangeScan scan) {
     }
 
     // the subscriptions polled together: one schedule, one call (ChangeScan#changedWithin(Map)) per interval, its
@@ -406,6 +409,21 @@ final class InternalPollingStore implements Store, ChangeFeed {
             }
         }
 
+        // the members' scans in one call, each member handed its changes, or the call's failure
+        private void scanAndHand(long start, Map<ChangeScan, Duration> windows, Map<ChangeScan, Poller> polling) {
+            Map<ChangeScan, List<Change>> changes;
+            try {
+                changes = scan.changedWithin(windows);
+            } catch (RuntimeException e) {
+                windows.keySet().forEach(memberScan -> requireNonNull(polling.get(memberScan)).polled(start, null, e));
+                return;
+            }
+            for (ChangeScan memberScan : windows.keySet()) {
+                List<Change> found = changes.get(memberScan);
+                requireNonNull(polling.get(memberScan)).polled(start, found == null ? List.of() : found, null);
+            }
+        }
+
         // false if the group ended before
         private boolean add(ChangeScan memberScan, Poller poller) {
             lock.lock();
@@ -414,8 +432,7 @@ final class InternalPollingStore implements Store, ChangeFeed {
                     return false;
                 }
                 members.put(memberScan, poller);
-                poller.group = this;
-                poller.memberScan = memberScan;
+                poller.membership.set(new Membership(this, memberScan));
                 if (!active) {
                     active = true;
                     scheduleLocked();
@@ -499,22 +516,7 @@ final class InternalPollingStore implements Store, ChangeFeed {
                 }
             });
             if (!windows.isEmpty()) {
-                Map<ChangeScan, List<Change>> changes = null;
-                RuntimeException failure = null;
-                try {
-                    changes = scan.changedWithin(windows);
-                } catch (RuntimeException e) {
-                    failure = e;
-                }
-                for (ChangeScan memberScan : windows.keySet()) {
-                    Poller poller = requireNonNull(polling.get(memberScan));
-                    if (failure != null) {
-                        poller.polled(start, null, failure);
-                    } else {
-                        List<Change> found = requireNonNull(changes).get(memberScan);
-                        poller.polled(start, found == null ? List.of() : found, null);
-                    }
-                }
+                scanAndHand(start, windows, polling);
             }
             lock.lock();
             try {
@@ -542,8 +544,7 @@ final class InternalPollingStore implements Store, ChangeFeed {
 
         private final ChangeListener listener;
         // the group polling it and its scan there, set as it joins (PollGroup#add)
-        private volatile @Nullable PollGroup group;
-        private volatile @Nullable ChangeScan memberScan;
+        private final AtomicReference<@Nullable Membership> membership = new AtomicReference<>();
         // a ReentrantLock rather than the monitor: a poll queries the store under it, and on Java 21 to 23 a virtual
         // thread (the store executor may run on them) blocked inside a monitor pins its carrier (JEP 491 lifted it in
         // 24)
@@ -614,16 +615,7 @@ final class InternalPollingStore implements Store, ChangeFeed {
                     if (scanFailure != null) {
                         throw scanFailure;
                     }
-                    // a change written before the last poll's start minus the overlap is outside every later window
-                    // (with twice the overlap for the clocks: the window is measured by the store's)
-                    long reportable = polled - overlap.toNanos() * 2;
-                    delivered.values().removeIf(entry -> entry.polled() - reportable < 0);
-                    for (Change change : requireNonNull(changes)) {
-                        Delivered before = delivered.put(change.hash(), new Delivered(change.version(), start));
-                        if (before == null || before.version() != change.version()) {
-                            messages.add(change);
-                        }
-                    }
+                    messages.addAll(undelivered(start, requireNonNull(changes)));
                     polled = start;
                     gap = failed;
                     failed = false;
@@ -657,6 +649,23 @@ final class InternalPollingStore implements Store, ChangeFeed {
             }
         }
 
+        // the changes not delivered yet, each now remembered as delivered by the poll beginning at start. A change
+        // written before the last poll's start minus the overlap is outside every later window (with twice the overlap
+        // for the clocks: the window is measured by the store's), so forgotten
+        @GuardedBy("lock")
+        private List<Change> undelivered(long start, List<Change> changes) {
+            long reportable = polled - overlap.toNanos() * 2;
+            delivered.values().removeIf(entry -> entry.polled() - reportable < 0);
+            List<Change> fresh = new ArrayList<>();
+            for (Change change : changes) {
+                Delivered before = delivered.put(change.hash(), new Delivered(change.version(), start));
+                if (before == null || before.version() != change.version()) {
+                    fresh.add(change);
+                }
+            }
+            return fresh;
+        }
+
         // from now on: a resume is a gap anyway; trying once, so that a store still down fails it
         @Override
         public void resume() {
@@ -677,10 +686,9 @@ final class InternalPollingStore implements Store, ChangeFeed {
         @Override
         public void close() {
             closed = true;
-            PollGroup current = group;
-            ChangeScan currentScan = memberScan;
-            if (current != null && currentScan != null) {
-                current.remove(currentScan, this);
+            Membership current = membership.get();
+            if (current != null) {
+                current.group().remove(current.scan(), this);
             }
         }
 

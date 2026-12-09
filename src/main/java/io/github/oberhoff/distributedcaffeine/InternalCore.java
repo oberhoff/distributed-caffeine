@@ -1472,6 +1472,7 @@ final class InternalCore<K, V> {
     // and access time, a variable Expiry told), but not as a load in the stats, as a compute on an AsyncCache's map
     // would be; the copy's own write time moved with it (InternalValue#writtenAt), not its store time, as nothing
     // reached the store
+    @SuppressWarnings("java:S2201") // the read is the point: Caffeine counts it, as its own putIfAbsent of a present key
     private void touch(InternalKey<K> internalKey, Current<V> current, Rule<V> rule) {
         V currentValue = current.value();
         Unchanged unchanged = currentValue == null ? Unchanged.NOTHING : rule.of(currentValue);

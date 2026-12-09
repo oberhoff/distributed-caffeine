@@ -21,7 +21,6 @@ import com.github.benmanes.caffeine.cache.Expiry;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.github.benmanes.caffeine.cache.Policy;
-import com.github.benmanes.caffeine.cache.RemovalListener;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
@@ -741,7 +740,7 @@ public class CaffeineParityTest {
             Removals caffeineRemovals = new Removals();
             // expiring at the store's maximum age, as every copy of a distributed cache does (no step lasts that long)
             Caffeine<String, String> builder = Caffeine.newBuilder().recordStats().executor(Runnable::run)
-                    .<String, String>removalListener((key, value, cause) ->
+                    .removalListener((key, value, cause) ->
                             caffeineRemovals.add(cause + " " + key + "=" + value));
             if (timing == Timing.VARIABLE) {
                 builder.expireAfter(VARIABLE_EXPIRY);

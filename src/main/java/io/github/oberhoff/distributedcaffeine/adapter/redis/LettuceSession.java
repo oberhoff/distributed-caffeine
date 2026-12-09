@@ -59,7 +59,7 @@ final class LettuceSession implements RedisSession {
         byte[][] keyBytes = keys.stream().map(key -> key.getBytes(StandardCharsets.UTF_8)).toArray(byte[][]::new);
         byte[][] argumentBytes = arguments.toArray(byte[][]::new);
         try {
-            return commands.run(script.toString(), Duration.ZERO, async -> async.evalsha(script.sha(),
+            return commands.run(script.toString(), async -> async.evalsha(script.sha(),
                     ScriptOutputType.OBJECT, keyBytes, argumentBytes));
         } catch (RedisCommandException e) {
             if (!(e.getCause() instanceof RedisNoScriptException)) {
@@ -73,24 +73,23 @@ final class LettuceSession implements RedisSession {
             try {
                 commands.run("SCRIPT LOAD " + script, Duration.ZERO, keyBytes.length == 0 ? null : keyBytes[0],
                         async -> async.scriptLoad(source));
-                return commands.run(script.toString(), Duration.ZERO, async -> async.evalsha(script.sha(),
+                return commands.run(script.toString(), async -> async.evalsha(script.sha(),
                         ScriptOutputType.OBJECT, keyBytes, argumentBytes));
             } catch (RedisCommandException again) {
                 if (RedisCommandException.mayHaveRun(again)) {
                     throw again;
                 }
             }
-            return commands.run(script.toString(), Duration.ZERO, async -> async.eval(source,
+            return commands.run(script.toString(), async -> async.eval(source,
                     ScriptOutputType.OBJECT, keyBytes, argumentBytes));
         }
     }
 
     @Override
     public RedisServer server() {
-        String server = requireNonNull(commands.run("INFO server", Duration.ZERO, async -> async.info("server")));
-        String memory = requireNonNull(commands.run("INFO memory", Duration.ZERO, async -> async.info("memory")));
-        String replication = requireNonNull(commands.run("INFO replication", Duration.ZERO,
-                async -> async.info("replication")));
+        String server = requireNonNull(commands.run("INFO server", async -> async.info("server")));
+        String memory = requireNonNull(commands.run("INFO memory", async -> async.info("memory")));
+        String replication = requireNonNull(commands.run("INFO replication", async -> async.info("replication")));
         return RedisServer.of(RedisServer.fields(server), RedisServer.fields(memory),
                 RedisServer.fields(replication));
     }

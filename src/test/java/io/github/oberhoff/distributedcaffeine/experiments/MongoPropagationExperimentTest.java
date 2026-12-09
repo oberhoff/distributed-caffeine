@@ -115,17 +115,16 @@ class MongoPropagationExperimentTest {
             long[] fromStart = new long[WRITES];
             long[] fromReturn = new long[WRITES];
             for (int i = 0; i < WRITES + WARM_UP; i++) {
-                int id = i;
                 long start = System.nanoTime();
-                rows.updateOne(Filters.eq("_id", id), Updates.inc("n", 1), new UpdateOptions().upsert(true));
+                rows.updateOne(Filters.eq("_id", i), Updates.inc("n", 1), new UpdateOptions().upsert(true));
                 long returned = System.nanoTime();
                 Long at = null;
                 while (at == null) {
-                    at = arrived.get(id);
+                    at = arrived.get(i);
                     if (at == null) {
                         Thread.onSpinWait();
                         if (System.nanoTime() - start > TimeUnit.SECONDS.toNanos(5)) {
-                            throw new IllegalStateException("no event within 5 s for " + id);
+                            throw new IllegalStateException("no event within 5 s for " + i);
                         }
                     }
                 }
