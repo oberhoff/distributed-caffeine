@@ -428,6 +428,7 @@ abstract class PostgresAdapterTest {
                 String held = invalidating.policy().getIfPresentQuietly("k");
                 return held == null || held.equals(last);
             });
+            assertThat(updating.getIfPresent("k")).as(prefix + "last").isEqualTo(last);
         }
     }
 

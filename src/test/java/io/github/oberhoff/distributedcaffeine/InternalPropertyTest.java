@@ -1259,9 +1259,10 @@ public class InternalPropertyTest {
     // the reference store with all its faults, under the profile of the system property with its clock (the system's,
     // in its unit), and the faults the profile allows that the oracles hold under: the clock stepping back within its
     // allowance, other writes landing between the rows of a read, batches applied in part. The events that lose what
-    // the oracles ask for, an eviction or a message lost silently, are tested on their own (InternalStoreProfileTest);
-    // the deterministic mode's faults have the failover (the source following what the store lost), a version reused
-    // with another value (reuseVersion), two writable primaries (the split) and instance clocks off the store's (SKEWS)
+    // the oracles ask for, an eviction or a message lost silently, are tested on their own in InternalStoreProfileTest.
+    // The deterministic mode's faults have the failover, the source following what the store lost; a version reused
+    // with another value, see reuseVersion; two writable primaries, see split; and instance clocks off the store's,
+    // see SKEWS
     // polling: stores without a change feed, which the core polls (VISION.md, "The polling feed"); idle once every
     // store began two scans after the last heal, the second one after everything written before it
     private static final class InMemoryBackend implements PropertyBackend {

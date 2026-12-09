@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
+import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -391,7 +392,7 @@ public abstract class AdapterConformanceTest {
     // find its feed silent, again and again, while it delivers. Three instances beating meanwhile, so that each also
     // receives the others' beats around its own
     @Test
-    void every_instance_receives_its_own_beats_at_the_versions_its_writes_reported() throws InterruptedException {
+    void every_instance_receives_its_own_beats_at_the_versions_its_writes_reported() {
         AdapterConformance store = track(conformance());
         List<DistributedCache<String, String>> caches = new ArrayList<>();
         for (int instance = 0; instance < 3; instance++) {
@@ -399,12 +400,13 @@ public abstract class AdapterConformanceTest {
                     .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                             .withValueSerializer(StringSerializer.ofString()))
                     .withStore(settings -> settings.withOperationTimeout(SHORT).withHeartbeatInterval(BEAT))
+                    .withCaffeine(CaffeineConfigurer::recordStats)
                     .build();
             closeables.add(cache);
             caches.add(cache);
         }
 
-        Thread.sleep(BEAT.multipliedBy(5).toMillis());
+        pause(BEAT.multipliedBy(5).toMillis());
 
         for (DistributedCache<String, String> cache : caches) {
             assertThat(cache.distributedStats().silenceCount()).as("silent: " + cache.distributedStats()).isZero();

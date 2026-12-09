@@ -392,8 +392,8 @@ class InternalPollingTest {
         firstScan.release();
         second.write(List.of(entry("h1", "v")));
 
-        secondObserver.await(messages -> messages.stream().anyMatch(message -> "h1".equals(message.hash())),
-                Duration.ofSeconds(5));
+        assertThat(secondObserver.await(messages -> messages.stream().anyMatch(message -> "h1".equals(message.hash())),
+                Duration.ofSeconds(5))).anyMatch(message -> "h1".equals(message.hash()));
     }
 
     @Test

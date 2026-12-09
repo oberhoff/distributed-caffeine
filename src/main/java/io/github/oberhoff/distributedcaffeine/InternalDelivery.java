@@ -184,9 +184,7 @@ final class InternalDelivery implements ChangeListener {
             if (item instanceof List<?> batch) {
                 for (Object message : batch) {
                     Change change = (Change) message;
-                    String slot = InternalHeartbeat.HASH.equals(change.hash())
-                            ? change.hash() + '@' + change.version() : change.kind().name() + ':' + change.hash();
-                    run.merge(slot, change, (held, next) -> next.version() >= held.version() ? next : held);
+                    run.merge(slot(change), change, (held, next) -> next.version() >= held.version() ? next : held);
                 }
             } else {
                 count += flush(run, compacted);
@@ -197,6 +195,12 @@ final class InternalDelivery implements ChangeListener {
         queue.clear();
         queue.addAll(compacted);
         pending = count;
+    }
+
+    // what a message is compacted with: the newest of its key and kind, a beat with none (see compact)
+    private static String slot(Change change) {
+        return InternalHeartbeat.HASH.equals(change.hash()) ? change.hash() + '@' + change.version()
+                : change.kind().name() + ':' + change.hash();
     }
 
     // a run compacted, in version order and batches of at most MAXIMUM_BATCH; returns its messages

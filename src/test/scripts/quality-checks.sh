@@ -45,11 +45,13 @@ if [[ -n $sonar ]]; then
     echo "skipped: SONAR_TOKEN not set"
   elif mvn -B -DskipErrorProne org.sonarsource.scanner.maven:sonar-maven-plugin:sonar "-Dsonar.host.url=$host" \
       "-Dsonar.token=$SONAR_TOKEN" "-Dsonar.projectKey=$project" > "$work/sonar.log" 2>&1; then
-    # the server processes the report after the scan: its queue empty, then the issues are current
+    # the server processes the report after the scan: this scan's own task done, then the issues are current (an
+    # empty queue is not enough: the report may not have been queued yet, and the issues read were the last scan's)
+    task=$(sed -n 's/.*api\/ce\/task?id=\([A-Za-z0-9_-]*\).*/\1/p' "$work/sonar.log" | tail -1)
     for _ in $(seq 1 60); do
-      pending=$(curl -s -u "$SONAR_TOKEN:" "$host/api/ce/component?component=$project" \
-        | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d.get("queue", [])))')
-      [[ $pending == 0 ]] && break
+      status=$(curl -s -u "$SONAR_TOKEN:" "$host/api/ce/task?id=$task" \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin).get("task", {}).get("status", ""))')
+      [[ $status == SUCCESS || $status == FAILED || $status == CANCELED ]] && break
       sleep 3
     done
     curl -s -u "$SONAR_TOKEN:" "$host/api/issues/search?componentKeys=$project&issueStatuses=OPEN,CONFIRMED&ps=500" \
