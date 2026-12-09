@@ -89,7 +89,8 @@ def first_attempt_failures(github, run_id):
     for job in jobs["jobs"]:
         if job["conclusion"] not in ("failure", "timed_out"):
             continue
-        annotations = github.get(f"repos/{{repo}}/check-runs/{job['id']}/annotations", key=f"ann-{job['id']}.json") or []
+        annotations = github.get(f"repos/{{repo}}/check-runs/{job['id']}/annotations",
+                                 key=f"ann-{job['id']}.json") or []
         tests = [(re.sub(r" › \[\d+\].*$", "", a["title"]), a["message"].split("\n")[0][:160])
                  for a in annotations
                  if a["annotation_level"] == "failure" and a["title"] and "Process completed" not in a["message"]]

@@ -33,7 +33,8 @@ def collect(directory):
             if line.startswith("| operation"):
                 # the section is the last line of text above the table (log stamps and blank lines skipped)
                 j = i - 1
-                while j > 0 and (not lines[j].strip() or re.match(r"^\d\d:\d\d:", lines[j]) or lines[j].startswith("[")):
+                while j > 0 and (not lines[j].strip() or re.match(r"^\d\d:\d\d:", lines[j])
+                                 or lines[j].startswith("[")):
                     j -= 1
                 section, mode = lines[j].strip(), "operation"
                 continue

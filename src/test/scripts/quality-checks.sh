@@ -20,9 +20,10 @@ set -u
 shopt -s nullglob
 
 root=$(cd "$(dirname "$0")/../../.." && pwd)
+usage() { awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"; }
 sonar=1 idea=1
 while getopts si option; do
-  case $option in s) sonar= ;; i) idea= ;; *) awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"; exit 2 ;; esac
+  case $option in s) sonar= ;; i) idea= ;; *) usage; exit 2 ;; esac
 done
 temp=${TMPDIR:-/tmp}
 work=$(mktemp -d "${temp%/}/distributed-caffeine-checks.XXXXXX")
@@ -57,7 +58,8 @@ import json, sys
 issues = json.load(sys.stdin)
 print(issues["total"], "open")
 for issue in issues["issues"]:
-    print(" ", issue["rule"], issue["component"].split(":", 1)[1] + ":" + str(issue.get("line", "")), issue["message"][:140])
+    where = issue["component"].split(":", 1)[1] + ":" + str(issue.get("line", ""))
+    print(" ", issue["rule"], where, issue["message"][:140])
 sys.exit(1 if issues["total"] else 0)' || found=1
   else
     echo "the scan failed, see $work/sonar.log"
