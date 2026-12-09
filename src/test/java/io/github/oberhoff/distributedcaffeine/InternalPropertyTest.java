@@ -194,6 +194,22 @@ public class InternalPropertyTest {
     private static final long[] SKEWS = {0, -20, 20, -2_000, 2_000, -90_000, 90_000};
     private final Map<String, Long> skews = new ConcurrentHashMap<>();
 
+    // a backend's event (PropertyBackend#observe) with the keys' hashes named: "WRITTEN|hash|7" as "WRITTEN k3 @7"
+    private String named(String event) {
+        Matcher payload = PAYLOAD.matcher(event);
+        StringBuilder named = new StringBuilder();
+        while (payload.find()) {
+            String hash = payload.group(2);
+            payload.appendReplacement(named, Matcher.quoteReplacement(payload.group(1) + " "
+                    + (Store.CONTROL_HASH.equals(hash) ? "ALL" : keysByHash.getOrDefault(hash, "?")) + " @"
+                    + payload.group(3)));
+        }
+        payload.appendTail(named);
+        return named.toString();
+    }
+
+    private static final Pattern PAYLOAD = Pattern.compile("([A-Z]+)\\|([^|\\s]+)\\|([0-9]+)");
+
     private void trace(String event) {
         SimulatedEnvironment simulated = simulation;
         trace.add((simulated == null ? System.nanoTime() : simulated.nanoTime()) + " "
@@ -434,6 +450,7 @@ public class InternalPropertyTest {
             for (int key = 0; key < KEYS; key++) {
                 keysByHash.put(new InternalHasher<String>(null).wrap(key(key)).hash(), key(key));
             }
+            backend.observe(event -> trace(named(event)));
             // a small L1 in the threaded mode only: Caffeine's admission breaks ties with ThreadLocalRandom, seeded
             // per JVM and thread and not settable, so its evictions would differ between two deterministic runs of one
             // seed (found: the replay failed about one run in four); the threaded mode keeps evicting
@@ -1016,6 +1033,7 @@ public class InternalPropertyTest {
             List<String> history = trace.stream().filter(event -> event.contains(key + " ")
                     || event.contains(key + "=") || event.contains(key + "#") || event.contains("ALL")
                     || event.contains("FAULT") || event.contains("AGE") || event.contains("RESTART")
+                    || event.contains("LISTENING")
                     || event.contains("REACHABLE")).toList();
             fail("seed " + seed + ", phase " + phase + ":\n  " + String.join("\n  ", violations)
                     + "\nhistory of " + key + ":\n  "

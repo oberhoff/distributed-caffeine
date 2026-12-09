@@ -127,8 +127,16 @@ abstract class PostgresPropertyTest {
             return PostgresListener.barrier(listener, database.dataSource);
         }
 
+        // which connection listened when, and which delivered each notification (found: a write after a reconnect
+        // reached no instance, nightly 2026-12-09, PostgreSQL 9 and 12, seed 4)
+        @Override
+        public void observe(Consumer<String> trace) {
+            PostgresListener.observe(listener, trace);
+        }
+
         @Override
         public void close() {
+            PostgresListener.observe(listener, null);
             try {
                 proxy.close();
             } catch (java.io.IOException e) {

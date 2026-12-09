@@ -30,6 +30,7 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.assumeWithin;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
@@ -827,11 +828,13 @@ public abstract class StoreContractTest extends AbstractContractTest {
         Store writer = open();
         writer.write(List.of(entry("h1", "v")));
         pause(1_500);
+        long started = System.nanoTime();
         assertThat(writer.expire(Duration.ofSeconds(1), nextVersion(), ALL)).isEqualTo(1);
 
-        // wide margins on both sides, so that a slow runner leaves the expiry young
-        assertThat(writer.pruneTombstones(Duration.ofSeconds(1), ALL)).as("its value was older, the expiry is not")
-                .isZero();
+        // wide margins on both sides; inconclusive if the expiry aged past the threshold all the same
+        int pruned = writer.pruneTombstones(Duration.ofSeconds(1), ALL);
+        assumeWithin(started, Duration.ofSeconds(1), "the expiry");
+        assertThat(pruned).as("its value was older, the expiry is not").isZero();
         assertThat(writer.read(List.of("h1"), LONG).get("h1").state()).isEqualTo(State.EXPIRED);
         pause(1_500);
         assertThat(writer.pruneTombstones(Duration.ofSeconds(1), ALL)).isEqualTo(1);
@@ -895,14 +898,16 @@ public abstract class StoreContractTest extends AbstractContractTest {
             writer.write(List.of(entry("old" + i, "v")));
         }
         pause(1_500);
+        long started = System.nanoTime();
         for (int i = 0; i < 3; i++) {
             writer.write(List.of(entry("young" + i, "v")));
         }
 
-        // wide margins on both sides, so that a slow runner leaves the young rows young (failed under load with 300 ms
-        // and 150 ms)
-        assertThat(writer.pruneToSize(1, Duration.ofSeconds(1), ALL)).as("the old ones beyond the rank")
-                .isEqualTo(3);
+        // wide margins on both sides (failed under load with 300 ms and 150 ms); inconclusive if the young rows aged
+        // past the minimum age all the same
+        int pruned = writer.pruneToSize(1, Duration.ofSeconds(1), ALL);
+        assumeWithin(started, Duration.ofSeconds(1), "the young rows");
+        assertThat(pruned).as("the old ones beyond the rank").isEqualTo(3);
         assertThat(writer.read(List.of("old0", "old1", "old2", "young0", "young1", "young2"), LONG).keySet())
                 .containsExactlyInAnyOrder("young0", "young1", "young2");
 
@@ -916,10 +921,13 @@ public abstract class StoreContractTest extends AbstractContractTest {
         writer.write(List.of(entry("value", "v")));
         writer.write(List.of(tombstone("old")));
         pause(1_500);
+        long started = System.nanoTime();
         writer.write(List.of(tombstone("young")));
 
         // wide margins on both sides, as above (found on GitHub with 600 ms and 300 ms)
-        assertThat(writer.pruneTombstones(Duration.ofSeconds(1), ALL)).isEqualTo(1);
+        int pruned = writer.pruneTombstones(Duration.ofSeconds(1), ALL);
+        assumeWithin(started, Duration.ofSeconds(1), "the young tombstone");
+        assertThat(pruned).isEqualTo(1);
 
         assertThat(writer.read(List.of("value", "old", "young"), LONG).keySet())
                 .containsExactlyInAnyOrder("value", "young");
@@ -980,15 +988,19 @@ public abstract class StoreContractTest extends AbstractContractTest {
         writer.write(List.of(Write.value("#reserved", new byte[0], new byte[0], nextVersion())));
         // wide margins: "fresh" must stay younger than the maximum age through both scans, also on a loaded machine
         pause(600);
+        long started = System.nanoTime();
         writer.write(List.of(tombstone("gone"), entry("fresh", "f")));
 
-        assertThat(hashes(scanAll(writer, 2, Duration.ofMillis(500))))
+        List<Row> scanned = scanAll(writer, 2, Duration.ofMillis(500));
+        assumeWithin(started, Duration.ofMillis(500), "the fresh row");
+        assertThat(hashes(scanned))
                 .as("past the maximum age (old), past its own (soon), a tombstone, reserved: left out")
                 .containsExactlyInAnyOrder("fresh");
         assertThat(hashes(scanAll(writer, 2, LONG))).as("the maximum age the scan is given")
                 .containsExactlyInAnyOrder("old", "fresh");
 
         writer.expire(Duration.ofMillis(500), nextVersion(), ALL);
+        assumeWithin(started, Duration.ofMillis(500), "the fresh row, not to be expired");
         assertThat(hashes(scanAll(writer, 2, LONG))).as("an expired row left out").containsExactlyInAnyOrder("fresh");
     }
 

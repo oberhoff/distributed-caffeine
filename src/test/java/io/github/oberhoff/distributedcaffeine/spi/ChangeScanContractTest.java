@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.assumeWithin;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -79,10 +80,12 @@ public abstract class ChangeScanContractTest extends AbstractContractTest {
         ChangeScan scan = scanning(open());
         writer.write(List.of(entry("before", "v")));
         pause(1_500);
+        long started = System.nanoTime();
         writer.write(List.of(entry("within", "v")));
 
-        // wide margins on both sides, so that a slow runner leaves the later row within the window
+        // wide margins on both sides; inconclusive if the later row left the window all the same
         Map<String, Change> changes = byHash(scan.changedWithin(Duration.ofSeconds(1)));
+        assumeWithin(started, Duration.ofSeconds(1), "the row within the window");
 
         assertThat(changes).containsKey("within").doesNotContainKey("before");
     }

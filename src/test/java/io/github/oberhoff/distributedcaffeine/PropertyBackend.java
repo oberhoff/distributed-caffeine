@@ -59,6 +59,15 @@ public interface PropertyBackend extends AutoCloseable {
      */
     boolean isIdle();
 
+    /**
+     * Reports what the store's feed does underneath, beyond what the instances receive (a listening connection taken or
+     * let go of, each notification it receives), for the trace; nothing by default.
+     *
+     * @param trace records it; a payload {@code KIND|hash|version} in it is traced with the key named
+     */
+    default void observe(Consumer<String> trace) {
+    }
+
     @Override
     default void close() {
     }

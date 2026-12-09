@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.assumeWithin;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -215,23 +216,28 @@ public abstract class ChangeFeedContractTest extends AbstractContractTest {
     @Test
     void contract1_expire_announces_only_the_rows_it_expired() {
         Store writer = open();
-        // opened before the writes: opening a store takes long enough on some stores to age the young row
-        Store watching = open();
+        // opened and subscribed before the writes: opening a store, and subscribing on a sharded MongoDB cluster, take
+        // long enough on a slow runner to age the young row between its write and the expiry (failed so with the
+        // subscription in between, nightly 2026-12-09); its messages for the writes are left out below
+        RecordingListener observer = new RecordingListener();
+        subscribe(open(), observer);
         writer.write(List.of(entry("old", "o")));
         pause(1_500);
+        long started = System.nanoTime();
         writer.write(List.of(entry("young", "y")));
-        RecordingListener observer = new RecordingListener();
-        subscribe(watching, observer);
 
-        // wide margins on both sides, so that a slow runner leaves the young row young (subscribing takes a while;
-        // failed under load with 400 ms and 300 ms)
-        assertThat(writer.expire(Duration.ofSeconds(1), nextVersion(), ALL)).isEqualTo(1);
+        // wide margins on both sides (failed under load with 400 ms and 300 ms); inconclusive if the young row aged
+        // past the threshold all the same
+        int expired = writer.expire(Duration.ofSeconds(1), nextVersion(), ALL);
+        assumeWithin(started, Duration.ofSeconds(1), "the young row");
+        assertThat(expired).isEqualTo(1);
         // at the version given, or at one of the store's own
         long version = writer.read(List.of("old"), LONG).get("old").version();
 
         observer.await(m -> m.stream().anyMatch(x -> x.kind() == Change.Kind.EXPIRED && "old".equals(x.hash())),
                 TIMEOUT);
-        assertThat(observer.settle(QUIET)).as("at the version it was expired at")
+        assertThat(observer.settle(QUIET)).filteredOn(m -> m.kind() != Change.Kind.WRITTEN)
+                .as("at the version it was expired at")
                 .allMatch(m -> m.equals(new Change(Change.Kind.EXPIRED, "old", version)));
     }
 

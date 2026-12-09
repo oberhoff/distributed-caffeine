@@ -52,6 +52,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 /**
@@ -92,6 +94,10 @@ final class PostgresListener {
     static final long PROBE_TIMEOUT_SECONDS = 5;
     private static final int PROBE_ATTEMPTS = 3;
     private static final IdentityHashMap<DataSource, Session> SESSIONS = new IdentityHashMap<>();
+    // what the sessions of listener data sources do, for a test's trace (observe); empty outside tests, replaced whole
+    // on a change (never changed once set) so that a notification looks it up without a lock
+    private static final AtomicReference<IdentityHashMap<DataSource, Consumer<String>>> OBSERVERS =
+            new AtomicReference<>(new IdentityHashMap<>());
 
     // the listening sessions open: none once every cache using them is closed (tests check it, a leak would show)
     static int openSessions() {
@@ -131,6 +137,24 @@ final class PostgresListener {
             throw e;
         }
         return registration;
+    }
+
+    /**
+     * Reports what the session of the listener data source does from now on (tests): each connection it listens
+     * through once its LISTENs have committed, each notification it receives with the connection and the notifying
+     * backend, each connection it lets go of. Identified by backend process id, so that a trace tells which connection
+     * delivered a notification, or that none did; null stops it.
+     */
+    static void observe(DataSource listenerDataSource, @Nullable Consumer<String> observer) {
+        OBSERVERS.updateAndGet(current -> {
+            IdentityHashMap<DataSource, Consumer<String>> next = new IdentityHashMap<>(current);
+            if (observer == null) {
+                next.remove(listenerDataSource);
+            } else {
+                next.put(listenerDataSource, observer);
+            }
+            return next;
+        });
     }
 
     /**
@@ -255,14 +279,17 @@ final class PostgresListener {
 
         private final Connection connection;
         private final PGStream stream;
+        // the backend's process id (observe)
+        private final int pid;
         // the commands sent and not yet answered, in the order sent: each ReadyForQuery answers the oldest
         private final Queue<CompletableFuture<@Nullable Void>> commands = new ConcurrentLinkedQueue<>();
         @GuardedBy("this")
         private boolean ended;
 
-        Held(Connection connection, PGStream stream) {
+        Held(Connection connection, PGStream stream, int pid) {
             this.connection = connection;
             this.stream = stream;
+            this.pid = pid;
         }
 
         // a simple query ('Q'), waiting for its ReadyForQuery; an error ends the session (see read)
@@ -450,12 +477,13 @@ final class PostgresListener {
                 connection.setNetworkTimeout(Runnable::run, 0);
                 PGStream stream = (PGStream) streamField().get(
                         connection.unwrap(BaseConnection.class).getQueryExecutor());
-                Held taken = new Held(connection, stream);
+                Held taken = new Held(connection, stream, connection.unwrap(PGConnection.class).getBackendPID());
                 held = taken;
                 generation++;
+                observed("LISTENING pid " + taken.pid + " on " + channels.size() + " channels");
                 if (early != null) {
                     for (PGNotification notification : early) {
-                        dispatch(notification.getName(), notification.getParameter());
+                        dispatch(taken, notification.getPID(), notification.getName(), notification.getParameter());
                     }
                 }
                 Thread reader = new Thread(() -> read(taken), "distributed-caffeine-postgresql-listener");
@@ -493,9 +521,9 @@ final class PostgresListener {
                     }
                     switch (type) {
                         case 'A' -> {
-                            stream.receiveInteger4(); // the notifying backend's process id
+                            int sender = stream.receiveInteger4(); // the notifying backend's process id
                             String channel = stream.receiveCanonicalString();
-                            dispatch(channel, stream.receiveString());
+                            dispatch(taken, sender, channel, stream.receiveString());
                         }
                         case 'Z' -> {
                             stream.skip(length - 4);
@@ -513,7 +541,7 @@ final class PostgresListener {
             lost(taken, failure);
         }
 
-        private void dispatch(String channel, @Nullable String payload) {
+        private void dispatch(Held receiving, int sender, String channel, @Nullable String payload) {
             if (probeChannel.equals(channel)) {
                 CompletableFuture<@Nullable Void> probe = payload == null ? null : probes.remove(payload);
                 if (probe != null) {
@@ -521,6 +549,7 @@ final class PostgresListener {
                 }
                 return;
             }
+            observed("LISTENER pid " + receiving.pid + " NOTIFIED " + payload + " by pid " + sender);
             List<Registration> registrations = channels.get(channel);
             Change message = payload == null ? null : parse(payload);
             if (registrations == null || message == null) {
@@ -590,8 +619,17 @@ final class PostgresListener {
         // lets go of a broken connection; its thread ends, and its loss reported later is ignored
         @GuardedBy("this")
         private void discard(Held broken) {
+            observed("LISTENING ENDED pid " + broken.pid);
             held = null;
             release(broken.connection);
+        }
+
+        // reported to the observer of this session's data source, if any (observe)
+        private void observed(String event) {
+            Consumer<String> observer = OBSERVERS.get().get(listenerDataSource);
+            if (observer != null) {
+                observer.accept(event);
+            }
         }
 
         // the caches it listens for, as its log messages begin with them: a session serves every cache on its data

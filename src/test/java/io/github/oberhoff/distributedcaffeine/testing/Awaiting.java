@@ -15,6 +15,8 @@
  */
 package io.github.oberhoff.distributedcaffeine.testing;
 
+import org.junit.jupiter.api.Assumptions;
+
 import java.time.Duration;
 import java.util.function.BooleanSupplier;
 
@@ -54,6 +56,25 @@ public final class Awaiting {
             Thread.sleep(millis);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Ends the test as inconclusive (aborted, reported as skipped) if the given time has passed since the start: a test
+     * whose premise is that something stays young through a few calls (a row younger than a threshold until the call
+     * that judges it) cannot tell anything when the runner stalled that long, and widening the margins once more only
+     * makes the false failure rarer (found: nightly runs on loaded runners, 2026-11 and 12). Measured from before the
+     * young thing was written, so at least as long as its age in the store.
+     *
+     * @param startedNanos {@link System#nanoTime()} before the young thing was written
+     * @param bound        how young it must have stayed
+     * @param premise      what stayed young, for the report
+     */
+    public static void assumeWithin(long startedNanos, Duration bound, String premise) {
+        Duration elapsed = Duration.ofNanos(System.nanoTime() - startedNanos);
+        if (elapsed.compareTo(bound) >= 0) {
+            Assumptions.abort("inconclusive, the runner too slow: " + premise + " had to stay younger than "
+                    + bound.toMillis() + " ms, " + elapsed.toMillis() + " ms passed");
         }
     }
 
