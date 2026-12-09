@@ -26,7 +26,7 @@
         <!-- the annotations and the compiler checking them (the errorprone profile), at one version -->
         <errorprone.version>2.53.0</errorprone.version>
         <!-- dependencies, optional -->
-        <mongodb.version>5.15.0</mongodb.version>
+        <mongodb.version>5.16.0</mongodb.version>
         <postgresql.version>42.7.15</postgresql.version>
         <lettuce.version>7.9.0.RELEASE</lettuce.version>
         <jedis.version>8.1.0</jedis.version>
@@ -37,7 +37,7 @@
         <opentelemetry.version>1.68.0</opentelemetry.version>
         <springboot.version>4.2.0</springboot.version>
         <!-- dependencies, provided -->
-        <checkerqual.version>4.4.0</checkerqual.version>
+        <checkerqual.version>4.5.0</checkerqual.version>
         <jsr305.version>3.0.2</jsr305.version>
         <!-- dependencies, test -->
         <junit.version>6.1.3</junit.version>
