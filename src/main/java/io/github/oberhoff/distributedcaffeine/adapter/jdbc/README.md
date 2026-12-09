@@ -33,9 +33,10 @@ can share a table.
 
 ## Polling
 
-Every poll interval (`withPollInterval(...)`, 1 second by default), each instance reads the changes made since its
-last poll, so changes made elsewhere arrive within about an interval, at one query per interval and instance. A shorter
-interval delivers changes sooner. The interval must be at most half the heartbeat interval
+Every poll interval (`withPollInterval(...)`, 1 second by default), each instance reads the changes made since its last
+poll, so changes made elsewhere arrive within about an interval. That is one query per interval, instance and table: the
+caches of an instance that share a table, with the same data source and operation timeout, are polled together. A
+shorter interval delivers changes sooner. The interval must be at most half the heartbeat interval
 (`withHeartbeatInterval(...)`, 10 seconds by default), which is checked when the cache is built. While polls fail, the
 instance's state is `DEGRADED`, and after the next successful poll it checks what it holds against the store.
 
@@ -86,8 +87,8 @@ Managed MariaDB and MySQL services (such as Amazon RDS and Aurora, Azure Databas
 like any other, so the above applies (not tested against them). Reading and writing have to reach the primary or writer
 endpoint; read replicas and reader endpoints take no writes. Where an endpoint is switched over by DNS,
 `networkaddress.cache.ttl` of 60 seconds or less in the JVM lets reconnecting reach the new primary in time. Polling
-costs one query per poll interval and application instance, also while nothing changes, which services billed per
-request count.
+costs one query per poll interval, application instance and table, also while nothing changes, which services billed
+per request count.
 
 By their documentation (not tested against them):
 

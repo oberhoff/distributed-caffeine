@@ -303,8 +303,9 @@ public final class StoreConfigurer<K, V> {
 
     /**
      * Sets how often each instance asks the store for changes, for stores that cannot announce them (MariaDB, MySQL):
-     * changes made elsewhere arrive within about an interval, at one query per interval and instance. Ignored by the
-     * other adapters and without distribution. At most half the heartbeat interval. Optional: 1 second by default.
+     * changes made elsewhere arrive within about an interval, at one query per interval, instance and table (the
+     * caches of an instance that share a table are polled together). Ignored by the other adapters and without
+     * distribution. At most half the heartbeat interval. Optional: 1 second by default.
      *
      * @param pollInterval the interval (positive)
      * @return this configurer
