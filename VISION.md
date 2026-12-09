@@ -200,9 +200,10 @@ acted on if it recurs. Done items move to History ("Built from the list of later
 *Nightly failures* (the ledger, kept with every nightly): each test that failed in a nightly's first attempt, counted,
 so that a failure is matched against what is known before anyone investigates it again, and a fix that recurs shows.
 Collected from the runs' annotations and, for a job without one, its log (`src/test/scripts/nightly-ledger.py`); a run
-deleted on GitHub drops out of its listing, so this table is the record. Kinds: *product*, the cache or a store wrong; *test timing*, a premise of the test a slow runner
-breaks; *test model*, the test's own model of what is right racing; *infrastructure*, no test ran. Since 2026-11-17,
-20 nightlies, 8 of them with failures in the first attempt, all green when rerun:
+deleted on GitHub drops out of its listing, so this table is the record. Kinds: *product*, the cache or a store wrong;
+*test timing*, a premise of the test a slow runner breaks; *test model*, the test's own model of what is right racing;
+*infrastructure*, no test ran. Since 2026-11-17, 20 nightlies, 8 of them with failures in the first attempt, all green
+when rerun:
 
 | Since 2026-11-17 | Seen | Last | Kind | Status |
 |---|---|---|---|---|
@@ -481,10 +482,10 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   upsert), the refusal and its round trips gone; a change of the versioning profile (`jdbc`), so with the store
   contract's tests and the model checking.
 - **MongoDB's batches:** `putAll` of 100 takes 14.0 ms in every run (the server's work, see above), and concurrent
-  `putAll`s refuse 60–64 %: the numbers the two "MongoDB batches" options below waited for. Recommended 2026-12-08,
-  not decided yet: neither for now. The refusals end as a store assigning versions would (see the batches on
-  MariaDB and MySQL above), and parallel bulk writes gain only where the server has idle cores, which 4 shared cores
-  cannot show; revisit with a user's load.
+  `putAll`s refuse 60–64 %: the numbers the two "MongoDB batches" options below waited for. Decided 2026-12-09:
+  neither for now. The refusals are correct (the core retries a refused key as any refused write) and would end
+  only as a store assigning versions would (see the batches on MariaDB and MySQL above), and parallel bulk writes
+  gain only where the server has idle cores, which 4 shared cores cannot show; revisit with a user's load.
 - **Kvrocks and Dragonfly on its defaults stall on one thread in single runs:** 18 and 117 reads/s against 1,938
   (Kvrocks), 6 against 2,979 (Dragonfly), the other thread counts of the same runs normal. In the fourth run Kvrocks
   did not stall, Dragonfly on its defaults did again (49 and 14 against 2,494): Dragonfly's own behaviour without
@@ -561,21 +562,6 @@ order; the benchmarks against the alternatives added the same day):
   beside the pending map (the map stays the truth; a check drains what is due, `drainTo`, and skips entries renewed or
   replaced since): an insert per key and cycle, a check proportional to the keys due. Rejected for it: buckets by due
   second (a key due in a second already processed would need clamping against the check's progress, a race);
-- MongoDB batches, two options (recorded 2026-10-31, for later; performance, so after the robustness work). A
-  `putAll` is one unordered bulk write of `updateOne` upserts at the proposed versions, one round trip (step 5:
-  45.9 ms for 100 keys with 16 concurrent single writes before, about 19 ms on Docker Desktop; 13 ms on the Linux
-  baseline, without the stall: the server's work on the 100 upserts, not the journal's flush). A bulk write
-  returns no documents, so it cannot assign. Both only if measured worth it:
-  - **refused keys retried in the store as single writes**: after the bulk write, each advance it refused is
-    written again by `findOneAndUpdate`, which assigns and is never refused; one round trip per refused key
-    instead of the core's read and write, and a MongoDB `putAll` never refused. Costs a second write path in
-    `MongoStore#write` and a partly applied batch when the follow-ups fail. Worth it only if concurrent `putAll`s
-    on overlapping keys refuse measurably (the benchmark's batch contention scenario, since 2026-12-07);
-  - **large batches split into bulk writes in parallel** over the pool's connections: a batch is per row already
-    (profile `mongodb`), so the guarantees stay; costs a thread pool or the asynchronous driver, a chunk size, and
-    a batch failing in some chunks only. Worth it only if a batch measures server-bound off Docker Desktop: it does
-    on Linux (13 ms for 100, the server's work), so it gains where the server has idle cores, which a contention
-    scenario for batches would show;
 - coalescing concurrent store reads (recorded 2026-11-18, for later; performance, only if measured worth it): while a
   read of the cache is in flight, the single-key reads arriving on other threads (misses, read-throughs, revalidations
   on read) queue, and go as one batched `read` when it returns. Opportunistic, no batching window, so a lone read waits
@@ -641,6 +627,21 @@ order; the benchmarks against the alternatives added the same day):
   than as a second path beside the classic bulk write;
 
 *Parked:*
+- **MongoDB batches, two options** (recorded 2026-10-31; parked 2026-12-09, neither for now: see the Linux baseline's
+  findings above, revisit with a user's load). A `putAll` is one unordered bulk write of `updateOne` upserts at the
+  proposed versions, one round trip (step 5: 45.9 ms for 100 keys with 16 concurrent single writes before, about 19 ms
+  on Docker Desktop; 13 ms on the Linux baseline, without the stall: the server's work on the 100 upserts, not the
+  journal's flush). A bulk write returns no documents, so it cannot assign. Both only if measured worth it:
+  - **refused keys retried in the store as single writes**: after the bulk write, each advance it refused is
+    written again by `findOneAndUpdate`, which assigns and is never refused; one round trip per refused key
+    instead of the core's read and write, and a MongoDB `putAll` never refused. Costs a second write path in
+    `MongoStore#write` and a partly applied batch when the follow-ups fail. Worth it only if concurrent `putAll`s
+    on overlapping keys refuse measurably (the benchmark's batch contention scenario, since 2026-12-07);
+  - **large batches split into bulk writes in parallel** over the pool's connections: a batch is per row already
+    (profile `mongodb`), so the guarantees stay; costs a thread pool or the asynchronous driver, a chunk size, and
+    a batch failing in some chunks only. Worth it only if a batch measures server-bound off Docker Desktop: it does
+    on Linux (13 ms for 100, the server's work), so it gains where the server has idle cores, which a contention
+    scenario for batches would show.
 - **A scan next to a feed, for catching up after a gap** (noted 2026-11-12; measured and parked 2026-11-24, see
   "Catching up after a gap"). A store offering both could answer `changedWithin(gap)` after a gap, so only the keys
   changed meanwhile are dropped (or, in `UPDATE` mode, read and replaced), instead of revalidating all held keys.
