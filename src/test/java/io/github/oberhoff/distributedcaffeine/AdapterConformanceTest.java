@@ -50,6 +50,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 public abstract class AdapterConformanceTest {
 
     private static final Duration SHORT = Duration.ofSeconds(2);
+    // at least twice the polled stores' poll interval (1 s), checked at build time
+    private static final Duration BEAT = Duration.ofSeconds(2);
     // the connect's backoff grows to 30 s, plus a check of the store bounded by the operation timeout
     private static final Duration CONNECT = Duration.ofSeconds(60);
     // an outage spanning several of the connect's attempts (the backoff starts at 250 ms and doubles)
@@ -382,6 +384,33 @@ public abstract class AdapterConformanceTest {
     void a_blank_discriminator_is_rejected() {
         AdapterConformance store = track(conformance());
         assertThatThrownBy(() -> store.adapter("  ")).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    // the heartbeat counts an instance's own beat only at the exact version its write was applied at (VISION.md,
+    // "Heartbeat"): a feed announcing a write at another version than the write reported would make every instance
+    // find its feed silent, again and again, while it delivers. Three instances beating meanwhile, so that each also
+    // receives the others' beats around its own
+    @Test
+    void every_instance_receives_its_own_beats_at_the_versions_its_writes_reported() throws InterruptedException {
+        AdapterConformance store = track(conformance());
+        List<DistributedCache<String, String>> caches = new ArrayList<>();
+        for (int instance = 0; instance < 3; instance++) {
+            DistributedCache<String, String> cache = DistributedCaffeine.newBuilder(store.adapter("beats"))
+                    .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                            .withValueSerializer(StringSerializer.ofString()))
+                    .withStore(settings -> settings.withOperationTimeout(SHORT).withHeartbeatInterval(BEAT))
+                    .build();
+            closeables.add(cache);
+            caches.add(cache);
+        }
+
+        Thread.sleep(BEAT.multipliedBy(5).toMillis());
+
+        for (DistributedCache<String, String> cache : caches) {
+            assertThat(cache.distributedStats().silenceCount()).as("silent: " + cache.distributedStats()).isZero();
+            assertThat(cache.distributedPolicy().synchronizationState())
+                    .isEqualTo(SynchronizationState.SYNCHRONIZED);
+        }
     }
 
     @Test

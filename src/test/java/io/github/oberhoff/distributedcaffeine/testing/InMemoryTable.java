@@ -506,7 +506,9 @@ final class InMemoryTable {
 
     // faults: a failover undoing the changes since a time, an eviction
 
-    synchronized void undoSince(long nanoTime) {
+    // returns the rows undone, each with its value now (null where it is missing or no value)
+    synchronized Map<String, byte @Nullable []> undoSince(long nanoTime) {
+        Map<String, byte @Nullable []> undone = new HashMap<>();
         while (!journal.isEmpty() && journal.peekLast().nanoTime >= nanoTime) {
             Undo undo = journal.pollLast();
             remember(undo.hash, rows.get(undo.hash));
@@ -515,8 +517,11 @@ final class InMemoryTable {
             } else {
                 rows.put(undo.hash, undo.previous);
             }
+            StoredRow now = undo.previous;
+            undone.put(undo.hash, now != null && now.state == State.VALUE ? now.value : null);
         }
         deliveries.forEach(InMemoryDelivery::dropUndelivered);
+        return undone;
     }
 
     synchronized void evict(String hash) {

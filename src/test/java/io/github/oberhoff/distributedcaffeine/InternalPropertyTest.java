@@ -193,6 +193,20 @@ public class InternalPropertyTest {
     // proposals carry the versions; beyond it the store bounds them (the lead, InternalVersion#WARN_AHEAD_MILLIS)
     private static final long[] SKEWS = {0, -20, 20, -2_000, 2_000, -90_000, 90_000};
     private final Map<String, Long> skews = new ConcurrentHashMap<>();
+    // the deterministic mode's split (VISION.md, "Open work", Robustness, the heartbeat's exact versions): two writable
+    // primaries, the plain instance's commands on the one all instances share, its reader on another. The other one is
+    // modelled by what reaches the reader: no write of the own side, only the beats of the instances there, at larger
+    // versions than this side's (each beat here seen one version later). Held for three heartbeat intervals, with
+    // jitter longer than two, after the phase's operations, then ended without a gap, as when the old primary steps
+    // down and the reader is moved: the instance must have noticed the silence by then, or what it missed stays
+    private volatile boolean split;
+    private Random splits = new Random(0);
+    // the deterministic mode's failover (VISION.md, "Fault catalogue"): the writes of the last milliseconds lost, on a
+    // store assigning versions of its own also its sequence set back, so that later writes, an invalidateAll among
+    // them, draw versions at or below the lost ones, which the instances heard. What the store lost is taken as lost:
+    // the source follows the store (as for reuseVersion), and the oracles ask the instances to agree with it
+    private Random failovers = new Random(0);
+    private static final Duration SPLIT_HELD = Duration.ofSeconds(30);
 
     // a backend's event (PropertyBackend#observe) with the keys' hashes named: "WRITTEN|hash|7" as "WRITTEN k3 @7"
     private String named(String event) {
@@ -407,7 +421,9 @@ public class InternalPropertyTest {
         SimulatedEnvironment simulated = new SimulatedEnvironment(seed);
         simulation = simulated;
         choices = new Random(seed);
-        // a random of its own, so that the other choices of a seed stay as they were
+        // randoms of their own, so that the other choices of a seed stay as they were
+        splits = new Random(~seed * 17);
+        failovers = new Random(~seed * 23);
         Random skew = new Random(~seed);
         for (String label : List.of("plain", "populated", "async")) {
             long millis = SKEWS[skew.nextInt(SKEWS.length)];
@@ -481,6 +497,11 @@ public class InternalPropertyTest {
                     agreeOnAge(instances);
                     reachAgain();
                     backend.heal();
+                    if (split) {
+                        simulated.advance(SPLIT_HELD);
+                        split = false;
+                        trace("FAULT split ends, no gap");
+                    }
                     awaitQuiescence(backend, instances, simulated);
                     if (expiring) {
                         idle(SHORTEST_PASSED);
@@ -595,6 +616,9 @@ public class InternalPropertyTest {
             }
             Store opened = backend.open(settings);
             LatencyStore slowed = new LatencyStore(opened, label);
+            if (simulation != null && "plain".equals(label) && opened instanceof ChangeFeed) {
+                return new SplitStore(slowed);
+            }
             // without a change feed: offered as storage and scan only, so that the core polls it
             return opened instanceof ChangeScan scan && !(opened instanceof ChangeFeed)
                     ? new PolledStore(slowed, scan, label) : slowed;
@@ -876,6 +900,7 @@ public class InternalPropertyTest {
         Random order = new Random(random.nextLong());
         int total = remaining.stream().mapToInt(Integer::intValue).sum();
         int faultAt = order.nextInt(total);
+        int splitAt = splits.nextDouble() < 0.2 ? splits.nextInt(total) : -1;
         for (int step = 0; step < total; step++) {
             int actor;
             do {
@@ -883,6 +908,10 @@ public class InternalPropertyTest {
             } while (remaining.get(actor) == 0);
             remaining.set(actor, remaining.get(actor) - 1);
             steps.get(actor).run();
+            if (step == splitAt) {
+                trace("FAULT split: plain's commands and reader on two primaries");
+                split = true;
+            }
             // the fault after the step, before the time moves: what the step wrote is still undelivered, so a gap or an
             // interruption loses it (found: injected before a step, after the last advance had delivered everything,
             // a gap lost nothing, and a gap not revalidating went unnoticed)
@@ -893,6 +922,9 @@ public class InternalPropertyTest {
                 backend.fault(fault, this::trace);
                 if (backend instanceof InMemoryBackend inMemory && fault.nextDouble() < 0.3) {
                     reuseVersion(inMemory, fault);
+                }
+                if (backend instanceof InMemoryBackend inMemory && failovers.nextDouble() < 0.2) {
+                    failover(inMemory, failovers);
                 }
             }
             simulated.advance(Duration.ofMillis(order.nextInt(5)));
@@ -1061,6 +1093,30 @@ public class InternalPropertyTest {
         }
     }
 
+    // a failover losing the last writes (see failovers). Only on a feed of the store's own, which reports the gap, as
+    // for reuseVersion
+    private void failover(InMemoryBackend backend, Random random) {
+        StoreProfile profile = backend.database.profile();
+        if (profile.changes() != StoreProfile.Changes.FEED) {
+            return;
+        }
+        boolean sequenceBack = profile.versioning() == StoreProfile.Versioning.ASSIGNING_OWN;
+        Duration window = Duration.ofMillis(1L + random.nextInt(10));
+        trace("FAULT failover losing " + window.toMillis() + " ms" + (sequenceBack ? ", sequence set back" : ""));
+        Map<String, byte @Nullable []> undone = backend.database.failover(window, sequenceBack);
+        // a lost key no longer has a confirmed write the store must keep, and a value the store keeps is the source's
+        // again (it may still be hidden by an invalidateAll kept, or expired)
+        undone.forEach((hash, value) -> {
+            String k = keysByHash.get(hash);
+            if (k != null) {
+                confirmed.remove(k);
+                if (value != null) {
+                    setSource(k, new String(value, StandardCharsets.UTF_8));
+                }
+            }
+        });
+    }
+
     // an instance's environment with its wall clock off the simulated one: versions are proposed from it, while the
     // store stamps and assigns by its own clock
     private record SkewedEnvironment(SimulatedEnvironment simulated, long skewMillis) implements InternalEnvironment {
@@ -1203,9 +1259,9 @@ public class InternalPropertyTest {
     // the reference store with all its faults, under the profile of the system property with its clock (the system's,
     // in its unit), and the faults the profile allows that the oracles hold under: the clock stepping back within its
     // allowance, other writes landing between the rows of a read, batches applied in part. The events that lose what
-    // the oracles ask for, a failover, an eviction or a message lost silently, are tested on their own
-    // (InternalStoreProfileTest); what a failover onto a clock that stands leaves, a version with another value, is in
-    // the deterministic mode's faults (reuseVersion), as are instance clocks off the store's (SKEWS)
+    // the oracles ask for, an eviction or a message lost silently, are tested on their own (InternalStoreProfileTest);
+    // the deterministic mode's faults have the failover (the source following what the store lost), a version reused
+    // with another value (reuseVersion), two writable primaries (the split) and instance clocks off the store's (SKEWS)
     // polling: stores without a change feed, which the core polls (VISION.md, "The polling feed"); idle once every
     // store began two scans after the last heal, the second one after everything written before it
     private static final class InMemoryBackend implements PropertyBackend {
@@ -1349,6 +1405,45 @@ public class InternalPropertyTest {
         public boolean isIdle() {
             return database.isIdle() && scanning.stream().allMatch(store ->
                     store.scans() >= scansAtHeal.getOrDefault(store, 0L) + 2);
+        }
+    }
+
+    // the plain instance's store during a split: commands as ever, its reader on the other primary (see split)
+    private final class SplitStore extends InternalCoreTest.DelegatingStore {
+
+        SplitStore(Store delegate) {
+            super(delegate);
+        }
+
+        @Override
+        public ChangeSubscription subscribe(ChangeListener listener) {
+            return super.subscribe(new ChangeListener() {
+                @Override
+                public void onChanges(List<Change> changes) {
+                    if (!split) {
+                        listener.onChanges(changes);
+                        return;
+                    }
+                    List<Change> beats = changes.stream()
+                            .filter(change -> InternalHeartbeat.HASH.equals(change.hash()))
+                            .map(change -> new Change(change.kind(), change.hash(), change.version() + 1))
+                            .toList();
+                    beats.forEach(beat -> trace("plain SPLIT beat seen @" + beat.version()));
+                    if (!beats.isEmpty()) {
+                        listener.onChanges(beats);
+                    }
+                }
+
+                @Override
+                public void onGap() {
+                    listener.onGap();
+                }
+
+                @Override
+                public void onLost(Throwable cause) {
+                    listener.onLost(cause);
+                }
+            });
         }
     }
 

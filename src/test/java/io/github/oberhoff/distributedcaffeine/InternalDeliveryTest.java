@@ -133,6 +133,38 @@ class InternalDeliveryTest {
         assertThat(compacting.isIdle()).isTrue();
     }
 
+    // the heartbeat's messages stay every one, compacted or dropped: each instance expects its own beat's exact
+    // version (InternalHeartbeat), which the newest beat of another would hide, and falling behind is a gap, not a
+    // silent feed as well
+    @Test
+    void a_cache_behind_keeps_every_beat_compacted_or_dropped() {
+        List<Change> delivered = new ArrayList<>();
+        InternalDelivery behind = new InternalDelivery("test", executor, delivered::addAll,
+                () -> events.add("gap"), () -> events.add("lost"));
+        List<Change> beats = List.of(new Change(Change.Kind.INVALIDATED, InternalHeartbeat.HASH, 5),
+                new Change(Change.Kind.INVALIDATED, InternalHeartbeat.HASH, 6),
+                new Change(Change.Kind.INVALIDATED, InternalHeartbeat.HASH, 7));
+        behind.onChanges(beats.subList(0, 2));
+        for (int index = 0; index <= InternalDelivery.MAXIMUM_PENDING; index++) {
+            behind.onChanges(List.of(new Change(Change.Kind.WRITTEN, "h" + index % 10, index + 10L)));
+        }
+        behind.onChanges(beats.subList(2, 3));
+
+        executor.runAll();
+        assertThat(delivered).as("compacted").containsAll(beats);
+
+        delivered.clear();
+        behind.onChanges(beats);
+        for (int index = 0; index <= InternalDelivery.MAXIMUM_PENDING; index++) {
+            behind.onChanges(List.of(written(index)));
+        }
+
+        executor.runAll();
+        assertThat(delivered).as("dropped, but for the beats and what arrived after the drop").startsWith(
+                beats.toArray(Change[]::new)).hasSizeLessThan(10);
+        assertThat(events).containsExactly("gap");
+    }
+
     @Test
     void an_executor_refusing_the_drain_does_not_fail_the_stores_listening_thread() {
         Executor refusing = command -> {

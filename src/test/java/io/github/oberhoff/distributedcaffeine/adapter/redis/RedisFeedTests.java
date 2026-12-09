@@ -15,6 +15,7 @@
  */
 package io.github.oberhoff.distributedcaffeine.adapter.redis;
 
+import io.github.oberhoff.distributedcaffeine.CaffeineConfigurer;
 import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
 import io.github.oberhoff.distributedcaffeine.DistributionMode;
@@ -28,6 +29,7 @@ import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
 import io.lettuce.core.Range;
 import io.lettuce.core.StreamMessage;
+import io.lettuce.core.XAddArgs;
 import io.lettuce.core.XTrimArgs;
 import io.lettuce.core.cluster.api.sync.RedisClusterCommands;
 import org.jspecify.annotations.NullMarked;
@@ -38,6 +40,7 @@ import org.junit.jupiter.api.Timeout;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -61,6 +64,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 abstract class RedisFeedTests {
 
     private static final Duration LONG = Duration.ofHours(1);
+    // a short heartbeat, for a test of what only it notices
+    private static final Duration BEAT = Duration.ofMillis(500);
 
     private final String name = RedisTestServer.freshName();
     private final RedisKeys keys = new RedisKeys(name, RedisAdapter.DEFAULT_DISCRIMINATOR);
@@ -167,6 +172,46 @@ abstract class RedisFeedTests {
         assertThat(holder.getIfPresent("k2")).isEqualTo("after");
         assertThat(awaitUpTo(() -> holder.distributedPolicy().synchronizationState()
                 == SynchronizationState.SYNCHRONIZED, Duration.ofSeconds(30), Duration.ofMillis(50))).isTrue();
+    }
+
+    // the stream gone back behind a cache's position with no read failing (VISION.md, "Fault catalogue"): its last
+    // entries, written by a primary whose clock was ahead, lost in a failover onto one whose clock is behind, behind a
+    // proxy. Every later entry comes at an ID at or below the position, so the read after it returns none of them, and
+    // only the heartbeat notices; its resume goes on from the stream's position, with a gap, and the cache hears the
+    // later writes again instead of staying degraded until the server's clock passes the position
+    @Test
+    void a_stream_gone_back_behind_a_caches_position_is_a_gap_once_the_heartbeat_finds_the_silence() {
+        DistributedCache<String, String> holder = track(DistributedCaffeine.<String, String>newBuilder(
+                        RedisAdapter.newBuilder(shared, name).build())
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withHeartbeatInterval(BEAT))
+                .withCaffeine(CaffeineConfigurer::recordStats)
+                .build());
+        DistributedCache<String, String> writer = writer();
+        writer.put("k", "old");
+        assertThat(holder.getIfPresent("k")).isEqualTo("old");
+
+        // an entry an hour ahead, numbered on, which the holder reads: its position now lies there
+        long number = admin().incr(keys.sequence());
+        String ahead = (System.currentTimeMillis() + 3_600_000) + "-0";
+        admin().xadd(keys.stream(), new XAddArgs().id(ahead),
+                Map.of("n", Long.toString(number), "c", "I", "h", "#elsewhere", "vh", "0", "vl", "1"));
+        await(() -> holder.distributedStats().invalidatedMessageCount() > 0);
+        // the failover: the stream's tail lost, the new primary's entries at its own clock, below the position
+        admin().del(keys.stream());
+        writer.put("k", "after the failover");
+
+        assertThat(awaitUpTo(() -> holder.distributedStats().silenceCount() > 0, BEAT.multipliedBy(6),
+                Duration.ofMillis(50))).as("found silent").isTrue();
+        assertThat(awaitUpTo(() -> holder.distributedPolicy().synchronizationState()
+                == SynchronizationState.SYNCHRONIZED, BEAT.multipliedBy(10), Duration.ofMillis(50)))
+                .as("in step again: " + holder.distributedStats()).isTrue();
+        assertThat(holder.getIfPresent("k")).isEqualTo("after the failover");
+        writer.put("k", "later");
+        await(() -> "later".equals(holder.policy().getIfPresentQuietly("k"))
+                || holder.policy().getIfPresentQuietly("k") == null);
+        assertThat(holder.getIfPresent("k")).isEqualTo("later");
     }
 
     // a server sharding behind one endpoint (Azure Managed Redis, Enterprise policy) refuses the shared read once two

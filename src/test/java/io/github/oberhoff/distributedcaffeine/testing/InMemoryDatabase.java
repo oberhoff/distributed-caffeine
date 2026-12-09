@@ -22,6 +22,9 @@ import org.jspecify.annotations.Nullable;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -55,6 +58,9 @@ public final class InMemoryDatabase {
     // the store's own sequence (StoreProfile.Versioning.ASSIGNING_OWN), drawn by every write: it runs ahead of every
     // count of a key, so that a new row starts above every version an earlier row of the key had
     private long sequence;
+    // the sequence's last draws, each its time and the value before it, for a failover that sets it back
+    private final Deque<long[]> draws = new ArrayDeque<>();
+    private static final int DRAWS_KEPT = 10_000;
     private final Map<String, InMemoryTable> tables = new ConcurrentHashMap<>();
     final Faults faults = new Faults();
     // the time and the delivery of a simulation (simulate), null for the real ones: System.nanoTime, a thread per
@@ -234,9 +240,31 @@ public final class InMemoryDatabase {
      * @param window how long before now the lost writes reach
      */
     public void failover(Duration window) {
+        failover(window, false);
+    }
+
+    /**
+     * Fails over as {@link #failover(Duration)} does, and sets the store's own sequence back to where it stood before
+     * the window, as a promoted standby lacking the old primary's last records has it (PostgreSQL with an asynchronous
+     * standby): the versions of the lost writes are drawn again, for other writes.
+     *
+     * @param window       how long before now the lost writes reach
+     * @param sequenceBack whether the sequence goes back too
+     * @return the rows the failover undid, by hash, each with its value now (null where it is missing or no value)
+     */
+    public Map<String, byte @Nullable []> failover(Duration window, boolean sequenceBack) {
         long since = nanoTime() - window.toNanos();
-        tables.values().forEach(table -> table.undoSince(since));
+        if (sequenceBack) {
+            synchronized (this) {
+                while (!draws.isEmpty() && draws.peekLast()[0] >= since) {
+                    sequence = draws.removeLast()[1];
+                }
+            }
+        }
+        Map<String, byte @Nullable []> undone = new HashMap<>();
+        tables.values().forEach(table -> undone.putAll(table.undoSince(since)));
         tables.values().forEach(InMemoryTable::gap);
+        return undone;
     }
 
     /**
@@ -561,6 +589,10 @@ public final class InMemoryDatabase {
 
     // the next value of the store's own sequence
     synchronized long nextSequence() {
+        draws.addLast(new long[] {nanoTime(), sequence});
+        if (draws.size() > DRAWS_KEPT) {
+            draws.removeFirst();
+        }
         return ++sequence;
     }
 

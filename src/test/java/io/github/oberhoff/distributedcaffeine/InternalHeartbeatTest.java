@@ -16,12 +16,15 @@
 package io.github.oberhoff.distributedcaffeine;
 
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
+import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -37,10 +40,12 @@ class InternalHeartbeatTest {
     private final AtomicLong version = new AtomicLong();
     private final AtomicInteger silenced = new AtomicInteger();
     private final AtomicInteger resumed = new AtomicInteger();
+    // the instance an echo goes to while its beat is still being sent
+    private final AtomicReference<@Nullable InternalHeartbeat> echoTo = new AtomicReference<>();
     private final InternalHeartbeat heartbeat = new InternalHeartbeat(new InternalVersion(), beat -> {
         version.set(beat);
         return beat;
-    }, silenced::incrementAndGet, resumed::incrementAndGet);
+    }, true, silenced::incrementAndGet, resumed::incrementAndGet);
 
     @Test
     void a_beat_announced_before_the_next_tick_keeps_the_feed_up() {
@@ -57,8 +62,8 @@ class InternalHeartbeatTest {
     @Test
     void a_beat_counts_at_the_version_the_store_announced_it_at() {
         // a store assigning versions of its own (a sequence): the proposal is not what is announced
-        InternalHeartbeat assigned = new InternalHeartbeat(new InternalVersion(), beat -> 7, silenced::incrementAndGet,
-                resumed::incrementAndGet);
+        InternalHeartbeat assigned = new InternalHeartbeat(new InternalVersion(), beat -> 7, true,
+                silenced::incrementAndGet, resumed::incrementAndGet);
         assigned.tick();
         assigned.received(7);
         assigned.tick();
@@ -67,14 +72,85 @@ class InternalHeartbeatTest {
         assertThat(silenced).hasValue(0);
     }
 
+    // with two writable primaries, an instance's reader may be on the other one, whose beats of other instances come
+    // at larger versions while the own side's writes, the own beat among them, never arrive (VISION.md, "Open work")
     @Test
-    void a_later_beat_of_another_instance_proves_the_own_one_arrived() {
+    void a_later_beat_of_another_instance_proves_nothing_about_the_own_one() {
         heartbeat.tick();
-        heartbeat.received(version.get() + 1); // a key's versions grow in commit order: the own beat came before
+        heartbeat.received(version.get() + 1);
 
         heartbeat.tick();
 
-        assertThat(heartbeat.isSilent()).isFalse();
+        assertThat(heartbeat.isSilent()).isTrue();
+        assertThat(silenced).hasValue(1);
+    }
+
+    // the store answers after it committed, so the echo may arrive before the beat's version is known here
+    @Test
+    void an_echo_arriving_before_the_store_answered_counts() {
+        InternalHeartbeat early = new InternalHeartbeat(new InternalVersion(), beat -> {
+            version.set(beat);
+            requireNonNull(echoTo.get()).received(beat);
+            return beat;
+        }, true, silenced::incrementAndGet, resumed::incrementAndGet);
+        echoTo.set(early);
+
+        early.tick();
+        early.tick();
+
+        assertThat(early.isSilent()).isFalse();
+        assertThat(silenced).hasValue(0);
+    }
+
+    // polled, a poll returns a key's latest version only, read where the commands write: a later beat there proves
+    // that the own one was stored before it
+    @Test
+    void polled_a_later_beat_of_another_instance_proves_the_own_one_arrived() {
+        InternalHeartbeat polled = new InternalHeartbeat(new InternalVersion(), beat -> {
+            version.set(beat);
+            return beat;
+        }, false, silenced::incrementAndGet, resumed::incrementAndGet);
+        polled.tick();
+        polled.received(version.get() + 1);
+
+        polled.tick();
+
+        assertThat(polled.isSilent()).isFalse();
+    }
+
+    // polled: a beat heard in an earlier interval proves nothing about a later own one, however large its version (a
+    // beat of another instance whose clock runs ahead, lost in a failover: the own beats after it come below it)
+    @Test
+    void polled_a_larger_beat_heard_before_the_own_one_was_sent_proves_nothing() {
+        InternalHeartbeat polled = new InternalHeartbeat(new InternalVersion(), beat -> {
+            version.set(beat);
+            return beat;
+        }, false, silenced::incrementAndGet, resumed::incrementAndGet);
+        polled.tick();
+        polled.received(Long.MAX_VALUE / 2);
+        polled.tick();
+
+        polled.tick();
+
+        assertThat(polled.isSilent()).isTrue();
+        assertThat(silenced).hasValue(1);
+    }
+
+    // an echo of an earlier beat arriving after the next tick: that beat was missed, and the late echo proves nothing
+    // about the next one
+    @Test
+    void a_late_echo_proves_nothing_about_the_next_beat() {
+        heartbeat.tick();
+        long first = version.get();
+        heartbeat.tick();
+        assertThat(silenced).hasValue(1);
+        heartbeat.received(first); // resumes
+        heartbeat.received(first);
+
+        heartbeat.tick();
+
+        assertThat(heartbeat.isSilent()).isTrue();
+        assertThat(silenced).hasValue(2);
     }
 
     @Test
@@ -107,8 +183,8 @@ class InternalHeartbeatTest {
     // the guard open: no beat is asked for, and the store being down is the guard's business
     @Test
     void no_beat_while_the_guard_is_open_and_so_no_silence() {
-        InternalHeartbeat unasked = new InternalHeartbeat(new InternalVersion(), beat -> 0, silenced::incrementAndGet,
-                resumed::incrementAndGet);
+        InternalHeartbeat unasked = new InternalHeartbeat(new InternalVersion(), beat -> 0, true,
+                silenced::incrementAndGet, resumed::incrementAndGet);
 
         unasked.tick();
         unasked.tick();
@@ -129,7 +205,7 @@ class InternalHeartbeatTest {
             }
             version.set(beat);
             return beat;
-        }, silenced::incrementAndGet, resumed::incrementAndGet);
+        }, true, silenced::incrementAndGet, resumed::incrementAndGet);
 
         failing.set(true);
         flaky.tick();

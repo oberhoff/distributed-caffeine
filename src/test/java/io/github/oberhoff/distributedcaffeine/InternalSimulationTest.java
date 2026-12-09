@@ -18,6 +18,8 @@ package io.github.oberhoff.distributedcaffeine;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Change;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
@@ -240,6 +242,85 @@ class InternalSimulationTest {
                 .isEqualTo("while silent");
         assertThat(holder.distributedPolicy().synchronizationState()).as("not in step, as it cannot tell")
                 .isNotEqualTo(SynchronizationState.SYNCHRONIZED);
+    }
+
+    // two writable primaries (VISION.md, "Open work", Robustness, the heartbeat's exact versions): the holder's
+    // commands reach the one the writer shares, its reader the other, modelled by what reaches it there: none of this
+    // side's writes, only the beats of the instances there, at larger versions than this side's. And a peer's beat
+    // stored ahead before each of the holder's, so that every first beat is refused: it is sent once more above the
+    // stored one, which it must not count on (it may be the other side's). Within the heartbeat's two intervals the holder
+    // finds its feed silent, and the write it missed is not served stale
+    @Test
+    @SuppressWarnings("resource") // the caches closed after the test
+    void with_two_writable_primaries_the_beats_of_the_other_one_do_not_hide_a_silent_feed() {
+        SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
+        // a feed of its own and versions proposed by the core, applied only above the stored one: the stores with a
+        // feed built in assign their versions, so that a beat is never refused there; an adapter of another store may
+        // not (the polled ones keep "or larger", InternalHeartbeat)
+        InMemoryDatabase database = database(environment, new StoreProfile("conditional with a feed",
+                StoreProfile.Versioning.CONDITIONAL, StoreProfile.Changes.FEED, StoreProfile.JDBC.clock(),
+                Duration.ZERO, true, StoreProfile.Batch.ATOMIC, false, false, false, false), SEED);
+        AtomicBoolean split = new AtomicBoolean();
+        AtomicInteger refused = new AtomicInteger();
+        DistributedCache<String, String> holder = cache(settings -> new InternalCoreTest.DelegatingStore(
+                database.openStore("cache")) {
+            private final Store peer = database.openStore("cache");
+            // the simulated instant of the last beat: a second write at the same instant is the beat sent again
+            private long lastBeat = -1;
+
+            @Override
+            public WriteResult write(Collection<Write> writes) {
+                Write first = writes.iterator().next();
+                if (writes.size() == 1 && InternalHeartbeat.HASH.equals(first.hash())
+                        && environment.nanoTime() != lastBeat) {
+                    lastBeat = environment.nanoTime();
+                    peer.write(List.of(Write.tombstone(InternalHeartbeat.HASH, first.version() + 1_000_000)));
+                    WriteResult result = super.write(writes);
+                    if (result.isRefused(first)) {
+                        refused.incrementAndGet();
+                    }
+                    return result;
+                }
+                return super.write(writes);
+            }
+
+            @Override
+            public ChangeSubscription subscribe(ChangeListener listener) {
+                return super.subscribe(new ChangeListener() {
+                    @Override
+                    public void onChanges(List<Change> changes) {
+                        listener.onChanges(!split.get() ? changes : changes.stream()
+                                .filter(change -> InternalHeartbeat.HASH.equals(change.hash()))
+                                .map(change -> new Change(change.kind(), change.hash(), change.version() + 1))
+                                .toList());
+                    }
+
+                    @Override
+                    public void onGap() {
+                        listener.onGap();
+                    }
+
+                    @Override
+                    public void onLost(Throwable cause) {
+                        listener.onLost(cause);
+                    }
+                });
+            }
+        }, environment);
+        DistributedCache<String, String> writer = cache(database, environment);
+        writer.put("k", "before");
+        environment.advance(Duration.ofSeconds(30));
+        assertThat(holder.getIfPresent("k")).isEqualTo("before");
+        assertThat(refused).as("first beats refused").hasValueGreaterThan(1);
+        assertThat(holder.distributedStats().silenceCount()).as("refused beats sent again, echoed").isZero();
+
+        split.set(true);
+        writer.put("k", "on this side");
+        environment.advance(Duration.ofSeconds(30));
+
+        assertThat(holder.distributedStats().silenceCount()).as("silenced").isPositive();
+        assertThat(holder.getIfPresent("k")).as("checked against the store, not served stale")
+                .isEqualTo("on this side");
     }
 
     // a store with a feed of its own, delivering late and twice at random: under one seed, every run sees the same

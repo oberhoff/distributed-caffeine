@@ -78,6 +78,10 @@ class InternalStoreProfileTest {
         }
     }
 
+    private static DistributedCaffeine<String, String> recordingStats(DistributedCaffeine<String, String> builder) {
+        return builder.withCaffeine(CaffeineConfigurer::recordStats);
+    }
+
     private DistributedCache<String, String> cache(InMemoryDatabase database) {
         return cache(database, UnaryOperator.identity());
     }
@@ -290,6 +294,33 @@ class InternalStoreProfileTest {
         writer.put("k", "after");
         await(() -> "after".equals(holder.getIfPresent("k")) || holder.getIfPresent("k") == null);
         assertThat(holder.get("k", ignored -> "loaded")).isEqualTo("after");
+    }
+
+    // an invalidateAll lost in a failover onto a standby whose own sequence stands where it stood before the lost
+    // writes (PostgreSQL with an asynchronous standby): a later invalidateAll draws a version at or below the lost
+    // one's, which every instance heard. It must still reach every holder: the gap lets go of what was heard of the
+    // control row (found 2026-12-09 auditing what two writable primaries break, VISION.md, History)
+    @Test
+    void a_later_invalidate_all_at_or_below_the_version_of_one_lost_in_a_failover_reaches_every_holder() {
+        InMemoryDatabase database = new InMemoryDatabase(StoreProfile.POSTGRESQL);
+        DistributedCache<String, String> writer = cache(database, InternalStoreProfileTest::recordingStats);
+        DistributedCache<String, String> holder = cache(database, InternalStoreProfileTest::recordingStats);
+        pause(200);
+        // lost writes before it, so that the lost invalidateAll's version lies above the next two draws
+        for (int index = 0; index < 5; index++) {
+            writer.put("other" + index, "lost");
+        }
+        writer.invalidateAll();
+        await(() -> holder.distributedStats().invalidatedAllMessageCount() > 0);
+
+        database.failover(Duration.ofMillis(100), true);
+        await(() -> holder.distributedStats().gapCount() > 0 && writer.distributedStats().gapCount() > 0);
+        writer.put("k", "before");
+        assertThat(holder.get("k", ignored -> "loaded")).isEqualTo("before");
+
+        writer.invalidateAll();
+
+        await(() -> holder.getIfPresent("k") == null);
     }
 
     // the store assigns versions from its clock, which on the new primary may stand where the old one's stood (a clock
