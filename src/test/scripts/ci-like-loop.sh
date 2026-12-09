@@ -49,12 +49,16 @@ echo "$(date +%H:%M) $(java -version 2>&1 | head -1), JVM told $cpus CPUs, $burn
 mvn -B -q -DskipErrorProne -Djacoco.skip=true test-compile > "$out/compile.log" 2>&1 \
   || { echo "compile failed, see $out/compile.log"; exit 1; }
 
-pids=()
-for ((i = 0; i < burners; i++)); do (while :; do :; done) & pids+=($!); done
-trap 'kill "${pids[@]}" 2>/dev/null' EXIT INT TERM
+round=0 ok=0 failed=0 broken=0 reason="time up"
+for ((i = 0; i < burners; i++)); do (while :; do :; done) & done
+# the closing line on every way out; a trapped signal ends the script (a handler alone would let the loop run on), and
+# an untrapped one, such as the hangup of a closed session, would end it without running the EXIT trap; the children
+# killed are the busy loops and a test run in progress (Testcontainers removes its containers once the JVM is gone)
+trap 'pkill -P $$ 2>/dev/null
+      echo "$(date +%H:%M) done after $round rounds ($reason): $ok ok, $failed failed, $broken broken"' EXIT
+trap 'reason="stopped by a signal"; exit 130' HUP INT TERM
 
 end=$(( $(date +%s) + hours * 3600 ))
-round=0
 while (( $(date +%s) < end )) && [[ ! -e $out/STOP ]]; do
   round=$((round + 1))
   for target in "$@"; do
@@ -72,14 +76,17 @@ while (( $(date +%s) < end )) && [[ ! -e $out/STOP ]]; do
     if (( ${#failures[@]} )); then
       mkdir -p "$out/runs/fail-$round-$name"
       cp "${failures[@]}" "$out/runs/last.log" "$out/runs/fail-$round-$name/"
+      failed=$((failed + 1))
       echo "$(date +%H:%M) round $round $name FAILED (${took} s)"
     elif ! grep -q "BUILD SUCCESS" "$out/runs/last.log" || [[ ${tests:-0} == 0 ]]; then
       mkdir -p "$out/runs/broken-$round-$name"
       cp "$out/runs/last.log" "$out/runs/broken-$round-$name/"
+      broken=$((broken + 1))
       echo "$(date +%H:%M) round $round $name BROKEN: ${tests:-0} tests, no failure recorded (${took} s)"
     else
+      ok=$((ok + 1))
       echo "$(date +%H:%M) round $round $name ok, $tests tests (${took} s)"
     fi
   done
 done
-echo "$(date +%H:%M) done after $round rounds"
+[[ -e $out/STOP ]] && reason="STOP file"
