@@ -361,7 +361,6 @@ final class InternalPollingStore implements Store, ChangeFeed {
     private static final class PollGroup {
 
         private final @Nullable GroupKey key;
-        private final ChangeScan scan;
         private final Duration interval;
         private final Executor executor;
         private final InternalEnvironment environment;
@@ -379,7 +378,6 @@ final class InternalPollingStore implements Store, ChangeFeed {
 
         private PollGroup(@Nullable GroupKey key, InternalPollingStore store) {
             this.key = key;
-            this.scan = store.scan;
             this.interval = store.interval;
             this.executor = store.executor;
             this.environment = store.environment;
@@ -409,11 +407,14 @@ final class InternalPollingStore implements Store, ChangeFeed {
             }
         }
 
-        // the members' scans in one call, each member handed its changes, or the call's failure
+        // the members' scans in one call, each member handed its changes, or the call's failure. Made through a scan
+        // polled now, not the one the group was made with: that member may have left, and an adapter may release what
+        // its store holds on close, which would fail every later poll of the others. Members are keyed by their scan:
+        // the core subscribes each store once (InternalCore, InternalPendingStore)
         private void scanAndHand(long start, Map<ChangeScan, Duration> windows, Map<ChangeScan, Poller> polling) {
             Map<ChangeScan, List<Change>> changes;
             try {
-                changes = scan.changedWithin(windows);
+                changes = windows.keySet().iterator().next().changedWithin(windows);
             } catch (RuntimeException e) {
                 windows.keySet().forEach(memberScan -> requireNonNull(polling.get(memberScan)).polled(start, null, e));
                 return;

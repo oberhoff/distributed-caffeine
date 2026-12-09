@@ -322,6 +322,8 @@ class InternalPollingTest {
         private final AtomicInteger groupCalls;
         private final AtomicInteger scans;
         private final AtomicBoolean failNext;
+        // as an adapter releasing what its store holds on close: every call refused from then on
+        private final AtomicBoolean released = new AtomicBoolean();
 
         Counted(AtomicInteger groupCalls, AtomicInteger scans, AtomicBoolean failNext) {
             this.groupCalls = groupCalls;
@@ -331,8 +333,19 @@ class InternalPollingTest {
 
         @Override
         public List<Change> changedWithin(Duration within) {
+            refuseIfReleased();
             scans.incrementAndGet();
             return delegate.changedWithin(within);
+        }
+
+        void release() {
+            released.set(true);
+        }
+
+        private void refuseIfReleased() {
+            if (released.get()) {
+                throw new IllegalStateException("released");
+            }
         }
 
         @Override
@@ -342,6 +355,7 @@ class InternalPollingTest {
 
         @Override
         public Map<ChangeScan, List<Change>> changedWithin(Map<ChangeScan, Duration> scanned) {
+            refuseIfReleased();
             groupCalls.incrementAndGet();
             if (failNext.getAndSet(false)) {
                 throw new StoreException("A group scan failed, induced by the test", null, false, true);
@@ -352,9 +366,34 @@ class InternalPollingTest {
 
     private InternalPollingStore pollingTogether(AtomicInteger groupCalls, AtomicInteger scans,
                                                  AtomicBoolean failNext) {
-        return track(new InternalPollingStore("test", track(database.openStore("cache")),
-                new Counted(groupCalls, scans, failNext), POLL, Duration.ofMillis(20), LONG, Duration.ofMillis(20),
-                executor, InternalEnvironment.REAL));
+        return pollingThrough(new Counted(groupCalls, scans, failNext));
+    }
+
+    private InternalPollingStore pollingThrough(Counted scan) {
+        return track(new InternalPollingStore("test", track(database.openStore("cache")), scan, POLL,
+                Duration.ofMillis(20), LONG, Duration.ofMillis(20), executor, InternalEnvironment.REAL));
+    }
+
+    // the group's call goes through a member polled now, not the scan the group was made with: an adapter may release
+    // what its store holds on close, which would fail every later poll of the others (found reviewing 2026-12-09)
+    @Test
+    void a_group_outlives_the_store_it_was_made_with() {
+        AtomicInteger groupCalls = new AtomicInteger();
+        AtomicInteger scans = new AtomicInteger();
+        AtomicBoolean failNext = new AtomicBoolean();
+        Counted firstScan = new Counted(groupCalls, scans, failNext);
+        InternalPollingStore first = pollingThrough(firstScan);
+        InternalPollingStore second = pollingTogether(groupCalls, scans, failNext);
+        RecordingListener secondObserver = new RecordingListener();
+        ChangeSubscription firstSubscription = first.subscribe(new RecordingListener());
+        track(second.subscribe(secondObserver));
+
+        firstSubscription.close();
+        firstScan.release();
+        second.write(List.of(entry("h1", "v")));
+
+        secondObserver.await(messages -> messages.stream().anyMatch(message -> "h1".equals(message.hash())),
+                Duration.ofSeconds(5));
     }
 
     @Test
