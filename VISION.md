@@ -128,7 +128,9 @@ The rules every change follows, beside the frame of "Positioning and the complex
    performance idea goes into "Open work" as *measure first* and is built only for a measured gap.
 2. **The complexity is checked early.** Before a core mechanism is built, it is stated whether it gives a full
    guarantee or a partial one; for a partial one, "accept and document" is an option from the start. A core change
-   counts as working only once the property test passes on every in-memory store profile.
+   counts as working only once the property test passes on every in-memory store profile. **Fault first:** what a
+   mechanism assumes of the stores is a row of the fault catalogue (Testing) with a fault the tests inject before the
+   mechanism is built, and a gap found gets its row and its fault before its fix (decided 2026-12-09).
 3. **SPI changes are welcome while on 0.x.** Where changing the SPI makes a design cleaner or more usable (a default
    method that lets the core do the work for every adapter), it is proposed instead of worked around.
 4. **Code comments explain the critical parts and the hard-won decisions,** so that the code reads without this
@@ -195,15 +197,26 @@ acted on if it recurs. Done items move to History ("Built from the list of later
 
 ### Robustness
 
-*Next:* none decided (a Lettuce client timing out the feed's blocking read built 2026-12-07, see History).
+*Next:* **the assumption hunt** (decided with the user 2026-12-09, before performance or features): area by area,
+each assumption the mechanisms make of the stores becomes a row of the fault catalogue (Testing) with a fault the
+tests inject; what a fault breaks is fixed, and each area ends with a commit. After two or three areas: a review by
+an agent without this document's context against the catalogue, and real-failover tests against the stores in
+Docker (partitions and failovers with writes in flight) where the in-memory model is a guess. No outside reviewer
+(the user's decision). Areas: expiry and the store's time (started), JDBC isolation and replication lag on reads,
+serialization and format changes, the store guard and timeouts, the Hibernate and JCache semantics.
 
-*Open:*
-- **the heartbeat's exact versions** (found with the user 2026-12-09, not scheduled): with two writable primaries, an
-  instance's commands on one and its reader on the other, today's heartbeat goes on counting the other side's larger
-  beat versions as its own echo and stays quiet while the instance serves copies missing that side's writes. Expecting
-  the own beat's exact version closes it, at no runtime cost and within the two intervals. The design and what to
-  check are step 1 of "The heartbeat with many caches and instances" (Performance, *Measure first*), kept there with
-  step 2, which waits for a measurement; this step does not.
+*Area 1, expiry and the store's time* (first pass 2026-12-09, from reading the code):
+- holds: the ages of one read are measured at one instant (PostgreSQL `now()`, Redis `TIME` in the script, MongoDB
+  `$$NOW` per command, MariaDB/MySQL `UTC_TIMESTAMP(6)` per statement);
+- covered since 2026-12-09: maintenance against a failover restoring deleted rows, and renewals against a version
+  reused for another value (the failover's gap revalidates by version and value);
+- to build, fault first: a step back within the allowance on every wall-clock profile (only `postgresql-stepping`
+  has one; MongoDB's time is a wall clock too, see "The clock"), a failover onto a server whose clock is behind by
+  more than the allowance (showing the documented residual is the only damage), and the commit delay widened in some
+  phases far beyond the allowance (real lock waits last seconds; the fault stops at 1 ms);
+- to check: a row's end when the store's clock jumps forward (early) or back (late), against "never late".
+
+*Open:* none (the heartbeat's exact versions built 2026-12-09, see History).
 
 *Nightly failures* (the ledger, kept with every nightly): each test that failed in a nightly's first attempt, counted,
 so that a failure is matched against what is known before anyone investigates it again, and a fix that recurs shows.
@@ -540,11 +553,7 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   instances at 10 s: 100 writes/s, 2,000 deliveries/s). Only the caches' part is measured (`ManyCachesExperiment`, one
   instance, 2026-12-07). Without peers, with the store's own feed and an open SPI, the question is local to each
   instance: does its feed deliver what its command path sees. Two steps, in this order:
-  - *Step 1, exact versions* (a robustness item, see Robustness, *Open*): an own beat counts only when its exact
-    version arrives, not "it or a larger one", which with two writable primaries takes the other side's beats for the
-    echo. No runtime cost, two intervals kept. The versions are taken as messages arrive, before `InternalDelivery`
-    compacts a backlog; polled stores keep "or larger" (a poll returns the latest version only, on the commands' own
-    data source).
+  - *Step 1, exact versions:* built 2026-12-09 ("Heartbeat: a silent feed is noticed by the core").
   - *Step 2, suppression with an exact read* (only once a measurement with several instances shows the deliveries
     matter): an instance that received a beat since its last tick reads the reserved row through its command path and
     expects that exact version among the beats received; otherwise it beats. About one beat per cache and interval:
@@ -552,8 +561,7 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
     reserved row shows. Price: silence noticed within about three intervals instead of two (`withHeartbeatInterval`'s
     README promise; with the maximum age for the store only, the pruning grace from three intervals to four) and a
     less direct proof. Commands reach the primary in every adapter (checked), so the read sees what they see.
-  - *Before building either:* the guarantee stated, then the property test and model checking with a failover and two
-    writable primaries.
+  - *Before building step 2:* its guarantee stated, and the property test's split (step 1's) passing with it.
   - *A limit:* an instance whose commands and reader both stay on a cut-off primary sees a consistent world; only peers
     or a store's own means (fencing, majority reads) notice it.
   - *Considered, not taken:* a beat per group of caches (commit order across channels, adapter-declared groups);
@@ -1827,8 +1835,18 @@ change. Only a heartbeat notices that, and it sits in the core, so that no adapt
   instance with distribution invalidates a reserved key (hash `#heartbeat`, which no built-in hash can be; a custom
   hash equal to it is refused) and expects the announcement before its next beat. No SPI method: any `ChangeFeed`
   that fulfils its contract carries it. One tombstone row per cache, pruned and recreated like any other.
-- **Per key in commit order:** the reserved key announced at this instance's version or a later one (another
-  instance's beat) proves that its own beat arrived.
+- **The own beat's exact version:** only the announcement at the very version this instance's beat was applied at
+  (the store's, where it assigns one) proves that its own beat arrived; a key's versions only grow and an equal one is
+  refused, so no other beat has it. Not "it or a larger one": with two writable primaries (a split brain, a failover
+  that left the old primary taking writes) an instance's commands may reach one and its reader the other, whose beats
+  of other instances, at larger versions, would pass for its own while it misses every write of its own side (decided
+  2026-12-09, see History). The versions announced are kept as they arrive, as the echo may come before the store's
+  answer, and the delivery keeps every beat when it compacts or drops a backlog. **Polled stores keep "or larger":** a
+  poll returns a key's latest version only, read where the commands write, so a later beat there proves the own one
+  was stored; only one announced since the last tick counts (one heard before, lost later in a failover, would count
+  for every own beat below it). **A beat refused** (another instance's stored at an equal or larger version, possible only where the
+  core's version is applied conditionally: the stores with a feed built in assign theirs) is sent once more above the
+  stored version, read through the commands' path; refused again, none this interval.
 - **A missed beat** makes the feed silent: counted as an interruption, the state `DEGRADED`, nothing held trusted
   (every read checks the store), as when an adapter reports `onLost()`; and the core resumes the subscription, which
   re-establishes it although it seems alive (see Supervision). The next announcement of the reserved key ends the
@@ -1843,8 +1861,11 @@ change. Only a heartbeat notices that, and it sits in the core, so that no adapt
 - **Beats are invisible:** neither applied to L1 nor counted in the message stats.
 - **Bound:** a silent feed is noticed within about two intervals; until then, copies changed elsewhere can be served
   (as without the heartbeat, but bounded).
-- **Tested:** the decisions per tick (unit), a paused in-memory delivery (fails with the beats disabled), and a
-  MongoDB change stream held from reading.
+- **Tested:** the decisions per tick (unit), a paused in-memory delivery (fails with the beats disabled), a MongoDB
+  change stream held from reading, and two writable primaries: the deterministic property test's split (the plain
+  instance's reader on the other primary for three intervals, ended without a gap; with "or larger" 250 of 300 runs
+  fail, all on profiles with a feed) and `InternalSimulationTest#with_two_writable_primaries_…` (every first beat
+  refused; fails without the beat sent again, and with a refused beat counted at its proposal).
 
 ### Supervision: the core resumes the feed
 
@@ -2329,9 +2350,11 @@ stamps in `ReadResult`/`VersionsResult`/`Row`, `Store#invalidateAll` as a method
   loads in flight during `invalidateAll` as undefined; Redis, Hazelcast and FusionCache let them survive.
   Rare (a load must overlap the clear) and bounded. The same for a racing `compute` (any atomic map method deciding on
   a present value): a repair was built and reverted on 2026-11-05, see below.
-- **The clock.** Stores with a time that never goes backwards (MongoDB's cluster time, a monotonic counter) have no
-  caveat. With a wall clock (PostgreSQL's `now()`, Redis `TIME`), a step back (an NTP correction, a failover to a
-  standby whose clock is behind) could make a `put` just after a clear look older than it and hide it.
+- **The clock.** A store with a time that never goes backwards (a monotonic counter) would have no caveat; every
+  adapter's store uses a wall clock (PostgreSQL's `now()`, Redis `TIME`, MongoDB's `$$NOW`, MariaDB's and MySQL's
+  `UTC_TIMESTAMP(6)`; MongoDB's cluster time serves only its causal reads), so a step back (an NTP correction, a
+  failover to a standby whose clock is behind) could make a `put` just after a clear look older than it and hide it
+  (corrected 2026-12-09: this named MongoDB's cluster time as such a time).
   `invalidateAll` therefore waits the documented maximum skew (milliseconds) before returning: still O(1), the `put`
   untouched. memcached and Varnish trust the server clock the same way.
 - **PostgreSQL's `now()`** is the transaction's start: a write whose statement began before the clear but committed
@@ -7603,6 +7626,30 @@ write registry also covers a commit ignoring versions; the epoch also covers an 
 future). The property test is a net with a low rate per run for rare interleavings (the absence defect showed up
 in about one run in eight before it was fixed), not a substitute for the targeted tests: a finding becomes one.
 
+### Fault catalogue: the environment's assumptions and the faults that break them
+
+*Recorded 2026-12-09*, after two writable primaries broke the heartbeat's "it or a larger version" and a sequence set
+back by a failover made instances skip a later `invalidateAll` (History). Both mechanisms were right under an
+assumption nobody had written down, and no test model could break it. Each assumption about the stores is listed
+with the fault that breaks it; a mechanism states which ones it relies on, and the deterministic property test
+injects every fault the in-memory store can model, so that a mechanism relying on an assumption a store does not keep
+fails there first.
+
+| Assumption | Broken by | Fault (where) | Injected |
+|---|---|---|---|
+| One history per key: the commands and the reader see the same writes | two writable primaries (split brain, a demoted primary still taking writes) | the split: an instance's reader on the other primary (`InternalPropertyTest`, every deterministic run; `InternalSimulationTest`) | yes |
+| A key's versions only grow | a failover losing writes onto a primary whose clock or sequence stands behind | versions reused (`reuseVersion`), a failover setting the sequence back (`InternalPropertyTest` failover, `InternalStoreProfileTest`) | yes |
+| What was announced stays in the store | a failover losing acknowledged writes | the failover (`InternalPropertyTest`, `InternalStoreProfileTest`) | yes |
+| A feed delivers every write once, per key in order | lost, duplicated, delayed or reordered messages; a silent feed | the delivery faults and drops (`InternalPropertyTest`, `InMemoryDatabase#setDropProbability`) | yes |
+| A feed's position only moves forward | a stream's tail lost onto a server whose clock is behind | the stream gone back (`RedisFeedTests`) | Redis only |
+| The clocks agree within a bound | skewed instances, a store clock stepping back | the clock faults (`InternalPropertyTest` skews, `stepClockBack`) | partly: a store's step back on one profile only |
+| Rows stay until removed | eviction, pruning | eviction, pruning (`InternalStoreProfileTest`, the pruning variant) | yes |
+
+*Two review rules* (Lessons checklist): a version mark that only grows (a maximum, a position) says in its comment
+what resets it when the history changes (a gap); and a mechanism inferring from an observation ("a larger version
+arrived, so mine did") names the assumptions the inference needs, checked against this table before it is built.
+Mutation testing checks the tests against the model, never the model against the world: only this table does that.
+
 ### In-memory store profiles
 
 *Decided 2026-10-29.*
@@ -8426,6 +8473,8 @@ against it. Names refer to the working notes where the lesson was learned.
 | Silent entry loss (parked)                                                                                                                                                          | silent-entry-loss-open-lead                                                                                                                      | does not apply: any subset is valid (invariant 1)                                                                                                    |
 | Store owns values, the mode owns residency; `pruningStatus()`                                                                                                                       | extended-persistence-no-eviction-mode                                                                                                            | does not apply: no statuses                                                                                                                          |
 | `PartialCacheEntry` / `CacheEntry` projections                                                                                                                                      | cache-entry-projection-design                                                                                                                    | does not apply: the SPI has plain rows, no projections                                                                                               |
+| A version mark that only grows says what resets it when the history changes (a gap)                                                                                                 | fault-catalogue                                                                                                                                  | design rule: "Fault catalogue" (Testing)                                                                                                             |
+| An inference from an observation names the assumptions it needs, checked against the fault catalogue                                                                                | fault-catalogue                                                                                                                                  | design rule: "Fault catalogue" (Testing)                                                                                                             |
 
 ## History
 
@@ -9113,6 +9162,32 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
 ### Built from the list of later work
 
 **Moved here 2026-11-18** from "Open work", where done items leave the list:
+- **built 2026-12-09** (found the same day, auditing what two writable primaries and failovers break, with the user):
+  three version marks that only grew. (1) `invalidateAll` messages were applied once per version against the largest
+  control version ever heard: a failover losing a control row onto a standby whose own sequence stood behind
+  (PostgreSQL with an asynchronous standby) made every instance skip later `invalidateAll`s until the sequence passed
+  it, serving copies from before them; a gap now lets go of that mark (`InternalStoreProfileTest#a_later_invalidate_
+  all_at_or_below…`, and the property test's failover fault, which failed without it). (2) The polled heartbeat's
+  "or larger" counted the largest beat ever heard; only one since the last tick counts now. (3) A Redis subscription
+  resumed for silence kept its stream position even where the stream had gone back behind it (its tail lost onto a
+  server whose clock is behind, no read failing), so it stayed degraded until the server's clock passed the position;
+  it now goes on from the stream's position with a gap (`RedisFeedTests#a_stream_gone_back…`). MongoDB (a change
+  stream announces only majority-committed writes, resumes by majority time), PostgreSQL (no position: every reconnect
+  is a gap) and the polled stores (delivered changes remembered by exact version, for the overlap only) were audited
+  and keep nothing of the kind. From it: the fault catalogue (Testing) and two review rules (Lessons checklist);
+- **built 2026-12-09** (found with the user 2026-12-09, from Robustness, *Open*): **the heartbeat's exact versions.**
+  With two writable primaries, an instance's commands on one and its reader on the other, the heartbeat counted the
+  other side's larger beat versions as its own echo and stayed quiet while the instance served copies missing its own
+  side's writes. Now only the own beat's exact version counts (polled stores keep "or larger"); the versions are kept
+  as they arrive, and `InternalDelivery` keeps every beat when compacting or dropping a backlog; a refused beat is sent
+  again above the stored version. The guarantee: an instance whose reader does not deliver its own commands' writes
+  finds its feed silent within about two intervals, whatever else its reader delivers. Its limit as before: an
+  instance whose commands and reader both stay on a cut-off primary sees a consistent world. Tested by a split in the
+  deterministic property test, a simulation with every first beat refused, and unit tests; each fails under its
+  mutation (the old rule, no second beat, a refused beat counted at its proposal, the arrivals cleared after the beat,
+  beats compacted or dropped). A Lincheck scenario of the echo racing its tick was tried and left out: model checking
+  switches no thread inside the arrivals' set, so it could not fail the clearing mutation, which the unit test with
+  the echo inside the beat does;
 - **built 2026-10-29 with 6b(2)** (a polled instance cleared on every poll of the overlap, see there): an
   `invalidateAll` not cleared twice by its own echo (recorded 2026-10-29): the sending instance clears its L1
   before the call returns, and clears it again when the control row's message comes back (`apply` does not tell
