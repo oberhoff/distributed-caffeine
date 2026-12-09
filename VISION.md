@@ -9507,7 +9507,11 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
   a store wrapping one of the group's that passes its group on (a decorator forwarding every method, as the
   experiment's counting proxy) was refused by the group's call, and every poll of its cache failed; now scanned on its
   own, through itself (`ChangeScan#changedWithin(Map)`, the contract test
-  `a_group_scan_scans_a_wrapping_scan_through_itself`).
+  `a_group_scan_scans_a_wrapping_scan_through_itself`). Found reviewing the change on 2026-12-09, before any nightly ran
+  it: the group's call went through the scan of the cache that made the group, also after that cache had closed, so an
+  adapter releasing what its store holds on close would have failed every later poll of the others, and the call broke
+  `changedWithin(Map)`'s promise that the scan called is among the scans given; now made through a member polled in that
+  poll (`InternalPollingTest`, `a_group_outlives_the_store_it_was_made_with`, which fails without it).
   - *SPI* (`ChangeScan`, two defaults, nothing changes for a store using neither): `scanGroup()`, equal for scans one
     call can serve (`null`: polled alone), and `changedWithin(Map<ChangeScan, Duration>)`, each scan's changes by its
     own window in one call (default: each in turn); `PrimitiveStore.changes(List<Head>)` for an adapter building them.
