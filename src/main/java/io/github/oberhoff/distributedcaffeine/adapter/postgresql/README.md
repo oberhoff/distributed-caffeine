@@ -51,6 +51,10 @@ them. PgBouncer does from version 1.21 with `max_prepared_statements` above zero
 [Managed and cloud databases](#managed-and-cloud-databases)). Otherwise `prepareThreshold=0` on the data source turns
 them off.
 
+Datadog's PG Proxy pools by transaction only, so the same applies: reading and writing go through it, and listening
+needs a direct connection. Its read routing has to stay off for the database of the caches (see
+[Standby servers](#standby-servers)). PG Proxy is not tested with the cache.
+
 A pooler in statement mode refuses the transaction that creates the table, and building a cache fails, since the
 cache needs transactions. After a server restart, PgBouncer lends each of its server connections broken by the restart
 once more: the first statement on each fails, a write with an unknown outcome, as during the restart itself.
@@ -64,7 +68,8 @@ built then starts without its store (`DEGRADED`, warning every 5 minutes) and co
 with `withFailFast()` the build fails; operations reaching a standby fail and are retried. Each connection is checked
 once. `targetServerType=primary` in the connection URL keeps it on the primary. What the
 check cannot see is a load balancer that routes every statement on its own, such as Pgpool-II with statement-level load
-balancing, because the check and the read may then reach different servers — the connections of the caches have to stay
+balancing or PG Proxy with read routing (`read_clusters` for the database, or `pg_proxy.dynamic_routing=true` from a
+client), because the check and the read may then reach different servers — the connections of the caches have to stay
 on the primary there.
 
 ## Connection pool
