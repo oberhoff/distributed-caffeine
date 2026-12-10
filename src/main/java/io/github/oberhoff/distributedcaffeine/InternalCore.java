@@ -283,6 +283,11 @@ final class InternalCore<K, V> {
     // load straddling that would start over in vain, and Caffeine's results and stats would differ (found by the
     // parity tests)
     private final AtomicInteger clears = new AtomicInteger();
+    // until when (by the environment's nanoTime) the store's clock may stand at or behind the control row, as a read
+    // found (aheadOfClock): a failover onto a server whose clock is behind. A write until then may be stamped at or
+    // before the cut-off and hidden for good; the epoch moves once it has passed, so that this instance's copies of
+    // such writes are checked and dropped rather than served against the store
+    private final AtomicLong controlAheadUntil = new AtomicLong(Long.MIN_VALUE);
     // the version of the latest control row (invalidateAll) this instance applied, its own or announced: a message of
     // the control row at or below it is one already applied (a poll reports every change within its overlap again,
     // a feed may deliver twice, its own write comes back), and clearing again would drop what was decided after it
@@ -2682,6 +2687,7 @@ final class InternalCore<K, V> {
     // the rows of a read with the control row (readWithControl), each as the core sees it, the control row left out
     private Map<String, Row> visible(Map<String, Row> read) {
         Row control = read.get(Store.CONTROL_HASH);
+        aheadOfClock(control == null ? null : control.age());
         Map<String, Row> rows = new LinkedHashMap<>();
         read.forEach((hash, row) -> {
             clock.observe(row.version());
@@ -2698,6 +2704,7 @@ final class InternalCore<K, V> {
     private Map<String, Long> readVisibleVersions(Collection<String> hashes) {
         VersionsResult read = guard.read(() -> store.readVersions(withControl(hashes), maximumAge));
         Duration control = read.ages().get(Store.CONTROL_HASH);
+        aheadOfClock(control);
         Map<String, Long> versions = new LinkedHashMap<>();
         read.versions().forEach((hash, version) -> {
             clock.observe(version);
@@ -2707,6 +2714,28 @@ final class InternalCore<K, V> {
             }
         });
         return versions;
+    }
+
+    // a control row no older than zero (its age as a read measured it): the store's now is not past the cut-off, so a
+    // write now may be stamped at or before it and hidden for good, a miss as with any write racing an invalidateAll.
+    // Normally only in the clock unit the control row was written in (the race its message's pass covers); later
+    // only if the store's clock stepped back, a failover moving the store onto a server whose clock is behind, which
+    // no allowance bounds (VISION.md, "The clock"). This instance would then serve its own copy, trusted, while the
+    // others find nothing. So the epoch moves once the clock has passed the cut-off, with the allowance on top, as
+    // after an invalidateAll (revalidateAfter): every copy installed meanwhile is checked then and dropped where
+    // hidden. One comparison per read otherwise; scheduled once per cut-off, not per read (a later read in the same
+    // window computes the same end, give or take the read's own time)
+    private void aheadOfClock(@Nullable Duration controlAge) {
+        if (controlAge == null || (!controlAge.isNegative() && !controlAge.isZero())) {
+            return;
+        }
+        Duration allowance = store.clockAllowance();
+        Duration wait = controlAge.negated().plus(allowance);
+        long until = environment.nanoTime() + wait.toNanos();
+        long previous = controlAheadUntil.getAndAccumulate(until, Math::max);
+        if (previous == Long.MIN_VALUE || until - previous > allowance.toNanos()) {
+            revalidateAfter(wait, false);
+        }
     }
 
     private static List<String> withControl(Collection<String> hashes) {
@@ -3262,7 +3291,7 @@ final class InternalCore<K, V> {
         }
         subscriptionUp = true;
         revalidations.incrementAndGet();
-        revalidateInBackground(revalidating, KEEP_ALL);
+        revalidateInBackground(revalidating, KEEP_ALL, true);
     }
 
     // the pass after an invalidateAll that may keep L1 (backdated here, or announced), once the store clock's
@@ -3283,10 +3312,17 @@ final class InternalCore<K, V> {
 
     // counted by the caller (revalidations), uncounted when done
     private void revalidateInBackground(int revalidating, int dropBelow) {
+        revalidateInBackground(revalidating, dropBelow, false);
+    }
+
+    // controlAlways: after a gap, the control row read even where nothing is held, as a failover reports one and may
+    // have moved the store onto a clock behind its cut-off (aheadOfClock), which an instance that only writes would
+    // otherwise never read: one row, once per gap
+    private void revalidateInBackground(int revalidating, int dropBelow, boolean controlAlways) {
         try {
             storeExecutor.execute(() -> {
                 try {
-                    revalidateAll(revalidating, dropBelow);
+                    revalidateAll(revalidating, dropBelow, controlAlways);
                 } finally {
                     revalidations.decrementAndGet();
                 }
@@ -3560,24 +3596,27 @@ final class InternalCore<K, V> {
 
     // the background pass after a gap: checks everything held in batches, rate-limited so that it does not load a
     // store that has just recovered; stops when a newer gap starts a pass of its own, or the store stops answering
-    private void revalidateAll(int revalidating, int dropBelow) {
+    private void revalidateAll(int revalidating, int dropBelow, boolean controlAlways) {
         try {
-            revalidateBatches(revalidating, dropBelow);
+            if (!revalidateBatches(revalidating, dropBelow) && controlAlways && !closed && !guard.isOpen()) {
+                visible(readWithControl(List.of()));
+            }
         } catch (RuntimeException e) {
             // e.g. the store closed meanwhile: the next read of each value checks it anyway
         }
     }
 
-    // dropBelow until a read has told the kind (check)
-    private void revalidateBatches(int revalidating, int dropBelow) {
+    // dropBelow until a read has told the kind (check); returns whether a batch was read (with the control row)
+    private boolean revalidateBatches(int revalidating, int dropBelow) {
         int dropping = dropBelow;
+        boolean read = false;
         // the keys only, as values held now may be replaced before their batch: each read quietly when it comes, as a
         // pass over every copy must not count as an access of each (moving it in the access order, extending its
         // expireAfterAccess)
         List<InternalKey<K>> held = new ArrayList<>(l1.asMap().keySet());
         for (int from = 0; from < held.size(); from += REVALIDATION_BATCH) {
             if (closed || epoch.get() != revalidating || guard.isOpen()) {
-                return;
+                return read;
             }
             Map<InternalKey<K>, InternalValue<V>> batch = new LinkedHashMap<>();
             for (InternalKey<K> internalKey : held.subList(from, Math.min(held.size(), from + REVALIDATION_BATCH))) {
@@ -3586,17 +3625,21 @@ final class InternalCore<K, V> {
                     batch.put(internalKey, value);
                 }
             }
-            if (!batch.isEmpty() && check(batch, revalidating, dropping, distributionMode == DistributionMode.UPDATE)
-                    == Checked.CHECKED) {
-                dropping = KEEP_ALL;
+            if (!batch.isEmpty()) {
+                read = true;
+                if (check(batch, revalidating, dropping, distributionMode == DistributionMode.UPDATE)
+                        == Checked.CHECKED) {
+                    dropping = KEEP_ALL;
+                }
             }
             try {
                 environment.sleep(Duration.ofMillis(REVALIDATION_PAUSE_MILLIS));
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                return;
+                return read;
             }
         }
+        return read;
     }
 
     // whether the cache was built with a fixed expiry, so that it can be set (DistributedPolicy.FixedExpiry)
