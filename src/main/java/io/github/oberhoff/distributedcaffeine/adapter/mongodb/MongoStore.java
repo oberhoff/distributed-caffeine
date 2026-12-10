@@ -359,9 +359,22 @@ final class MongoStore implements Store, ChangeFeed {
         if (sorted.size() == 1) {
             return run(Kind.WRITE, session -> writeOne(session, sorted.get(0)));
         }
-        List<UpdateOneModel<BsonDocument>> models = new ArrayList<>();
-        sorted.forEach(write -> models.add(model(write)));
-        return WriteResult.refused(run(Kind.WRITE, session -> conflicts(sorted, bulkWrite(session, sorted, models))));
+        // in chunks, each a call of its own within the operation timeout: one bulk write of a large batch outlasted it
+        // where a majority acknowledges every write (25,000 upserts on a three-node replica set, nightly 2026-12-10),
+        // and failed with its outcome unknown. A batch applies write by write anyway (unordered), so chunks change no
+        // meaning; a chunk failing after earlier ones applied fails the whole write as applied in part
+        Set<String> refused = new LinkedHashSet<>();
+        for (int from = 0; from < sorted.size(); from += CHUNK) {
+            List<Write> chunk = sorted.subList(from, Math.min(sorted.size(), from + CHUNK));
+            List<UpdateOneModel<BsonDocument>> models = new ArrayList<>(chunk.size());
+            chunk.forEach(write -> models.add(model(write)));
+            try {
+                refused.addAll(run(Kind.WRITE, session -> conflicts(chunk, bulkWrite(session, chunk, models))));
+            } catch (StoreException e) {
+                throw from > 0 ? e.afterPartlyApplied() : e;
+            }
+        }
+        return WriteResult.refused(refused);
     }
 
     /**

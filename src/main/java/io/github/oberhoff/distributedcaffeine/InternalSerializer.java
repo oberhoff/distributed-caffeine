@@ -20,6 +20,7 @@ import io.github.oberhoff.distributedcaffeine.serializer.JsonSerializer;
 import io.github.oberhoff.distributedcaffeine.serializer.Serializer;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
+import org.jspecify.annotations.Nullable;
 
 import java.nio.charset.StandardCharsets;
 
@@ -65,15 +66,39 @@ final class InternalSerializer<T> {
     @SuppressWarnings("unchecked")
     byte[] serialize(T object) {
         requireNonNull(object, "object cannot be null");
+        String text;
         try {
             if (format == Format.BINARY) {
                 return requireNonNull(((ByteArraySerializer<T>) serializer).serialize(object), "serialized to null");
             }
-            String text = requireNonNull(((StringSerializer<T>) serializer).serialize(object), "serialized to null");
-            return text.getBytes(StandardCharsets.UTF_8);
+            text = requireNonNull(((StringSerializer<T>) serializer).serialize(object), "serialized to null");
         } catch (Exception e) {
             throw new SerializationException("Serializing " + object.getClass().getName() + " failed", e);
         }
+        int lone = loneSurrogate(text);
+        if (lone >= 0) {
+            throw new SerializationException("Serializing " + object.getClass().getName() + " failed: its text holds "
+                    + "a lone surrogate at index " + lone + " (half of a character, as text cut inside an emoji has), "
+                    + "which UTF-8 cannot carry; stored, it would read back changed on every other instance", null);
+        }
+        return text.getBytes(StandardCharsets.UTF_8);
+    }
+
+    // the index of the first surrogate that is not half of a pair, -1 for none: String#getBytes replaces it with '?',
+    // so the instance that put the value would hold the original and every other one read another, for good
+    // (VISION.md, "Weighed and deferred"). A pass over the chars, as the encoding makes one anyway
+    private static int loneSurrogate(String text) {
+        // a high surrogate needs a low one after it, a low one a high one before it
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            boolean lone = Character.isHighSurrogate(c)
+                    ? i + 1 == text.length() || !Character.isLowSurrogate(text.charAt(i + 1))
+                    : Character.isLowSurrogate(c) && (i == 0 || !Character.isHighSurrogate(text.charAt(i - 1)));
+            if (lone) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     @SuppressWarnings("unchecked")
@@ -95,7 +120,7 @@ final class InternalSerializer<T> {
      */
     static final class SerializationException extends RuntimeException {
 
-        SerializationException(String message, Throwable cause) {
+        SerializationException(String message, @Nullable Throwable cause) {
             super(message, cause);
         }
     }

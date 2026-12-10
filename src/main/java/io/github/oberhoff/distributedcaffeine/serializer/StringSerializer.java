@@ -16,7 +16,8 @@
 package io.github.oberhoff.distributedcaffeine.serializer;
 
 /**
- * A serializer whose values the store holds as text, readable there.
+ * A serializer whose values the store holds as text, readable there. The text is stored as UTF-8, so a write of text
+ * holding a lone surrogate (half of a character) fails.
  *
  * @param <T> the type of the object to serialize
  * @author Andreas Oberhoff

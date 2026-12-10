@@ -146,6 +146,9 @@ final class JdbcStore extends PrimitiveStore {
         final String now = "UTC_TIMESTAMP(6)";
         // both need a distinct server_id on every server that replicates, so a failover changes it
         final String server = "@@server_id";
+        // whether the server takes no writes, as a replica: as text, to share the state column of a scan's last row
+        // (isReadOnly)
+        final String readOnly = "CAST(@@read_only AS CHAR)";
         final String product;
         final String adapter;
         // the oldest version supported: the first with large index prefixes by default, without which the primary
@@ -309,9 +312,8 @@ final class JdbcStore extends PrimitiveStore {
         // demotes it
         // MySQL and older MariaDB answer 0 or 1; newer MariaDB an enum (OFF, ON, NO_LOCK, NO_LOCK_NO_ADMIN), all but
         // OFF read-only
-        try (ResultSet resultSet = statement.executeQuery("SELECT @@read_only")) {
-            String readOnly = resultSet.next() ? resultSet.getString(1) : null;
-            if (readOnly != null && !readOnly.equals("0") && !readOnly.equalsIgnoreCase("OFF")) {
+        try (ResultSet resultSet = statement.executeQuery("SELECT " + dialect.readOnly)) {
+            if (resultSet.next() && isReadOnly(resultSet.getString(1))) {
                 throw new StoreException(dialect.product + " " + version + " is read-only (read_only=ON, as a replica "
                         + "is); distributed-caffeine needs the primary (during a failover, try again)", null, false,
                         true);
@@ -593,6 +595,26 @@ final class JdbcStore extends PrimitiveStore {
         });
     }
 
+    // read_only as the server answers it: MySQL and older MariaDB 0 or 1, newer MariaDB an enum (OFF, ON, NO_LOCK,
+    // NO_LOCK_NO_ADMIN), all but OFF read-only
+    private static boolean isReadOnly(@Nullable String readOnly) {
+        return readOnly != null && !readOnly.equals("0") && !readOnly.equalsIgnoreCase("OFF");
+    }
+
+    // a scan answered by a read-only server: a replica, reached as a read/write-splitting proxy (ProxySQL, MaxScale)
+    // or a load balancer sends plain SELECTs there. Its rows show late, stamped at the primary's time, so a change
+    // lagging past the poll's overlap would be missed by every poll, and a copy kept stale until its expiry, silently
+    // (measured: InternalScanLagExperimentTest; the heartbeat's beats lag alike and notice only a lag past its
+    // interval). Failed instead, as a failover in progress fails: the cache is degraded, every read checked, and
+    // warned of until the polls reach the primary (VISION.md, "Weighed and deferred")
+    private void requireWritable(@Nullable String readOnly, String answering) {
+        if (isReadOnly(readOnly)) {
+            throw new StoreException("The scan of " + table + " reached a read-only server (server_id " + answering
+                    + ", read_only " + readOnly + "), as a replica behind a read/write-splitting proxy is: changes "
+                    + "would be missed; the caches' connections have to reach the primary", null, false, true);
+        }
+    }
+
     // the threshold from the database's own clock, so that no instance clock is compared with a stored time. With it
     // the server's identity: a scan answered by another server than the last (a failover, which with asynchronous
     // replication, MySQL's and MariaDB's default, may lose writes the caches learned of) fails once, which the core
@@ -612,10 +634,11 @@ final class JdbcStore extends PrimitiveStore {
                     .formatted(dialect.now, table) + "WHERE discriminator = ? AND ";
             String from = "DATE_SUB(%s, INTERVAL ? MICROSECOND)".formatted(dialect.now);
             String sql = select + "write_time > " + from + " UNION ALL " + select + "id = ? AND write_time <= " + from
-                    + " UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, " + dialect.server;
+                    + " UNION ALL SELECT NULL, " + dialect.readOnly + ", NULL, NULL, NULL, NULL, " + dialect.server;
             long micros = within.toNanos() / 1_000;
             List<PrimitiveStore.Head> heads = new ArrayList<>();
             String answering = null;
+            String readOnly = null;
             try (PreparedStatement statement = prepare(connection, sql)) {
                 statement.setString(1, discriminator);
                 statement.setLong(2, micros);
@@ -627,6 +650,7 @@ final class JdbcStore extends PrimitiveStore {
                         String id = resultSet.getString(1);
                         if (id == null) {
                             answering = resultSet.getString(7);
+                            readOnly = resultSet.getString(2);
                         } else {
                             heads.add(new PrimitiveStore.Head(id, State.valueOf(resultSet.getString(2)),
                                     resultSet.getLong(3), age(resultSet, 4, 5), expiresAfter(resultSet, 4, 6)));
@@ -637,6 +661,7 @@ final class JdbcStore extends PrimitiveStore {
             if (answering == null) {
                 throw new StoreException("The scan of " + table + " returned no server_id", null, false, true);
             }
+            requireWritable(readOnly, answering);
             String before = server;
             server = answering;
             if (!before.equals(answering)) {
@@ -722,9 +747,10 @@ final class JdbcStore extends PrimitiveStore {
                 .formatted(dialect.now, table) + "WHERE discriminator IN (" + in + ") AND ";
         String from = "DATE_SUB(%s, INTERVAL ? MICROSECOND)".formatted(dialect.now);
         String sql = select + "write_time > " + from + " UNION ALL " + select + "id = ? AND write_time <= " + from
-                + " UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, " + dialect.server;
+                + " UNION ALL SELECT NULL, NULL, " + dialect.readOnly + ", NULL, NULL, NULL, NULL, " + dialect.server;
         Map<String, List<PrimitiveStore.Head>> byDiscriminator = new HashMap<>();
         String answering = null;
+        String readOnly = null;
         try (PreparedStatement statement = prepare(connection, sql)) {
             int index = bindAll(statement, 1, discriminators);
             statement.setLong(index++, widest);
@@ -736,6 +762,7 @@ final class JdbcStore extends PrimitiveStore {
                     String id = resultSet.getString(2);
                     if (id == null) {
                         answering = resultSet.getString(8);
+                        readOnly = resultSet.getString(3);
                     } else {
                         byDiscriminator.computeIfAbsent(resultSet.getString(1), ignored -> new ArrayList<>())
                                 .add(new PrimitiveStore.Head(id, State.valueOf(resultSet.getString(3)),
@@ -747,6 +774,7 @@ final class JdbcStore extends PrimitiveStore {
         if (answering == null) {
             throw new StoreException("The scan of " + table + " returned no server_id", null, false, true);
         }
+        requireWritable(readOnly, answering);
         return new GroupScan(byDiscriminator, answering);
     }
 
