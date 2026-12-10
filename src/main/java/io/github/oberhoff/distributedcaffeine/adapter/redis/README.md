@@ -45,7 +45,10 @@ client.
   connects to the servers and throws while they are out; with `Config#setLazyInitialization(true)` the client is
   created without them and connects on its first command, within which it tries again on its own (`retryAttempts`,
   `retryInterval`), so building a cache while the servers are out waits for those attempts (about 16 seconds by
-  default) before the cache starts without its store.
+  default) before the cache starts without its store. Behind Sentinel and in a cluster, Redisson reads from replicas by
+  default (`ReadMode.SLAVE`), which includes the changes the cache listens for: they arrive later by the replication
+  lag, and a replica that stops following is noticed as a silent feed. `ReadMode.MASTER` has them read from the
+  primaries. The cache's own reads and writes run as scripts, always on the primaries.
 
 ## Names
 

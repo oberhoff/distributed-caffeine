@@ -602,6 +602,7 @@ optional, like the drivers; each integration's details say what it covers and wh
   working, at the cost of loads (logged, and counted as `unreadableRowCount`). While instances with different
   serializers run side by side, they may replace each other's values in turn. `asMap().containsKey(key)` checks only
   whether a value exists, so it answers `true` for an unreadable one.
+* **Text values:** stored as UTF-8, so a write of text holding a lone surrogate (half of a character) fails.
 * **Clocks:** keep them synchronized (NTP). Correctness does not depend on them, but a clock running ahead costs writes
   one more round trip (`versionRefusalCount`, `clockAheadCount`).
 * **Health checks:** keep the store and the cache's state out of liveness checks. A store outage is what `DEGRADED`

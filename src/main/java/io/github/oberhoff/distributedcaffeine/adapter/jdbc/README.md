@@ -76,6 +76,12 @@ A read-only server (`read_only=ON`, as replicas usually run, and a primary brief
 retryable: a cache built then starts without its store and connects once the address reaches a writable server (with
 `withFailFast()` the build fails); writes reaching it fail and are retried.
 
+Polls reaching a read-only server leave the cache `DEGRADED`, with a warning, until they reach a writable one again.
+A read/write-splitting proxy (such as ProxySQL's query rules or MaxScale's readwritesplit) or a load balancer may send
+the plain `SELECT`s of the polls to a replica, which shows changes late, so some would be missed. Route the caches'
+connections to the primary, for example with a ProxySQL query rule for the cache's table or user. A replica that runs
+without `read_only` cannot be recognized.
+
 Galera Cluster (MariaDB Galera Cluster, Percona XtraDB Cluster) is refused when a cache is built. Galera can lose
 updates and serve stale reads across nodes even in a healthy cluster, as Jepsen found in 2026 and MariaDB now documents
 among its known limitations; that would break the conditional writes the cache relies on. The fixes (MDEV-38977,
