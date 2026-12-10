@@ -117,6 +117,17 @@ jobs:
           - name: Test in-memory B
             goal: -DskipErrorProne test
             tests: "InternalPathParityTest,InternalPropertyTest"
+          # the same on a store with a feed of its own: the default profile (jdbc) is polled, so without these the
+          # feed's paths in the core waited for the nightly, and a regression there went unseen for two days while
+          # GitHub skipped the scheduled nightlies (2026-12-10)
+          - name: Test in-memory A, postgresql
+            goal: -DskipErrorProne test
+            tests: "!%regex[.*(IntegrationTest|jmh_generated|InternalPathParityTest|InternalPropertyTest).*]"
+            flags: -Dinmemory.profile=postgresql
+          - name: Test in-memory B, postgresql
+            goal: -DskipErrorProne test
+            tests: "InternalPathParityTest,InternalPropertyTest"
+            flags: -Dinmemory.profile=postgresql
           - name: Test MongoDB
             goal: -DskipErrorProne test
             tests: "MongoIntegrationTest$*"
@@ -164,7 +175,7 @@ jobs:
         # no failIfNoSpecifiedTests=false: a group whose pattern matches no test fails instead of passing with
         # nothing tested. Single quotes: in double quotes bash expands the nested class names ($Redis_*) as variables
         # and every group runs the whole test class
-        run: mvn -B ${{ matrix.goal }} -DrunsOnGitHub '-Dtest=${{ matrix.tests }}'
+        run: mvn -B ${{ matrix.goal }} ${{ matrix.flags }} -DrunsOnGitHub '-Dtest=${{ matrix.tests }}'
       - name: Report failed tests
         # a job that reaches its timeout counts as cancelled, not failed
         if: failure() || cancelled()
