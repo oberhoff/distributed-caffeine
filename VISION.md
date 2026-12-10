@@ -197,24 +197,118 @@ acted on if it recurs. Done items move to History ("Built from the list of later
 
 ### Robustness
 
-*Next:* **the assumption hunt** (decided with the user 2026-12-09, before performance or features): area by area,
-each assumption the mechanisms make of the stores becomes a row of the fault catalogue (Testing) with a fault the
-tests inject; what a fault breaks is fixed, and each area ends with a commit. After two or three areas: a review by
-an agent without this document's context against the catalogue, and real-failover tests against the stores in
-Docker (partitions and failovers with writes in flight) where the in-memory model is a guess. No outside reviewer
-(the user's decision). Areas: expiry and the store's time (started), JDBC isolation and replication lag on reads,
-serialization and format changes, the store guard and timeouts, the Hibernate and JCache semantics.
+*Next:* **back to a stable version** (decided with the user 2026-12-10), before performance or features. **Stable**
+means all five hold:
+1. no open product bug: the *Watch* items explained and fixed, or shown to be the test's (green loops do not close
+   them);
+2. every assumption the mechanisms make of the stores is a row of the fault catalogue (Testing), with a fault the
+   tests inject or a stated, documented limit, over all five areas of the hunt;
+3. real failovers against the stores in Docker (partitions and failovers with writes in flight) wherever the
+   in-memory model is a guess;
+4. an independent review: an agent without this document's context, the code against the catalogue, each finding
+   fixed or rejected with its reason (no outside reviewer, the user's decision 2026-12-09);
+5. three full nightlies in a row on one unchanged commit, green in their first attempt, on the aligned matrix
+   (Testing, "Which suite where"); then a release.
+
+The steps, in order, each ending with a commit:
+
+| # | Step | Status |
+|---|---|---|
+| 1 | The test suites aligned over every adapter (Testing, "Which suite where"); the two failures it found on first releases (Valkey 7.2.5 `Feed`, Dragonfly 1.4.0 parity) fixed | built 2026-12-10, verifying |
+| 2 | The first nightly on the aligned matrix: each new failure into the ledger and fixed | |
+| 2a | **Backfill of *Weighed and deferred*** (about 2 hours): every earlier accepted gap, limit or postponed fix from this document and the READMEs (residuals, caveats, parked, on demand, untested), deduplicated, each weighed again by kind and by when it happens (the triage above) | |
+| 2b | The two items of normal operation in *Weighed and deferred*: Redisson reading the stream from a replica, MariaDB/MySQL behind a read/write-splitting proxy; weighed by measurement | |
+| 3 | Hunt area 1, expiry and the store's time (below); the PostgreSQL seed-4 *Watch* item belongs here | faults built 2026-12-10; the failover onto a clock behind fixed (no divergence, the miss accepted) |
+| 4 | Hunt area 2, JDBC isolation and replication lag on reads | |
+| 5 | Hunt area 3, serialization and format changes (a rolling upgrade, instances of two versions) | |
+| 6 | Hunt area 4, the store guard and timeouts | |
+| 7 | Hunt area 5, the Hibernate and JCache semantics | |
+| 8 | Real-failover tests: Redis Sentinel and Cluster splitting with the heartbeat checked (Fault catalogue), MongoDB and PostgreSQL failovers with writes in flight; the Redis clock-ahead *Watch* item belongs here | |
+| 9 | The independent review, then its fixes | |
+| 10 | Freeze: fixes only until three green nightlies in a row, then the release | |
+
+**The hunt:** area by area, each assumption the mechanisms make of the stores becomes a row of the fault catalogue
+with a fault the tests inject before anything is fixed (fault first). **What a fault breaks is triaged before any work
+on it** (decided with the user 2026-12-10), by its kind and by when it happens:
+
+| | Normal operation (reads, writes, loads, invalidations, messages, polls, no fault) | Rare cases (failovers, partitions, clock steps, outages, overload) |
+|---|---|---|
+| *Consistency* (instances disagreeing, a copy served stale past its bounds) | fixed; a cost on the normal path is acceptable as the price of correctness, measured | fixed only where the fix costs nothing in normal operation, else bounded and stated as a limit |
+| *A miss or less availability* (a write lost or hidden, a slower path, `DEGRADED`) | fixed: a cache missing in normal operation is no cache | accepted, as the other caches accept it, and documented in a line |
+| *What a fix may cost* | measured and weighed | nothing in normal operation, only on the rare path itself |
+
+A rare case other systems share whose fix would cost normal-path performance or days is documented, not fixed. Robustness still comes before performance in what is worked on (performance work waits until this plan is done); the triage only bounds what a fix for a rare case may cost. Each area
+is time-boxed to about half a day: its assumptions listed with a triage per row, fixes only for consistency. **Nothing
+weighed is dropped silently:** whatever is accepted, documented or put off goes into *Weighed and deferred* below,
+with its class, why, and what fixing it would cost, so that it can be taken up again. A gap found on the
+way enters the catalogue before its fix. Nothing else enters until the freeze ends: no features, no performance work,
+no refactoring that is not a fix.
 
 *Area 1, expiry and the store's time* (first pass 2026-12-09, from reading the code):
 - holds: the ages of one read are measured at one instant (PostgreSQL `now()`, Redis `TIME` in the script, MongoDB
   `$$NOW` per command, MariaDB/MySQL `UTC_TIMESTAMP(6)` per statement);
 - covered since 2026-12-09: maintenance against a failover restoring deleted rows, and renewals against a version
   reused for another value (the failover's gap revalidates by version and value);
-- to build, fault first: a step back within the allowance on every wall-clock profile (only `postgresql-stepping`
-  has one; MongoDB's time is a wall clock too, see "The clock"), a failover onto a server whose clock is behind by
-  more than the allowance (showing the documented residual is the only damage), and the commit delay widened in some
-  phases far beyond the allowance (real lock waits last seconds; the fault stops at 1 ms);
+- built 2026-12-10, fault first (History): a step back within the allowance on every profile, a failover onto a
+  server whose clock is behind by more than it (found the divergence, fixed; the miss accepted), commits delayed
+  beyond it in the threaded mode (its run still to come; the deterministic mode has no commit delay, *Weighed and
+  deferred*);
 - to check: a row's end when the store's clock jumps forward (early) or back (late), against "never late".
+
+*Area 2, isolation and replication lag on reads* (first pass 2026-12-10, from reading the code; assumption: every
+read sees the primary's latest committed state):
+- holds: MongoDB pins its collection to the primary with majority read concern (`MongoSchema`); PostgreSQL refuses a
+  connection inside a transaction and checks `pg_is_in_recovery()` on every operation; MariaDB/MySQL roll a read's
+  transaction back at once where the pool hands out connections outside auto-commit, so no snapshot outlives a
+  read; Redis runs every row read and the store's time in scripts (`READ_WRITE`, on the primary);
+- **Redisson reads the stream from a replica:** `XREAD BLOCK` goes through `commandExecutor.readAsync`, which follows
+  the client's `ReadMode`, `SLAVE` by default behind Sentinel and in a cluster: the feed reads where the commands do
+  not write. A replica follows the primary's history late, and the heartbeat notices one that stops following (the
+  own beats stop arriving), so the expected damage is delay; unwritten until now, and not in the in-memory model
+  (its reader always sees the commands' history at once). Lettuce does the same with `ReadFrom.REPLICA` set by the
+  user. To decide, fault first: a reader lagging the commands by a bounded delay (the model), then read the stream
+  from the primary always, or state it;
+- **MariaDB/MySQL behind a read/write-splitting proxy** (ProxySQL's query rules, MaxScale's readwritesplit) send
+  plain `SELECT`s, the polls and row reads, to replicas: rows appear there late, stamped at the primary's time, so a
+  lag longer than the poll's overlap would miss a change for good (a copy kept stale until its expiry). The README
+  says reads must reach the primary, the adapter checks `@@read_only` only when a cache is built. Candidate: read
+  `@@read_only` with `@@server_id` on every poll, a read-only answer counted as a failed poll (a gap, `DEGRADED`);
+  fault first: a polled store whose scans lag its writes;
+- to check: PostgreSQL behind a pooler routing reads (Pgpool-II's load balancing sends `SELECT`s to standbys; the
+  per-operation `pg_is_in_recovery()` runs on the same connection, so it would catch a standby).
+
+*Weighed and deferred* (each gap or fix weighed and not built now: its class by the triage above, why, the cost of
+fixing it; taken up again when its reason changes):
+
+| Item | When | Class | Decision and why | What fixing it would cost |
+|---|---|---|---|---|
+| A write stamped before a cut-off the store's clock stands behind (a failover onto a clock behind by more than the allowance) is hidden for good (2026-12-10) | rare: a failover onto a clock behind | miss | accepted, as every cache accepts a write racing an invalidation; the divergence it caused (the writer serving its own copy) is fixed (`InternalCore#aheadOfClock`) | stamping no write before the control row: a read of the control row in every write (PostgreSQL, MariaDB/MySQL, Redis), impossible atomically on MongoDB; rejected for its cost on every write |
+| The deterministic property mode opens no time between a write's time and its commit (`setCommitDelay` parks outside the simulated time) (2026-12-10) | test model | test model | the threaded mode covers it, up to beyond the allowance since 2026-12-10 | a commit delay in simulated time: the in-memory store applying a write in a later simulation step |
+| Redisson reads the stream from a replica by default (`ReadMode.SLAVE`), the commands writing on the primary (2026-12-10) | normal operation (Redisson behind Sentinel or in a cluster) | to weigh | expected damage delay only (the replica follows the same history, the heartbeat notices one that stops); the reader lag fault (up to 1 s) is green | reading the stream from the primary always, or a README line |
+| MariaDB/MySQL behind a read/write-splitting proxy: polls on a replica, a change lagging past the poll's overlap missed (2026-12-10) | normal operation, for whoever runs such a proxy | consistency, to weigh | the README requires reads on the primary; the scan lag fault (up to 3 s) did not break the polled profile yet, to be confirmed that it bites | `@@read_only` read with `@@server_id` in every poll (one column, no round trip), a read-only answer a failed poll |
+| PostgreSQL behind a routing pooler: Datadog's PG Proxy (open-sourced 2026-12) with read routing, Pgpool-II with statement-level load balancing (2026-12-10) | normal operation, for whoever turns routing on | consistency, to weigh | README: routing stays off for the caches' database (the per-operation `pg_is_in_recovery()` check and the read may reach different servers); PG Proxy named in the README, untested | a topology "single server behind PG Proxy" (our own image built from source: no release yet, Go 1.26), with routing on against a standby for step 2b's reads lagging the commands; then deeper research |
+| *Backfilled 2026-12-10 from this document and the READMEs (details stay in the sections named):* | | | | |
+| A load, refresh or atomic map method racing another instance's `invalidateAll` whose message is still on its way writes a value read before it, which outlives it ("`invalidateAll` by the store's time", *Parked* above) | normal operation (an `invalidateAll` under traffic) | consistency, bounded by the delivery delay since 2026-12-05 | accepted 2026-10-28 as Caffeine (loads), Redis, Hazelcast and FusionCache accept it; README caveat; a repair built and reverted 2026-11-05 as too complex; **to weigh again** (normal operation) | option B, a read per atomic method; option C, the control row checked in the store's write (free in Redis's script, a lookup per write on SQL, not atomic on MongoDB) |
+| A load racing a refill's mark keeps a value written before it ("Refill while serving", windows left open) | normal operation, during a refill | consistency, until the next write or expiry | accepted as for `invalidateAll`; the property test allows it | as above |
+| Polling: a commit visible later than the poll's overlap (a transaction held past 2 s) is missed by every poll; an instance's own slow write is rewritten, another application's long transaction is not ("The polling feed") | normal operation under long transactions (MariaDB, MySQL) | consistency, until expiry | accepted, overlap 2 s; **to weigh again** with the proxy row above (the same fault: a row visible late) | a longer overlap (more rows per poll), or an order by commit the scan reads |
+| A row pruned to size while a load slower than the grace (4 s) writes it, the cache turning over its whole maximum size meanwhile: stale up to the maximum age (*Parked* above) | normal operation under thrashing | consistency | grace 4 s; pruning in place deferred 2026-11-01 | an update and a message per pruned row on every instance |
+| L1 stale for at most the delivery delay, with `DistributionMode.NONE` until expiry ("The thin SPI") | normal operation | consistency, bounded | by design, as every near cache | synchronous invalidation, which no feed offers |
+| A change made to the store directly (by hand, a script, another application) is not guaranteed to reach the instances (README, "Consistency") | normal operation, for whoever does it | consistency | documented: the store's data belongs to the cache | n/a |
+| A value object changed after it was put or read: the change reaches neither the store nor the others (README) | normal operation, a usage error | consistency | documented: values immutable | copying on read (a cost per read) |
+| A change that never reaches its instance without a gap or a silence (a message lost while beats still arrive): the copy served until its expiry, for good without one (README, "Outdated copies"; *Parked* above: a periodic check) | rare (a lossy feed) | consistency | accepted; the heartbeat catches a silent feed; the periodic check deferred 2026-11-01 | a version read of everything held per round, on every instance |
+| An instance dying between its write and the check where the check is not folded in: the written value stays until the maximum age ("Conditional writes racing an `invalidateAll`") | rare (a crash at that moment) | consistency | accepted, documented | the check folded into the write on every store |
+| PostgreSQL: a write committed and not yet announced is lost if its writer dies before sending ("PostgreSQL listening") | rare (a crash between commit and notification) | consistency, until expiry | accepted; **to check** whether the notification is sent in the write's transaction already | sending it in the write's transaction |
+| A partial partition: instances that cannot reach the store serve their copies while others write ("States and recovery") | rare | consistency, until recovery | accepted, as every near cache | leases |
+| Redis: an eviction policy evicting the cache's keys (`allkeys-*`, Dragonfly's `--cache_mode`) loses rows silently (Redis README) | normal operation, misconfigured | consistency (the `redis-hostile` profile) | documented, warned at build | n/a |
+| Galera; Dragonfly behind Sentinel; failovers inside a Dragonfly cluster | setups | consistency | refused or documented as not supported | n/a |
+| A failover losing acknowledged writes (Redis, MongoDB `w:1`, asynchronous replicas of MariaDB, MySQL and PostgreSQL): detected and dropped by every cache | rare | miss | accepted, tested | Redis `WAIT` as an opt-in (*On demand* above): a round trip plus replica lag per write |
+| A Redis server without persistence restarting: every value gone, noticed and dropped (Redis README) | rare | miss | accepted, documented | n/a |
+| Unreadable rows after a deploy (a class changed, a serializer switched) are a miss ("Serialization") | normal operation after a deploy | miss | accepted, documented | n/a |
+| Loads shared within an instance only: instances missing a key at once each call the source (README) | normal operation | cost | as Caffeine; the first write wins | a distributed lock per load (a round trip each) |
+| A blocking store call hanging until the operating system gives up (no socket write timeout; about 15 min on Linux) (*Parked* above) | rare (a server vanishing mid-write) | availability; consistency holds | documented with remedies; the deadline wrapper decided against 2026-11-17 | a thread hop per store call, 25–35 µs on Linux |
+| While the store does not answer, writes throw; Spring's `@Cacheable` fails its call unless an error handler logs (Spring README) | rare (an outage) | availability | documented (`LoggingCacheErrorHandler`, `sync = true`) | n/a |
+| Untested setups named in the READMEs: driver wrappers, a single writer behind a proxy (MariaDB, MySQL), PG Proxy, managed services (Atlas, RDS, Cloud SQL, Azure and others, by their documentation) | normal operation, for their users | untested | documented as untested | a test setup per service (accounts) |
+| The deterministic property mode runs no message and no operation during a load's source call (*On demand* above) | test model | — | the threaded mode covers it, inexactly | changes every seed's replay |
 
 *Open:* none (the heartbeat's exact versions built 2026-12-09, see History).
 
@@ -2359,7 +2453,10 @@ stamps in `ReadResult`/`VersionsResult`/`Row`, `Store#invalidateAll` as a method
   adapter's store uses a wall clock (PostgreSQL's `now()`, Redis `TIME`, MongoDB's `$$NOW`, MariaDB's and MySQL's
   `UTC_TIMESTAMP(6)`; MongoDB's cluster time serves only its causal reads), so a step back (an NTP correction, a
   failover to a standby whose clock is behind) could make a `put` just after a clear look older than it and hide it
-  (corrected 2026-12-09: this named MongoDB's cluster time as such a time).
+  (corrected 2026-12-09: this named MongoDB's cluster time as such a time). Beyond the allowance (a failover onto a
+  clock behind, which nothing bounds) the hidden write is a miss, as every cache has around an invalidation; its
+  writer drops its own copy once the store's clock has passed the cut-off (`InternalCore#aheadOfClock`, since
+  2026-12-10), so that no instance serves what the others cannot find.
   `invalidateAll` therefore waits the documented maximum skew (milliseconds) before returning: still O(1), the `put`
   untouched. memcached and Varnish trust the server clock the same way.
 - **PostgreSQL's `now()`** is the transaction's start: a write whose statement began before the clear but committed
@@ -5660,9 +5757,9 @@ Sketch, to be settled against the thin SPI ("The thin SPI, versions in the core"
    advised; the binding tests wait up to 10 s for recovery and ping every second); a server it cannot reach fails as
    a timeout, as it retries past the bound.
 8. The version matrix (agreed 2026-11-01), as for MongoDB and PostgreSQL: each major version's first release and its
-   latest, Redis 6.2, 7, 8 and Valkey 7.2, 8, 9. A first release runs the suites where versions differ
-   (`RedisCompatibilityTests`: the three bindings, both contracts over each, the store's own tests), the latest every
-   suite (`RedisServerTests`) and the failover behind Sentinel, which also runs on Redis 6.2.0. Valkey 7.2.4 was never
+   latest, Redis 6.2, 7, 8 and Valkey 7.2, 8, 9. Each runs every suite of a single server (`RedisServerTests`; until
+   2026-12-10 a first release ran the bindings, the contracts and the store's own tests only, see Testing, "Which
+   suite where"), the latest also the failover behind Sentinel, which also runs on Redis 6.2.0. Valkey 7.2.4 was never
    published as an image: 7.2.5 stands for it. Two matrix groups, Redis and Valkey, about 10 minutes each in
    parallel, green: per latest image 280 tests (23 skipped), per first release 192 (3 skipped).
 9. Dragonfly, chunking and declared keys (2026-11-01). A trial on Dragonfly 2.0.2 passed everything but two things:
@@ -5962,10 +6059,11 @@ the complexity budget (a mechanism only for a guarantee or a measured gap), no s
    JDBC suites on every version; the core suites and robustness tests on each product's latest; the failover test
    on each floor and latest (MySQL 5.7 needing `CHANGE MASTER`/`START SLAVE`, renamed in 8.0.22/8.0.23). Not yet
    run on these exact tags.
-   **Built (2026-11-03): `JdbcIntegrationTest`**, as Redis's: per image a nested class, one at a time; a first
-   release runs `JdbcCompatibilityTests` (the contracts, the adapter tests, the property test), the latest of a major
-   (floating tags: `mariadb:10`, `mysql:8`, ...) `JdbcServerTests` (those and the cache suites, polled:
-   `JdbcCacheBackend`, idle once every store scanned twice after the last write, a gap induced by a failing poll),
+   **Built (2026-11-03): `JdbcIntegrationTest`**, as Redis's: per image a nested class, one at a time; each, first
+   release and latest of a major (floating tags: `mariadb:10`, `mysql:8`, ...), runs `JdbcServerTests` (the
+   contracts, the adapter tests, the property test and the cache suites, polled: `JdbcCacheBackend`, idle once every
+   store scanned twice after the last write, a gap induced by a failing poll; the cache suites on first releases since
+   2026-12-10),
    `JdbcReplicationTests` the failover on the floor and on each latest (MySQL 26 also through MariaDB Connector/J).
    Every MySQL entry twice, once per driver. Found on the way:
    - **First releases that do not start:** MariaDB 10.2.6 to 10.2.30, MySQL 5.7.9 to 5.7.28 and 8.0.11 to 8.0.18
@@ -7543,10 +7641,25 @@ shared per-JVM databases before, stopped only by a shutdown hook, ran next to th
   synchronous one (`pg_basebackup -R`, promoted by `pg_ctl promote`, which every version has); single server behind
   PgBouncer in transaction mode (the listener directly); single server with a notification queue of 256 pages (17 or
   later).
-- **Which suite where** (`Topology.suites()`): the contracts on every topology; core, distribution, recovery, parity,
-  property and the adapter's own tests on the single node or server; failover on the replica set and the standbys;
-  sharding, oplog, pooler and notification queue on their own topology. A suite that breaks its topology (a promoted
-  standby) has it built anew after each test. `-DallSuites=true` runs the general suites on every topology;
+- **Which suite where** (`Topology.suites()`, one rule for every store, decided 2026-12-10): a suite runs wherever
+  its result can differ. **Every image, single server:** every suite a single server can host (the contracts, the
+  conformance, the adapter's own, core, distribution, recovery, parity, property, restart), the first release of a
+  major as much as its latest, as a version changes commands and timings under every suite; each driver of a store
+  alike (MySQL through both Connector/Js). **Every other topology:** the contracts and the outages, its own suites
+  (failover, sharding, oplog, pooler, notification queue), and core, distribution and recovery where it changes when
+  or where a write reaches the feed in normal operation: a cluster or sharded cluster (keys on several shards, the
+  feed merged from them: Redis Cluster, MongoDB sharded), a commit acknowledged only once replicated (MongoDB's
+  three-node replica set, its change streams majority-committed; PostgreSQL's synchronous standby). Parity tests the
+  cache's semantics against Caffeine's and runs on single servers only. **Stated exceptions:** a single address has
+  no outage suite where the conformance's proxy already takes it away (MongoDB's single-node replica set, a single
+  Redis server); a topology whose difference is the failover only (an asynchronous standby, Redis Sentinel, MariaDB
+  and MySQL replication) runs no cache suites; MariaDB and MySQL replication runs the failover alone, each test
+  building its own topology, as the adapter talks to the primary only and the failover tests write through its
+  GTID-enforcing primaries. Found 2026-12-10, after the heartbeat's beat test ran on single servers only: the
+  adapters had drifted apart (Redis and MariaDB/MySQL ran no cache suites on first releases, PostgreSQL and MongoDB
+  did; Redis Sentinel no contracts; MongoDB's sharded cluster no cache suites while Redis Cluster had them), each
+  matrix laid out when its adapter was built. A suite that breaks its topology (a promoted standby) has it built
+  anew after each test. `-DallSuites=true` runs the general suites on every topology;
   `-Dsuites=STORE_CONTRACT,FAILOVER` runs only those, and a topology with none of them starts no store.
 - **What the oldest images found** (2026-10-23): MongoDB 4.4.0 and 4.4.1 do not know `hello` (the adapter's deployment
   check and its clock fallback now ask `isMaster` there); MongoDB 4.4.0 refuses `$$NOW` in the filter of a delete
@@ -7564,13 +7677,24 @@ nightly (see "How we work on it").
 
 ### Running and reading the tests
 
-- **Which tests a change needs:** while working, the classes and topologies it touches, on the latest image of each
-  store. A change every adapter sees (keys, hashing, schema markers, the feed's or the expiry's core paths) also runs
-  the model checking (`-Dmodelchecking=true`: the interleavings, and the linearizability classes in shards,
-  `-Dlincheck.shard=k/n`), each database's oldest image, the failover suites (Redis Sentinel and Cluster, the MongoDB
-  replica sets) and the in-memory store profiles (`-Dinmemory.profile=…`). The nightly is the full run; its workflow
-  (`.github/workflows/nightly-full-matrix-tests.yml`) is the list of jobs for a full run by hand, which hand-written
-  lists drifted from.
+- **Which tests a change needs** (tiers, decided with the user 2026-12-10, after a day spent mostly waiting for
+  broad runs): the nightly is the full run, on GitHub, in parallel, at no cost in our time; a local run checks the
+  change, not the matrix. Each tier has a time budget, and a run goes in the background when longer than a couple of
+  minutes.
+  1. *While iterating (seconds to about a minute):* the touched class's unit tests, and the deterministic property
+     test narrowed to the variant and the profiles the change concerns (`-Dtest='InternalPropertyTest#deterministically_the_store_stays_fresh*'`,
+     300 runs in 15 s); no Docker.
+  2. *Before a commit (about 15 min at most, one background run):* a core change: the in-memory tests on one profile
+     and the whole deterministic property test (2,100 runs, 6 min); an adapter change: its suites on its latest
+     single image; a change to the tests or the matrix: the compile and one run of each topology class it changes.
+  3. *Only where the change calls for it, one at a time:* the model checking (`-Dmodelchecking=true`; concurrency in
+     the core), the oldest image (SQL or commands that vary by version), a failover suite (reconnecting, failing
+     over), the threaded property test (timing).
+  4. *The rest is the nightly's:* its first-attempt failures go into the ledger (Robustness) and are fixed before
+     anything new. The risk taken: a break in a corner the change did not seem to touch shows the next morning.
+  Never two load-heavy runs side by side (a threaded test beside Docker suites reports the CPU, not the code). The
+  nightly's workflow (`.github/workflows/nightly-full-matrix-tests.yml`) is the list of jobs for a full run by hand,
+  which hand-written lists drifted from.
 - **Error Prone:** test runs skip it for speed (`-DskipErrorProne`), so a green run does not stand for the compile
   with it, which a change still needs once before it is done (rule 6 of "How we work on it").
 - **Reading failures:** the test listener `testing.FailureLog` writes one line per failed test or container to
@@ -7647,7 +7771,10 @@ fails there first.
 | What was announced stays in the store | a failover losing acknowledged writes | the failover (`InternalPropertyTest`, `InternalStoreProfileTest`) | yes |
 | A feed delivers every write once, per key in order | lost, duplicated, delayed or reordered messages; a silent feed | the delivery faults and drops (`InternalPropertyTest`, `InMemoryDatabase#setDropProbability`) | yes |
 | A feed's position only moves forward | a stream's tail lost onto a server whose clock is behind | the stream gone back (`RedisFeedTests`) | Redis only |
-| The clocks agree within a bound | skewed instances, a store clock stepping back | the clock faults (`InternalPropertyTest` skews, `stepClockBack`) | partly: a store's step back on one profile only |
+| The clocks agree within a bound | skewed instances, a store clock stepping back | the clock faults (`InternalPropertyTest` skews, `stepClockBack`) | yes: a step back within the 10 ms every adapter declares, on every profile (since 2026-12-10; before on `postgresql-stepping` only) |
+| A store's clock steps back at most its allowance | a failover onto a server whose clock is behind (nothing bounds it) | the failover with the new primary's clock behind by more than the allowance (`InternalPropertyTest`) | yes (2026-12-10): no divergence; a write hidden by the cut-off is the accepted miss (*Weighed and deferred*) |
+| A read sees the commands' latest writes | the feed read from a replica (Redisson's default `ReadMode`), polls sent to a replica by a read/write-splitting proxy | a reader lagging up to 1 s, scans lagging up to 3 s (`InternalPropertyTest`, `InMemoryDatabase#setScanLag`) | yes (2026-12-10), green; whether the scan lag bites is still to be confirmed (*Weighed and deferred*) |
+| A write's time is close to its commit | a lock wait holding a statement for seconds between its write time and its commit | the commit delay (`InMemoryDatabase#setCommitDelay`): 1 ms, and beyond the allowance in some threaded phases | partly: the deterministic mode parks outside the simulated time, so no time passes between a write's time and its commit there; a commit delay in simulated time is open |
 | Rows stay until removed | eviction, pruning | eviction, pruning (`InternalStoreProfileTest`, the pruning variant) | yes |
 
 *Two review rules* (Lessons checklist): a version mark that only grows (a maximum, a position) says in its comment
@@ -9167,6 +9294,22 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
 ### Built from the list of later work
 
 **Moved here 2026-11-18** from "Open work", where done items leave the list:
+- **built 2026-12-10** (hunt area 1, fault first, with the user): **a failover onto a clock behind, no divergence.**
+  Three faults added to the property test: every profile's clock stepping back within the 10 ms every adapter
+  declares (until then `postgresql-stepping` alone), a failover onto a server whose clock is behind by more than the
+  allowance, and commits delayed beyond it (threaded mode). The second failed 443 of 2,100 runs: an `invalidateAll`'s
+  control row, or a refill's cut-off from a mark read before the failover, then lies in the new clock's future, every
+  write until the clock passes it is stamped before it and hidden for good, and its writer served its own copy,
+  trusted, while the others found nothing. Weighed with the user (triage, Robustness *Next*): the hidden write is the
+  miss every cache accepts around an invalidation, the divergence is not; stamping writes after the cut-off (a read
+  of the control row in every write) was rejected for its cost on every write. Built: a read finding the control row
+  no older than zero moves the epoch once the store's clock has passed it, as after an invalidateAll, so that copies
+  installed meanwhile are checked and dropped (`InternalCore#aheadOfClock`); a gap's pass reads the control row even
+  where nothing is held, as an instance that only writes would not read it otherwise. One comparison per read, one
+  row per gap, nothing else in normal operation. Each part fails the property test without it (80 and 5 of 300);
+  MongoDB's millisecond clock showed the cut-off level with the clock (age 0), not only ahead. The presence oracle
+  accepts a write confirmed while the clock stood behind (the miss). Also added, area 2: a reader lagging the commands
+  by up to a second and polls lagging the writes by up to 3 s (a read/write-splitting proxy), both green so far;
 - **built 2026-12-09** (found the same day, auditing what two writable primaries and failovers break, with the user):
   three version marks that only grew. (1) `invalidateAll` messages were applied once per version against the largest
   control version ever heard: a failover losing a control row onto a standby whose own sequence stood behind
