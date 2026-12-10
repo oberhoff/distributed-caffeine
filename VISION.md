@@ -215,12 +215,12 @@ The steps, in order, each ending with a commit:
 | # | Step | Status |
 |---|---|---|
 | 1 | The test suites aligned over every adapter (Testing, "Which suite where"); the two failures it found on first releases (Valkey 7.2.5 `Feed`, Dragonfly 1.4.0 parity) fixed | built 2026-12-10, verifying |
-| 2 | The first nightly on the aligned matrix: each new failure into the ledger and fixed | |
+| 2 | The first nightly on the aligned matrix: each new failure into the ledger and fixed | run 2026-12-10 (the ledger): MongoDB batches, the sharded pauses and the parity deadlock fixed; open: Valkey 7.2.5 `Feed`, PostgreSQL 12 reconnect (traced now), and two threaded property failures of one kind, a copy outliving its row (CI 2026-12-10: size pruning, seed 3, `k1#203` held while the store had `k1#206`, under commits delayed up to 179 ms and scans lagging 1.1 s; locally 2026-12-10: the maximum age changing, seed 2, phase 9, `k2#192` held after its EXPIRED message arrived, without `maximumAgeForStoreOnly`) |
 | 2a | **Backfill of *Weighed and deferred*** (about 2 hours): every earlier accepted gap, limit or postponed fix from this document and the READMEs (residuals, caveats, parked, on demand, untested), deduplicated, each weighed again by kind and by when it happens (the triage above) | |
-| 2b | The two items of normal operation in *Weighed and deferred*: Redisson reading the stream from a replica, MariaDB/MySQL behind a read/write-splitting proxy; weighed by measurement | |
+| 2b | The two items of normal operation in *Weighed and deferred*: Redisson reading the stream from a replica, MariaDB/MySQL behind a read/write-splitting proxy; weighed by measurement | MariaDB/MySQL fixed 2026-12-10 (polls on a read-only server fail); long transactions weighed again, covered; Redisson weighed (delay only, documented); the PostgreSQL routing poolers documented, their test deferred; the `invalidateAll` race weighed again (A kept, B and C for Redis on demand) |
 | 3 | Hunt area 1, expiry and the store's time (below); the PostgreSQL seed-4 *Watch* item belongs here | faults built 2026-12-10; the failover onto a clock behind fixed (no divergence, the miss accepted) |
-| 4 | Hunt area 2, JDBC isolation and replication lag on reads | |
-| 5 | Hunt area 3, serialization and format changes (a rolling upgrade, instances of two versions) | |
+| 4 | Hunt area 2, JDBC isolation and replication lag on reads | done 2026-12-10 (below): one gap fixed (MariaDB/MySQL polls on a replica), the rest holding, documented or weighed |
+| 5 | Hunt area 3, serialization and format changes (a rolling upgrade, instances of two versions) | started 2026-12-10: keys hash from the key, never the bytes (holds); text that UTF-8 cannot carry fixed; rolling upgrades next |
 | 6 | Hunt area 4, the store guard and timeouts | |
 | 7 | Hunt area 5, the Hibernate and JCache semantics | |
 | 8 | Real-failover tests: Redis Sentinel and Cluster splitting with the heartbeat checked (Fault catalogue), MongoDB and PostgreSQL failovers with writes in flight; the Redis clock-ahead *Watch* item belongs here | |
@@ -274,8 +274,15 @@ read sees the primary's latest committed state):
   says reads must reach the primary, the adapter checks `@@read_only` only when a cache is built. Candidate: read
   `@@read_only` with `@@server_id` on every poll, a read-only answer counted as a failed poll (a gap, `DEGRADED`);
   fault first: a polled store whose scans lag its writes;
-- to check: PostgreSQL behind a pooler routing reads (Pgpool-II's load balancing sends `SELECT`s to standbys; the
-  per-operation `pg_is_in_recovery()` runs on the same connection, so it would catch a standby).
+- PostgreSQL behind a pooler routing reads (Pgpool-II's statement-level load balancing, PG Proxy's read routing): the
+  per-operation `pg_is_in_recovery()` and the read are separate statements, which such a router may send to different
+  servers, so it cannot protect there; documented (README: routing off for the caches' database), its test deferred
+  (*Weighed and deferred*).
+
+*Area 2, closed 2026-12-10:* faults built (a reader lagging up to 1 s, polls lagging up to 3 s) and a lag measured from
+1 to 8 s (`InternalScanLagExperimentTest`); fixed: MariaDB/MySQL polls on a read-only server fail (History); weighed:
+Redisson's replica reads (delay only, documented), long transactions against the poll's overlap (covered), the
+routing poolers (documented, test deferred).
 
 *Weighed and deferred* (each gap or fix weighed and not built now: its class by the triage above, why, the cost of
 fixing it; taken up again when its reason changes):
@@ -284,13 +291,14 @@ fixing it; taken up again when its reason changes):
 |---|---|---|---|---|
 | A write stamped before a cut-off the store's clock stands behind (a failover onto a clock behind by more than the allowance) is hidden for good (2026-12-10) | rare: a failover onto a clock behind | miss | accepted, as every cache accepts a write racing an invalidation; the divergence it caused (the writer serving its own copy) is fixed (`InternalCore#aheadOfClock`) | stamping no write before the control row: a read of the control row in every write (PostgreSQL, MariaDB/MySQL, Redis), impossible atomically on MongoDB; rejected for its cost on every write |
 | The deterministic property mode opens no time between a write's time and its commit (`setCommitDelay` parks outside the simulated time) (2026-12-10) | test model | test model | the threaded mode covers it, up to beyond the allowance since 2026-12-10 | a commit delay in simulated time: the in-memory store applying a write in a later simulation step |
-| Redisson reads the stream from a replica by default (`ReadMode.SLAVE`), the commands writing on the primary (2026-12-10) | normal operation (Redisson behind Sentinel or in a cluster) | to weigh | expected damage delay only (the replica follows the same history, the heartbeat notices one that stops); the reader lag fault (up to 1 s) is green | reading the stream from the primary always, or a README line |
-| MariaDB/MySQL behind a read/write-splitting proxy: polls on a replica, a change lagging past the poll's overlap missed (2026-12-10) | normal operation, for whoever runs such a proxy | consistency, to weigh | the README requires reads on the primary; the scan lag fault (up to 3 s) did not break the polled profile yet, to be confirmed that it bites | `@@read_only` read with `@@server_id` in every poll (one column, no round trip), a read-only answer a failed poll |
+| Redisson reads the stream from a replica by default (`ReadMode.SLAVE`), the commands writing on the primary (2026-12-10) | normal operation (Redisson behind Sentinel or in a cluster) | delay | **weighed 2026-12-10, documented**: a replica follows the primary's history, so messages come later by the replication lag; one that stops following is a silent feed (the own beats stop), `DEGRADED`, every read checked; a reader behind the stream never triggers the stream-gone-back repositioning (only a position ahead does); every Redisson Sentinel and cluster suite has run so in every nightly, failovers included. README: `ReadMode.MASTER` for no lag. Lettuce with `ReadFrom.REPLICA` set by the user alike | reading the stream from the primary in the binding (Redisson offers no routing per stream read) |
+| MariaDB/MySQL behind a read/write-splitting proxy: polls on a replica, a change lagging past the poll's overlap missed (2026-12-10) | normal operation, for whoever runs such a proxy | consistency | **fixed 2026-12-10** (History): measured first (`InternalScanLagExperimentTest`: a lag of 2.5 to 8 s kept the old copy for good, no silence, no gap, as the beats lag alike and the heartbeat notices only a lag past its 10 s); every poll reads `@@read_only` with `@@server_id` in its one statement, a read-only answer a failed poll (`DEGRADED`, warned of). Left: a replica running without `read_only` is not recognized (README) | — |
 | PostgreSQL behind a routing pooler: Datadog's PG Proxy (open-sourced 2026-12) with read routing, Pgpool-II with statement-level load balancing (2026-12-10) | normal operation, for whoever turns routing on | consistency, to weigh | README: routing stays off for the caches' database (the per-operation `pg_is_in_recovery()` check and the read may reach different servers); PG Proxy named in the README, untested | a topology "single server behind PG Proxy" (our own image built from source: no release yet, Go 1.26), with routing on against a standby for step 2b's reads lagging the commands; then deeper research |
+| A value that does not read back as written: the instance that writes it holds the object, every other one the bytes read back (hunt area 3, 2026-12-10) | normal operation, for such values | consistency | **fixed for text**: `String#getBytes` replaced a lone surrogate with `?` silently, so the copies differed for good; a text format's write of one now fails (`InternalSerializer#loneSurrogate`, a pass over the chars; `InternalSerializerTest`, red before). decided with the user 2026-12-10: fail, not normalize (as Jackson fails on a split surrogate; normalizing would change the user's data silently), stated in a line of the README's Remarks (Deployment) and in `StringSerializer`'s Javadoc. **The rest stays a requirement unstated:** a custom serializer that does not read back what it wrote leaves the copies differing | holding the read-back value on the writer too: a deserialization per write |
 | *Backfilled 2026-12-10 from this document and the READMEs (details stay in the sections named):* | | | | |
-| A load, refresh or atomic map method racing another instance's `invalidateAll` whose message is still on its way writes a value read before it, which outlives it ("`invalidateAll` by the store's time", *Parked* above) | normal operation (an `invalidateAll` under traffic) | consistency, bounded by the delivery delay since 2026-12-05 | accepted 2026-10-28 as Caffeine (loads), Redis, Hazelcast and FusionCache accept it; README caveat; a repair built and reverted 2026-11-05 as too complex; **to weigh again** (normal operation) | option B, a read per atomic method; option C, the control row checked in the store's write (free in Redis's script, a lookup per write on SQL, not atomic on MongoDB) |
+| A load, refresh or atomic map method racing another instance's `invalidateAll` whose message is still on its way writes a value read before it, which outlives it ("`invalidateAll` by the store's time", *Parked* above) | normal operation (an `invalidateAll` under traffic) | consistency, bounded by the delivery delay since 2026-12-05 | **weighed again 2026-12-10 with the user: accepted (A).** No regression: the race is the design's since 2026-10-28, narrowed 2026-12-05 to a write already on its way when another instance's `invalidateAll` happens (milliseconds on a feed store, about a poll interval on MariaDB/MySQL); the full fixes cost every write on three of four stores (a shared lock on the control row in SQL, a transaction on MongoDB) for that window, and no comparable library offers distributed atomic operations with it closed across store types. README caveat. **On demand:** B and C for Redis (see the last column) | B: every atomic method and refresh reads first (a read each) plus a log of decisions for the window between read and write (the complexity reverted 2026-11-05); C for Redis: the control row checked inside the conditional write's script, free there, an SPI capability and the guarantee then differing by store, about a day with its property-test oracle |
 | A load racing a refill's mark keeps a value written before it ("Refill while serving", windows left open) | normal operation, during a refill | consistency, until the next write or expiry | accepted as for `invalidateAll`; the property test allows it | as above |
-| Polling: a commit visible later than the poll's overlap (a transaction held past 2 s) is missed by every poll; an instance's own slow write is rewritten, another application's long transaction is not ("The polling feed") | normal operation under long transactions (MariaDB, MySQL) | consistency, until expiry | accepted, overlap 2 s; **to weigh again** with the proxy row above (the same fault: a row visible late) | a longer overlap (more rows per poll), or an order by commit the scan reads |
+| Polling: a commit visible later than the poll's overlap (a transaction held past 2 s) is missed by every poll; an instance's own slow write is rewritten, another application's long transaction is not ("The polling feed") | normal operation under long transactions (MariaDB, MySQL) | consistency | covered, weighed again 2026-12-10: only caches write the cache's table (README, "Changes only through the cache"), and a cache's write slower than the overlap is rewritten before it returns (`InternalPollingStore#rewritingIfLate`), so no other writer's long transaction can hold a row back; a change made by another application is the row "A change made to the store directly" | a longer overlap (more rows per poll), or an order by commit the scan reads |
 | A row pruned to size while a load slower than the grace (4 s) writes it, the cache turning over its whole maximum size meanwhile: stale up to the maximum age (*Parked* above) | normal operation under thrashing | consistency | grace 4 s; pruning in place deferred 2026-11-01 | an update and a message per pruned row on every instance |
 | L1 stale for at most the delivery delay, with `DistributionMode.NONE` until expiry ("The thin SPI") | normal operation | consistency, bounded | by design, as every near cache | synchronous invalidation, which no feed offers |
 | A change made to the store directly (by hand, a script, another application) is not guaranteed to reach the instances (README, "Consistency") | normal operation, for whoever does it | consistency | documented: the store's data belongs to the cache | n/a |
@@ -317,12 +325,19 @@ so that a failure is matched against what is known before anyone investigates it
 Collected from the runs' annotations and, for a job without one, its log (`src/test/scripts/nightly-ledger.py`); a run
 deleted on GitHub drops out of its listing, so this table is the record. Kinds: *product*, the cache or a store wrong;
 *test timing*, a premise of the test a slow runner breaks; *test model*, the test's own model of what is right racing;
-*infrastructure*, no test ran. Since 2026-11-17, 20 nightlies, 8 of them with failures in the first attempt, all green
-when rerun:
+*infrastructure*, no test ran. Since 2026-11-17, 21 nightlies, 9 of them with failures in the first attempt, all green
+when rerun up to 2026-12-09; the first on the aligned matrix (2026-12-10, run 48507512360, its tests in the rerun
+after the downloads failed) failed 16 jobs, fixed or open below:
 
 | Since 2026-11-17 | Seen | Last | Kind | Status |
 |---|---|---|---|---|
-| Maven Central refusing the jobs' downloads (HTTP 429), no test run | 9 jobs | 12-05 | infrastructure | fixed 12-07: resolved once before the groups |
+| Maven Central refusing or not answering the downloads, no test run | 9 jobs, then the whole run | 12-10 | infrastructure | fixed 12-07: resolved once before the groups; 12-10 that one job failed on a plugin's descriptor, stopping the run (48507512360, rerun): it now tries again twice after a pause when a download failed |
+| PostgreSQL 12.0 and 12 latest, single server: `a_write_around_a_reconnect_reaches_every_instance` (in both attempts) and the property test, seed 3 phase 3 (an `invalidateAll` committed after the reconnect's gap pass reached no instance) | 3 | 12-10 | product? | open: the seed-4 pattern (*Watch*), on 12 only (9 to 19 green). The heartbeat stayed quiet, so the session was not deaf: one write went missing. Locally green (alone 3 times, in the whole 12 suite); raw pgjdbc on 12 lost no notification committed after a LISTEN that replaced a terminated session (200 rounds, `PostgresListenRaceExperimentTest`). The test now reports the session's trace when it fails |
+| In-memory (postgresql, postgresql-stepping, mongodb, redis, redis-hostile), `CaffeineParity` with the background work in between: the outcome never settled | 5 | 12-10 | test model | fixed 12-10: a gap step held the delivery the test then waited for; a gap now releases it |
+| MongoDB 4 to 8 sharded, `a_write_during_a_load…`, `an_extra_key_held…`, `the_maximum_age_for_the_store_only…` | 5 jobs | 12-10 | test timing | fixed 12-10: fixed pauses replaced by a barrier (the feed idle, every cache quiescent) |
+| MongoDB 5, 7 and 8 three-node, `batches_far_larger…`: one bulk write of every row past the operation timeout | 3 | 12-10 | product | fixed 12-10: written in chunks of 1,000, each its own call; a later chunk failing reports the write as partly applied |
+| Valkey 7.2.5 (first release), `a_stream_gone_back_behind_a_caches_position…` | 1 | 12-10 | open | open, next (fails locally too) |
+| Redis 8 Cluster, `contract5_resuming_a_delivery…` (Redisson): the shared client had lost its topology to earlier outage tests | 1 | 12-10 | test isolation | watch |
 | MongoDB 9.0.4 three-node, `without_a_majority…` (DEGRADED) | 2 | 11-28 | test timing | fixed 11-28: awaited, a second election allowed |
 | MySQL 26, `CaffeineParity`, seeds 7 and 8 | 2 | 11-23 | test model | fixed 12-08: settling waits for refreshes |
 | Valkey 9 Sentinel, `LettuceOutages.a_paused_store_starts…` | 1 | 12-02 | test timing | explained 12-07 (History) |
@@ -422,6 +437,7 @@ young/old checks do. A row leaves the table once fixed and not seen for a month;
   method) and C (the control row checked in the store's write, free on Redis) recorded there. Narrowed since
   2026-12-05 to the delivery delay (an `invalidateAll` during a load counting as a removal, see History); the rest
   accepted until a user needs it, as Caffeine (loads), Redis, Hazelcast and FusionCache accept it for loads;
+  weighed again 2026-12-10 (A kept; B and C for Redis on demand, below);
 - size pruning in place instead of a silent delete (recorded 2026-10-29, for a later discussion; the silent delete
   was kept with a grace for young rows, see "In-memory store profiles", dimension 0, which leaves only a load
   slower than the grace): a pruned row keeps a marker, no value, state expired, at
@@ -501,6 +517,10 @@ young/old checks do. A row leaves the table once fixed and not seen for a month;
   transaction-aware classes by name (brittle, incomplete, unusual among comparable libraries).
 
 *On demand:*
+- closing the `invalidateAll` race of loads, refreshes and atomic map methods (weighed again 2026-12-10 with the
+  user, accepted as it is; see *Weighed and deferred*): **B**, every atomic method and refresh reading the store first
+  plus a log of decisions for the window between read and write; **C for Redis**, the control row checked inside the
+  conditional write's script, free there, an SPI capability with the guarantee then differing by store;
 - the property test's deterministic mode delivering messages, and running other operations, during a load's source
   call (recorded 2026-12-05): today each operation runs to completion and messages arrive between operations, so no
   race between a load and a message (a removal, a write or a clear elsewhere, a gap) is ever produced there, only in
@@ -2482,7 +2502,7 @@ complex"), the race accepted and documented in the README. To close it fully, if
   the window between read and write; a refresh would read before it writes too.
 - **C: the store checks the control row in the conditional write**, with no window and no log: free in a Redis
   script; `FOR SHARE` on the control row in SQL (a lock hotspot, a MultiXact per operation on PostgreSQL); a
-  transaction on MongoDB. An SPI capability; Redis alone would be the cheap start.
+  transaction on MongoDB. An SPI capability; Redis alone would be the cheap start. **On demand** (decided with the user 2026-12-10, A kept): B, and C for Redis.
 - **Others (from memory, 2026-11-05):** memcached (`flush_all` makes a later `cas` fail) and Redis (`FLUSHDB` touches
   watched keys) close it in the store, Hazelcast serializes `clear` and entry processors per partition, Caffeine
   holds the bin's lock from read to write; FusionCache, JetCache and Redisson have no atomic `compute` across
@@ -7773,7 +7793,7 @@ fails there first.
 | A feed's position only moves forward | a stream's tail lost onto a server whose clock is behind | the stream gone back (`RedisFeedTests`) | Redis only |
 | The clocks agree within a bound | skewed instances, a store clock stepping back | the clock faults (`InternalPropertyTest` skews, `stepClockBack`) | yes: a step back within the 10 ms every adapter declares, on every profile (since 2026-12-10; before on `postgresql-stepping` only) |
 | A store's clock steps back at most its allowance | a failover onto a server whose clock is behind (nothing bounds it) | the failover with the new primary's clock behind by more than the allowance (`InternalPropertyTest`) | yes (2026-12-10): no divergence; a write hidden by the cut-off is the accepted miss (*Weighed and deferred*) |
-| A read sees the commands' latest writes | the feed read from a replica (Redisson's default `ReadMode`), polls sent to a replica by a read/write-splitting proxy | a reader lagging up to 1 s, scans lagging up to 3 s (`InternalPropertyTest`, `InMemoryDatabase#setScanLag`) | yes (2026-12-10), green; whether the scan lag bites is still to be confirmed (*Weighed and deferred*) |
+| A read sees the commands' latest writes | the feed read from a replica (Redisson's default `ReadMode`), polls sent to a replica by a read/write-splitting proxy | a reader lagging up to 1 s, scans lagging up to 3 s (`InternalPropertyTest`, `InMemoryDatabase#setScanLag`), and a lag of 1 to 8 s measured (`InternalScanLagExperimentTest`) | yes (2026-12-10): the scan lag past the overlap missed changes silently, fixed for MariaDB/MySQL (polls on a read-only server fail); the property test's lag stays within what the heartbeat or the overlap catch |
 | A write's time is close to its commit | a lock wait holding a statement for seconds between its write time and its commit | the commit delay (`InMemoryDatabase#setCommitDelay`): 1 ms, and beyond the allowance in some threaded phases | partly: the deterministic mode parks outside the simulated time, so no time passes between a write's time and its commit there; a commit delay in simulated time is open |
 | Rows stay until removed | eviction, pruning | eviction, pruning (`InternalStoreProfileTest`, the pruning variant) | yes |
 
@@ -9294,6 +9314,18 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
 ### Built from the list of later work
 
 **Moved here 2026-11-18** from "Open work", where done items leave the list:
+- **built 2026-12-10** (step 2b, normal operation, with the user): **MariaDB/MySQL polls on a replica.** A
+  read/write-splitting proxy (ProxySQL, MaxScale) or a load balancer sends the polls' plain `SELECT`s to a replica,
+  where a row shows late, stamped at the primary's time. Measured first (`InternalScanLagExperimentTest`, the
+  production defaults): a lag of 1 s cost nothing, one of 2.5, 4 or 8 s kept the holder's old copy for good, the state
+  `SYNCHRONIZED` throughout: the poll's overlap (2 s) missed the row, and the heartbeat's beats, polled alike, lagged
+  less than its interval (10 s). The property test's scan lag fault had stayed green (a lag drawn per scan, then per
+  phase but healed before the check). Built: every poll reads `@@read_only` next to `@@server_id` in the last row of
+  its one statement (no round trip more), a read-only answer failing the poll as a failover in progress does: the
+  cache is `DEGRADED` and warned of until the polls reach the primary (`JdbcStore#requireWritable`). Tested by
+  `JdbcAdapterTest#polls_reaching_a_read_only_server…` with a data source answering the polls as a replica, the
+  writes reaching the primary (fails without the check, MariaDB 13 and MySQL 26); README: route the caches'
+  connections to the primary. Left: a replica running without `read_only`;
 - **built 2026-12-10** (hunt area 1, fault first, with the user): **a failover onto a clock behind, no divergence.**
   Three faults added to the property test: every profile's clock stepping back within the 10 ms every adapter
   declares (until then `postgresql-stepping` alone), a failover onto a server whose clock is behind by more than the
