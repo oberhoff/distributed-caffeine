@@ -55,9 +55,9 @@ public final class MySqlAdapter<K, V> implements Adapter<K, V> {
     // name, such as a wrapper around one of the two, is taken, untested. Failover: each poll learns which server
     // answers (its server_id); on a change, as on any failed poll, the cache checks what it holds against the store.
     // Tested with utf8mb4 and through both drivers on each major's first release and its latest: 5.7.29, 5.7.44,
-    // 8.0.19, 8.4.13, 9.0.0, 9.7.4, 26.7.0, 26.10.0, the cache suites on the latest of each; failovers of a primary
-    // with an asynchronous replica on 5.7.29 and the latest of each. 5.7.29 stands for 5.7.9, whose image Docker no
-    // longer pulls; 8.0.19 for 8.0.11 on ARM, where its image does not start emulated (on x86 the suites run 8.0.11).
+    // 8.0.19, 8.4.13, 9.0.0, 9.7.4, 26.7.0, 26.10.0, every suite on each; failovers of a primary with an asynchronous
+    // replica on 5.7.29 and the latest of each. 5.7.29 stands for 5.7.9, whose image Docker no longer pulls; 8.0.19 for
+    // 8.0.11 on ARM, where its image does not start emulated (on x86 the suites run 8.0.11).
 
     /**
      * The discriminator of a cache that names none.

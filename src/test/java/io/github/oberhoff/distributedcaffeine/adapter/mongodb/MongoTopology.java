@@ -43,13 +43,15 @@ enum MongoTopology implements Topology {
     public Set<Kind> suites() {
         return switch (this) {
             case SINGLE_NODE_REPLICA_SET -> EnumSet.of(Kind.STORE_CONTRACT, Kind.CHANGE_FEED_CONTRACT,
-                    Kind.CORE, Kind.PROPERTY, Kind.ADAPTER);
-            case THREE_NODE_REPLICA_SET -> EnumSet.of(Kind.STORE_CONTRACT, Kind.CHANGE_FEED_CONTRACT, Kind.FAILOVER,
-                    Kind.OUTAGE);
+                    Kind.CORE, Kind.PARITY, Kind.PROPERTY, Kind.ADAPTER);
+            // a change reaches the change streams once a majority has it, later than its acknowledgement
+            case THREE_NODE_REPLICA_SET -> EnumSet.of(Kind.STORE_CONTRACT, Kind.CHANGE_FEED_CONTRACT, Kind.CORE,
+                    Kind.FAILOVER, Kind.OUTAGE);
             case THREE_NODE_REPLICA_SET_WITH_ARBITER -> EnumSet.of(Kind.STORE_CONTRACT, Kind.CHANGE_FEED_CONTRACT,
                     Kind.OUTAGE);
-            case SHARDED_CLUSTER -> EnumSet.of(Kind.STORE_CONTRACT, Kind.CHANGE_FEED_CONTRACT, Kind.SHARDING,
-                    Kind.OUTAGE);
+            // the keys spread over shards, the change stream merged from them by mongos
+            case SHARDED_CLUSTER -> EnumSet.of(Kind.STORE_CONTRACT, Kind.CHANGE_FEED_CONTRACT, Kind.CORE,
+                    Kind.SHARDING, Kind.OUTAGE);
             case SINGLE_NODE_REPLICA_SET_WITH_SMALL_OPLOG -> EnumSet.of(Kind.OPLOG);
             case STANDALONE_SERVER -> EnumSet.of(Kind.STANDALONE);
         };

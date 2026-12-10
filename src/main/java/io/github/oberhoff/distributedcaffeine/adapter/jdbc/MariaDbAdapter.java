@@ -57,9 +57,9 @@ public final class MariaDbAdapter<K, V> implements Adapter<K, V> {
     // cache checks what it holds against the store. Galera loses updates even without faults (Jepsen, 2026), which
     // breaks the conditional writes. A table of the layout before 2026-10-28 (stamp and basis columns) is refused.
     // Tested with utf8mb4 on each major's first release and its latest: 10.2.31, 10.11.19, 11.0.2, 11.8.9, 12.0.2,
-    // 12.3.3, 13.0.2, the cache suites on the latest of each; failovers of a primary with an asynchronous replica on
-    // 10.2.31 and the latest of each. 10.2.31 stands for 10.2.6, whose image does not start emulated on ARM; on x86 the
-    // suites run 10.2.6.
+    // 12.3.3, 13.0.2, every suite on each; failovers of a primary with an asynchronous replica on 10.2.31 and the
+    // latest of each. 10.2.31 stands for 10.2.6, whose image does not start emulated on ARM; on x86 the suites run
+    // 10.2.6.
 
     /**
      * The discriminator of a cache that names none.

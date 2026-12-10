@@ -128,7 +128,7 @@ abstract class MongoTopologyTests implements Topology.Tests {
     }
 
     @Nested
-    @Suite(Kind.CORE)
+    @Suite(Kind.PARITY)
     class CaffeineParity extends CaffeineParityTest {
 
         @Override

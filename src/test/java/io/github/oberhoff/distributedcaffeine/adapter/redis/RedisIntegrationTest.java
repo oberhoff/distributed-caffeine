@@ -23,23 +23,22 @@ import org.junit.jupiter.api.condition.DisabledIfSystemProperty;
 import static io.github.oberhoff.distributedcaffeine.testing.Topology.Tests.RUNS_ON_GITHUB;
 
 /**
- * Every Redis-compatible image the suites run on, one at a time: from Redis 6.2, the oldest supported, and Valkey
- * 7.2, its first, to the latest, each major version's first release and its latest. A first release runs the suites
- * where versions differ ({@link RedisCompatibilityTests}: the bindings and both contracts over each, the store's own
- * tests), the latest every suite ({@link RedisServerTests}), behind Sentinel the failover ({@link RedisSentinelTests}),
- * which also runs on Redis 6.2.0, and in a cluster the contracts, the cache suites, the failover and a slot moving
- * ({@link RedisClusterTests}). Valkey 7.2.4, its first release, was never published as an image: 7.2.5 stands for it.
- * Dragonfly (1.4.0, its first release with every stream command the store needs, and the latest 1.x; 2.0.0 and the
- * latest 2.x; pinned to their releases, as its registry lists no tags without a token) on a single server, on its
- * defaults (which refuse a script touching a key it does not declare), the latest also with {@code --lock_on_hashtags}
- * (which {@code RedisAdapter} advises), and as a cluster, of three nodes or emulated by one (the latest of each
- * major); not behind Sentinel. Kvrocks (on disk; 2.16.0, its first release taking an
- * approximate MINID, and the latest 2.x, published as images from 2.7.0) on a single server, and the latest behind
- * Sentinel (Redis's) and as a cluster of three primaries with a replica each (its layout pushed by the tests, as its
- * controller does). Refused at store creation ({@link RedisRefusalTests}): Dragonfly 1.3.0 (no {@code XREAD}) and
- * Kvrocks 2.15.0 (no approximate MINID, though it reports Redis 7.0.0; earlier releases report 4.0.0). With
- * {@code -DrunsOnGitHub=true}, only the latest Redis, Valkey, Dragonfly and Kvrocks run, each on a single server:
- * Sentinel and the cluster carry the long failover suites, which run in the full matrix.
+ * Every Redis-compatible image the suites run on, one at a time: from Redis 6.2, the oldest supported, and Valkey 7.2,
+ * its first, to the latest, each major version's first release and its latest. Each runs every suite of a single server
+ * ({@link RedisServerTests}), the latest also behind Sentinel the contracts, the outages and the failover ({@link
+ * RedisSentinelTests}, which also runs on Redis 6.2.0), and in a cluster the contracts, the cache suites, the outages,
+ * the failover and a slot moving ({@link RedisClusterTests}). Valkey 7.2.4, its first release, was never published as
+ * an image: 7.2.5 stands for it. Dragonfly (1.4.0, its first release with every stream command the store needs, and the
+ * latest 1.x; 2.0.0 and the latest 2.x; pinned to their releases, as its registry lists no tags without a token) on a
+ * single server, on its defaults (which refuse a script touching a key it does not declare), the latest also with
+ * {@code --lock_on_hashtags} (which {@code RedisAdapter} advises), and as a cluster, of three nodes or emulated by one
+ * (the latest of each major); not behind Sentinel. Kvrocks (on disk; 2.16.0, its first release taking an approximate
+ * MINID, and the latest 2.x, published as images from 2.7.0) on a single server, and the latest behind Sentinel
+ * (Redis's) and as a cluster of three primaries with a replica each (its layout pushed by the tests, as its controller
+ * does). Refused at store creation ({@link RedisRefusalTests}): Dragonfly 1.3.0 (no {@code XREAD}) and Kvrocks 2.15.0
+ * (no approximate MINID, though it reports Redis 7.0.0; earlier releases report 4.0.0). With {@code
+ * -DrunsOnGitHub=true}, only the latest Redis, Valkey, Dragonfly and Kvrocks run, each on a single server: Sentinel and
+ * the cluster carry the long failover suites, which run in the full matrix.
  *
  * @author Andreas Oberhoff
  */
@@ -50,7 +49,7 @@ class RedisIntegrationTest {
     @Nested
     @DisplayName("Redis 6.2.0")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
-    class Redis_6_2_0 extends RedisCompatibilityTests {
+    class Redis_6_2_0 extends RedisServerTests {
 
         Redis_6_2_0() {
             super("redis:6.2.0");
@@ -100,7 +99,7 @@ class RedisIntegrationTest {
     @Nested
     @DisplayName("Redis 7.0.0")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
-    class Redis_7_0_0 extends RedisCompatibilityTests {
+    class Redis_7_0_0 extends RedisServerTests {
 
         Redis_7_0_0() {
             super("redis:7.0.0");
@@ -140,7 +139,7 @@ class RedisIntegrationTest {
     @Nested
     @DisplayName("Redis 8.0.0")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
-    class Redis_8_0_0 extends RedisCompatibilityTests {
+    class Redis_8_0_0 extends RedisServerTests {
 
         Redis_8_0_0() {
             super("redis:8.0.0");
@@ -179,7 +178,7 @@ class RedisIntegrationTest {
     @Nested
     @DisplayName("Valkey 7.2.5")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
-    class Valkey_7_2_5 extends RedisCompatibilityTests {
+    class Valkey_7_2_5 extends RedisServerTests {
 
         Valkey_7_2_5() {
             super("valkey/valkey:7.2.5");
@@ -219,7 +218,7 @@ class RedisIntegrationTest {
     @Nested
     @DisplayName("Valkey 8.0.0")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
-    class Valkey_8_0_0 extends RedisCompatibilityTests {
+    class Valkey_8_0_0 extends RedisServerTests {
 
         Valkey_8_0_0() {
             super("valkey/valkey:8.0.0");
@@ -259,7 +258,7 @@ class RedisIntegrationTest {
     @Nested
     @DisplayName("Valkey 9.0.0")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
-    class Valkey_9_0_0 extends RedisCompatibilityTests {
+    class Valkey_9_0_0 extends RedisServerTests {
 
         Valkey_9_0_0() {
             super("valkey/valkey:9.0.0");
@@ -318,7 +317,7 @@ class RedisIntegrationTest {
     @Nested
     @DisplayName("Kvrocks 2.16.0")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
-    class Kvrocks_2_16_0 extends RedisCompatibilityTests {
+    class Kvrocks_2_16_0 extends RedisServerTests {
 
         Kvrocks_2_16_0() {
             super("apache/kvrocks:2.16.0");
@@ -367,7 +366,7 @@ class RedisIntegrationTest {
     @Nested
     @DisplayName("Dragonfly 1.4.0")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
-    class Dragonfly_1_4_0 extends RedisCompatibilityTests {
+    class Dragonfly_1_4_0 extends RedisServerTests {
 
         Dragonfly_1_4_0() {
             super("docker.dragonflydb.io/dragonflydb/dragonfly:v1.4.0");
@@ -407,7 +406,7 @@ class RedisIntegrationTest {
     @Nested
     @DisplayName("Dragonfly 2.0.0")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
-    class Dragonfly_2_0_0 extends RedisCompatibilityTests {
+    class Dragonfly_2_0_0 extends RedisServerTests {
 
         Dragonfly_2_0_0() {
             super("docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0");

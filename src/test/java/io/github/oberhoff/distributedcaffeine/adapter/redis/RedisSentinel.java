@@ -29,6 +29,7 @@ import io.lettuce.core.RedisCommandExecutionException;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.SocketOptions;
 import io.lettuce.core.api.StatefulRedisConnection;
+import io.lettuce.core.cluster.api.sync.RedisClusterCommands;
 import io.lettuce.core.internal.HostAndPort;
 import io.lettuce.core.resource.ClientResources;
 import io.lettuce.core.resource.MappingSocketAddressResolver;
@@ -51,6 +52,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -90,6 +92,8 @@ final class RedisSentinel implements RedisTopology, AutoCloseable {
     private final Network network = Network.newNetwork();
     private final List<GenericContainer<?>> nodes = new ArrayList<>();
     private final List<Integer> ports;
+    // the tests' own connections to each data node, opened on first use (primaryCommands)
+    private final Map<Integer, StatefulRedisConnection<String, String>> directs = new ConcurrentHashMap<>();
     // the node kill() killed, until revived
     private int killed = -1;
 
@@ -240,6 +244,12 @@ final class RedisSentinel implements RedisTopology, AutoCloseable {
     // a connection to one data node directly, whatever its role
     StatefulRedisConnection<String, String> direct(int node) {
         return admin.connect(RedisURI.create("redis://127.0.0.1:" + ports.get(node)));
+    }
+
+    // the tests' own commands on the node Sentinel names as the primary now, over a connection kept until close
+    @SuppressWarnings("resource") // kept in directs for the topology's lifetime and closed by close()
+    RedisClusterCommands<String, String> primaryCommands() {
+        return directs.computeIfAbsent(primary(), this::direct).sync();
     }
 
     private StatefulRedisSentinelConnection<String, String> sentinel() {
@@ -498,10 +508,15 @@ final class RedisSentinel implements RedisTopology, AutoCloseable {
     // its shutdown leaves running); Redisson's connecting on first use, so that it can be created while the servers
     // are out
     RedisOutage.Client ownClient(RedisOutage.Library library) {
+        return ownClient(library, Duration.ofSeconds(1));
+    }
+
+    // the same, its commands timing out after the given time
+    RedisOutage.Client ownClient(RedisOutage.Library library, Duration timeout) {
         return switch (library) {
             case LETTUCE -> {
                 RedisClient own = RedisClient.create(resources, RedisURI.Builder.sentinel("127.0.0.1", ports.get(2),
-                        PRIMARY).withTimeout(Duration.ofSeconds(1)).build());
+                        PRIMARY).withTimeout(timeout).build());
                 own.setOptions(ClientOptions.builder().socketOptions(SocketOptions.builder()
                         .connectTimeout(Duration.ofSeconds(1)).build()).build());
                 yield new RedisOutage.Client(LettuceRedis.of(own), own::shutdown);
@@ -511,7 +526,7 @@ final class RedisSentinel implements RedisTopology, AutoCloseable {
                         .masterName(PRIMARY)
                         .sentinels(Set.of(new redis.clients.jedis.HostAndPort("127.0.0.1", ports.get(2))))
                         .clientConfig(DefaultJedisClientConfig.builder()
-                                .connectionTimeoutMillis(1_000).socketTimeoutMillis(1_000)
+                                .connectionTimeoutMillis(1_000).socketTimeoutMillis((int) timeout.toMillis())
                                 .hostAndPortMapper(address -> new redis.clients.jedis.HostAndPort("127.0.0.1",
                                         address.getPort()))
                                 .build())
@@ -526,7 +541,7 @@ final class RedisSentinel implements RedisTopology, AutoCloseable {
                         .setCheckSentinelsList(false)
                         .setSentinelsDiscovery(false)
                         .setConnectTimeout(1_000)
-                        .setTimeout(1_000)
+                        .setTimeout((int) timeout.toMillis())
                         .setNatMapper(address -> new org.redisson.misc.RedisURI(address.getScheme(), "127.0.0.1",
                                 address.getPort()));
                 RedissonClient own = Redisson.create(config);
@@ -578,6 +593,7 @@ final class RedisSentinel implements RedisTopology, AutoCloseable {
         redisson.shutdown();
         jedis.close();
         client.shutdown();
+        directs.values().forEach(StatefulRedisConnection::close);
         admin.shutdown();
         try {
             resources.shutdown().get(10, TimeUnit.SECONDS);

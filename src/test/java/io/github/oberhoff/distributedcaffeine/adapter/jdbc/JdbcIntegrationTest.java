@@ -35,9 +35,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Every MariaDB and MySQL image the suites run on, one at a time (VISION.md, "MariaDB and MySQL", step 3): from the
  * oldest supported (MariaDB 10.2, MySQL 5.7: the first with index keys long enough for the table in utf8mb4) to the
- * latest, each major version's first release and its latest, the servers storing text as utf8mb4. A first release
- * runs the suites where versions differ ({@link JdbcCompatibilityTests}), the latest every suite
- * ({@link JdbcServerTests}); the failover ({@link JdbcReplicationTests}) on the oldest supported and on the latest of
+ * latest, each major version's first release and its latest, the servers storing text as utf8mb4. Each runs every
+ * suite of a single server ({@link JdbcServerTests}); the failover ({@link JdbcReplicationTests}) on the oldest supported and on the latest of
  * each major. MariaDB through MariaDB Connector/J; MySQL through MySQL Connector/J and MariaDB Connector/J alike,
  * the failover through MySQL Connector/J, and through both on the latest. MySQL publishes arm64 images from 8.0.29
  * only: 5.7 and early 8.0 run emulated on Apple Silicon. With {@code -DrunsOnGitHub=true}, only the latest of each
@@ -56,7 +55,7 @@ class JdbcIntegrationTest {
     @DisplayName("MariaDB 10.2.6")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
     @DisabledOnOs(architectures = "aarch64")
-    class MariaDB_10_2_6 extends JdbcCompatibilityTests {
+    class MariaDB_10_2_6 extends JdbcServerTests {
 
         MariaDB_10_2_6() {
             super("mariadb:10.2.6", MARIADB_CONNECTOR_J);
@@ -67,7 +66,7 @@ class JdbcIntegrationTest {
     @DisplayName("MariaDB 10.2.31 (for 10.2.6 on ARM)")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
     @EnabledOnOs(architectures = "aarch64")
-    class MariaDB_10_2_31 extends JdbcCompatibilityTests {
+    class MariaDB_10_2_31 extends JdbcServerTests {
 
         MariaDB_10_2_31() {
             super("mariadb:10.2.31", MARIADB_CONNECTOR_J);
@@ -119,7 +118,7 @@ class JdbcIntegrationTest {
     @Nested
     @DisplayName("MariaDB 11.0.2")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
-    class MariaDB_11_0_2 extends JdbcCompatibilityTests {
+    class MariaDB_11_0_2 extends JdbcServerTests {
 
         MariaDB_11_0_2() {
             super("mariadb:11.0.2", MARIADB_CONNECTOR_J);
@@ -149,7 +148,7 @@ class JdbcIntegrationTest {
     @Nested
     @DisplayName("MariaDB 12.0.2")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
-    class MariaDB_12_0_2 extends JdbcCompatibilityTests {
+    class MariaDB_12_0_2 extends JdbcServerTests {
 
         MariaDB_12_0_2() {
             super("mariadb:12.0.2", MARIADB_CONNECTOR_J);
@@ -179,7 +178,7 @@ class JdbcIntegrationTest {
     @Nested
     @DisplayName("MariaDB 13.0.2")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
-    class MariaDB_13_0_2 extends JdbcCompatibilityTests {
+    class MariaDB_13_0_2 extends JdbcServerTests {
 
         MariaDB_13_0_2() {
             super("mariadb:13.0.2", MARIADB_CONNECTOR_J);
@@ -231,7 +230,7 @@ class JdbcIntegrationTest {
     @Nested
     @DisplayName("MySQL 5.7.29 (MySQL Connector/J)")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
-    class MySQL_5_7_29 extends JdbcCompatibilityTests {
+    class MySQL_5_7_29 extends JdbcServerTests {
 
         MySQL_5_7_29() {
             super("mysql:5.7.29", MYSQL_CONNECTOR_J);
@@ -241,7 +240,7 @@ class JdbcIntegrationTest {
     @Nested
     @DisplayName("MySQL 5.7.29 (MariaDB Connector/J)")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
-    class MySQL_5_7_29__MariaDB_Connector_J extends JdbcCompatibilityTests {
+    class MySQL_5_7_29__MariaDB_Connector_J extends JdbcServerTests {
 
         MySQL_5_7_29__MariaDB_Connector_J() {
             super("mysql:5.7.29", MARIADB_CONNECTOR_J);
@@ -292,7 +291,7 @@ class JdbcIntegrationTest {
     @DisplayName("MySQL 8.0.11 (MySQL Connector/J)")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
     @DisabledOnOs(architectures = "aarch64")
-    class MySQL_8_0_11 extends JdbcCompatibilityTests {
+    class MySQL_8_0_11 extends JdbcServerTests {
 
         MySQL_8_0_11() {
             super("mysql:8.0.11", MYSQL_CONNECTOR_J);
@@ -303,7 +302,7 @@ class JdbcIntegrationTest {
     @DisplayName("MySQL 8.0.19 (for 8.0.11 on ARM; MySQL Connector/J)")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
     @EnabledOnOs(architectures = "aarch64")
-    class MySQL_8_0_19 extends JdbcCompatibilityTests {
+    class MySQL_8_0_19 extends JdbcServerTests {
 
         MySQL_8_0_19() {
             super("mysql:8.0.19", MYSQL_CONNECTOR_J);
@@ -314,7 +313,7 @@ class JdbcIntegrationTest {
     @DisplayName("MySQL 8.0.11 (MariaDB Connector/J)")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
     @DisabledOnOs(architectures = "aarch64")
-    class MySQL_8_0_11__MariaDB_Connector_J extends JdbcCompatibilityTests {
+    class MySQL_8_0_11__MariaDB_Connector_J extends JdbcServerTests {
 
         MySQL_8_0_11__MariaDB_Connector_J() {
             super("mysql:8.0.11", MARIADB_CONNECTOR_J);
@@ -325,7 +324,7 @@ class JdbcIntegrationTest {
     @DisplayName("MySQL 8.0.19 (for 8.0.11 on ARM; MariaDB Connector/J)")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
     @EnabledOnOs(architectures = "aarch64")
-    class MySQL_8_0_19__MariaDB_Connector_J extends JdbcCompatibilityTests {
+    class MySQL_8_0_19__MariaDB_Connector_J extends JdbcServerTests {
 
         MySQL_8_0_19__MariaDB_Connector_J() {
             super("mysql:8.0.19", MARIADB_CONNECTOR_J);
@@ -365,7 +364,7 @@ class JdbcIntegrationTest {
     @Nested
     @DisplayName("MySQL 9.0.0 (MySQL Connector/J)")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
-    class MySQL_9_0_0 extends JdbcCompatibilityTests {
+    class MySQL_9_0_0 extends JdbcServerTests {
 
         MySQL_9_0_0() {
             super("mysql:9.0.0", MYSQL_CONNECTOR_J);
@@ -375,7 +374,7 @@ class JdbcIntegrationTest {
     @Nested
     @DisplayName("MySQL 9.0.0 (MariaDB Connector/J)")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
-    class MySQL_9_0_0__MariaDB_Connector_J extends JdbcCompatibilityTests {
+    class MySQL_9_0_0__MariaDB_Connector_J extends JdbcServerTests {
 
         MySQL_9_0_0__MariaDB_Connector_J() {
             super("mysql:9.0.0", MARIADB_CONNECTOR_J);
@@ -415,7 +414,7 @@ class JdbcIntegrationTest {
     @Nested
     @DisplayName("MySQL 26.7.0 (MySQL Connector/J)")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
-    class MySQL_26_7_0 extends JdbcCompatibilityTests {
+    class MySQL_26_7_0 extends JdbcServerTests {
 
         MySQL_26_7_0() {
             super("mysql:26.7.0", MYSQL_CONNECTOR_J);
@@ -425,7 +424,7 @@ class JdbcIntegrationTest {
     @Nested
     @DisplayName("MySQL 26.7.0 (MariaDB Connector/J)")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
-    class MySQL_26_7_0__MariaDB_Connector_J extends JdbcCompatibilityTests {
+    class MySQL_26_7_0__MariaDB_Connector_J extends JdbcServerTests {
 
         MySQL_26_7_0__MariaDB_Connector_J() {
             super("mysql:26.7.0", MARIADB_CONNECTOR_J);

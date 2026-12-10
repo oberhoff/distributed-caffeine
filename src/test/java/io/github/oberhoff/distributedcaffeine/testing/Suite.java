@@ -49,8 +49,10 @@ public @interface Suite {
         STORE_CONTRACT(true),
         /** The change feed contract. */
         CHANGE_FEED_CONTRACT(true),
-        /** The core, distribution, recovery and Caffeine parity suites. */
+        /** The core, distribution and recovery suites. */
         CORE(true),
+        /** The Caffeine parity suite. */
+        PARITY(true),
         /** The property test. */
         PROPERTY(true),
         /** The adapter's own tests on a single server: schema, formats, connections, restarts. */

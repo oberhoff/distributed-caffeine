@@ -20,6 +20,7 @@ import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
+import io.lettuce.core.cluster.api.sync.RedisClusterCommands;
 import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Nested;
@@ -27,12 +28,15 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.time.Duration;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * The suites on a primary, a replica and Sentinel of one Redis or Valkey image (the subclass names it): the topology
- * is started with the class and stopped after its suites.
+ * The suites on a primary, a replica and Sentinel of one Redis or Valkey image (the subclass names it): the storage
+ * and change feed contracts through each client library's Sentinel support, the outages and the failover. The
+ * topology is started with the class and stopped after its suites.
  *
  * @author Andreas Oberhoff
  */
@@ -81,6 +85,105 @@ abstract class RedisSentinelTests {
             redisson.shutdown();
             jedis.close();
             lettuce.shutdown();
+        }
+    }
+
+    @Nested
+    class StoreContract extends RedisStoreContractTest {
+
+        @Override
+        protected RedisClusterCommands<String, String> admin() {
+            return sentinel.primaryCommands();
+        }
+
+        @Override
+        protected RedisDriver driver() {
+            return LettuceRedis.of(sentinel.client);
+        }
+    }
+
+    @Nested
+    class ChangeFeedContract extends RedisChangeFeedContractTest {
+
+        @Override
+        protected RedisOutage.Client clientTimingOutAfter(Duration timeout) {
+            return sentinel.ownClient(RedisOutage.Library.LETTUCE, timeout);
+        }
+
+        @Override
+        protected RedisClusterCommands<String, String> admin() {
+            return sentinel.primaryCommands();
+        }
+
+        @Override
+        protected RedisDriver driver() {
+            return LettuceRedis.of(sentinel.client);
+        }
+    }
+
+    @Nested
+    class JedisStoreContract extends RedisStoreContractTest {
+
+        @Override
+        protected RedisClusterCommands<String, String> admin() {
+            return sentinel.primaryCommands();
+        }
+
+        @Override
+        protected RedisDriver driver() {
+            return JedisRedis.of(sentinel.jedis);
+        }
+    }
+
+    @Nested
+    class JedisChangeFeedContract extends RedisChangeFeedContractTest {
+
+        @Override
+        protected RedisOutage.Client clientTimingOutAfter(Duration timeout) {
+            return sentinel.ownClient(RedisOutage.Library.JEDIS, timeout);
+        }
+
+        @Override
+        protected RedisClusterCommands<String, String> admin() {
+            return sentinel.primaryCommands();
+        }
+
+        @Override
+        protected RedisDriver driver() {
+            return JedisRedis.of(sentinel.jedis);
+        }
+    }
+
+    @Nested
+    class RedissonStoreContract extends RedisStoreContractTest {
+
+        @Override
+        protected RedisClusterCommands<String, String> admin() {
+            return sentinel.primaryCommands();
+        }
+
+        @Override
+        protected RedisDriver driver() {
+            return RedissonRedis.of(sentinel.redisson);
+        }
+    }
+
+    @Nested
+    class RedissonChangeFeedContract extends RedisChangeFeedContractTest {
+
+        @Override
+        protected RedisOutage.Client clientTimingOutAfter(Duration timeout) {
+            return sentinel.ownClient(RedisOutage.Library.REDISSON, timeout);
+        }
+
+        @Override
+        protected RedisClusterCommands<String, String> admin() {
+            return sentinel.primaryCommands();
+        }
+
+        @Override
+        protected RedisDriver driver() {
+            return RedissonRedis.of(sentinel.redisson);
         }
     }
 
