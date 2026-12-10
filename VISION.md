@@ -256,7 +256,8 @@ young/old checks do. A row leaves the table once fixed and not seen for a month;
   (`PostgresListener.observe`): if it recurs, it tells whether PostgreSQL sent the notification and our session lost
   it, or none arrived. Green on both versions in the rerun (2026-12-09), and looped close to the nightly's conditions
   (`ci-like-loop.sh`: JDK 17, the JVM told 4 CPUs, the host's other cores busy) on 2026-12-09 for 5 h: 349 runs each
-  on 9 and 12 latest, all green.
+  on 9 and 12 latest, all green; again overnight 2026-12-09/10 on develop a7b169d (the heartbeat's exact versions
+  and the reset of the invalidateAll high-water mark in a gap among its changes) for 6 h: 238 runs each, all green.
 - **MySQL 26 latest, `CaffeineParity`** (nightly 2026-11-23, run 45136195621): seeds 7 and 8 lost a key after a
   conditional write; green on rerun, not reproduced locally in 7 runs on the same 26.10.0 image with JDK 25. Read on
   2026-12-08: both failures followed a refresh in flight (`refresh(c)` in the async variant, `refreshAll([b, a])` a
@@ -281,8 +282,12 @@ young/old checks do. A row leaves the table once fixed and not seen for a month;
   outage test's failure out within 40 runs, see History). The failing nightly ran code from before 2026-12-04's
   heartbeat rule (two failed beats count as a missed one), which may cover the second way above: a cache left on a
   node that answers reads but takes no writes (not shown for this test). Looped again on 2026-12-09 close to the
-  nightly's conditions (`ci-like-loop.sh`, beside the PostgreSQL seed-4 loop): 349 runs green. If it recurs: the
-  failure's data first.
+  nightly's conditions (`ci-like-loop.sh`, beside the PostgreSQL seed-4 loop): 349 runs green, and overnight
+  2026-12-09/10 on develop a7b169d for 6 h: 238 runs green. That develop also closed a path for the first way above:
+  a reader whose stream position stood above a stream gone back in a failover resumed silently, skipping the new
+  primary's entries until their numbers passed its position (`RedisFeed` now repositions and reports a gap), which
+  the heartbeat could miss while other instances' beats at larger versions arrived (now only the own beat's exact
+  version counts). Not shown to be this failure's cause. If it recurs: the failure's data first.
   The same night's MongoDB 4 and 6 three-node jobs failed before any test, Maven Central not answering for
   `central-publishing-maven-plugin`.
 - **MongoDB 9.0.4 three-node, `without_a_majority_writes_fail_within_the_timeout_and_resume_once_it_is_back`**
@@ -7637,7 +7642,7 @@ fails there first.
 
 | Assumption | Broken by | Fault (where) | Injected |
 |---|---|---|---|
-| One history per key: the commands and the reader see the same writes | two writable primaries (split brain, a demoted primary still taking writes) | the split: an instance's reader on the other primary (`InternalPropertyTest`, every deterministic run; `InternalSimulationTest`) | yes |
+| One history per key: the commands and the reader see the same writes | two writable primaries (split brain, a demoted primary still taking writes) | the split: an instance's reader on the other primary (`InternalPropertyTest`, every deterministic run; `InternalSimulationTest`) | in the model; on a real store not yet: planned in the real-failover tests (`RedisFailoverTests` on Sentinel and Cluster: an instance left reading the old primary goes silent within about two beats, then a gap). The conformance test of the own beats runs on single servers only, as it injects no failover |
 | A key's versions only grow | a failover losing writes onto a primary whose clock or sequence stands behind | versions reused (`reuseVersion`), a failover setting the sequence back (`InternalPropertyTest` failover, `InternalStoreProfileTest`) | yes |
 | What was announced stays in the store | a failover losing acknowledged writes | the failover (`InternalPropertyTest`, `InternalStoreProfileTest`) | yes |
 | A feed delivers every write once, per key in order | lost, duplicated, delayed or reordered messages; a silent feed | the delivery faults and drops (`InternalPropertyTest`, `InMemoryDatabase#setDropProbability`) | yes |
@@ -9187,7 +9192,9 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
   mutation (the old rule, no second beat, a refused beat counted at its proposal, the arrivals cleared after the beat,
   beats compacted or dropped). A Lincheck scenario of the echo racing its tick was tried and left out: model checking
   switches no thread inside the arrivals' set, so it could not fail the clearing mutation, which the unit test with
-  the echo inside the beat does;
+  the echo inside the beat does. Against real stores: a conformance test that every instance receives its own beats at
+  the versions its writes reported, looped overnight 2026-12-09/10 (`ci-like-loop.sh`, 6 h) on PostgreSQL 12 and
+  Redis 6.2.0, 238 runs each, all green;
 - **built 2026-10-29 with 6b(2)** (a polled instance cleared on every poll of the overlap, see there): an
   `invalidateAll` not cleared twice by its own echo (recorded 2026-10-29): the sending instance clears its L1
   before the call returns, and clears it again when the control row's message comes back (`apply` does not tell
