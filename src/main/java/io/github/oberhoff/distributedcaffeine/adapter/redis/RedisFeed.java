@@ -355,7 +355,29 @@ final class RedisFeed {
         // the first resume after a loss opens a new connection, as does one from a subscription that is not lost
         // (its heartbeat suspects the reader silent); a lost subscription then starts again from the stream's position
         void resume(Registration registration) {
+            boolean lost;
+            synchronized (this) {
+                lost = registration.lost;
+            }
+            // suspected silent: its position kept, unless the stream went back behind it (a failover that lost the
+            // tail onto a server whose clock is behind, with no read failing, as behind a proxy; another primary),
+            // where every later entry comes at or below it and the read after it would return none until the
+            // server's clock passed it. Then from the stream's position, with a gap for what was lost. Looked at
+            // before the connection is replaced, and the position moved in the same step: the read the replaced
+            // connection fails starts the next one at once, from the position then (found 2026-12-10: it started
+            // from the old one, ahead, before the stream's was set, and kept the cache degraded). A store not
+            // answering keeps the position, as before, so that the reader still starts for the others on it; the
+            // next silence looks again
+            RedisFeed.@Nullable Position now = null;
+            if (!lost) {
+                try {
+                    now = registration.store.position();
+                } catch (RuntimeException e) {
+                    now = null;
+                }
+            }
             boolean reposition;
+            boolean behind = false;
             RedisStreamReader replaced = null;
             synchronized (this) {
                 if (ended) {
@@ -368,41 +390,25 @@ final class RedisFeed {
                 }
                 registration.generation = generation;
                 reposition = registration.lost;
+                if (!reposition && now != null && after(registration.position.id(), now.id())) {
+                    registration.position = now;
+                    behind = true;
+                }
             }
             if (replaced != null) {
                 // fails the read waiting on it, which is then taken for no loss (another generation)
                 replaced.close();
             }
             if (reposition) {
-                // outside the lock: a round trip, through the cache's own session; throws if the store cannot answer
-                RedisFeed.Position now = registration.store.position();
+                // lost: not delivered to until repositioned, so no read starts from the old position. Outside the
+                // lock: a round trip, through the cache's own session; throws if the store cannot answer
+                RedisFeed.Position at = registration.store.position();
                 synchronized (this) {
-                    registration.position = now;
+                    registration.position = at;
                     registration.lost = false;
                 }
-            } else {
-                // suspected silent: its position kept, unless the stream went back behind it (a failover that lost
-                // the tail onto a server whose clock is behind, with no read failing, as behind a proxy; another
-                // primary), where every later entry comes at or below it and the read after it would return none
-                // until the server's clock passed it. Then from the stream's position, with a gap for what was lost.
-                // A store not answering keeps the position, as before, so that the reader still starts for the
-                // others on it; the next silence looks again
-                RedisFeed.@Nullable Position now;
-                try {
-                    now = registration.store.position();
-                } catch (RuntimeException e) {
-                    now = null;
-                }
-                boolean behind = false;
-                synchronized (this) {
-                    if (now != null && after(registration.position.id(), now.id())) {
-                        registration.position = now;
-                        behind = true;
-                    }
-                }
-                if (behind) {
-                    registration.listener.onGap();
-                }
+            } else if (behind) {
+                registration.listener.onGap();
             }
             read();
         }
