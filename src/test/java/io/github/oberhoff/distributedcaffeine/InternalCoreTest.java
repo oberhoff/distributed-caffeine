@@ -709,9 +709,17 @@ public class InternalCoreTest {
         return cache;
     }
 
-    private static void awaitGone(DistributedCache<String, String> cache) {
+    private void awaitGone(DistributedCache<String, String> cache) {
         await(() -> cache.distributedPolicy().store().get("k") == null);
-        pause(300); // the expiry's messages delivered
+        settle(); // the expiry's messages delivered
+    }
+
+    // every write's message delivered and applied: the store's barrier (a feed delivers in order behind it), then every
+    // cache tracked quiescent. Not a fixed pause: a sharded MongoDB cluster releases a change only once every shard has
+    // reported a later time, an idle one by its no-op every second, so 300 ms fell short there (found 2026-12-10)
+    private void settle() {
+        await(() -> backend.isIdle() && closeables.stream().allMatch(closeable ->
+                !(closeable instanceof InternalDistributedCache<?, ?> cache) || cache.core.isQuiescent()));
     }
 
     @Test
@@ -1023,7 +1031,8 @@ public class InternalCoreTest {
         DistributedCache<String, String> holder = deciding(recording(calls, LONG));
         DistributedCache<String, String> other = deciding(recording(calls, LONG));
         holder.put("k", "1");
-        pause(300);
+        settle(); // its message delivered to the other
+        pause(300); // and aged, so that what is left shows to be less than the whole
         holder.put("k", "2");
         other.put("k", "3");
         other.put("new", "n");

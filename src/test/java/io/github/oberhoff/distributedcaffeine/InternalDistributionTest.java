@@ -109,8 +109,13 @@ public class InternalDistributionTest {
         return value == null ? null : value.value();
     }
 
-    private static void settle() {
-        pause(300);
+    // every write's message delivered and applied: the store's barrier (a feed delivers in order behind it), then every
+    // cache tracked quiescent. Not a fixed pause: a sharded MongoDB cluster releases a change only once every shard has
+    // reported a later time, an idle one by its no-op every second, so 300 ms fell short there (found 2026-12-10, the
+    // first nightly running these suites on sharded clusters)
+    private void settle() {
+        await(() -> backend.isIdle() && closeables.stream().allMatch(closeable ->
+                !(closeable instanceof InternalDistributedCache<?, ?> cache) || cache.core.isQuiescent()));
     }
 
     @Test
@@ -171,7 +176,8 @@ public class InternalDistributionTest {
         faults.pauseDelivery();
         holder.put("k", "v3");
         release.countDown();
-        settle();
+        // the population read completed; not settle(), which waits for the delivery held back here
+        await(((InternalDistributedCache<?, ?>) holder).core::isQuiescent);
 
         assertThat(held(holder, "k")).isEqualTo("v3");
         faults.resumeDelivery();

@@ -45,6 +45,7 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static java.util.Objects.requireNonNull;
@@ -216,6 +217,65 @@ abstract class JdbcAdapterTest {
         }
         await(() -> cache.distributedPolicy().synchronizationState() == SynchronizationState.SYNCHRONIZED);
         cache.put("k", "v");
+    }
+
+    // polls reaching a read-only server once the cache runs, while its writes reach the primary, as a
+    // read/write-splitting proxy (ProxySQL, MaxScale) sends plain SELECTs to a replica, whose rows show late and would be
+    // missed for good (JdbcStore#requireWritable): the cache is degraded instead, and back in step once the polls reach
+    // the primary again
+    @Test
+    void polls_reaching_a_read_only_server_degrade_the_cache_until_they_reach_the_primary() {
+        AtomicBoolean replica = new AtomicBoolean();
+        DistributedCache<String, String> cache = DistributedCaffeine.<String, String>newBuilder(
+                        JdbcTestDatabase.adapter(pollsOnReplica(replica), table, JdbcTestDatabase.DEFAULT_DISCRIMINATOR))
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1)).withMaximumSize(1_000)
+                        .withPollInterval(Duration.ofMillis(50)))
+                .build();
+        closeables.add(cache);
+        cache.put("k", "v");
+        assertThat(cache.distributedPolicy().synchronizationState()).isEqualTo(SynchronizationState.SYNCHRONIZED);
+
+        replica.set(true);
+        await(() -> cache.distributedPolicy().synchronizationState() == SynchronizationState.DEGRADED);
+        cache.put("k", "written meanwhile"); // the writes still reach the primary
+        replica.set(false);
+        await(() -> cache.distributedPolicy().synchronizationState() == SynchronizationState.SYNCHRONIZED);
+        assertThat(cache.getIfPresent("k")).isEqualTo("written meanwhile");
+    }
+
+    // the test database's data source, its polls answered as by a replica while the flag is set: a poll's reading of
+    // read_only (the last row of its one statement) answers 1, everything else reaches the server as it is
+    private static DataSource pollsOnReplica(AtomicBoolean replica) {
+        DataSource real = JdbcTestDatabase.dataSource();
+        return (DataSource) Proxy.newProxyInstance(DataSource.class.getClassLoader(), new Class<?>[]{DataSource.class},
+                (proxy, method, arguments) -> {
+                    Object result;
+                    try {
+                        result = method.invoke(real, arguments);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                    if (!(result instanceof Connection connection)) {
+                        return result;
+                    }
+                    return Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[]{Connection.class},
+                            (connectionProxy, connectionMethod, connectionArguments) -> {
+                                Object[] passed = connectionArguments;
+                                if (replica.get() && connectionMethod.getName().equals("prepareStatement")
+                                        && passed != null && passed[0] instanceof String sql
+                                        && sql.contains("UNION ALL") && sql.contains("@@read_only")) {
+                                    passed = passed.clone();
+                                    passed[0] = sql.replace("CAST(@@read_only AS CHAR)", "'1'");
+                                }
+                                try {
+                                    return connectionMethod.invoke(connection, passed);
+                                } catch (InvocationTargetException e) {
+                                    throw e.getCause();
+                                }
+                            });
+                });
     }
 
     @Test

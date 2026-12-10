@@ -83,6 +83,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 @Timeout(300)
 public class CaffeineParityTest {
 
+    // the description of the step inducing a gap (background), which never runs with its delivery held
+    private static final String GAP = "[a gap]";
     private static final int STEPS = 150;
     private static final int SEEDS = Integer.getInteger("parity.seeds", 12); // more: -Dparity.seeds=100
     // "nul" loads null, "err" fails to load
@@ -818,6 +820,16 @@ public class CaffeineParityTest {
                 }
                 Operation operation = drawn.get(random.nextInt(drawn.size()));
                 Named named = operation.draw.apply(random);
+                if (named.description.equals(GAP)) {
+                    // a gap waits until the instance has counted it, which a held delivery would never let happen
+                    // (found 2026-12-10: every policy variant on a feed profile hung there): it holds nothing, and a
+                    // delivery still held from the step before goes on first
+                    hold = false;
+                    if (held) {
+                        java.util.Objects.requireNonNull(backend.inMemory()).resumeDelivery();
+                        held = false;
+                    }
+                }
                 DistributedSide instance = instances.get(random.nextInt(instances.size()));
                 history.add((instances.size() > 1 ? "instance " + instances.indexOf(instance) + ": " : "")
                         + (hold ? "[delivery held] " : "") + named.description);
@@ -877,7 +889,7 @@ public class CaffeineParityTest {
                                 }
                                 return null;
                             })),
-                    global("background.gap", random -> new Named("[a gap]", side -> {
+                    global("background.gap", random -> new Named(GAP, side -> {
                         if (side instanceof DistributedSide distributed && reportsGaps()) {
                             // until the instance has reported it: induced, a gap may be reported a poll later, then in
                             // the middle of a later step, whose atomic operation decides again (its function counted

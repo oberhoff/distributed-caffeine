@@ -49,6 +49,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
@@ -401,35 +402,61 @@ abstract class PostgresAdapterTest {
         DistributedCache<String, String> updating =
                 cache(builder -> builder.withDistributionMode(DistributionMode.UPDATE));
         DistributedCache<String, String> invalidating = cache(Function.identity());
-        for (int round = 0; round < 30; round++) {
-            String prefix = "round " + round + ", write ";
-            writer.put("k", prefix + "before");
-            // both holding it (its message arrives asynchronously, after the previous round's value)
-            await(() -> (prefix + "before").equals(updating.getIfPresent("k")));
-            await(() -> (prefix + "before").equals(invalidating.getIfPresent("k")));
+        // what the listening session did in the round (its connections, each notification and its sender), for a
+        // failure to tell whether PostgreSQL sent the write's notification and it was lost here, or none arrived
+        List<String> trace = new CopyOnWriteArrayList<>();
+        PostgresListener.observe(database.listener, event -> trace.add(System.nanoTime() / 1_000 + " " + event));
+        try {
+            for (int round = 0; round < 30; round++) {
+                trace.clear();
+                aroundAReconnect(round, writer, updating, invalidating, trace);
+            }
+        } finally {
+            PostgresListener.observe(database.listener, null);
+        }
+    }
 
-            AtomicBoolean writing = new AtomicBoolean(true);
-            Thread writes = new Thread(() -> {
-                for (int i = 0; writing.get(); i++) {
-                    writer.put("k", prefix + i);
-                }
-            });
-            writes.start();
-            pause(round % 10 * 3L); // the break at varying moments of the writes
-            database.terminateListeners();
-            pause(50); // writes go on through the loss, the reconnect and the check after the gap
-            writing.set(false);
-            writes.join();
+    private void aroundAReconnect(int round, DistributedCache<String, String> writer,
+                                  DistributedCache<String, String> updating,
+                                  DistributedCache<String, String> invalidating, List<String> trace)
+            throws InterruptedException {
+        String prefix = "round " + round + ", write ";
+        writer.put("k", prefix + "before");
+        // both holding it (its message arrives asynchronously, after the previous round's value)
+        await(() -> (prefix + "before").equals(updating.getIfPresent("k")));
+        await(() -> (prefix + "before").equals(invalidating.getIfPresent("k")));
 
-            String last = requireNonNull(writer.distributedPolicy().store().get("k")).value();
+        AtomicBoolean writing = new AtomicBoolean(true);
+        Thread writes = new Thread(() -> {
+            for (int i = 0; writing.get(); i++) {
+                writer.put("k", prefix + i);
+            }
+        });
+        writes.start();
+        pause(round % 10 * 3L); // the break at varying moments of the writes
+        database.terminateListeners();
+        pause(50); // writes go on through the loss, the reconnect and the check after the gap
+        writing.set(false);
+        writes.join();
+
+        var row = requireNonNull(writer.distributedPolicy().store().get("k"));
+        String last = row.value();
+        try {
             // the updating one holds the last value; the invalidating one holds it or nothing, never an older one
             await(() -> last.equals(updating.getIfPresent("k")));
             await(() -> {
                 String held = invalidating.policy().getIfPresentQuietly("k");
                 return held == null || held.equals(last);
             });
-            assertThat(updating.getIfPresent("k")).as(prefix + "last").isEqualTo(last);
+        } catch (AssertionError e) {
+            throw new AssertionError(prefix + "last: the store holds " + row + "; the updating one holds "
+                    + updating.policy().getIfPresentQuietly("k") + ", the invalidating one "
+                    + invalidating.policy().getIfPresentQuietly("k") + "; the updating one is "
+                    + updating.distributedPolicy().synchronizationState() + " with " + updating.distributedStats()
+                    + "; the listening session:\n"
+                    + String.join("\n", trace), e);
         }
+        assertThat(updating.getIfPresent("k")).as(prefix + "last").isEqualTo(last);
     }
 
     // schema

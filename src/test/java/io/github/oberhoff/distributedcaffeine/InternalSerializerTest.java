@@ -21,11 +21,14 @@ import io.github.oberhoff.distributedcaffeine.serializer.JacksonSerializer;
 import io.github.oberhoff.distributedcaffeine.serializer.Serializer;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
+import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
+import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -57,6 +60,45 @@ class InternalSerializerTest {
 
         assertThat(bytes).isEqualTo("ü€𝄞".getBytes(StandardCharsets.UTF_8));
         assertThat(serializer.deserialize(bytes)).isEqualTo("ü€𝄞");
+    }
+
+    // a lone surrogate (half of a character, as text cut inside an emoji has) has no UTF-8 form: String#getBytes
+    // replaces it with '?', so the instance that put the value would hold the original and every other one read
+    // another, for good. Refused instead, as a value its serializer cannot write is
+    @Test
+    void text_that_utf8_cannot_carry_is_refused_rather_than_changed() {
+        InternalSerializer<String> serializer = InternalSerializer.of(StringSerializer.ofString());
+
+        for (String text : List.of("cut \uD83D", "\uDE00 cut", "a\uD83Db", "\uDE00\uD83D")) {
+            assertThatThrownBy(() -> serializer.serialize(text))
+                    .isInstanceOf(InternalSerializer.SerializationException.class)
+                    .hasMessageContaining("surrogate");
+        }
+        // a whole character of two surrogates is fine
+        assertThat(serializer.deserialize(serializer.serialize("ok 😀"))).isEqualTo("ok 😀");
+    }
+
+    // at the cache: the put of such text fails, and neither the instance that tried nor another holds anything
+    @Test
+    void a_put_of_text_utf8_cannot_carry_fails_and_leaves_nothing_held() {
+        InMemoryDatabase database = new InMemoryDatabase(StoreProfile.POSTGRESQL);
+        try (DistributedCache<String, String> writer = cache(database);
+             DistributedCache<String, String> other = cache(database)) {
+            assertThatThrownBy(() -> writer.put("k", "cut \uD83D"))
+                    .isInstanceOf(InternalSerializer.SerializationException.class);
+
+            assertThat(writer.policy().getIfPresentQuietly("k")).isNull();
+            assertThat(writer.getIfPresent("k")).isNull();
+            assertThat(other.getIfPresent("k")).isNull();
+        }
+    }
+
+    private static DistributedCache<String, String> cache(InMemoryDatabase database) {
+        return DistributedCaffeine.<String, String>newBuilder(settings -> database.openStore("cache"))
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1)))
+                .build();
     }
 
     @Test
