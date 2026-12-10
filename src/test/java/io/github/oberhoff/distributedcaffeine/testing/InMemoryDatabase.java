@@ -484,6 +484,18 @@ public final class InMemoryDatabase {
     }
 
     /**
+     * Has the change scans (the polls) see the rows as they were the given time ago: a replica behind a
+     * read/write-splitting proxy (ProxySQL, MaxScale), which sends the polls' plain {@code SELECT}s there, showing a
+     * row late, stamped at the primary's time. The lag holds until changed, as a replica's does not drop between two
+     * polls.
+     *
+     * @param lag the lag, zero for none
+     */
+    public void setScanLag(Duration lag) {
+        faults.scanLagNanos = lag.toNanos();
+    }
+
+    /**
      * Delays writes between taking their time and becoming visible, as a real store takes a write's time when the
      * statement runs and makes it visible at commit: a delayed write gets the write time of its start, waits a random
      * duration up to the given one outside the table's monitor, and is applied then.
@@ -621,6 +633,7 @@ public final class InMemoryDatabase {
         volatile boolean down;
         volatile boolean paused;
         volatile boolean pollsFailing;
+        volatile long scanLagNanos;
         volatile double duplicateProbability;
         volatile boolean reorderAcrossKeys;
         volatile long maxDelayNanos;

@@ -143,17 +143,26 @@ public record StoreProfile(String name, Versioning versioning, Changes changes, 
         PER_ROW
     }
 
+    // the allowance every adapter declares (Store#clockAllowance's default): each store's time is a wall clock
+    // (PostgreSQL's now(), MongoDB's $$NOW, Redis's TIME, MariaDB's and MySQL's UTC_TIMESTAMP(6)), which NTP may step
+    // back; the profiles step back as far as that allowance covers beyond their resolution
+    private static final Duration ADAPTERS_ALLOWANCE = Duration.ofMillis(10);
+
+    private static Duration stepBack(Clock clock) {
+        return ADAPTERS_ALLOWANCE.minus(clock.resolution());
+    }
+
     /**
      * Generic JDBC: conditional writes at the proposed versions, polled through its scan.
      */
     public static final StoreProfile JDBC = new StoreProfile("jdbc", Versioning.CONDITIONAL, Changes.SCAN,
-            Clock.MICROS, Duration.ZERO, true, Batch.PER_ROW, false, false, false, false);
+            Clock.MICROS, stepBack(Clock.MICROS), true, Batch.PER_ROW, false, false, false, false);
 
     /**
      * PostgreSQL: versions of its own, assigned on every write, a feed in commit order.
      */
     public static final StoreProfile POSTGRESQL = new StoreProfile("postgresql", Versioning.ASSIGNING_OWN,
-            Changes.FEED, Clock.MICROS, Duration.ZERO, true, Batch.ATOMIC, false, false, false, false);
+            Changes.FEED, Clock.MICROS, stepBack(Clock.MICROS), true, Batch.ATOMIC, false, false, false, false);
 
     /**
      * MongoDB: single writes assigned in the core's domain, batches conditional and per document, reads document by
@@ -161,14 +170,14 @@ public record StoreProfile(String name, Versioning versioning, Changes changes, 
      * purged row leaves a tombstone.
      */
     public static final StoreProfile MONGODB = new StoreProfile("mongodb", Versioning.MIXED, Changes.FEED,
-            Clock.MILLIS, Duration.ZERO, false, Batch.PER_ROW, true, true, false, false);
+            Clock.MILLIS, stepBack(Clock.MILLIS), false, Batch.PER_ROW, true, true, false, false);
 
     /**
      * Redis / Valkey: every write assigned in the core's domain by a script, atomic scripts, asynchronous replication
      * (a failover can lose writes).
      */
     public static final StoreProfile REDIS = new StoreProfile("redis", Versioning.ASSIGNING_SHARED, Changes.FEED,
-            Clock.MICROS, Duration.ZERO, true, Batch.ATOMIC, true, false, false, false);
+            Clock.MICROS, stepBack(Clock.MICROS), true, Batch.ATOMIC, true, false, false, false);
 
     /**
      * Hostile: Redis with {@code maxmemory} and an eviction policy, deleting rows silently, and pub/sub losing

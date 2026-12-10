@@ -38,6 +38,7 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -491,7 +492,7 @@ final class InMemoryTable {
         long now = database.nowMicros();
         long micros = within.toNanos() / 1_000;
         List<Change> changes = new ArrayList<>();
-        rows.forEach((hash, row) -> {
+        lagged().forEach((hash, row) -> {
             // the control row whatever its write time (ChangeScan)
             if (now - row.writeTimeMicros <= micros || hash.equals(Store.CONTROL_HASH)) {
                 changes.add(new Change(switch (row.state) {
@@ -502,6 +503,29 @@ final class InMemoryTable {
             }
         });
         return changes;
+    }
+
+    // the rows as a scan sees them: as they are, or, under a scan lag (InMemoryDatabase#setScanLag), as they were
+    // that long ago, the journal's later changes undone in a copy
+    private Map<String, StoredRow> lagged() {
+        long lag = database.faults.scanLagNanos;
+        if (lag <= 0) {
+            return rows;
+        }
+        long since = database.nanoTime() - lag;
+        Map<String, StoredRow> view = new HashMap<>(rows);
+        for (Iterator<Undo> undos = journal.descendingIterator(); undos.hasNext(); ) {
+            Undo undo = undos.next();
+            if (undo.nanoTime < since) {
+                break;
+            }
+            if (undo.previous == null) {
+                view.remove(undo.hash);
+            } else {
+                view.put(undo.hash, undo.previous);
+            }
+        }
+        return view;
     }
 
     // faults: a failover undoing the changes since a time, an eviction

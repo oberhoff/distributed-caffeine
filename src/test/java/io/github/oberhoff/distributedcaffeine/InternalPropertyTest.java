@@ -49,6 +49,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -206,6 +207,11 @@ public class InternalPropertyTest {
     // them, draw versions at or below the lost ones, which the instances heard. What the store lost is taken as lost:
     // the source follows the store (as for reuseVersion), and the oracles ask the instances to agree with it
     private Random failovers = new Random(0);
+    // until when (simulated nanoTime) the store's clock may stand behind a cut-off written before a failover onto a
+    // clock behind (see failover): a write confirmed until then may be stamped before it and hidden for good, and its
+    // row purged as any hidden row, the miss accepted
+    private long behindUntil = Long.MIN_VALUE;
+    private final Set<String> confirmedWhileBehind = new HashSet<>();
     private static final Duration SPLIT_HELD = Duration.ofSeconds(30);
 
     // a backend's event (PropertyBackend#observe) with the keys' hashes named: "WRITTEN|hash|7" as "WRITTEN k3 @7"
@@ -424,6 +430,8 @@ public class InternalPropertyTest {
         // randoms of their own, so that the other choices of a seed stay as they were
         splits = new Random(~seed * 17);
         failovers = new Random(~seed * 23);
+        behindUntil = Long.MIN_VALUE;
+        confirmedWhileBehind.clear();
         Random skew = new Random(~seed);
         for (String label : List.of("plain", "populated", "async")) {
             long millis = SKEWS[skew.nextInt(SKEWS.length)];
@@ -728,7 +736,7 @@ public class InternalPropertyTest {
                 retry(() -> cache.distributedPolicy().store().invalidateAllBeforeMark(requireNonNull(mark.get())));
                 trace("refill " + fill);
                 confirmed.clear();
-                confirmed.putAll(fill);
+                fill.forEach(this::confirmed);
             });
             return;
         }
@@ -759,7 +767,7 @@ public class InternalPropertyTest {
                 Map<String, String> values = Map.of(key(key), token(key), key(other), token(other));
                 values.forEach(this::setSource);
                 retry(() -> cache.putAll(values));
-                confirmed.putAll(values);
+                values.forEach(this::confirmed);
             });
             return;
         }
@@ -769,7 +777,7 @@ public class InternalPropertyTest {
                 String token = token(key);
                 setSource(k, token);
                 retry(() -> cache.put(k, token));
-                confirmed.put(k, token);
+                confirmed(k, token);
             } else if (choice < 0.70) {
                 // the source changes or loses the record, the cache is told by an invalidation
                 if (random.nextBoolean()) {
@@ -792,7 +800,7 @@ public class InternalPropertyTest {
                     setSource(k, token);
                     return token;
                 }));
-                confirmed.put(k, token);
+                confirmed(k, token);
             } else {
                 setSource(k, null);
                 retry(() -> cache.asMap().remove(k));
@@ -1040,7 +1048,10 @@ public class InternalPropertyTest {
                 violations.add("freshness: the store holds " + inStore + " for " + k + ", the source " + inSource);
             }
             String written = confirmed.get(k);
-            if (!pruning && !ageing && !expiring && written != null && !written.equals(inStore)) {
+            // a write stamped before a cut-off the store's clock stood behind (a failover onto a clock behind) is
+            // hidden for good: the miss accepted, as for a write racing an invalidateAll (VISION.md, "The clock")
+            boolean hiddenByCutoff = inStore == null && confirmedWhileBehind.contains(k);
+            if (!pruning && !ageing && !expiring && written != null && !written.equals(inStore) && !hiddenByCutoff) {
                 violations.add("presence: the store holds " + inStore + " for " + k + ", the last confirmed write "
                         + written);
             }
@@ -1089,7 +1100,18 @@ public class InternalPropertyTest {
                 token.getBytes(StandardCharsets.UTF_8))) {
             trace("FAULT version of " + k + " reused for " + token);
             setSource(k, token);
-            confirmed.put(k, token);
+            confirmed(k, token);
+        }
+    }
+
+    // a write confirmed: the store must keep it, unless a failover loses it (see failover) or a cut-off the store's
+    // clock stands behind hides it (behindUntil)
+    private void confirmed(String k, String token) {
+        confirmed.put(k, token);
+        if (simulation != null && simulation.nanoTime() <= behindUntil) {
+            confirmedWhileBehind.add(k);
+        } else {
+            confirmedWhileBehind.remove(k);
         }
     }
 
@@ -1102,8 +1124,19 @@ public class InternalPropertyTest {
         }
         boolean sequenceBack = profile.versioning() == StoreProfile.Versioning.ASSIGNING_OWN;
         Duration window = Duration.ofMillis(1L + random.nextInt(10));
-        trace("FAULT failover losing " + window.toMillis() + " ms" + (sequenceBack ? ", sequence set back" : ""));
+        // the new primary's clock behind the old one's by more than the store's allowance (a failover is not an NTP
+        // step, and nothing bounds it): beyond what the allowance covers, where the documented residual is the only
+        // damage allowed (VISION.md, "The clock": a write just after an invalidateAll stamped before it, hidden)
+        Duration behind = random.nextDouble() < 0.3
+                ? profile.clockAllowance().plus(Duration.ofMillis(1L + random.nextInt(200)))
+                : Duration.ZERO;
+        trace("FAULT failover losing " + window.toMillis() + " ms" + (sequenceBack ? ", sequence set back" : "")
+                + (behind.isZero() ? "" : ", clock behind by " + behind.toMillis() + " ms"));
         Map<String, byte @Nullable []> undone = backend.database.failover(window, sequenceBack);
+        if (!behind.isZero()) {
+            backend.database.stepClockBack(behind);
+            behindUntil = requireNonNull(simulation).nanoTime() + behind.plus(profile.clockAllowance()).toNanos();
+        }
         // a lost key no longer has a confirmed write the store must keep, and a value the store keeps is the source's
         // again (it may still be hidden by an invalidateAll kept, or expired)
         undone.forEach((hash, value) -> {
@@ -1342,6 +1375,14 @@ public class InternalPropertyTest {
             database.setDeliveryDelay(random.nextDouble() < 0.3 ? Duration.ofMillis(2) : Duration.ZERO);
             database.setCommitDelay(random.nextDouble() < 0.3 ? Duration.ofMillis(1) : Duration.ZERO, 0.3);
             StoreProfile profile = database.profile();
+            if (simulation == null && random.nextDouble() < 0.1) {
+                // a commit far later than its write time, beyond the clock's allowance, as a lock wait holds a real
+                // statement for seconds: a write stamped before an invalidateAll and visible after it. Threaded mode
+                // only, as the deterministic one parks outside the simulated time (no time passes in the window)
+                Duration delay = profile.clockAllowance().plus(Duration.ofMillis(1L + random.nextInt(200)));
+                trace.accept("FAULT commits delayed up to " + delay.toMillis() + " ms");
+                database.setCommitDelay(delay, 0.1);
+            }
             if (!profile.snapshotReads() && simulation == null) {
                 // a read row by row: other writes get a chance to land between its rows
                 database.setBetweenRows(() -> LockSupport.parkNanos(ThreadLocalRandom.current().nextLong(50_000)));
@@ -1358,6 +1399,20 @@ public class InternalPropertyTest {
                 long micros = 1L + random.nextInt((int) (profile.clockStepBack().toNanos() / 1_000));
                 trace.accept("FAULT clock steps back " + micros + " us");
                 database.stepClockBack(Duration.ofNanos(micros * 1_000));
+            }
+            if (random.nextDouble() < 0.1) {
+                // the reader on a replica, behind the commands' primary (Redisson's default ReadMode reads the stream
+                // there): every message late by up to a second
+                Duration lag = Duration.ofMillis(1L + random.nextInt(1_000));
+                trace.accept("FAULT reader lags up to " + lag.toMillis() + " ms");
+                database.setDeliveryDelay(lag);
+            }
+            if (random.nextDouble() < 0.2) {
+                // the polls on a replica behind a read/write-splitting proxy: a row shows there late, stamped at the
+                // primary's time (only polled stores scan)
+                Duration lag = Duration.ofMillis(1L + random.nextInt(3_000));
+                trace.accept("FAULT scans lag " + lag.toMillis() + " ms");
+                database.setScanLag(lag);
             }
             if (profile.batch() == StoreProfile.Batch.PER_ROW && random.nextDouble() < 0.2) {
                 trace.accept("FAULT next batch applies in part");
@@ -1391,6 +1446,7 @@ public class InternalPropertyTest {
 
         @Override
         public void heal() {
+            database.setScanLag(Duration.ZERO);
             scanning.forEach(store -> scansAtHeal.put(store, store.scans()));
             database.failNextWrites(0, false);
             database.failNextReads(0);
