@@ -148,6 +148,12 @@ public class InternalPropertyTest {
     // An expired confirmed write is gone, so presence cannot be asked for
     private boolean ageing;
     private static final Duration[] AGES = {Duration.ofMillis(50), Duration.ofMillis(200), Duration.ofSeconds(1), LONG};
+    // the longest age below LONG set in the phase: a row written under it keeps the end it got then, also once every
+    // instance is at LONG again, so the check waits it out (found 2026-12-10: rows expired while the check read, the
+    // scan and a copy's message then judged against a store that had moved on)
+    private Duration shortAgeSet = Duration.ZERO;
+    // taken over by agreeOnAge for the check of the phase
+    private Duration shortAgeToOutlast = Duration.ZERO;
     // the expiring variant: the maximum age per entry, a duration per value (most short, so that values expire in the
     // store and their copies are capped while the instances work), set anew by every write; maintenance every few
     // milliseconds. Before the check, the short durations have
@@ -515,6 +521,9 @@ public class InternalPropertyTest {
                         idle(SHORTEST_PASSED);
                         awaitQuiescence(backend, instances, simulated);
                     }
+                    if (outlastShortAges()) {
+                        awaitQuiescence(backend, instances, simulated);
+                    }
                     check(seed, phase, instances);
                     checked++;
                     continue;
@@ -550,6 +559,9 @@ public class InternalPropertyTest {
                 awaitQuiescence(backend, instances);
                 if (expiring) {
                     idle(SHORTEST_PASSED);
+                    awaitQuiescence(backend, instances);
+                }
+                if (outlastShortAges()) {
                     awaitQuiescence(backend, instances);
                 }
                 check(seed, phase, instances);
@@ -682,6 +694,11 @@ public class InternalPropertyTest {
         int instance = random.nextInt(instances.size());
         Duration age = AGES[random.nextInt(AGES.length)];
         trace("AGE instance " + instance + " " + age);
+        if (age.compareTo(LONG) < 0) {
+            synchronized (this) {
+                shortAgeSet = shortAgeSet.compareTo(age) < 0 ? age : shortAgeSet;
+            }
+        }
         instances.get(instance).distributedPolicy().store().expireEverywhereAfterWrite().orElseThrow()
                 .setExpiresAfter(age);
     }
@@ -690,11 +707,30 @@ public class InternalPropertyTest {
     // expires while it runs
     private void agreeOnAge(List<DistributedLoadingCache<String, String>> instances) {
         if (ageing) {
+            synchronized (this) {
+                shortAgeToOutlast = shortAgeSet;
+                shortAgeSet = Duration.ZERO;
+            }
             trace("AGE all " + LONG);
             for (DistributedLoadingCache<String, String> instance : instances) {
                 instance.distributedPolicy().store().expireEverywhereAfterWrite().orElseThrow().setExpiresAfter(LONG);
             }
         }
+    }
+
+    // the rows written under a short age of the phase expired before the check (their maintenance runs every few
+    // milliseconds), with a margin for the store's clock; true if there was anything to wait for
+    private boolean outlastShortAges() {
+        Duration outlast;
+        synchronized (this) {
+            outlast = shortAgeToOutlast;
+            shortAgeToOutlast = Duration.ZERO;
+        }
+        if (outlast.isZero()) {
+            return false;
+        }
+        idle(outlast.plusMillis(50));
+        return true;
     }
 
     // writers: the source first, then the cache, under the key's lock; a failed cache call is retried, as an
