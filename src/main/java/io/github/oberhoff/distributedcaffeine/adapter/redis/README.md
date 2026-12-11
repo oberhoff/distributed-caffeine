@@ -2,9 +2,9 @@
 
 Details of the Redis adapter beyond its configuration, which the [main README](../../../../../../../../../README.md)
 describes. It serves Redis (also Valkey, Dragonfly, Kvrocks). Every operation runs as one Lua script, and distribution
-uses Redis Streams (versions: see
-[Requirements](../../../../../../../../../README.md#requirements)). A server without Lua scripts that call stream commands, such
-as Garnet, is refused. Building a cache fails right away with an explanation if the setup cannot support it.
+uses Redis Streams (versions: see [Requirements](../../../../../../../../../README.md#requirements)). A server without
+Lua scripts that call stream commands, such as Garnet, is refused. Building a cache fails right away with an explanation
+if the setup cannot support it.
 
 ## Client libraries
 
@@ -61,8 +61,11 @@ again while the stream runs can come again, with its new value.
 
 The cache's keys must never be evicted under memory pressure: set `maxmemory-policy` to `noeviction` or a `volatile-*`
 policy, which spares the cache's keys (they have no TTL), and do not run Dragonfly with `--cache_mode`. An evicting
-server is logged as a warning when the cache is built. Without persistence, a restart of the server loses the stored
-values; the instances notice and drop what they hold, which costs loads, never a wrong answer.
+server is logged as a warning when the cache is built. Besides its keys, every write call leaves a small one for 60
+seconds (`{dc:<name>}:request:<id>`, with a TTL), by which the server recognizes a write the client library sends twice.
+Allow for them in `maxmemory`: 5,000 write calls a second keep about 300,000 of them. Without persistence, a restart of
+the server loses the stored values; the instances notice and drop what they hold, which costs loads, never a wrong
+answer.
 
 ## Listening
 

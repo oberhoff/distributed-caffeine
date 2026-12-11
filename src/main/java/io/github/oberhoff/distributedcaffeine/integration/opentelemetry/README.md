@@ -1,6 +1,7 @@
 # OpenTelemetry integration
 
-Details of the OpenTelemetry integration, listed in the [main README](../../../../../../../../../README.md#integrations).
+Details of the OpenTelemetry integration, listed in the
+[main README](../../../../../../../../../README.md#integrations).
 
 `DistributedCaffeineTelemetry` registers all of a cache instance's metrics with OpenTelemetry in one call, local and
 distributed, under one cache name and the same attributes:

@@ -256,9 +256,9 @@ Most caches bound the store (unbounded by default):
   store's time calls the source. Requires distribution and a duration of at least five heartbeat intervals (see
   `withHeartbeatInterval(...)` below): 50 seconds with the default interval.
 
-Note: A cache sets one store expiry. Only `expireEverywhereAfterWrite(...)` and `expireEverywhereAfter(...)` go together: the
-first bounds the second from the outside, the earlier of the two ending a value, the fixed time counted from the value's
-last write, which reads do not move. `expireStoreOnlyAfterWrite(...)` goes with neither.
+Note: A cache sets one store expiry. Only `expireEverywhereAfterWrite(...)` and `expireEverywhereAfter(...)` go
+together: the first bounds the second from the outside, the earlier of the two ending a value, the fixed time counted
+from the value's last write, which reads do not move. `expireStoreOnlyAfterWrite(...)` goes with neither.
 
 Further settings, whose defaults suit most uses:
 
@@ -276,9 +276,10 @@ Further settings, whose defaults suit most uses:
 * `withHeartbeatInterval(...)`: how often an instance checks that distribution still works (default: 10 seconds). A
   stop is noticed within about two intervals, and so are two checks in a row that the store refuses. After that, the
   instance checks its copies against the store until distribution works again.
-* `withExecutor(...)`: where the blocking store calls run, never on the calling thread (default: daemon threads). Once
-  `store().estimatedSize()` was called, its refresh runs there too, one at a time, for up to the operation timeout, so
-  an executor with very few threads waits for it meanwhile.
+* `withExecutor(...)`: where the store calls of the asynchronous caches and of the background work run (default: daemon
+  threads); a synchronous cache calls the store on the calling thread. Once `store().estimatedSize()` was called, its
+  refresh runs there too, one at a time, for up to the operation timeout, so an executor with very few threads waits for
+  it meanwhile.
 
 #### Distribution mode
 
@@ -456,7 +457,7 @@ Which setting serves which goal; the rest can stay at their defaults:
 |-------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------|
 | Every value loaded from the source again at the latest a given time after its write             | the store's `expireEverywhereAfterWrite(...)`                                                  |
 | A value valid for a time from its creation, however often it is updated                         | the store's `expireEverywhereAfter(...)` with `DistributedExpiry.creating(...)`                |
-| A value valid for a time of its own, such as a token                                            | the store's `expireEverywhereAfter(...)` with `DistributedExpiry.writing(...)`                 |
+| A value valid for a time of its own, such as a token ¹                                          | the store's `expireEverywhereAfter(...)` with `DistributedExpiry.writing(...)`                 |
 | A value valid until no instance read it for a time, such as a session                           | the store's `expireEverywhereAfter(...)` with `DistributedExpiry.accessing(...)`               |
 | Local copies kept longer than the store keeps values                                            | the store's `expireStoreOnlyAfterWrite(...)`                                                   |
 | Read values reloaded in the background, the old value served meanwhile                          | Caffeine's `refreshAfterWrite(...)` (a loading cache)                                          |
@@ -466,14 +467,19 @@ Which setting serves which goal; the rest can stay at their defaults:
 | Other instances' writes seen after a given time, without distribution (`DistributionMode.NONE`) | Caffeine's `expireAfterWrite(...)`                                                             |
 | Missing keys not looked up in the store and the source again and again                          | `withNegativeCaching(...)`                                                                     |
 | Less memory per instance                                                                        | Caffeine's `maximumSize(...)`, `maximumWeight(...)` or `expireAfterAccess(...)`                |
+| No local copies, every read from the store ²                                                    | Caffeine's `expireAfterWrite(Duration.ZERO)` with `maximumSize(0)`, `DistributionMode.NONE`    |
 | A smaller store                                                                                 | the store's `withMaximumSize(...)`                                                             |
 | The store's fixed expiry or maximum size changed at runtime                                     | `distributedPolicy().store()`: `expireEverywhereAfterWrite()` or `maximumSize()`               |
 | A value written with a time of its own, other than the function's                               | `distributedPolicy().store()`: `expireEverywhereVariably().put(...)`                           |
 | Values written before a point in time dropped at once, e.g. after a refill while serving        | `distributedPolicy().store()`: `invalidateAllBeforeMark(...)` or `invalidateAllOlderThan(...)` |
 
-Caffeine's `expireAfter(...)` can't expire a value with a validity of its own, such as a token: it drops only the local
-copy, and the next read finds the value in the store again. The store's `expireEverywhereAfter(...)` does: the store
-serves the value no longer after its time, and every instance drops its copy then.
+¹ Caffeine's `expireAfter(...)` can't expire such a value: it drops only the local copy, and the next read finds the
+value in the store again. The store's `expireEverywhereAfter(...)` does: the store serves the value no longer after its
+time, and every instance drops its copy then.
+
+² Set both: `maximumSize(0)` alone evicts a copy only shortly after it was stored, and under load many reads still get
+it; `expireAfterWrite(Duration.ZERO)` alone keeps expired copies in memory for a while. Reads of one key at the same
+time on one instance still share one read of the store.
 
 ### Integrations
 
@@ -534,12 +540,12 @@ optional, like the drivers; each integration's details say what it covers and wh
 
   On the instance that calls it, an atomic `asMap()` method is atomic with `invalidateAll()`, and a load or a refresh
   writes nothing it based on a value from before it, unless that write was already on its way to the store. On another
-  instance the same holds once the `invalidateAll()` has reached it, usually within milliseconds. An operation there that writes
-  before then can keep its result: a load that read the source before the `invalidateAll()`, or an atomic `asMap()`
-  method (`compute`, `merge`, `replace`, ...) that decided on a value present before it. Such a result may even be older
-  than a write made before the `invalidateAll()`; it stays until the key is written again or expires in the store. With
-  `DistributionMode.NONE` the `invalidateAll()` never reaches the other instances, so this holds for all their
-  operations running at the time. Caffeine, too, leaves loads in flight during `invalidateAll()` undefined.
+  instance the same holds once the `invalidateAll()` has reached it, usually within milliseconds. An operation there
+  that writes before then can keep its result: a load that read the source before the `invalidateAll()`, or an atomic
+  `asMap()` method (`compute`, `merge`, `replace`, ...) that decided on a value present before it. Such a result may
+  even be older than a write made before the `invalidateAll()`; it stays until the key is written again or expires in
+  the store. With `DistributionMode.NONE` the `invalidateAll()` never reaches the other instances, so this holds for all
+  their operations running at the time. Caffeine, too, leaves loads in flight during `invalidateAll()` undefined.
   </details>
 * **Refresh:** `refreshAfterWrite` counts from when an instance got its copy, so a value is refreshed at an age of up to
   twice the duration. Instances refreshing a key at once each call the loader; the first result written wins.

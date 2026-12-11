@@ -12,8 +12,8 @@ distribution works by polling. Building a cache fails right away with an explana
   (`com.mysql:mysql-connector-j`) or MariaDB Connector/J (`org.mariadb.jdbc:mariadb-java-client`).
 
 Each adapter refuses the other database, naming the right adapter, and a version older than supported (see
-[Requirements](../../../../../../../../../README.md#requirements); the table uses the character set `utf8mb4`, which older versions
-cannot index). A driver of another name, such as a wrapper around one of these, is accepted but untested.
+[Requirements](../../../../../../../../../README.md#requirements); the table uses the character set `utf8mb4`, which
+older versions cannot index). A driver of another name, such as a wrapper around one of these, is accepted but untested.
 
 The data source must hand out connections of the cache's own: a plain pool, never a transaction-aware data source (such
 as Spring's `TransactionAwareDataSourceProxy`), whose connection inside a transaction is the caller's, which the cache's

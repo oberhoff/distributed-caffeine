@@ -73,7 +73,8 @@ lowest value RFC 1122 allows, gives about 100 seconds), or keep batches small.
 ## Failovers
 
 While the primary changes, writes are retried by the driver until the operation timeout runs out, so a timeout above the
-duration of an election lets them through. The default of 10 seconds covers a planned step-down, but not always a
+duration of an election lets them through. This needs `retryWrites`, the driver's default; with it turned off, a write
+may fail whenever the primary changes. The default of 10 seconds covers a planned step-down, but not always a
 primary that fails, which the others notice only after `electionTimeoutMillis` (10 seconds by default); 30 seconds lets
 writes ride that out as well. Confirmed writes survive the failover (see [Consistency](#consistency)). On MongoDB 4.4.0,
 a new primary waits for catching up with an unreachable old one indefinitely by default; `catchUpTimeoutMillis` bounds
