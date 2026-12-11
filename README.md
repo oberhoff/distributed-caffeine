@@ -572,7 +572,8 @@ optional, like the drivers; each integration's details say what it covers and wh
       while a written value or a removal exists only in the cache: kept locally, it would be lost, or the other
       instances would serve the old value without an error.
     * After three failures in a row, calls to the store are refused at once instead of waiting, and one call per
-      second checks whether it answers again (`refusedCount`, `guardOpenCount`).
+      second checks whether it answers again (`refusedCount`, `guardOpenCount`). A write the store answers with a
+      refusal, such as a value too large for it, fails alone and does not count as one of the three.
     * `distributedPolicy().synchronizationState()` cannot tell beforehand whether a write will succeed: `DEGRADED`
       also covers interrupted distribution, and the store can fail right after the check. A caller that must not fail
       catches the exception: `try { cache.put(key, value); } catch (StoreException e) { ... }`.

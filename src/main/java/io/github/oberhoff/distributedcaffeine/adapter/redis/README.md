@@ -29,8 +29,8 @@ client.
   size bounds how many commands run at once: past it, misses and writes wait for a free connection, and that wait adds
   to each of them (on a 4-core host, store reads per second stopped rising at the pool's default size of 8, while
   Lettuce, sending every thread's commands over one connection, kept rising). Size the pool for the threads that miss
-  or write at the same time. A command
-  whose connection broke, such as one the server closed while it sat in the pool after a restart, is sent once more on
+  or write at the same time. The operation timeout does not bound that wait: Jedis waits without a limit by default, so
+  set one no higher than the operation timeout (`ConnectionPoolConfig#setMaxWait`). A command whose connection broke, such as one the server closed while it sat in the pool after a restart, is sent once more on
   another, as Lettuce and Redisson do. Its sockets block and have no write timeout: a write too large for the socket's
   buffer, such as a large `putAll`, sent to a server that vanished without closing the connection, waits until the
   operating system gives up (about 15 minutes on Linux, `net.ipv4.tcp_retries2`). Lettuce and Redisson bound it; with

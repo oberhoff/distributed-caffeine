@@ -97,6 +97,21 @@ applies to the cache's loader only.
 for a moment they may still serve the previous value, as described under
 [Consistency](../../../../../../../../../README.md#consistency).
 
+**Use `@Cacheable(sync = true)` for values that are evicted.** Without it, Spring reads the cache, calls the method on a
+miss and puts the result, as three separate steps. If the source changes and the key is evicted while the method runs,
+on this or another instance, the result read before the change is put afterwards, and every instance serves it until it
+expires or is evicted again. With `sync = true`, the method runs as the cache's own load, whose result is not stored if
+the key was evicted meanwhile (the caller still gets it). Spring allows `sync = true` for a single cache per method,
+without `unless` and without another caching annotation on the method.
+
+```java
+@Cacheable(value = "orders", sync = true)
+public Order order(String id) { ... }
+
+@CacheEvict(value = "orders", key = "#order.id")
+public void update(Order order) { ... }
+```
+
 While the store does not answer, reads keep working and writes fail with `StoreException` (see
 [Failures](../../../../../../../../../README.md#failures)). For Spring this means:
 
