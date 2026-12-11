@@ -59,6 +59,7 @@ import io.github.oberhoff.distributedcaffeine.spi.Touch;
 import io.github.oberhoff.distributedcaffeine.spi.VersionsResult;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
+import org.bson.BSONException;
 import org.bson.BsonArray;
 import org.bson.BsonDateTime;
 import org.bson.BsonDocument;
@@ -142,6 +143,7 @@ final class MongoStore implements Store, ChangeFeed {
     private static final String FIELD_DISCRIMINATOR = "_id.d";
     private static final int CHUNK = 1_000;
     private static final int DUPLICATE_KEY = 11000;
+    private static final Set<Integer> REFUSED_ALONE = Set.of(10334, 17419, 121, 112, 14031);
     private static final UpdateOptions BY_ID = new UpdateOptions().hint(new BsonDocument("_id", new BsonInt64(1)));
     // the core's version format (InternalVersion): milliseconds since 2020 above 20 bits of counter and node
     private static final long CORE_EPOCH_MILLIS = 1_577_836_800_000L;
@@ -520,7 +522,7 @@ final class MongoStore implements Store, ChangeFeed {
             }
             if (!failures.isEmpty()) {
                 // every duplicate key is a conflict or a refusal (above); any other failure of a write is the store's
-                StoreException failure = new StoreException("Writing to " + location + " failed: " + e.getMessage(),
+                StoreException failure = StoreException.refusal("Writing to " + location + " failed: " + e.getMessage(),
                         e, false, false);
                 throw applied ? failure.afterPartlyApplied() : failure;
             }
@@ -738,11 +740,16 @@ final class MongoStore implements Store, ChangeFeed {
                     ? ", the outcome unknown" : "") + ": " + e.getMessage(), e, write, false);
         } catch (MongoException e) {
             boolean unknown = write && mayHaveCommitted(e);
-            throw new StoreException("Accessing " + location + " failed" + (unknown ? ", the outcome unknown" : "")
-                    + ": " + e.getMessage(), e, unknown, isTransient(e));
+            String message = "Accessing " + location + " failed" + (unknown ? ", the outcome unknown" : "") + ": "
+                    + e.getMessage();
+            throw refusedAlone(e) ? StoreException.refusal(message, e, unknown, isTransient(e))
+                    : new StoreException(message, e, unknown, isTransient(e));
+        } catch (BSONException e) {
+            // a document this store cannot read (written by hand or by another program), or one the driver does not
+            // send, larger than the server takes: that document alone
+            throw StoreException.refusal("Accessing " + location + " failed: " + e, e, false, false);
         } catch (RuntimeException e) {
-            // a document this store cannot read (written by hand or by another program): a store failure, not
-            // one of the caller's own
+            // the driver failing unexpectedly: a store failure, not one of the caller's own
             throw new StoreException("Accessing " + location + " failed: " + e, e, false, false);
         }
     }
@@ -753,6 +760,13 @@ final class MongoStore implements Store, ChangeFeed {
                 || e instanceof MongoWriteConcernException || e instanceof MongoExecutionTimeoutException
                 || e instanceof MongoConnectionPoolClearedException || e.hasErrorLabel("RetryableWriteError")
                 || e.hasErrorLabel("TransientTransactionError");
+    }
+
+    // refused for what this call carries, or for room only writes need: a document too large (10334, 17419; the
+    // driver's own check is a BSONException, see run), one the user's validation rejects (121), a write conflict (112), the disk full (14031).
+    // Every other error may meet every call
+    private static boolean refusedAlone(MongoException e) {
+        return REFUSED_ALONE.contains(e.getCode());
     }
 
     // sent, and broken before the answer: the write may have committed (a timeout is decided before, in run)
@@ -888,7 +902,7 @@ final class MongoStore implements Store, ChangeFeed {
     @SuppressWarnings("java:S4449") // the value is a nullable array (byte @Nullable []), which Sonar does not read
     private Row row(BsonDocument document, Duration maxAge) {
         String hash = document.getDocument("_id").getString("h").getValue();
-        State stored = State.valueOf(document.getString(FIELD_STATE).getValue());
+        State stored = state(document.getString(FIELD_STATE).getValue());
         BsonValue key = document.get("key");
         BsonValue value = document.get(FIELD_VALUE);
         byte[] bytes = stored == State.VALUE && value != null && served(document, maxAge)
@@ -898,6 +912,15 @@ final class MongoStore implements Store, ChangeFeed {
         return new Row(hash, key == null || key.isNull() ? new byte[0] : MongoLocation.fromBson(key,
                 location.keyFormat), bytes, state, document.getInt64(FIELD_VERSION).getValue(), age(document),
                 expiresAfter(document));
+    }
+
+    private static State state(String name) {
+        try {
+            return State.valueOf(name);
+        } catch (IllegalArgumentException e) {
+            // written by hand or by another program: this document alone
+            throw StoreException.refusal("A document has an unknown state: " + name, e, false, false);
+        }
     }
 
     private List<BsonValue> ids(Collection<String> hashes) {

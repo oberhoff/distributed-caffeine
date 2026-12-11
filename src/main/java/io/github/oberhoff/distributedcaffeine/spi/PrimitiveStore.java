@@ -63,7 +63,7 @@ import static java.util.Objects.requireNonNull;
  *     or a gap.</li>
  *     <li><b>Bytes:</b> keys and values come back byte for byte.</li>
  *     <li><b>Failures:</b> a store reports a failure only as {@link StoreException}, classified (applied or not,
- *     retryable or not); a write applied in part reports its outcome unknown
+ *     retryable or not, a refusal of this call alone or not); a write applied in part reports its outcome unknown
  *     ({@link StoreException#afterPartlyApplied()}); a store does not retry, the core decides. Anything else it
  *     throws counts as a failure that is not retryable, with the outcome of a write unknown.</li>
  *     <li><b>Settings:</b> a store applies the {@link StoreSettings} it was created with: no operation waits longer

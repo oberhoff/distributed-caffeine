@@ -705,7 +705,7 @@ final class PostgresStore implements Store, ChangeFeed {
         boolean write = kind == Kind.WRITE;
         if (rejected(e)) {
             // rolled back by the server (deadlock, serialization failure, lock not available)
-            return new StoreException(accessing() + " was rejected: " + e.getMessage(), e, false, true);
+            return StoreException.refusal(accessing() + " was rejected: " + e.getMessage(), e, false, true);
         }
         if (missing(e)) {
             // dropped under the caches: the table is the library's, changing it by hand is not supported, so it is
@@ -727,13 +727,15 @@ final class PostgresStore implements Store, ChangeFeed {
             // application's) does not consume its notifications, typically one left idle in a transaction.
             // PostgreSQL 18 kept refusing even after that session ended, in every attempt to recover it measured
             // (listening anew, VACUUM, both); only no listening session at all and a VACUUM did
-            return new StoreException("Writing to " + table + " failed: the NOTIFY queue is full, so PostgreSQL "
+            return StoreException.refusal("Writing to " + table + " failed: the NOTIFY queue is full, so PostgreSQL "
                     + "refuses every write that notifies; a session listening in this database does not consume "
                     + "its notifications (pg_stat_activity shows it idle in transaction). PostgreSQL may keep "
                     + "refusing after that session ended, until no session listens and the database is "
                     + "vacuumed: " + e.getMessage(), e, false, false);
         }
-        return new StoreException(accessing() + " failed: " + e.getMessage(), e, false, false);
+        String message = accessing() + " failed: " + e.getMessage();
+        return refusedAlone(e) ? StoreException.refusal(message, e, false, false)
+                : new StoreException(message, e, false, false);
     }
 
     /**
@@ -759,6 +761,15 @@ final class PostgresStore implements Store, ChangeFeed {
     // the table (or its schema) does not exist (undefined_table)
     private static boolean missing(SQLException e) {
         return "42P01".equals(e.getSQLState());
+    }
+
+    // refused for what this call carries, or for room only writes need: a value PostgreSQL does not take (class 22, data
+    // exception, such as text holding a NUL; class 54, a limit exceeded), a constraint of the user's (class 23), the
+    // disk full (53100). Every other error may meet every call
+    private static boolean refusedAlone(SQLException e) {
+        String state = e.getSQLState();
+        return state != null && (state.startsWith("22") || state.startsWith("23") || state.startsWith("54")
+                || state.equals("53100"));
     }
 
     // PostgreSQL refused the commit because its notification queue is full (program_limit_exceeded)
@@ -845,13 +856,22 @@ final class PostgresStore implements Store, ChangeFeed {
     private Row row(ResultSet resultSet) throws SQLException {
         String hash = resultSet.getString(1);
         byte[] key = bytes(resultSet, 2, table.keyFormat);
-        State state = State.valueOf(resultSet.getString(4));
+        State state = state(resultSet.getString(4));
         byte[] value = state == State.VALUE ? bytes(resultSet, 3, table.valueFormat) : null;
         long version = resultSet.getLong(5);
         Duration age = age(resultSet.getLong(6));
         long expiresAfter = resultSet.getLong(7);
         Duration own = resultSet.wasNull() ? null : age(expiresAfter);
         return new Row(hash, key == null ? new byte[0] : key, value, state, version, age, own);
+    }
+
+    private static State state(String name) {
+        try {
+            return State.valueOf(name);
+        } catch (RuntimeException e) {
+            // written by hand or by another program: this row alone
+            throw StoreException.refusal("A row has an unknown state: " + name, e, false, false);
+        }
     }
 
     // an age in microseconds; negative for a write time after the statement's now() (a clock stepped back), as it is,

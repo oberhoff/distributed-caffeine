@@ -616,11 +616,15 @@ final class PostgresListener {
             CompletableFuture<@Nullable Void> arrived = new CompletableFuture<>();
             probes.put(token, arrived);
             try (Connection jdbc = dataSource.getConnection()) {
+                PostgresStore.requireNoTransaction(jdbc, "The PostgreSQL listener");
                 int previousTimeout = PostgresStore.bound(jdbc, Duration.ofSeconds(PROBE_TIMEOUT_SECONDS));
                 try (PreparedStatement statement = jdbc.prepareStatement("SELECT pg_notify(?, ?)")) {
                     statement.setString(1, probeChannel);
                     statement.setString(2, token);
                     statement.executeQuery().close();
+                    if (!jdbc.getAutoCommit()) {
+                        jdbc.commit(); // sent at the commit, which a pool without auto-commit leaves to its user
+                    }
                 } finally {
                     PostgresStore.unbound(jdbc, previousTimeout);
                 }

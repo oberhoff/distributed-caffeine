@@ -459,8 +459,8 @@ final class RedisStore implements Store, ChangeFeed {
             case 'V' -> State.VALUE;
             case 'T' -> State.TOMBSTONE;
             case 'E' -> State.EXPIRED;
-            default -> throw new StoreException("A row has an unknown state: " + new String(code,
-                    StandardCharsets.UTF_8), false);
+            default -> throw StoreException.refusal("A row has an unknown state: " + new String(code,
+                    StandardCharsets.UTF_8), null, false, false);
         };
     }
 
@@ -511,11 +511,16 @@ final class RedisStore implements Store, ChangeFeed {
                     + e.getMessage(), e, write, true);
             case UNAVAILABLE -> new StoreException(accessing + " was refused for now: " + e.getMessage(), e,
                     false, true);
-            case OUT_OF_MEMORY -> new StoreException(product + " is out of memory (maxmemory with noeviction) for "
+            // writes are refused, reads are not
+            case OUT_OF_MEMORY -> StoreException.refusal(product + " is out of memory (maxmemory with noeviction) for "
                     + name + ": " + e.getMessage(), e, false, false);
-            case SCRIPT -> new StoreException("A script failed on " + name + unknown + ": " + e.getMessage(), e, write,
+            // run on this call's keys, so failing on what they hold
+            case SCRIPT -> StoreException.refusal("A script failed on " + name + unknown + ": " + e.getMessage(), e, write,
                     false);
-            case REFUSED -> new StoreException(accessing + " failed: " + e.getMessage(), e, false, false);
+            // a refused user meets every call, anything else this one
+            case REFUSED -> RedisCommandException.credentialsRefused(e)
+                    ? new StoreException(accessing + " failed: " + e.getMessage(), e, false, false)
+                    : StoreException.refusal(accessing + " failed: " + e.getMessage(), e, false, false);
         };
     }
 }

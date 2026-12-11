@@ -99,6 +99,10 @@ final class JdbcStore extends PrimitiveStore {
     private static final String ROW = "(?, ?, ?, ?, ?, ?, %s, %s)";
     // the keys' and values' bytes of one batch statement at most (write)
     private static final int BATCH_BYTES = 1 << 20;
+    // the error of a packet larger than max_allowed_packet, where the server still sends it (ER_NET_PACKET_TOO_LARGE)
+    private static final int PACKET_TOO_LARGE = 1153;
+    // a row from this size on may be beyond max_allowed_packet (tooLarge): smaller than any supported default
+    private static final int LARGE_ROW_BYTES = 1 << 20;
 
     private final DataSource dataSource;
     private final Dialect dialect;
@@ -455,7 +459,7 @@ final class JdbcStore extends PrimitiveStore {
                     }
                     try (ResultSet resultSet = statement.executeQuery()) {
                         while (resultSet.next()) {
-                            State state = State.valueOf(resultSet.getString(4));
+                            State state = state(resultSet.getString(4));
                             byte[] key = resultSet.getBytes(2);
                             byte[] value = state == State.VALUE ? resultSet.getBytes(3) : null;
                             String hash = resultSet.getString(1);
@@ -521,7 +525,7 @@ final class JdbcStore extends PrimitiveStore {
             statement.setString(5, CONTROL_HASH);
             try (ResultSet resultSet = statement.executeQuery()) {
                 while (resultSet.next()) {
-                    State state = State.valueOf(resultSet.getString(4));
+                    State state = state(resultSet.getString(4));
                     byte[] key = resultSet.getBytes(2);
                     read.add(new Row(resultSet.getString(1), key == null ? new byte[0] : key,
                             state == State.VALUE ? resultSet.getBytes(3) : null, state, resultSet.getLong(5),
@@ -652,7 +656,7 @@ final class JdbcStore extends PrimitiveStore {
                             answering = resultSet.getString(7);
                             readOnly = resultSet.getString(2);
                         } else {
-                            heads.add(new PrimitiveStore.Head(id, State.valueOf(resultSet.getString(2)),
+                            heads.add(new PrimitiveStore.Head(id, state(resultSet.getString(2)),
                                     resultSet.getLong(3), age(resultSet, 4, 5), expiresAfter(resultSet, 4, 6)));
                         }
                     }
@@ -765,7 +769,7 @@ final class JdbcStore extends PrimitiveStore {
                         readOnly = resultSet.getString(3);
                     } else {
                         byDiscriminator.computeIfAbsent(resultSet.getString(1), ignored -> new ArrayList<>())
-                                .add(new PrimitiveStore.Head(id, State.valueOf(resultSet.getString(3)),
+                                .add(new PrimitiveStore.Head(id, state(resultSet.getString(3)),
                                         resultSet.getLong(4), age(resultSet, 5, 6), expiresAfter(resultSet, 5, 7)));
                     }
                 }
@@ -807,7 +811,7 @@ final class JdbcStore extends PrimitiveStore {
         List<PrimitiveStore.Head> heads = new ArrayList<>();
         try (ResultSet resultSet = statement.executeQuery()) {
             while (resultSet.next()) {
-                heads.add(new PrimitiveStore.Head(resultSet.getString(1), State.valueOf(resultSet.getString(2)),
+                heads.add(new PrimitiveStore.Head(resultSet.getString(1), state(resultSet.getString(2)),
                         resultSet.getLong(3), age(resultSet, 4, 5), expiresAfter(resultSet, 4, 6)));
             }
         }
@@ -844,14 +848,53 @@ final class JdbcStore extends PrimitiveStore {
     // writes: each statement conditional by itself, committed as it runs (run); whether a conditional one applied is
     // its update count
 
+    @Override
+    public WriteResult write(Collection<Write> writes) {
+        try {
+            return writeAll(writes);
+        } catch (StoreException e) {
+            throw tooLarge(writes, e);
+        }
+    }
+
+    // A value larger than the server takes (max_allowed_packet) is a refusal of that value, but the drivers do not say
+    // so: MariaDB Connector/J sends it, the server drops the connection, and that is all the driver reports on newer
+    // servers; MySQL Connector/J does not send it, with an exception carrying no code. So after a failure, and only
+    // where the largest row may be beyond the limit, the server is asked for it. Not after a timeout (unknown, not
+    // retryable) nor without a connection (retryable and not unknown, or a pool's vain wait): asking would wait as long
+    // again. The outcome stays as classified, as the connection may have broken for another reason
+    private StoreException tooLarge(Collection<Write> writes, StoreException failure) {
+        long largest = writes.stream().mapToLong(write -> (long) length(write.key()) + length(write.value()))
+                .max().orElse(0);
+        if (largest < LARGE_ROW_BYTES || failure.isRefusal() || failure.isRetryable() != failure.isOutcomeUnknown()
+                || (!failure.isOutcomeUnknown() && failure.getCause() instanceof SQLTransientConnectionException)) {
+            return failure;
+        }
+        long limit;
+        try {
+            limit = run(Kind.READ, connection -> {
+                try (PreparedStatement statement = prepare(connection, "SELECT @@GLOBAL.max_allowed_packet");
+                     ResultSet resultSet = statement.executeQuery()) {
+                    resultSet.next();
+                    return resultSet.getLong(1);
+                }
+            });
+        } catch (StoreException ignored) {
+            return failure; // the server does not answer: the failure as it came
+        }
+        // twice the bytes: text may be sent escaped
+        return 2 * largest <= limit ? failure : StoreException.refusal("Writing a row of " + largest + " bytes to "
+                + table + " failed, probably as larger than the server's max_allowed_packet (" + limit + " bytes): "
+                + failure.getMessage(), failure, failure.isOutcomeUnknown(), false);
+    }
+
     // a batch of advancing writes (putAll, invalidateAll of keys) in one transaction per chunk, three statements
     // whatever its size, instead of a primitive per key, each committed (and flushed to disk) by itself: a putAll of
     // 100 took 50 ms on MariaDB 13 and 88 ms on MySQL 26 that way, against 1.5 ms on PostgreSQL (the Linux baseline,
     // VISION.md "Performance: the baseline on Linux"). A single write keeps the primitive, one statement where the row
     // exists; a batch with conditional writes too, which have no multi-row form here. A chunk failing after earlier
     // ones committed has its outcome unknown, as PrimitiveStore's loop
-    @Override
-    public WriteResult write(Collection<Write> writes) {
+    private WriteResult writeAll(Collection<Write> writes) {
         if (writes.size() < 2 || !writes.stream().allMatch(Write::isAdvance)) {
             return super.write(writes);
         }
@@ -1212,7 +1255,10 @@ final class JdbcStore extends PrimitiveStore {
         try {
             connection = dataSource.getConnection();
         } catch (SQLException e) {
-            throw new StoreException("Connecting to " + table + " failed: " + e.getMessage(), e, false, true);
+            // a pool that found none (HikariCP's "Connection is not available") waited its whole timeout already:
+            // waiting again only multiplies that
+            throw new StoreException("Connecting to " + table + " failed: " + e.getMessage(), e, false,
+                    !(e instanceof SQLTransientConnectionException));
         }
         try (connection) {
             return bounded(connection, kind, work);
@@ -1331,6 +1377,15 @@ final class JdbcStore extends PrimitiveStore {
         }
     }
 
+    private static State state(String name) {
+        try {
+            return State.valueOf(name);
+        } catch (RuntimeException e) {
+            // written by hand or by another program: this row alone
+            throw StoreException.refusal("A row has an unknown state: " + name, e, false, false);
+        }
+    }
+
     // how a failure message names the table
     private String accessing() {
         return "Accessing " + table;
@@ -1366,11 +1421,15 @@ final class JdbcStore extends PrimitiveStore {
         boolean write = kind != Kind.READ;
         if (isDuplicate(e)) {
             // a row inserted meanwhile: for an insert the answer, for an upsert a race lost, rolled back
-            return kind == Kind.INSERT ? new Duplicate() : new StoreException("Writing to " + table
+            return kind == Kind.INSERT ? new Duplicate() : StoreException.refusal("Writing to " + table
                     + " was rejected (a row inserted meanwhile): " + e.getMessage(), e, false, true);
         }
         if (rejected(e)) {
-            return new StoreException(accessing() + " was rejected: " + e.getMessage(), e, false, true);
+            return notApplied(accessing() + " was rejected: " + e.getMessage(), e, !readOnly(e), true);
+        }
+        if (e.getErrorCode() == PACKET_TOO_LARGE) {
+            // refused before it ran, the connection closed with it
+            return StoreException.refusal(accessing() + " was refused: " + e.getMessage(), e, false, false);
         }
         if (waitedOut || timedOut(e)) {
             // no answer within the timeout, by the query timeout or the network timeout (which also breaks the
@@ -1382,7 +1441,14 @@ final class JdbcStore extends PrimitiveStore {
             return new StoreException(accessing() + " lost its connection" + (write
                     ? ", the outcome unknown" : "") + ": " + e.getMessage(), e, write, true);
         }
-        return new StoreException(accessing() + " failed: " + e.getMessage(), e, false, false);
+        return notApplied(accessing() + " failed: " + e.getMessage(), e, refusedAlone(e), false);
+    }
+
+    // a failure the server answered, so certainly not applied: a refusal of this call alone, or one that may meet
+    // every call
+    private static StoreException notApplied(String message, SQLException e, boolean refusal, boolean retryable) {
+        return refusal ? StoreException.refusal(message, e, false, retryable)
+                : new StoreException(message, e, false, retryable);
     }
 
     // The server's error decides, whatever the driver made of it: drivers differ in the exception classes and the
@@ -1397,7 +1463,21 @@ final class JdbcStore extends PrimitiveStore {
     static boolean rejected(SQLException e) {
         int code = e.getErrorCode();
         return e instanceof SQLTransactionRollbackException || sqlStateClass(e, "40") || code == 1213 || code == 1205
-                || code == 1290 || code == 1020;
+                || readOnly(e) || code == 1020;
+    }
+
+    // refused by a read-only server: after a failover, as good as a primary that does not answer
+    private static boolean readOnly(SQLException e) {
+        return e.getErrorCode() == 1290;
+    }
+
+    // refused for what this call carries, or for room only writes need: a value too long or not valid for its column
+    // (SQLState class 22; 1366), a constraint of the user's (class 23), a row too large (1118), the table (1114) or the
+    // disk (1021) full. Every other error may meet every call
+    static boolean refusedAlone(SQLException e) {
+        int code = e.getErrorCode();
+        return sqlStateClass(e, "22") || sqlStateClass(e, "23") || code == 1366 || code == 1118 || code == 1114
+                || code == 1021;
     }
 
     // the connection broke: SQLState class 08, or a class saying so

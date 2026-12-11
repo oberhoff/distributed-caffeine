@@ -29,10 +29,14 @@ import org.jspecify.annotations.Nullable;
  *     <li>{@link #isRetryable()}: whether another attempt may succeed soon (a deadlock, a serialization failure, a
  *     connection that could not be obtained or broke, a failover in progress); not, if it failed for good (a
  *     schema that does not fit, a row that cannot be read) or after waiting its whole timeout already.</li>
+ *     <li>{@link #isRefusal()}: whether the store answered, refusing this call alone (a value too large, a deadlock).
+ *     Such a failure does not count towards taking the store for one that does not answer.</li>
  * </ul>
  * For adapter authors: a store classifies each failure with these flags and never retries itself; the cache retries
  * what is retryable as far as repeating the call is safe, and takes anything else a store throws for a failure that
- * is not retryable, with the outcome of a write unknown.
+ * is not retryable, with the outcome of a write unknown. A failure is created with a constructor, unless the store is
+ * known to have answered and to serve other calls: then with {@link #refusal}. In doubt, a constructor: after a few
+ * failures in a row the cache stops calling the store for a moment, which protects callers from waiting.
  *
  * @author Andreas Oberhoff
  */
@@ -46,6 +50,10 @@ public class StoreException extends RuntimeException {
      * Whether another attempt may succeed (see {@link #isRetryable()}).
      */
     private final boolean retryable;
+    /**
+     * Whether the store answered, refusing this call alone (see {@link #isRefusal()}).
+     */
+    private final boolean refusal;
 
     /**
      * Constructs the exception.
@@ -56,9 +64,15 @@ public class StoreException extends RuntimeException {
      * @param retryable      {@code true} if another attempt may succeed soon
      */
     public StoreException(String message, @Nullable Throwable cause, boolean outcomeUnknown, boolean retryable) {
+        this(message, cause, outcomeUnknown, retryable, false);
+    }
+
+    private StoreException(String message, @Nullable Throwable cause, boolean outcomeUnknown, boolean retryable,
+                           boolean refusal) {
         super(message, cause);
         this.outcomeUnknown = outcomeUnknown;
         this.retryable = retryable;
+        this.refusal = refusal;
     }
 
     /**
@@ -83,14 +97,30 @@ public class StoreException extends RuntimeException {
     }
 
     /**
+     * Returns a failure of a store that answered, refusing this call alone, while it serves others: a value it does
+     * not take, a row that cannot be read, a deadlock, no memory or disk left for writes. Not for a store that refuses
+     * every call for now (starting, a replica after a failover), which is as good as one that does not answer.
+     *
+     * @param message        the detail message
+     * @param cause          the cause, if any
+     * @param outcomeUnknown {@code true} if a write may have been applied
+     * @param retryable      {@code true} if another attempt may succeed soon
+     * @return the failure
+     */
+    public static StoreException refusal(String message, @Nullable Throwable cause, boolean outcomeUnknown,
+                                         boolean retryable) {
+        return new StoreException(message, cause, outcomeUnknown, retryable, true);
+    }
+
+    /**
      * Returns this failure for a write of which a part was applied before it failed (a batch written in parts): its
-     * outcome is unknown, retryable as this one is.
+     * outcome is unknown, otherwise as this one is.
      *
      * @return the failure of the whole write
      */
     public StoreException afterPartlyApplied() {
         return isOutcomeUnknown() ? this : new StoreException(getMessage() + " (after part of the write was applied)",
-                this, true, retryable);
+                this, true, retryable, refusal);
     }
 
     /**
@@ -109,5 +139,14 @@ public class StoreException extends RuntimeException {
      */
     public boolean isRetryable() {
         return retryable;
+    }
+
+    /**
+     * Returns whether the store answered, refusing this call alone, so that other calls may well succeed.
+     *
+     * @return {@code true} if the store answered
+     */
+    public boolean isRefusal() {
+        return refusal;
     }
 }
