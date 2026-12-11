@@ -372,19 +372,24 @@ final class PostgresListener {
 
         // listens on the registration's channel, connecting if there is no connection (re-established for the caches
         // that lost it, who learn of it when they resume)
-        synchronized void listen(Registration registration) {
-            if (held != null) {
-                try {
-                    held.execute(PostgresListener.listen(registration.channel));
-                } catch (StoreException e) {
-                    // broken before its loss was noticed: connected anew below
-                    discard(held);
+        void listen(Registration registration) {
+            List<Registration> delivering = List.of();
+            synchronized (this) {
+                if (held != null) {
+                    try {
+                        held.execute(PostgresListener.listen(registration.channel));
+                    } catch (StoreException e) {
+                        // broken before its loss was noticed: connected anew below
+                        discard(held);
+                    }
                 }
+                if (held == null) {
+                    connect(registration.dataSource);
+                    delivering = replaced(registration);
+                }
+                registration.generation = generation;
             }
-            if (held == null) {
-                connect();
-            }
-            registration.generation = generation;
+            delivering.forEach(other -> notify(other, other.listener::onGap));
         }
 
         // re-establishes the session for a registration (VISION.md, "Supervision"): if another one did since this one
@@ -393,7 +398,7 @@ final class PostgresListener {
         // suspect its connection: for one told, a connection there now is a newer one. PostgreSQL keeps no history:
         // a gap either way
         void resume(Registration registration) {
-            List<Registration> delivering = new ArrayList<>();
+            List<Registration> delivering = List.of();
             synchronized (this) {
                 if (closed) {
                     return;
@@ -402,21 +407,58 @@ final class PostgresListener {
                     if (held != null) {
                         LOGGER.log(Level.WARNING, "{0}: The listener is suspected silent; reconnecting", serving());
                         discard(held);
-                        forEachRegistration(other -> {
-                            if (other != registration && !other.lost) {
-                                delivering.add(other);
-                            }
-                        });
                     }
-                    connect();
+                    connect(registration.dataSource);
                     LOGGER.log(Level.INFO, "{0}: The listener reconnected", serving());
-                    delivering.forEach(other -> other.generation = generation);
+                    delivering = replaced(registration);
                 }
                 registration.generation = generation;
                 registration.lost = false;
             }
-            for (Registration other : delivering) {
-                notify(other, other.listener::onGap);
+            delivering.forEach(other -> notify(other, other.listener::onGap));
+        }
+
+        // the others delivering on a connection before this one, which were not told of its loss (those told resume by
+        // themselves): now on this one, to be told a gap. By their generation, not by who was there when the old
+        // connection was let go of: a first attempt to connect may have failed since
+        @GuardedBy("this")
+        private List<Registration> replaced(Registration connecting) {
+            List<Registration> delivering = new ArrayList<>();
+            long current = generation;
+            forEachRegistration(other -> {
+                // one at generation zero does not listen yet
+                if (other != connecting && !other.lost && other.generation != 0 && other.generation != current) {
+                    other.generation = current;
+                    delivering.add(other);
+                }
+            });
+            return delivering;
+        }
+
+        // waits until every write that was committing while the session was replaced has committed, so that the check
+        // after the gap sees it. PostgreSQL queues a notification just before its transaction commits; where the last
+        // listening session ends in between, PostgreSQL up to 12 moves its queue past the entry, and a session
+        // listening from then on starts behind it: neither the message nor a check reading before the commit would
+        // tell of the write (found 2026-12-10, VISION.md, "PostgreSQL listening"). A notification of our own does, as
+        // notifying transactions commit one after another, under a lock each takes before it queues its entry: sent
+        // after the LISTENs, it waits for the ones queued before them, and what is queued later is delivered. A round
+        // trip per connection, none per write
+        private void awaitCommitting(DataSource dataSource) {
+            try (Connection jdbc = dataSource.getConnection()) {
+                PostgresStore.requireNoTransaction(jdbc, "The PostgreSQL listener");
+                int previousTimeout = PostgresStore.bound(jdbc, COMMAND_TIMEOUT);
+                try (PreparedStatement statement = jdbc.prepareStatement("SELECT pg_notify(?, '')")) {
+                    statement.setString(1, probeChannel);
+                    statement.executeQuery().close();
+                    if (!jdbc.getAutoCommit()) {
+                        jdbc.commit(); // the lock is taken there
+                    }
+                } finally {
+                    PostgresStore.unbound(jdbc, previousTimeout);
+                }
+            } catch (SQLException | RuntimeException e) {
+                throw new StoreException("The PostgreSQL listener connected, but the writes committing meanwhile could "
+                        + "not be waited for: " + e.getMessage(), e, false);
             }
         }
 
@@ -444,12 +486,13 @@ final class PostgresListener {
             }
         }
 
-        // takes a connection of the data source over and listens on every channel; fails with a StoreException
+        // takes a connection of the listener's data source over, listens on every channel, and waits for the writes
+        // committing meanwhile, through the given data source, the cache's own. Fails with a StoreException
         @GuardedBy("this")
         // the connection is held until the session lets go of it (release); LISTEN one channel at a time, so that a
         // failure is the channel's own, not a batch's
         @SuppressWarnings({"java:S2095", "java:S6912"})
-        private void connect() {
+        private void connect(DataSource dataSource) {
             Connection connection;
             try {
                 connection = listenerDataSource.getConnection();
@@ -489,7 +532,9 @@ final class PostgresListener {
                 Thread reader = new Thread(() -> read(taken), "distributed-caffeine-postgresql-listener");
                 reader.setDaemon(true);
                 reader.start();
+                awaitCommitting(dataSource);
             } catch (SQLException | ReflectiveOperationException | RuntimeException e) {
+                // the reader, if started, ends with the connection; its loss is ignored, as it is not the current one
                 held = null;
                 release(connection);
                 throw e instanceof StoreException storeException ? storeException

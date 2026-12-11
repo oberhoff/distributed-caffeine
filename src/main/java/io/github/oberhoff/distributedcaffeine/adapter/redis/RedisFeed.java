@@ -373,7 +373,7 @@ final class RedisFeed {
                 try {
                     now = registration.store.position();
                 } catch (RuntimeException e) {
-                    now = null;
+                    // the store does not answer: the position kept (above)
                 }
             }
             boolean reposition;
