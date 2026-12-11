@@ -122,23 +122,25 @@ jobs:
     needs: [ changes, dependencies ]
     if: needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
-    # most jobs take up to about 25 min on a slow day, a hanging test ending here; a job naming a timeout of its own
-    # (interleavings A) gets that
+    # most jobs take up to about 25 min, half as long again on a slow runner, a hanging test ending here; a job naming a
+    # timeout of its own (interleavings A) gets that
     timeout-minutes: ${{ matrix.timeout || 45 }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # small jobs of at most about 15-20 min, as GitHub starts matrix jobs in no particular order and at most 20
-          # run at once (account-wide), the rest waiting: a run then takes about its runner-minutes / 20 plus its
-          # longest job, whichever jobs start first (seen 2026-11-16, when store majors took the slots while the
-          # 50-70 min model checking jobs waited). A failed job names its part, and "Re-run failed jobs" repeats only
-          # that one; the setup and compiling cost about 30 s per job. The experiments (-Dexperiments) and the managed
-          # Redis services (-Dredis.external) stay manual
+          # jobs of about 10 to 25 min, as GitHub starts matrix jobs in no particular order and at most 20 run at once
+          # (account-wide), the rest waiting: a run then takes about its runner-minutes / 20 plus part of its longest
+          # job, whichever jobs start first. Smaller ones hardly shorten it (simulated from the times of 2026-12-11, 111
+          # jobs, 1,620 runner-minutes: 104 min expected with jobs of up to 31 min, 100 with up to 25, 97 with up to 18,
+          # 96 with up to 8), longer ones come near the timeout on a slow runner. "first" is a major's first supported
+          # release, "latest" the newest its image tag names. A failed job names its part, and "Re-run failed jobs"
+          # repeats only that one; the setup and compiling cost about 30 s per job. The experiments (-Dexperiments) and
+          # the managed Redis services (-Dredis.external) stay manual
           # model checking: the interleavings by method, E every method that A to D leave, so that a new one runs
-          # without a change here. A method takes about 3-7 min on GitHub's runners (500 invocations; their speed
-          # varies by a factor of two), a_load_finding_* six times that (3,000), so its job alone has a longer bound.
-          # The linearizability classes in three shards each, a third of their Lincheck scenarios per job
+          # without a change here. A method takes about 3-7 min on GitHub's runners (500 invocations; their speed varies
+          # by a factor of two), a_load_finding_* six times that (3,000), so its job alone has a longer bound. The
+          # linearizability classes in three shards each, a third of their Lincheck scenarios per job
           # (ShardedScenarios), their stress tests running in the in-memory suites
           - name: Test model checking, interleavings A
             tests: "InternalInterleavingTest#a_load_finding_*"
@@ -192,25 +194,43 @@ jobs:
           - name: Test model checking, linearizability, store expiry 3/3
             tests: "InternalLinearizabilityDistributedExpiryTest#model_checking"
             flags: -Dmodelchecking=true -Dlincheck.shard=3/3
-          # the in-memory suites on each store profile (the default is jdbc); the default one also compares Hasher with
-          # hash4j on 100,000 random sequences instead of the 3,000 per build
+          # the in-memory suites on each store profile (the default is jdbc), the property tests, almost half of them,
+          # in a job of their own; the default one also compares Hasher with hash4j on 100,000 random sequences instead
+          # of the 3,000 per build
+          - name: Test in-memory, properties
+            tests: "InternalPropertyTest"
           - name: Test in-memory
-            tests: "!%regex[.*(IntegrationTest|jmh_generated).*]"
+            tests: "!%regex[.*(IntegrationTest|jmh_generated).*],!InternalPropertyTest"
             flags: -Dhasher.sequences=100000
-          - name: Test in-memory, postgresql
-            tests: "!%regex[.*(IntegrationTest|jmh_generated).*]"
+          - name: Test in-memory, postgresql, properties
+            tests: "InternalPropertyTest"
             flags: -Dinmemory.profile=postgresql
-          - name: Test in-memory, mongodb
-            tests: "!%regex[.*(IntegrationTest|jmh_generated).*]"
+          - name: Test in-memory, postgresql
+            tests: "!%regex[.*(IntegrationTest|jmh_generated).*],!InternalPropertyTest"
+            flags: -Dinmemory.profile=postgresql
+          - name: Test in-memory, mongodb, properties
+            tests: "InternalPropertyTest"
             flags: -Dinmemory.profile=mongodb
-          - name: Test in-memory, redis
-            tests: "!%regex[.*(IntegrationTest|jmh_generated).*]"
+          - name: Test in-memory, mongodb
+            tests: "!%regex[.*(IntegrationTest|jmh_generated).*],!InternalPropertyTest"
+            flags: -Dinmemory.profile=mongodb
+          - name: Test in-memory, redis, properties
+            tests: "InternalPropertyTest"
             flags: -Dinmemory.profile=redis
-          - name: Test in-memory, redis-hostile
-            tests: "!%regex[.*(IntegrationTest|jmh_generated).*]"
+          - name: Test in-memory, redis
+            tests: "!%regex[.*(IntegrationTest|jmh_generated).*],!InternalPropertyTest"
+            flags: -Dinmemory.profile=redis
+          - name: Test in-memory, redis-hostile, properties
+            tests: "InternalPropertyTest"
             flags: -Dinmemory.profile=redis-hostile
+          - name: Test in-memory, redis-hostile
+            tests: "!%regex[.*(IntegrationTest|jmh_generated).*],!InternalPropertyTest"
+            flags: -Dinmemory.profile=redis-hostile
+          - name: Test in-memory, postgresql-stepping, properties
+            tests: "InternalPropertyTest"
+            flags: -Dinmemory.profile=postgresql-stepping
           - name: Test in-memory, postgresql-stepping
-            tests: "!%regex[.*(IntegrationTest|jmh_generated).*]"
+            tests: "!%regex[.*(IntegrationTest|jmh_generated).*],!InternalPropertyTest"
             flags: -Dinmemory.profile=postgresql-stepping
           # the integrations compiled and tested against the oldest versions their READMEs name, as OpenTelemetry's
           # library guide advises (the build itself uses the latest); the Spring tests but the metrics provider's,
@@ -218,184 +238,176 @@ jobs:
           - name: Test integrations, oldest versions
             tests: "DistributedCaffeineTelemetryTest,DistributedCaffeineMetricsTest,io.github.oberhoff.distributedcaffeine.integration.spring.*Test,!DistributedCaffeineCacheMeterBinderProviderTest"
             flags: -Dopentelemetry.version=1.15.0 -Dmicrometer.version=1.14.0 -Dspring.version=6.2.14
-          # a store major in jobs of at most about 20 min: its heaviest topologies (MongoDB: the three-node replica
-          # sets and the sharded clusters, which run the cache suites besides the failover and sharding; PostgreSQL:
-          # the synchronous standbys, which run the cache suites too; the others: the first release and the latest
-          # image, each running every suite of a single server) and the rest of the major, by exclusion, so a topology
-          # added later runs in the rest without a change here
+          # a store major in one job or several: the first and the latest release on a single server, each running every
+          # suite of it, MongoDB's three-node replica sets and sharded clusters, which run the cache suites besides the
+          # failover and sharding, and the rest of the major, by exclusion, so a topology added later runs in the rest
+          # without a change here. "latest" is named with the rest where it runs there
+          - name: Test MongoDB 4, first
+            tests: "MongoIntegrationTest$Mongo_4_4_0__Single_Node_Replica_Set"
           - name: Test MongoDB 4, three-node replica sets
             tests: "MongoIntegrationTest$Mongo_4_*__Three_Node_Replica_Set"
           - name: Test MongoDB 4, sharded clusters
             tests: "MongoIntegrationTest$Mongo_4_*__Sharded_Cluster*"
-          - name: Test MongoDB 4, other topologies
-            tests: "MongoIntegrationTest$Mongo_4_*,!MongoIntegrationTest$Mongo_4_*__Three_Node_Replica_Set,!MongoIntegrationTest$Mongo_4_*__Sharded_Cluster*"
+          - name: Test MongoDB 4, latest and other topologies
+            tests: "MongoIntegrationTest$Mongo_4_*,!MongoIntegrationTest$Mongo_4_4_0__Single_Node_Replica_Set,!MongoIntegrationTest$Mongo_4_*__Three_Node_Replica_Set,!MongoIntegrationTest$Mongo_4_*__Sharded_Cluster*"
+          - name: Test MongoDB 5, first
+            tests: "MongoIntegrationTest$Mongo_5_0_0__Single_Node_Replica_Set"
           - name: Test MongoDB 5, three-node replica sets
             tests: "MongoIntegrationTest$Mongo_5_*__Three_Node_Replica_Set"
           - name: Test MongoDB 5, sharded clusters
             tests: "MongoIntegrationTest$Mongo_5_*__Sharded_Cluster*"
-          - name: Test MongoDB 5, other topologies
-            tests: "MongoIntegrationTest$Mongo_5_*,!MongoIntegrationTest$Mongo_5_*__Three_Node_Replica_Set,!MongoIntegrationTest$Mongo_5_*__Sharded_Cluster*"
+          - name: Test MongoDB 5, latest and other topologies
+            tests: "MongoIntegrationTest$Mongo_5_*,!MongoIntegrationTest$Mongo_5_0_0__Single_Node_Replica_Set,!MongoIntegrationTest$Mongo_5_*__Three_Node_Replica_Set,!MongoIntegrationTest$Mongo_5_*__Sharded_Cluster*"
+          - name: Test MongoDB 6, first
+            tests: "MongoIntegrationTest$Mongo_6_0_1__Single_Node_Replica_Set"
           - name: Test MongoDB 6, three-node replica sets
             tests: "MongoIntegrationTest$Mongo_6_*__Three_Node_Replica_Set"
           - name: Test MongoDB 6, sharded clusters
             tests: "MongoIntegrationTest$Mongo_6_*__Sharded_Cluster*"
-          - name: Test MongoDB 6, other topologies
-            tests: "MongoIntegrationTest$Mongo_6_*,!MongoIntegrationTest$Mongo_6_*__Three_Node_Replica_Set,!MongoIntegrationTest$Mongo_6_*__Sharded_Cluster*"
+          - name: Test MongoDB 6, latest and other topologies
+            tests: "MongoIntegrationTest$Mongo_6_*,!MongoIntegrationTest$Mongo_6_0_1__Single_Node_Replica_Set,!MongoIntegrationTest$Mongo_6_*__Three_Node_Replica_Set,!MongoIntegrationTest$Mongo_6_*__Sharded_Cluster*"
+          - name: Test MongoDB 7, first
+            tests: "MongoIntegrationTest$Mongo_7_0_0__Single_Node_Replica_Set"
           - name: Test MongoDB 7, three-node replica sets
             tests: "MongoIntegrationTest$Mongo_7_*__Three_Node_Replica_Set"
           - name: Test MongoDB 7, sharded clusters
             tests: "MongoIntegrationTest$Mongo_7_*__Sharded_Cluster*"
-          - name: Test MongoDB 7, other topologies
-            tests: "MongoIntegrationTest$Mongo_7_*,!MongoIntegrationTest$Mongo_7_*__Three_Node_Replica_Set,!MongoIntegrationTest$Mongo_7_*__Sharded_Cluster*"
+          - name: Test MongoDB 7, latest and other topologies
+            tests: "MongoIntegrationTest$Mongo_7_*,!MongoIntegrationTest$Mongo_7_0_0__Single_Node_Replica_Set,!MongoIntegrationTest$Mongo_7_*__Three_Node_Replica_Set,!MongoIntegrationTest$Mongo_7_*__Sharded_Cluster*"
+          - name: Test MongoDB 8, first
+            tests: "MongoIntegrationTest$Mongo_8_0_0__Single_Node_Replica_Set"
           - name: Test MongoDB 8, three-node replica sets
             tests: "MongoIntegrationTest$Mongo_8_*__Three_Node_Replica_Set"
           - name: Test MongoDB 8, sharded clusters
             tests: "MongoIntegrationTest$Mongo_8_*__Sharded_Cluster*"
-          - name: Test MongoDB 8, other topologies
-            tests: "MongoIntegrationTest$Mongo_8_*,!MongoIntegrationTest$Mongo_8_*__Three_Node_Replica_Set,!MongoIntegrationTest$Mongo_8_*__Sharded_Cluster*"
+          - name: Test MongoDB 8, latest and other topologies
+            tests: "MongoIntegrationTest$Mongo_8_*,!MongoIntegrationTest$Mongo_8_0_0__Single_Node_Replica_Set,!MongoIntegrationTest$Mongo_8_*__Three_Node_Replica_Set,!MongoIntegrationTest$Mongo_8_*__Sharded_Cluster*"
+          - name: Test MongoDB 9, first
+            tests: "MongoIntegrationTest$Mongo_9_0_4__Single_Node_Replica_Set"
           - name: Test MongoDB 9, three-node replica sets
             tests: "MongoIntegrationTest$Mongo_9_*__Three_Node_Replica_Set"
           - name: Test MongoDB 9, sharded clusters
             tests: "MongoIntegrationTest$Mongo_9_*__Sharded_Cluster*"
-          - name: Test MongoDB 9, other topologies
-            tests: "MongoIntegrationTest$Mongo_9_*,!MongoIntegrationTest$Mongo_9_*__Three_Node_Replica_Set,!MongoIntegrationTest$Mongo_9_*__Sharded_Cluster*"
-          - name: Test Redis 6, first release
+          - name: Test MongoDB 9, latest and other topologies
+            tests: "MongoIntegrationTest$Mongo_9_*,!MongoIntegrationTest$Mongo_9_0_4__Single_Node_Replica_Set,!MongoIntegrationTest$Mongo_9_*__Three_Node_Replica_Set,!MongoIntegrationTest$Mongo_9_*__Sharded_Cluster*"
+          - name: Test Redis 6, first
             tests: "RedisIntegrationTest$Redis_6_2_0"
           - name: Test Redis 6, latest
             tests: "RedisIntegrationTest$Redis_6_2_latest"
           - name: Test Redis 6, other topologies
             tests: "RedisIntegrationTest$Redis_6_*,!RedisIntegrationTest$Redis_6_2_0,!RedisIntegrationTest$Redis_6_2_latest"
-          - name: Test Redis 7, first release
+          - name: Test Redis 7, first
             tests: "RedisIntegrationTest$Redis_7_0_0"
           - name: Test Redis 7, latest
             tests: "RedisIntegrationTest$Redis_7_latest"
           - name: Test Redis 7, other topologies
             tests: "RedisIntegrationTest$Redis_7_*,!RedisIntegrationTest$Redis_7_0_0,!RedisIntegrationTest$Redis_7_latest"
-          - name: Test Redis 8, first release
+          - name: Test Redis 8, first
             tests: "RedisIntegrationTest$Redis_8_0_0"
           - name: Test Redis 8, latest
             tests: "RedisIntegrationTest$Redis_8_latest"
           - name: Test Redis 8, other topologies
             tests: "RedisIntegrationTest$Redis_8_*,!RedisIntegrationTest$Redis_8_0_0,!RedisIntegrationTest$Redis_8_latest"
-          - name: Test Valkey 7, first release
+          - name: Test Valkey 7, first
             tests: "RedisIntegrationTest$Valkey_7_2_5"
           - name: Test Valkey 7, latest
             tests: "RedisIntegrationTest$Valkey_7_2_latest"
           - name: Test Valkey 7, other topologies
             tests: "RedisIntegrationTest$Valkey_7_*,!RedisIntegrationTest$Valkey_7_2_5,!RedisIntegrationTest$Valkey_7_2_latest"
-          - name: Test Valkey 8, first release
+          - name: Test Valkey 8, first
             tests: "RedisIntegrationTest$Valkey_8_0_0"
           - name: Test Valkey 8, latest
             tests: "RedisIntegrationTest$Valkey_8_latest"
           - name: Test Valkey 8, other topologies
             tests: "RedisIntegrationTest$Valkey_8_*,!RedisIntegrationTest$Valkey_8_0_0,!RedisIntegrationTest$Valkey_8_latest"
-          - name: Test Valkey 9, first release
+          - name: Test Valkey 9, first
             tests: "RedisIntegrationTest$Valkey_9_0_0"
           - name: Test Valkey 9, latest
             tests: "RedisIntegrationTest$Valkey_9_latest"
           - name: Test Valkey 9, other topologies
             tests: "RedisIntegrationTest$Valkey_9_*,!RedisIntegrationTest$Valkey_9_0_0,!RedisIntegrationTest$Valkey_9_latest"
-          - name: Test Dragonfly 1, first release
+          - name: Test Dragonfly 1, first
             tests: "RedisIntegrationTest$Dragonfly_1_4_0"
           - name: Test Dragonfly 1, latest
             tests: "RedisIntegrationTest$Dragonfly_1_latest"
           - name: Test Dragonfly 1, other topologies
             tests: "RedisIntegrationTest$Dragonfly_1_*,!RedisIntegrationTest$Dragonfly_1_4_0,!RedisIntegrationTest$Dragonfly_1_latest"
-          - name: Test Dragonfly 2, first release
+          - name: Test Dragonfly 2, first
             tests: "RedisIntegrationTest$Dragonfly_2_0_0"
           - name: Test Dragonfly 2, latest
             tests: "RedisIntegrationTest$Dragonfly_2_latest"
           - name: Test Dragonfly 2, other topologies
             tests: "RedisIntegrationTest$Dragonfly_2_*,!RedisIntegrationTest$Dragonfly_2_0_0,!RedisIntegrationTest$Dragonfly_2_latest"
-          - name: Test Kvrocks 2, first release
+          - name: Test Kvrocks 2, first
             tests: "RedisIntegrationTest$Kvrocks_2_16_0"
+          - name: Test Kvrocks 2, latest
+            tests: "RedisIntegrationTest$Kvrocks_2_latest"
           - name: Test Kvrocks 2, other topologies
-            tests: "RedisIntegrationTest$Kvrocks_2_*,!RedisIntegrationTest$Kvrocks_2_16_0"
-          - name: Test MySQL 5, first release
+            tests: "RedisIntegrationTest$Kvrocks_2_*,!RedisIntegrationTest$Kvrocks_2_16_0,!RedisIntegrationTest$Kvrocks_2_latest"
+          - name: Test MySQL 5, first
             tests: "JdbcIntegrationTest$MySQL_5_7_29,JdbcIntegrationTest$MySQL_5_7_29__MariaDB_Connector_J"
           - name: Test MySQL 5, latest
             tests: "JdbcIntegrationTest$MySQL_5_7_latest"
           - name: Test MySQL 5, other topologies
             tests: "JdbcIntegrationTest$MySQL_5_*,!JdbcIntegrationTest$MySQL_5_7_29,!JdbcIntegrationTest$MySQL_5_7_29__MariaDB_Connector_J,!JdbcIntegrationTest$MySQL_5_7_latest"
-          - name: Test MySQL 8, first release
+          - name: Test MySQL 8, first
             tests: "JdbcIntegrationTest$MySQL_8_0_*"
           - name: Test MySQL 8, latest
             tests: "JdbcIntegrationTest$MySQL_8_latest"
           - name: Test MySQL 8, other topologies
             tests: "JdbcIntegrationTest$MySQL_8_*,!JdbcIntegrationTest$MySQL_8_0_*,!JdbcIntegrationTest$MySQL_8_latest"
-          - name: Test MySQL 9, first release
+          - name: Test MySQL 9, first
             tests: "JdbcIntegrationTest$MySQL_9_0_0,JdbcIntegrationTest$MySQL_9_0_0__MariaDB_Connector_J"
           - name: Test MySQL 9, latest
             tests: "JdbcIntegrationTest$MySQL_9_latest"
           - name: Test MySQL 9, other topologies
             tests: "JdbcIntegrationTest$MySQL_9_*,!JdbcIntegrationTest$MySQL_9_0_0,!JdbcIntegrationTest$MySQL_9_0_0__MariaDB_Connector_J,!JdbcIntegrationTest$MySQL_9_latest"
-          - name: Test MySQL 26, first release
+          - name: Test MySQL 26, first
             tests: "JdbcIntegrationTest$MySQL_26_7_0,JdbcIntegrationTest$MySQL_26_7_0__MariaDB_Connector_J"
           - name: Test MySQL 26, latest
             tests: "JdbcIntegrationTest$MySQL_26_latest"
           - name: Test MySQL 26, other topologies
             tests: "JdbcIntegrationTest$MySQL_26_*,!JdbcIntegrationTest$MySQL_26_7_0,!JdbcIntegrationTest$MySQL_26_7_0__MariaDB_Connector_J,!JdbcIntegrationTest$MySQL_26_latest"
-          # the PostgreSQL majors: the synchronous standbys, the rest of the major by exclusion
-          - name: Test PostgreSQL 9, synchronous standbys
-            tests: "PostgresIntegrationTest$Postgres_9_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 9, other topologies
-            tests: "PostgresIntegrationTest$Postgres_9_*,!PostgresIntegrationTest$Postgres_9_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 10, synchronous standbys
-            tests: "PostgresIntegrationTest$Postgres_10_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 10, other topologies
-            tests: "PostgresIntegrationTest$Postgres_10_*,!PostgresIntegrationTest$Postgres_10_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 11, synchronous standbys
-            tests: "PostgresIntegrationTest$Postgres_11_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 11, other topologies
-            tests: "PostgresIntegrationTest$Postgres_11_*,!PostgresIntegrationTest$Postgres_11_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 12, synchronous standbys
-            tests: "PostgresIntegrationTest$Postgres_12_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 12, other topologies
-            tests: "PostgresIntegrationTest$Postgres_12_*,!PostgresIntegrationTest$Postgres_12_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 13, synchronous standbys
-            tests: "PostgresIntegrationTest$Postgres_13_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 13, other topologies
-            tests: "PostgresIntegrationTest$Postgres_13_*,!PostgresIntegrationTest$Postgres_13_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 14, synchronous standbys
-            tests: "PostgresIntegrationTest$Postgres_14_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 14, other topologies
-            tests: "PostgresIntegrationTest$Postgres_14_*,!PostgresIntegrationTest$Postgres_14_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 15, synchronous standbys
-            tests: "PostgresIntegrationTest$Postgres_15_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 15, other topologies
-            tests: "PostgresIntegrationTest$Postgres_15_*,!PostgresIntegrationTest$Postgres_15_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 16, synchronous standbys
-            tests: "PostgresIntegrationTest$Postgres_16_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 16, other topologies
-            tests: "PostgresIntegrationTest$Postgres_16_*,!PostgresIntegrationTest$Postgres_16_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 17, synchronous standbys
-            tests: "PostgresIntegrationTest$Postgres_17_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 17, other topologies
-            tests: "PostgresIntegrationTest$Postgres_17_*,!PostgresIntegrationTest$Postgres_17_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 18, synchronous standbys
-            tests: "PostgresIntegrationTest$Postgres_18_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 18, other topologies
-            tests: "PostgresIntegrationTest$Postgres_18_*,!PostgresIntegrationTest$Postgres_18_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 19, synchronous standbys
-            tests: "PostgresIntegrationTest$Postgres_19_*__Primary_with_Synchronous_Standby"
-          - name: Test PostgreSQL 19, other topologies
-            tests: "PostgresIntegrationTest$Postgres_19_*,!PostgresIntegrationTest$Postgres_19_*__Primary_with_Synchronous_Standby"
-          # the MariaDB majors: the first release (on x86 the earliest, on ARM its stand-in), the rest by exclusion
-          - name: Test MariaDB 10, first release
+          # the PostgreSQL majors, each as a whole: every topology of its first release and its latest
+          - name: Test PostgreSQL 9
+            tests: "PostgresIntegrationTest$Postgres_9_*"
+          - name: Test PostgreSQL 10
+            tests: "PostgresIntegrationTest$Postgres_10_*"
+          - name: Test PostgreSQL 11
+            tests: "PostgresIntegrationTest$Postgres_11_*"
+          - name: Test PostgreSQL 12
+            tests: "PostgresIntegrationTest$Postgres_12_*"
+          - name: Test PostgreSQL 13
+            tests: "PostgresIntegrationTest$Postgres_13_*"
+          - name: Test PostgreSQL 14
+            tests: "PostgresIntegrationTest$Postgres_14_*"
+          - name: Test PostgreSQL 15
+            tests: "PostgresIntegrationTest$Postgres_15_*"
+          - name: Test PostgreSQL 16
+            tests: "PostgresIntegrationTest$Postgres_16_*"
+          - name: Test PostgreSQL 17
+            tests: "PostgresIntegrationTest$Postgres_17_*"
+          - name: Test PostgreSQL 18
+            tests: "PostgresIntegrationTest$Postgres_18_*"
+          - name: Test PostgreSQL 19
+            tests: "PostgresIntegrationTest$Postgres_19_*"
+          # the MariaDB majors: the first release (on x86 the earliest, on ARM its stand-in), the latest and the
+          # replicas by exclusion
+          - name: Test MariaDB 10, first
             tests: "JdbcIntegrationTest$MariaDB_10_2_6,JdbcIntegrationTest$MariaDB_10_2_31"
-          - name: Test MariaDB 10, other topologies
+          - name: Test MariaDB 10, latest and other topologies
             tests: "JdbcIntegrationTest$MariaDB_10_*,!JdbcIntegrationTest$MariaDB_10_2_6,!JdbcIntegrationTest$MariaDB_10_2_31"
-          - name: Test MariaDB 11, first release
+          - name: Test MariaDB 11, first
             tests: "JdbcIntegrationTest$MariaDB_11_0_2"
-          - name: Test MariaDB 11, other topologies
+          - name: Test MariaDB 11, latest and other topologies
             tests: "JdbcIntegrationTest$MariaDB_11_*,!JdbcIntegrationTest$MariaDB_11_0_2"
-          - name: Test MariaDB 12, first release
+          - name: Test MariaDB 12, first
             tests: "JdbcIntegrationTest$MariaDB_12_0_2"
-          - name: Test MariaDB 12, other topologies
+          - name: Test MariaDB 12, latest and other topologies
             tests: "JdbcIntegrationTest$MariaDB_12_*,!JdbcIntegrationTest$MariaDB_12_0_2"
-          - name: Test MariaDB 13, first release
+          - name: Test MariaDB 13, first
             tests: "JdbcIntegrationTest$MariaDB_13_0_2"
-          - name: Test MariaDB 13, other topologies
+          - name: Test MariaDB 13, latest and other topologies
             tests: "JdbcIntegrationTest$MariaDB_13_*,!JdbcIntegrationTest$MariaDB_13_0_2"
           # a rolling upgrade: the latest release on Maven Central and the current state on one cache
           - name: Test a rolling upgrade from the latest release
