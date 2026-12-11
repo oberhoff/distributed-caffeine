@@ -413,6 +413,25 @@ final class RedisScripts {
             return {id, tonumber(redis.call('GET', KEYS[2]) or '0')}
             """);
 
+    // Which server answers, the same for as long as its process runs: its run ID (Redis, Valkey) or its replication ID
+    // (Dragonfly, which has no run ID). Kvrocks tells neither, so there what sets one process apart from another: the
+    // second it started in, from its time and how long it has been up, both cut to seconds, and the memory it used at
+    // its start, which stays as it was and differs even between servers started together (RedisStore#sameServer). Empty
+    // without any of them. KEYS: the stream, which the script does not need but a cluster does, to route it to the
+    // server the writes go to
+    static final RedisScript SERVER = RedisScript.of("server", RedisScript.Reply.BULK, """
+            local server = redis.call('INFO', 'server')
+            local id = string.match(server, 'run_id:(%w+)')
+                or string.match(redis.call('INFO', 'replication'), 'master_replid:(%w+)')
+            if id then return id end
+            local now, up = string.match(server, 'server_time_usec:(%d+)'),
+                string.match(server, 'uptime_in_seconds:(%d+)')
+            local memory = string.match(redis.call('INFO', 'memory'), 'used_memory_startup:(%d+)')
+            if not now or not up or not memory then return '' end
+            return 'started:' .. string.format('%.0f', math.floor(tonumber(now) / 1000000) - tonumber(up)) .. ':'
+                .. memory
+            """);
+
     // Whether the server has the stream commands the store uses, as the store uses them (in a script, with MINID): a
     // server speaking the protocol may lack some while reporting a Redis version that has them (Dragonfly before 1.4
     // has no XREAD, before 1.3 no MINID, and reports Redis 6.2.11; Garnet runs no scripts on its defaults, and has no

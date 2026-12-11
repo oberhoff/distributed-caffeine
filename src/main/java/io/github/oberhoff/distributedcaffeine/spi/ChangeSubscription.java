@@ -37,6 +37,18 @@ public interface ChangeSubscription extends AutoCloseable {
      */
     void resume();
 
+    /**
+     * Checks that the announcements still come from the server the writes go to. The core calls it after each of its
+     * heartbeats, so that a feed whose connection can outlive a failover notices one: a listening connection on a
+     * replica that takes over never breaks, and a write the failover lost before the replica had it leaves no trace in
+     * the feed. Such a feed tells its listener of a gap ({@link ChangeListener#onGap()}) once another server answers.
+     * It throws nothing: a server that does not answer is noticed otherwise. Does nothing by default, as for a feed
+     * whose connection ends with its server.
+     */
+    default void check() {
+        // nothing to check
+    }
+
     @Override
     void close();
 }

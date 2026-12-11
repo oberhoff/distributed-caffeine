@@ -60,7 +60,12 @@ import static java.util.Objects.requireNonNull;
  * resumes from the stream's position then. A cache suspecting the reader went silent (its heartbeat) makes it open a
  * new connection too, while the others keep reading from where they were, missing nothing and told of nothing; the
  * suspecting one goes on from the stream's position, with a gap, if the stream went back behind its own (its tail
- * lost onto a server whose clock is behind, no read failing). In a
+ * lost onto a server whose clock is behind, no read failing). With every heartbeat of its cache, a subscription also
+ * asks which server the writes go to ({@link RedisScripts#SERVER}): another one than before took over, which a reader
+ * need not notice, no number skipped where the lost writes never reached it, and its connection unbroken on the replica
+ * that took over (Redisson's default) or healed by the library, which sends the waiting read again (Lettuce; both found
+ * 2026-12-11); a gap then, so that what was read or written before is checked.
+ * In a
  * cluster, a slot moving to another node fails the read the same way, and the new connection reads from the slot's
  * new owner, as the client library routes it.
  * <p>
@@ -168,6 +173,7 @@ final class RedisFeed {
                                         boolean clustered, ChangeListener listener) {
         // before registering, so that every later entry is above it
         Registration registration = new Registration(store, stream, keyspace, listener, store.position());
+        registration.check(); // the server to compare with
         Reader reader;
         synchronized (READERS) {
             reader = readerOf(driver, clustered || SPLIT.contains(driver) ? keyspace : ALL);
@@ -210,7 +216,9 @@ final class RedisFeed {
         @SuppressWarnings("java:S3077") // a Position is an immutable record: the volatile reference is all it needs
         private volatile Position position;
         private volatile boolean closed;
-        // a gap to report at the reader's next round (simulateGap)
+        // the server the writes went to at the last check, null where not known
+        private volatile @Nullable String server;
+        // a gap to report at the reader's next round, in order with its losses (check, simulateGap)
         private volatile boolean gapPending;
         // guarded by the reader
         private boolean lost;
@@ -253,6 +261,20 @@ final class RedisFeed {
                 }
             }
             position = at;
+        }
+
+        // after each heartbeat, never two at once. Another server than before: the gap comes with the next round, not
+        // from here, as a loss reported in between would be taken for over
+        @Override
+        public void check() {
+            String now = store.server();
+            String before = server;
+            if (now != null) {
+                server = now;
+                if (before != null && !RedisStore.sameServer(before, now)) {
+                    gapPending = true;
+                }
+            }
         }
 
         @Override

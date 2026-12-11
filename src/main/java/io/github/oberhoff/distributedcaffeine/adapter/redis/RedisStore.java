@@ -65,6 +65,8 @@ final class RedisStore implements Store, ChangeFeed {
     // the core's version format (InternalVersion): milliseconds since 2020 above 20 bits of counter and node
     static final long CORE_EPOCH_MILLIS = 1_577_836_800_000L;
     private static final int LOW_BITS = 20;
+    // how RedisScripts#SERVER begins where it tells a start and the memory used then
+    private static final String STARTED = "started:";
     private static final long LOW_MASK = (1L << LOW_BITS) - 1;
     // how far ahead of the server's clock a proposal may move a row's version (InternalVersion#WARN_AHEAD_MILLIS)
     private static final long PROPOSAL_AHEAD_MILLIS = 60_000;
@@ -405,6 +407,28 @@ final class RedisStore implements Store, ChangeFeed {
         return new RedisFeed.Position(new String((byte[]) out.get(0), StandardCharsets.UTF_8), (Long) out.get(1));
     }
 
+    // which server the writes go to now (RedisScripts#SERVER), or null where it does not tell or does not answer
+    @Nullable String server() {
+        try {
+            Object id = run(false, () -> session.eval(RedisScripts.SERVER, List.of(keys.stream()), List.of()));
+            return id instanceof byte[] told && told.length > 0 ? new String(told, StandardCharsets.UTF_8) : null;
+        } catch (StoreException e) {
+            return null;
+        }
+    }
+
+    // whether two answers of server() are the same server's. Servers known by their start (Kvrocks) are told apart by
+    // the second, which the same one may tell one later at another time, or by the memory used then: of ten started
+    // together, nine or all ten differed (measured 2026-12-11 on 2.16 and 2.17)
+    static boolean sameServer(String server, String other) {
+        if (server.startsWith(STARTED) && other.startsWith(STARTED)) {
+            String[] one = server.substring(STARTED.length()).split(":", -1);
+            String[] another = other.substring(STARTED.length()).split(":", -1);
+            return Math.abs(Long.parseLong(one[0]) - Long.parseLong(another[0])) <= 1 && one[1].equals(another[1]);
+        }
+        return server.equals(other);
+    }
+
     @Override
     public void close() {
         session.close();
@@ -515,8 +539,8 @@ final class RedisStore implements Store, ChangeFeed {
             case OUT_OF_MEMORY -> StoreException.refusal(product + " is out of memory (maxmemory with noeviction) for "
                     + name + ": " + e.getMessage(), e, false, false);
             // run on this call's keys, so failing on what they hold
-            case SCRIPT -> StoreException.refusal("A script failed on " + name + unknown + ": " + e.getMessage(), e, write,
-                    false);
+            case SCRIPT -> StoreException.refusal("A script failed on " + name + unknown + ": " + e.getMessage(), e,
+                    write, false);
             // a refused user meets every call, anything else this one
             case REFUSED -> RedisCommandException.credentialsRefused(e)
                     ? new StoreException(accessing + " failed: " + e.getMessage(), e, false, false)

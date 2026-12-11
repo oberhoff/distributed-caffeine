@@ -225,6 +225,14 @@ final class InternalPendingStore implements Store, ChangeFeed {
         }
 
         @Override
+        public void check() {
+            ChangeSubscription current = subscribed;
+            if (current != null) {
+                current.check();
+            }
+        }
+
+        @Override
         public void close() {
             ChangeSubscription current;
             synchronized (this) {

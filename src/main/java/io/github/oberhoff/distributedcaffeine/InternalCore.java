@@ -3950,6 +3950,10 @@ final class InternalCore<K, V> {
         }
         try {
             heartbeat.tick();
+            ChangeSubscription current = subscription;
+            if (current != null && !guard.isOpen()) {
+                current.check();
+            }
         } finally {
             scheduleHeartbeat();
         }
