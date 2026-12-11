@@ -167,10 +167,10 @@ final class PostgresTestDatabase implements AutoCloseable {
     // the primary, then the standby if any; on failure, what was started is stopped again
     private void startServers(List<Integer> ports) {
         primaryPort = ports.get(0);
-        List<String> command = new ArrayList<>(List.of("postgres"));
-        if (topology.hasStandby()) {
-            command.addAll(List.of("-c", "wal_level=replica", "-c", "max_wal_senders=5"));
-        }
+        // senders also on a single server, as by default from PostgreSQL 10 on: without them (9.6) no commit waits for
+        // a standby, which a test makes it do
+        List<String> command = new ArrayList<>(List.of("postgres", "-c", "wal_level=replica", "-c",
+                "max_wal_senders=5"));
         if (topology == PostgresTopology.SINGLE_SERVER_WITH_SMALL_NOTIFY_QUEUE) {
             command.addAll(List.of("-c", "max_notify_queue_pages=256"));
         }

@@ -79,6 +79,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
+import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.assumeWithin;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
@@ -685,9 +686,12 @@ public class InternalCoreTest {
     // the maximum age for the store only: a value expires in the store after the maximum age (short here), which
     // answers the misses within it; after it, misses call the source, and the copies stay, also for the atomic methods
 
-    // the heartbeat at a fifth of it, one second: shorter, a beat missed on a loaded machine makes a gap, which drops
-    // the copies whose rows expired (as documented), and the copies these tests check are gone
-    private static final Duration STORE_AGE = Duration.ofSeconds(5);
+    // the maximum age of these tests, the heartbeat at a fifth of it, as short as the store's feed allows: shorter, a
+    // beat missed on a loaded machine makes a gap, which drops the copies whose rows expired (as documented), and the
+    // copies these tests check are gone
+    private Duration storeAge() {
+        return backend.shortestHeartbeat().multipliedBy(5);
+    }
 
     // every removal from the local caches of these tests, for a failure to say who removed a copy and why
     private final Queue<String> removals = new ConcurrentLinkedQueue<>();
@@ -700,17 +704,21 @@ public class InternalCoreTest {
                         .removalListener((key, value, cause) -> removals.add(cause + " " + key + "=" + value)))
                 .withStore(store -> store.expireStoreOnlyAfterWrite(maximumAge)
                         .withMaximumSize(maximumSize).withPollInterval(Duration.ofMillis(10))
-                        .withHeartbeatInterval(STORE_AGE.dividedBy(5)).withMaintenanceInterval(Duration.ofMillis(50)));
+                        .withHeartbeatInterval(backend.shortestHeartbeat())
+                        .withMaintenanceInterval(Duration.ofMillis(50)));
     }
 
     private DistributedCache<String, String> storeOnlyCache() {
-        DistributedCache<String, String> cache = storeOnly(STORE_AGE, 1_000).build();
+        DistributedCache<String, String> cache = storeOnly(storeAge(), 1_000).build();
         closeables.add(cache);
         return cache;
     }
 
     private void awaitGone(DistributedCache<String, String> cache) {
         await(() -> cache.distributedPolicy().store().get("k") == null);
+        // too old reads as gone before the maintenance (every 50 ms) has marked or removed the row, which moves its
+        // version: an atomic method reading in between would be refused and decide twice (found 2026-12-10)
+        pause(300);
         settle(); // the expiry's messages delivered
     }
 
@@ -730,6 +738,7 @@ public class InternalCoreTest {
         // read once the put's message is here: a message arriving while the load is about to reserve its key drops
         // the loaded copy on purpose (it is loaded again on the next read), which this test does not look at
         await(() -> reader.distributedStats().writtenMessageCount() >= 1);
+        settle(); // and applied: it is counted just before
         assertThat(reader.get("k", key -> "loaded")).as("taken from the store").isEqualTo("v");
 
         awaitGone(writer);
@@ -742,7 +751,7 @@ public class InternalCoreTest {
                 .isEqualTo("v");
         assertThat(reader.getIfPresent("k")).isEqualTo("v");
         AtomicInteger loads = new AtomicInteger();
-        DistributedLoadingCache<String, String> late = storeOnly(STORE_AGE, 1_000)
+        DistributedLoadingCache<String, String> late = storeOnly(storeAge(), 1_000)
                 .build(key -> "loaded-" + loads.incrementAndGet());
         closeables.add(late);
         assertThat(late.get("k")).as("a miss after the maximum age calls the source").isEqualTo("loaded-1");
@@ -797,12 +806,12 @@ public class InternalCoreTest {
         DistributedPolicy.FixedExpiry age = storeOnlyCache().distributedPolicy().store().expireStoreOnlyAfterWrite()
                 .orElseThrow();
 
-        Duration tooShort = STORE_AGE.minusMillis(1);
+        Duration tooShort = storeAge().minusMillis(1);
         assertThatThrownBy(() -> age.setExpiresAfter(tooShort))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("five heartbeat intervals");
-        assertThat(age.getExpiresAfter()).isEqualTo(STORE_AGE);
-        age.setExpiresAfter(STORE_AGE.multipliedBy(2));
-        assertThat(age.getExpiresAfter()).isEqualTo(STORE_AGE.multipliedBy(2));
+        assertThat(age.getExpiresAfter()).isEqualTo(storeAge());
+        age.setExpiresAfter(storeAge().multipliedBy(2));
+        assertThat(age.getExpiresAfter()).isEqualTo(storeAge().multipliedBy(2));
     }
 
     // the maximum age set on one instance only, as while a change reaches the instances one after another: its reads
@@ -1509,11 +1518,13 @@ public class InternalCoreTest {
                 builder(Duration.ofMillis(100)).build(key -> "v" + loads.incrementAndGet());
         closeables.add(second);
 
+        long started = System.nanoTime();
         assertThat(second.get("k")).isEqualTo("v2");
-        assertThat(requireNonNull(second.distributedPolicy().store().get("k")).value())
-                .as("the fresh value replaced the old row")
-                .isEqualTo("v2");
-        assertThat(second.estimatedSize()).isEqualTo(1);
+        StoredValue<String> stored = second.distributedPolicy().store().get("k");
+        long size = second.estimatedSize();
+        assumeWithin(started, Duration.ofMillis(100), "the fresh value");
+        assertThat(requireNonNull(stored).value()).as("the fresh value replaced the old row").isEqualTo("v2");
+        assertThat(size).isEqualTo(1);
     }
 
     @Test

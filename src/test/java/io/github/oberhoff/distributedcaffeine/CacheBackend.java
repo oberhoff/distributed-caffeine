@@ -25,6 +25,8 @@ import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Assumptions;
 
+import java.time.Duration;
+
 /**
  * The store the cache suites run on: the in-memory store, whose faults a test can inject, or a real database. One
  * backend is one fresh cache (a table, a collection); every store it opens is one more instance on it.
@@ -83,6 +85,16 @@ public interface CacheBackend extends AutoCloseable {
             return Assumptions.abort("needs the in-memory store's faults");
         }
         return database;
+    }
+
+    /**
+     * Returns the shortest heartbeat interval at which the store's feed is not taken for silent, for tests that need
+     * a short one and no gap: well above the time a change takes to arrive.
+     *
+     * @return the interval
+     */
+    default Duration shortestHeartbeat() {
+        return Duration.ofSeconds(1);
     }
 
     /**

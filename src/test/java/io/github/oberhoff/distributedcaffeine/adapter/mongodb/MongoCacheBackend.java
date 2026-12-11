@@ -21,6 +21,8 @@ import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import org.jspecify.annotations.NullMarked;
 
+import java.time.Duration;
+
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 
 /**
@@ -47,6 +49,14 @@ public final class MongoCacheBackend implements CacheBackend {
     @Override
     public boolean isIdle() {
         return MongoWatcher.barrier(database.client, location);
+    }
+
+    // a sharded cluster before MongoDB 9 releases a change only once every shard has reported a later time, an idle one
+    // by its no-op, every second in the tests: measured up to 1.7 s (MongoShardedDelayExperimentTest)
+    @Override
+    public Duration shortestHeartbeat() {
+        return database.topology == MongoTopology.SHARDED_CLUSTER ? Duration.ofSeconds(3)
+                : CacheBackend.super.shortestHeartbeat();
     }
 
     @Override

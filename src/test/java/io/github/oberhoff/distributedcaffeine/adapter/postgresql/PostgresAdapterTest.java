@@ -25,6 +25,10 @@ import io.github.oberhoff.distributedcaffeine.DistributionMode;
 import io.github.oberhoff.distributedcaffeine.SynchronizationState;
 import io.github.oberhoff.distributedcaffeine.serializer.JacksonSerializer;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeFeed;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
+import io.github.oberhoff.distributedcaffeine.spi.RecordingListener;
+import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.testing.LogCapture;
@@ -413,6 +417,79 @@ abstract class PostgresAdapterTest {
             }
         } finally {
             PostgresListener.observe(database.listener, null);
+        }
+    }
+
+    // the race behind the test above, made certain: PostgreSQL queues a write's notification just before it commits. If
+    // the only listening session ends then, PostgreSQL up to 12 moves its queue past that entry, the next session
+    // starts behind it, and the check after the gap reads before the commit: the write reached no instance, which kept
+    // its copy for good (found 2026-12-10 on GitHub, whose commits are slow). The commit held up here by waiting for a
+    // synchronous standby that does not exist
+    @Test
+    void a_write_still_committing_while_the_session_reconnects_reaches_every_instance() throws Exception {
+        DistributedCache<String, String> writer = cache(builder -> builder.withDistributionMode(DistributionMode.NONE));
+        DistributedCache<String, String> holder = cache(Function.identity());
+        writer.put("k", "old");
+        assertThat(holder.getIfPresent("k")).isEqualTo("old");
+        CompletableFuture<Void> write;
+        setSynchronousStandby("nobody");
+        try {
+            write = CompletableFuture.runAsync(() -> writer.put("k", "new"));
+            pause(500); // until it waits in its commit, which PostgreSQL 9.6 does not show (pg_stat_activity)
+            assertThat(write).as("held up in its commit").isNotDone();
+
+            database.terminateListeners();
+            pause(1_000); // the new session listens, and what is held is checked, as far as it can be meanwhile
+        } finally {
+            setSynchronousStandby("");
+        }
+        write.get(20, TimeUnit.SECONDS);
+
+        await(() -> "new".equals(holder.getIfPresent("k")));
+    }
+
+    // a session replaced by one cache is a gap for the others on it, also where the first attempt to connect failed:
+    // the old connection was let go of by then, and the second attempt told nobody (found 2026-12-10, reading)
+    @Test
+    void a_session_replaced_at_the_second_attempt_is_a_gap_for_the_other_caches_on_it() {
+        AtomicBoolean refusing = new AtomicBoolean();
+        DataSource listening = (DataSource) Proxy.newProxyInstance(DataSource.class.getClassLoader(),
+                new Class<?>[]{DataSource.class}, (proxy, method, arguments) -> {
+                    if (refusing.get() && method.getName().equals("getConnection")) {
+                        throw new SQLException("refused by the test");
+                    }
+                    return invoked(method, database.listener, arguments);
+                });
+        RecordingListener other = new RecordingListener();
+        ChangeSubscription suspecting = subscribe(listening, new RecordingListener());
+        subscribe(listening, other);
+
+        refusing.set(true);
+        assertThatThrownBy(suspecting::resume).isInstanceOf(StoreException.class).hasMessageContaining("refused");
+        refusing.set(false);
+        suspecting.resume();
+
+        assertThat(other.awaitGaps(1, Duration.ofSeconds(10))).isEqualTo(1);
+    }
+
+    private ChangeSubscription subscribe(DataSource listening, RecordingListener listener) {
+        Store store = track(PostgresAdapter.newBuilder(database.dataSource, "adapter", table)
+                .withListenerDataSource(listening).build()
+                .createStore(TestStoreSettings.of(Format.TEXT, Format.TEXT)));
+        return track(((ChangeFeed) store).subscribe(listener));
+    }
+
+    private void setSynchronousStandby(String name) {
+        database.execute("ALTER SYSTEM SET synchronous_standby_names = '" + name + "'");
+        database.execute("SELECT pg_reload_conf()");
+        await(() -> name.equals(synchronousStandby()));
+    }
+
+    private @Nullable String synchronousStandby() {
+        try {
+            return query("SHOW synchronous_standby_names");
+        } catch (SQLException e) {
+            throw new IllegalStateException(e);
         }
     }
 

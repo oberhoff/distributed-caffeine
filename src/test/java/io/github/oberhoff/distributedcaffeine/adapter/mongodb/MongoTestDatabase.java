@@ -57,6 +57,9 @@ import static java.util.Objects.requireNonNull;
 @NullMarked
 final class MongoTestDatabase implements AutoCloseable {
 
+    // the idle shards' no-op interval of a sharded cluster, where an experiment asks for another than the tests'
+    static final String NOOP_SECONDS = "mongo.noop.seconds";
+
     private static final AtomicInteger COLLECTIONS = new AtomicInteger();
     private static final Duration READY = Duration.ofMinutes(2);
     private static volatile @Nullable MongoTestDatabase current;
@@ -242,8 +245,11 @@ final class MongoTestDatabase implements AutoCloseable {
                 "--bind_ip_all", "--port", "27019");
         List<GenericContainer<?>> shards = new ArrayList<>();
         for (int index = 0; index < 2; index++) {
+            // a change is released only once every shard has reported a later time, an idle one by its no-op: every
+            // second here, every 10 by MongoDB's default (what that costs: MongoShardedDelayExperimentTest)
             shards.add(member(image, network, "shard" + index, 27018, "--shardsvr", "--replSet", "shard" + index,
-                    "--bind_ip_all", "--port", "27018", "--setParameter", "periodicNoopIntervalSecs=1"));
+                    "--bind_ip_all", "--port", "27018", "--setParameter",
+                    "periodicNoopIntervalSecs=" + Integer.getInteger(NOOP_SECONDS, 1)));
         }
         GenericContainer<?> router = member(image, network, "router", 27017, "mongos", "--configdb",
                 "config/config:27019", "--bind_ip_all", "--port", "27017");

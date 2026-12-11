@@ -286,6 +286,28 @@ class InMemoryDatabaseFaultsTest {
         }
     }
 
+    // scans under a lag do not see the latest commit, so however many there were, the store is idle only after two
+    // more once the lag ended (counted since the commit alone, the property test checked before an instance had polled
+    // the last write: found in CI, 2026-12-10)
+    @Test
+    void scans_under_a_lag_do_not_make_the_store_idle() {
+        InMemoryDatabase database = new InMemoryDatabase(PROFILE);
+        try (ScanOnlyStore store = (ScanOnlyStore) database.openStore("cache")) {
+            database.setScanLag(LONG);
+            store.write(List.of(entry("h1", "v")));
+            for (int scan = 0; scan < 3; scan++) {
+                assertThat(store.changedWithin(LONG)).as("not seen under the lag").isEmpty();
+            }
+
+            database.setScanLag(Duration.ZERO);
+
+            assertThat(database.isIdle()).as("no scan since the lag ended").isFalse();
+            assertThat(store.changedWithin(LONG)).extracting(Change::hash).containsExactly("h1");
+            store.changedWithin(LONG);
+            assertThat(database.isIdle()).as("two scans since").isTrue();
+        }
+    }
+
     private static long micros() {
         return System.nanoTime() / 1_000;
     }

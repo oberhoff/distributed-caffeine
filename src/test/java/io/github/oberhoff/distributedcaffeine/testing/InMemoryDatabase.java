@@ -493,6 +493,8 @@ public final class InMemoryDatabase {
      */
     public void setScanLag(Duration lag) {
         faults.scanLagNanos = lag.toNanos();
+        // the scans so far may have missed the latest commits: idle only after two more, as after a commit
+        committed();
     }
 
     /**
