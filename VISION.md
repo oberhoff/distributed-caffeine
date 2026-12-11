@@ -221,9 +221,9 @@ The steps, in order, each ending with a commit:
 | 3 | Hunt area 1, expiry and the store's time (below); the PostgreSQL seed-4 *Watch* item belongs here | faults built 2026-12-10; the failover onto a clock behind fixed (no divergence, the miss accepted) |
 | 4 | Hunt area 2, JDBC isolation and replication lag on reads | done 2026-12-10 (below): one gap fixed (MariaDB/MySQL polls on a replica), the rest holding, documented or weighed |
 | 5 | Hunt area 3, serialization and format changes (a rolling upgrade, instances of two versions) | started 2026-12-10: keys hash from the key, never the bytes (holds); text that UTF-8 cannot carry fixed; a rolling upgrade from 0.10.0 holds (`PreviousReleaseInteropTest`, 2026-12-10: the released jar and the current state on one cache, on PostgreSQL, MariaDB, MySQL, MongoDB and Redis: each reads, replaces and removes what the other wrote, atomic updates lose none, instances of both converge, no false silence, the shared size survives the old maintenance; in the nightly). On MariaDB and MySQL its heartbeat check is weaker, as any later beat counts there |
-| 6 | Hunt area 4, the store guard and timeouts | two candidates from reading the guard, both shown by a test 2026-12-10 (red, not built yet); decided with the user for (a): a `StoreException` says whether the store answered with a refusal, every adapter sets it, and such a failure no longer counts towards opening the guard: (a) every failure counts towards opening it, also one the store answered for good (a value too large): three in a row on one bad value refuse every call of the cache for a second, again and again (availability, normal operation); (b) a probe ending in an `Error` leaves the guard probing, so it refuses every call until the maintenance reaches the store (availability, rare) |
-| 7 | Hunt area 5, the Hibernate and JCache semantics | |
-| 8 | Real-failover tests: Redis Sentinel and Cluster splitting with the heartbeat checked (Fault catalogue), MongoDB and PostgreSQL failovers with writes in flight; the Redis clock-ahead *Watch* item belongs here | |
+| 6 | Hunt area 4, the store guard and timeouts | two candidates from reading the guard, both shown by a test 2026-12-10 and fixed 2026-12-11 ("Store guard"; `InternalStoreGuardTest`, and on every adapter `AdapterConformanceTest`). The timeouts, read through 2026-12-11, two faults shown by a test and fixed: (c) PostgreSQL behind a pool with auto-commit off (HikariCP's `auto-commit=false`), used for listening too: the listener's check that its messages arrive never committed its notification, so no cache could be built, the message blaming a pooler (availability, normal operation; `PostgresAdapterTest#a_pool_without_auto_commit…`); (d) MariaDB and MySQL: a pool's vain wait for a connection counted as retryable, so a call waited three times the pool's timeout (90 s with HikariCP's default), as PostgreSQL's adapter already avoided (availability, outages and exhausted pools; `JdbcRetryTest#a_pool_that_waited…`). Jedis's pool waits without a limit by default: documented (*Weighed and deferred*). The first two: (a) every failure counts towards opening it, also one the store answered for good (a value too large): three in a row on one bad value refuse every call of the cache for a second, again and again (availability, normal operation); (b) a probe ending in an `Error` leaves the guard probing, so it refuses every call until the maintenance reaches the store (availability, rare) |
+| 7 | Hunt area 5, limited to the Spring integration (decided with the user 2026-12-11): the Hibernate and JCache integrations are designs only, so nothing released can break there; their semantics are checked when one is built | done 2026-12-11, from reading the manager: one race, plain `@Cacheable` putting a result read before an eviction (*Weighed and deferred*), documented with Spring's own remedy, `sync = true`, which holds (`DistributedCaffeineCacheManagerTest#an_eviction_during_a_cached_method…`) |
+| 8 | Real-failover tests: Redis Sentinel and Cluster splitting with the heartbeat checked (Fault catalogue), MongoDB and PostgreSQL failovers with writes in flight; the Redis clock-ahead *Watch* item belongs here | planned 2026-12-11 from reading the existing failover tests (one key, written before and after): missing are a failover under load on every store (several instances writing many keys while the primary goes; afterwards every cache agrees with the store on every key) and two writable primaries on real servers (Sentinel, Cluster) |
 | 9 | The independent review, then its fixes | |
 | 10 | Freeze: fixes only until three green nightlies in a row, then the release | |
 
@@ -315,6 +315,8 @@ fixing it; taken up again when its reason changes):
 | Unreadable rows after a deploy (a class changed, a serializer switched) are a miss ("Serialization") | normal operation after a deploy | miss | accepted, documented | n/a |
 | Loads shared within an instance only: instances missing a key at once each call the source (README) | normal operation | cost | as Caffeine; the first write wins | a distributed lock per load (a round trip each) |
 | A blocking store call hanging until the operating system gives up (no socket write timeout; about 15 min on Linux) (*Parked* above) | rare (a server vanishing mid-write) | availability; consistency holds | documented with remedies; the deadline wrapper decided against 2026-11-17 | a thread hop per store call, 25–35 µs on Linux |
+| Jedis: the wait for a connection of an exhausted pool is the pool's own, without a limit by default, not bounded by the operation timeout; and a write that got none is reported with an unknown outcome, though nothing was sent (hunt area 4, 2026-12-11) | rare (more threads than connections, for long) | availability | documented with the setting (`ConnectionPoolConfig#setMaxWait`, Redis README) | borrowing under a deadline of our own: the pool is the user's, so a setting of theirs overridden; the outcome: a kind of its own in `RedisCommandException` |
+| Spring's `@Cacheable` without `sync = true` puts its method's result whatever happened meanwhile: a key evicted while the method runs gets the old value back, on every instance (hunt area 5, 2026-12-11, shown by a test) | normal operation (an eviction during the method) | consistency, until the next write, eviction or expiry | documented with the remedy, `sync = true` (Spring README; decided with the user 2026-12-11); Spring's own caches for Caffeine and Redis, and Redisson's, Hazelcast's and Infinispan's do the same (their sources read that day), and with `sync = true` the Redis one by default, Redisson's and Infinispan's keep the race | the manager noting each miss and refusing the put if the key was evicted since: Spring puts for `@CachePut` by the same call, and mistaking one for the other would lose real updates; for `allEntries` see the invalidation epoch (*On demand*) |
 | While the store does not answer, writes throw; Spring's `@Cacheable` fails its call unless an error handler logs (Spring README) | rare (an outage) | availability | documented (`LoggingCacheErrorHandler`, `sync = true`) | n/a |
 | Untested setups named in the READMEs: driver wrappers, a single writer behind a proxy (MariaDB, MySQL), PG Proxy, managed services (Atlas, RDS, Cloud SQL, Azure and others, by their documentation) | normal operation, for their users | untested | documented as untested | a test setup per service (accounts) |
 | The deterministic property mode runs no message and no operation during a load's source call (*On demand* above) | test model | — | the threaded mode covers it, inexactly | changes every seed's replay |
@@ -4477,7 +4479,19 @@ both report `DEGRADED`, and the reason goes into the log (a state per reason wou
 
 **Store guard, as today (measured and tested):** opens after 3 consecutive failures; while open, store calls are
 refused at once; after 1 s the next call is the probe; a successful call, or the maintenance worker's success,
-closes it. It covers reads as well as writes.
+closes it. It covers reads as well as writes. Two refinements (2026-12-11, hunt area 4):
+
+- **A refusal is an answer** (decided with the user): a store that refuses what one call carries (a value too large,
+  text PostgreSQL cannot hold, a deadlock, no memory or disk left for writes) is there. Such a failure counts for the
+  guard like a success (`StoreException.refusal`, `isRefusal()`), still thrown and still in `storeFailureCount`. Before,
+  three puts of one bad value refused every call of the cache for a second, again and again. Each adapter names the
+  errors it takes for such refusals; everything else counts as before, also errors the server answered but that meet
+  every call (a replica after a failover, a server starting, the table gone, the credentials refused).
+  MariaDB and MySQL needed more: for a value beyond `max_allowed_packet`, MariaDB Connector/J reports only a lost
+  connection (newer servers drop it) and MySQL Connector/J an exception without a code (measured 2026-12-11), so after
+  such a failure of a write of 1 MB or more the adapter asks the server for its limit; nothing on the normal path.
+- **A probe ended by an `Error`** (the heap full for a moment) says nothing about the store: the next call probes in its
+  place. Before, the guard waited for a probe that was over, until the maintenance reached the store.
 
 ### Write retries
 
@@ -4486,8 +4500,9 @@ it is unsafe for an unconditional put whose outcome is unknown. (The PostgreSQL 
 aborted writes assuming every write is idempotent; with versions that assumption does not hold.)
 
 **The core retries, the store classifies** (2026-10-23, step 2 of the SPI rework): a store tries once and reports a
-failure as `StoreException` with two flags, `isOutcomeUnknown()` (a write may have been applied, wholly or in part)
-and `isRetryable()` (another attempt may succeed soon). The core (`InternalStoreGuard`) tries a call up to 3 times
+failure as `StoreException` with three flags, `isOutcomeUnknown()` (a write may have been applied, wholly or in part),
+`isRetryable()` (another attempt may succeed soon) and `isRefusal()` (the store answered, refusing this call alone; see
+"Store guard" above). The core (`InternalStoreGuard`) tries a call up to 3 times
 with jitter (20 ms base) while the failure is retryable and repeating it is safe by the table below; a write whose
 outcome was unknown in any attempt stays unknown; anything else a store throws is a failure that is not retryable,
 with a write's outcome unknown. One logical call counts once for the store guard and in the stats. So an adapter
@@ -4708,7 +4723,7 @@ interface ChangeScan { List<Change> changedWithin(Duration within); }
 interface ChangeListener { void onChanges(List<Change> changes); void onGap(); void onLost(Throwable cause); }
 interface ChangeSubscription extends AutoCloseable { void resume(); }
 record Change(Change.Kind kind, String hash, long version) {}     // WRITTEN, INVALIDATED, EXPIRED
-class StoreException extends RuntimeException { boolean isOutcomeUnknown(); boolean isRetryable(); }
+class StoreException extends RuntimeException { boolean isOutcomeUnknown(); boolean isRetryable(); boolean isRefusal(); }
 ```
 
 - **Writes:** an *advancing* write (a put, a tombstone, expiry, the control row) applies only above the stored version
@@ -4736,7 +4751,7 @@ class StoreException extends RuntimeException { boolean isOutcomeUnknown(); bool
 | 5     | Idempotent maintenance on several instances at once                                                                                                                                            | `contract5_*`                                            |
 | 6     | Keys and values byte for byte, in the formats of `StoreSettings`; only the store's own cache, also in a shared table or collection                                                             | `contract6_*`                                            |
 | 7     | Every method as documented, for every state of a row                                                                                                                                           | `contract7_*`                                            |
-| 8     | Failures only as classified `StoreException` (applied or not, retryable or not), a write applied in part reported unknown, no retries in the store                                             | each adapter's own, and `InternalRetryTest` for the core |
+| 8     | Failures only as classified `StoreException` (applied or not, retryable or not, a refusal of this call alone or not), a write applied in part reported unknown, no retries in the store        | each adapter's own, and `InternalRetryTest` for the core |
 | 9     | The `StoreSettings` applied: no operation waits longer than the timeout                                                                                                                        | each adapter's silent-connection tests                   |
 
 | ChangeFeed | Point                                                                                                                                                   | Tests                                |
