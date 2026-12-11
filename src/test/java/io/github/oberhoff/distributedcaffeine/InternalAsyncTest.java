@@ -745,6 +745,66 @@ class InternalAsyncTest {
     }
 
     @Test
+    void removing_several_through_the_asMap_views_reaches_keys_not_held_here() {
+        DistributedAsyncCache<String, String> first = cache();
+        DistributedAsyncCache<String, String> second = cache();
+        first.synchronous().putAll(Map.of("a", "1", "b", "2"));
+
+        assertThat(second.asMap().keySet().removeAll(List.of("a"))).as("not held here").isFalse();
+        assertThat(stored(first, "a")).isNull();
+        assertThat(second.asMap().entrySet().removeAll(List.of(Map.entry("b",
+                CompletableFuture.completedFuture("2"))))).isTrue();
+        assertThat(stored(first, "b")).isNull();
+    }
+
+    // the futures handed out are derived anew on every access, so the views compare the values, as containsValue does
+    @Test
+    // the views' own contains is under test, which AssertJ's does not call
+    @SuppressWarnings({"UndefinedEquals", "RedundantCollectionOperation", "java:S5838"})
+    void the_asMap_views_find_the_futures_they_hand_out() {
+        DistributedAsyncCache<String, String> cache = cache();
+        cache.synchronous().putAll(Map.of("a", "1", "b", "2"));
+        ConcurrentMap<String, CompletableFuture<String>> map = cache.asMap();
+        CompletableFuture<String> one = requireNonNull(map.get("a"));
+
+        assertThat(map.values().contains(one)).isTrue();
+        assertThat(map.values().contains(CompletableFuture.completedFuture("3"))).isFalse();
+        assertThat(map.entrySet().contains(Map.entry("a", one))).isTrue();
+        assertThat(map.entrySet().contains(Map.entry("b", one))).isFalse();
+
+        assertThat(map.values().retainAll(List.of(one))).isTrue();
+        assertThat(stored(cache, "a")).as("retained").isEqualTo("1");
+        assertThat(stored(cache, "b")).isNull();
+        assertThat(map.entrySet().retainAll(List.of(Map.entry("a", one)))).isFalse();
+        assertThat(map.values().removeAll(List.of(one))).isTrue();
+        assertThat(stored(cache, "a")).isNull();
+    }
+
+    // asked for again and again until the load ended, the function ran as often
+    @Test
+    void asMap_replaceAll_leaves_a_load_in_flight_alone() throws Exception {
+        DistributedAsyncCache<String, String> cache = cache();
+        CompletableFuture<String> pending = new CompletableFuture<>();
+        cache.synchronous().put("done", "d");
+        cache.put("pending", pending);
+        AtomicInteger calls = new AtomicInteger();
+
+        CompletableFuture<Void> replaced = CompletableFuture.runAsync(() -> cache.asMap().replaceAll((key, value) -> {
+            calls.incrementAndGet();
+            return value.thenApply(v -> v + "+");
+        }));
+        try {
+            replaced.get(5, TimeUnit.SECONDS);
+        } finally {
+            pending.complete("p");
+        }
+
+        assertThat(calls).hasValue(1);
+        assertThat(stored(cache, "done")).isEqualTo("d+");
+        await(() -> "p".equals(stored(cache, "pending")));
+    }
+
+    @Test
     void the_asMap_writes_go_through_the_store() throws Exception {
         DistributedAsyncCache<String, String> first = cache();
         DistributedAsyncCache<String, String> second = cache();

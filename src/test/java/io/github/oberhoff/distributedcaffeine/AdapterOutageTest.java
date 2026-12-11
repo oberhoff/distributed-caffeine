@@ -19,6 +19,7 @@ import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.testing.Awaiting;
+import io.github.oberhoff.distributedcaffeine.testing.Calm;
 import io.github.oberhoff.distributedcaffeine.testing.PausedContainers;
 import io.github.oberhoff.distributedcaffeine.testing.TestHashes;
 import org.jspecify.annotations.NullMarked;
@@ -29,6 +30,7 @@ import org.junit.jupiter.api.Timeout;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Function;
 
 import static io.github.oberhoff.distributedcaffeine.AdapterConformanceTest.put;
 import static io.github.oberhoff.distributedcaffeine.AdapterConformanceTest.recovers;
@@ -45,7 +47,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * The cache starts {@code DEGRADED}, serves misses from the source, and once the store is back takes what is stored
  * over what it loaded meanwhile and distributes both ways with an instance built before the outage; with
  * {@code withFailFast()} the build fails as retryable instead. Also for topologies reached through several addresses,
- * where {@link AdapterConformanceTest} cannot put a proxy in front.
+ * where {@link AdapterConformanceTest} cannot put a proxy in front. Instances running through such an outage are back
+ * in step afterwards and stay so ({@link Calm}).
  *
  * @author Andreas Oberhoff
  */
@@ -239,6 +242,65 @@ public abstract class AdapterOutageTest {
         }
     }
 
+    // running through the outage, three instances are back in step afterwards and stay so (Calm): a recovery must not
+    // set off the next one
+
+    @Test
+    void instances_running_through_a_pause_are_calm_afterwards() {
+        calmAfter(outage -> {
+            PausedContainers paused = outage.pause();
+            return paused::close;
+        });
+    }
+
+    @Test
+    void instances_running_through_a_stop_are_calm_afterwards() {
+        calmAfter(outage -> {
+            assumeTrue(outage.stops(), "the topology is not restarted at its addresses here");
+            return outage.stop();
+        });
+    }
+
+    @Test
+    void instances_running_through_the_loss_of_the_primary_are_calm_afterwards() {
+        calmAfter(outage -> {
+            assumeTrue(outage.losesPrimary(), "the topology has no primary to lose");
+            return outage.withoutPrimary();
+        });
+    }
+
+    @SuppressWarnings("try") // the outage lasts while the block waits
+    private void calmAfter(Function<Outage, Interruption> interrupted) {
+        Outage outage = supportedOutage();
+        List<DistributedCache<String, String>> caches = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            caches.add(track(DistributedCaffeine.newBuilder(outage.running())
+                    .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                            .withValueSerializer(StringSerializer.ofString()))
+                    .withHashProvider((key, hasher) -> TestHashes.of(key))
+                    .withCaffeine(CaffeineConfigurer::recordStats)
+                    .withStore(store -> store.withOperationTimeout(SHORT).withHeartbeatInterval(Calm.HEARTBEAT))
+                    .build()));
+        }
+        put(caches.get(0), "held", "stored", CONNECT);
+        outage.awaitSettled();
+
+        try (Interruption ignored = interrupted.apply(outage)) {
+            Awaiting.pause(LONG_OUTAGE.toMillis()); // two heartbeats
+        }
+        outage.awaitSettled();
+
+        Calm.returnsTo(caches, BACK, () -> outage.describe("held"));
+        for (DistributedCache<String, String> writer : caches) {
+            String value = "from " + caches.indexOf(writer);
+            put(writer, "held", value, CONNECT);
+            for (DistributedCache<String, String> reader : caches) {
+                assertThat(Awaiting.awaitUpTo(() -> value.equals(reader.getIfPresent("held")), CONNECT,
+                        Duration.ofMillis(50))).as(value + " reaches every instance").isTrue();
+            }
+        }
+    }
+
     @FunctionalInterface
     private interface ThrowingBuild {
 
@@ -280,6 +342,17 @@ public abstract class AdapterOutageTest {
          * @return the adapter
          */
         Adapter<String, String> adapter();
+
+        /**
+         * Returns an adapter as {@link #adapter()} does, for an instance that runs through the outage, as an
+         * application has it: its commands on connections open already, so that they are faster than a feed connecting
+         * anew. A beat overtaking the session that should hear it shows only so.
+         *
+         * @return the adapter
+         */
+        default Adapter<String, String> running() {
+            return adapter();
+        }
 
         /**
          * Pauses every container of the topology until the result is closed.

@@ -258,6 +258,57 @@ class InternalBackgroundFailureTest {
         assertThat(cache.distributedPolicy().synchronizationState()).isEqualTo(SynchronizationState.DEGRADED);
     }
 
+    // the connection a silent feed was resumed on goes silent too, before anything arrived on it
+    @Test
+    void a_feed_silent_again_right_after_its_resume_is_resumed_again() {
+        InMemoryDatabase database = database(StoreProfile.POSTGRESQL);
+        AtomicInteger resumes = new AtomicInteger();
+        AtomicBoolean delivering = new AtomicBoolean(true);
+        DistributedCache<String, String> cache = simulated(settings -> new InternalCoreTest.DelegatingStore(
+                database.openStore("cache")) {
+            @Override
+            public ChangeSubscription subscribe(ChangeListener listener) {
+                ChangeSubscription subscribed = super.subscribe(new ChangeListener() {
+                    @Override
+                    public void onChanges(List<Change> changes) {
+                        if (delivering.get()) {
+                            listener.onChanges(changes);
+                        }
+                    }
+
+                    @Override
+                    public void onGap() {
+                        listener.onGap();
+                    }
+
+                    @Override
+                    public void onLost(Throwable cause) {
+                        listener.onLost(cause);
+                    }
+                });
+                return new ChangeSubscription() {
+                    @Override
+                    public void resume() {
+                        subscribed.resume();
+                        delivering.set(resumes.incrementAndGet() > 1);
+                    }
+
+                    @Override
+                    public void close() {
+                        subscribed.close();
+                    }
+                };
+            }
+        });
+        delivering.set(false);
+
+        environment.advance(Duration.ofMinutes(2));
+
+        assertThat(resumes).as("the second resume delivers").hasValue(2);
+        assertThat(cache.distributedPolicy().synchronizationState()).isEqualTo(SynchronizationState.SYNCHRONIZED);
+        assertThat(cache.distributedStats().silenceCount()).as("one silence, however many attempts").isEqualTo(1);
+    }
+
     @Test
     void an_error_in_a_poll_is_not_the_end_of_the_polling() {
         InMemoryDatabase database = database(StoreProfile.JDBC);

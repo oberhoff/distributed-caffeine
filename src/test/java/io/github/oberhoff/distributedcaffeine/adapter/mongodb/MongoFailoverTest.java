@@ -200,6 +200,53 @@ abstract class MongoFailoverTest {
         });
     }
 
+    // a write applied, its primary stepping down while it waits for the majority, which the server reports as the write
+    // concern's error: counted as certainly not applied, the write would be repeated and refused by its own row, and
+    // the remapping run on its own result
+    @Test
+    void a_write_applied_before_its_primary_steps_down_is_not_applied_twice() {
+        MongoClient client = track(MongoClients.create(replicaSet.settings().retryWrites(false).build()));
+        DistributedCache<String, String> cache = cache(client);
+        cache.put("k", "1");
+        failNext(client, "findAndModify", new org.bson.Document("writeConcernError", new org.bson.Document("code",
+                11602).append("errmsg", "injected: operation was interrupted by a step-down")));
+
+        // the repeated write meets its own row: recognized where the server took the proposed version, unknown where it
+        // assigned another (its clock ahead of the proposal)
+        try {
+            String merged = cache.asMap().merge("k", "1", (a, b) -> String.valueOf(Integer.parseInt(a)
+                    + Integer.parseInt(b)));
+            assertThat(merged).isEqualTo("2");
+        } catch (StoreException e) {
+            assertThat(e.isOutcomeUnknown()).isTrue();
+        }
+
+        assertThat(requireNonNull(cache.distributedPolicy().store().get("k")).value()).isEqualTo("2");
+    }
+
+    @Test
+    void a_put_interrupted_by_a_step_down_has_its_outcome_unknown() {
+        MongoClient client = track(MongoClients.create(replicaSet.settings().retryWrites(false).build()));
+        DistributedCache<String, String> cache = cache(client);
+        failNext(client, "findAndModify", new org.bson.Document("writeConcernError", new org.bson.Document("code",
+                11602).append("errmsg", "injected: operation was interrupted by a step-down")));
+        assertThatThrownBy(() -> cache.put("k", "v")).isInstanceOfSatisfying(StoreException.class,
+                e -> assertThat(e.isOutcomeUnknown()).isTrue());
+
+        // a batch: given up on as a whole or after a part of it, which its error does not tell (counted as not applied
+        // until 2026-12-11)
+        failNext(client, "update", new org.bson.Document("errorCode", 11602));
+        assertThatThrownBy(() -> cache.putAll(Map.of("a", "v", "b", "v"))).isInstanceOfSatisfying(StoreException.class,
+                e -> assertThat(e.isOutcomeUnknown()).isTrue());
+    }
+
+    // the primary's next command of that name failing as given (the members run with enableTestCommands)
+    private static void failNext(MongoClient client, String command, org.bson.Document failure) {
+        client.getDatabase("admin").runCommand(new org.bson.Document("configureFailPoint", "failCommand")
+                .append("mode", new org.bson.Document("times", 1))
+                .append("data", failure.append("failCommands", List.of(command))));
+    }
+
     // calls in flight on three instances while the primary goes (FailoverLoad)
     @Test
     @SuppressWarnings({"java:S2699", "resource"}) // FailoverLoad asserts; the client is closed after the test (track)

@@ -24,6 +24,7 @@ import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
+import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -43,12 +44,16 @@ import java.sql.SQLException;
 import java.sql.SQLTransientConnectionException;
 import java.sql.Statement;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
+import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -79,6 +84,9 @@ abstract class JdbcRetryTest {
     private final AtomicInteger failingConnections = new AtomicInteger();
     private volatile SQLException connectionFailure = new SQLException("injected: cannot connect", "08001");
     private final AtomicInteger executions = new AtomicInteger();
+    // what happens elsewhere right before the statement of that number (counted as executions), once
+    private final AtomicReference<@Nullable Runnable> meanwhile = new AtomicReference<>();
+    private volatile int meanwhileBefore;
     private volatile SQLException injected = deadlock();
 
     private static Write write(String hash, String value, long version) {
@@ -130,7 +138,12 @@ abstract class JdbcRetryTest {
     private PreparedStatement statement(PreparedStatement real) {
         InvocationHandler handler = (proxy, method, args) -> {
             if (method.getName().startsWith("execute")) {
-                executions.incrementAndGet();
+                if (executions.incrementAndGet() == meanwhileBefore) {
+                    Runnable elsewhere = meanwhile.getAndSet(null);
+                    if (elsewhere != null) {
+                        elsewhere.run();
+                    }
+                }
                 if (passingStatements.getAndUpdate(n -> Math.max(0, n - 1)) == 0
                         && failingStatements.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
                     throw injected;
@@ -272,7 +285,7 @@ abstract class JdbcRetryTest {
     @Test
     void a_batch_of_advances_failing_after_a_chunk_was_committed_has_its_outcome_unknown() {
         try (Store store = store()) {
-            List<Write> writes = new java.util.ArrayList<>();
+            List<Write> writes = new ArrayList<>();
             for (int i = 0; i < 1_001; i++) {
                 writes.add(write(String.format("h%04d", i), "v", 1));
             }
@@ -286,6 +299,50 @@ abstract class JdbcRetryTest {
                     .isInstanceOfSatisfying(StoreException.class, e -> assertThat(e.isOutcomeUnknown()).isTrue())
                     .hasMessageContaining("part of the write");
             assertThat(store.read(List.of("h0000", "h0999", "h1000"), LONG)).containsOnlyKeys("h0000", "h0999");
+        }
+    }
+
+    // a read in several statements, each with a time of its own
+
+    @Test
+    void the_ages_of_a_read_in_several_statements_compare_like_the_write_times() {
+        try (Store store = store()) {
+            store.write(List.of(write("a", "v", 1)));
+            store.write(List.of(write(Store.CONTROL_HASH, "v", 1)));
+            List<String> hashes = new ArrayList<>(List.of("a"));
+            for (int i = 0; i < 1_000; i++) {
+                hashes.add(String.format("missing%04d", i));
+            }
+            hashes.add(Store.CONTROL_HASH);
+            executions.set(0);
+            meanwhileBefore = 2;
+            meanwhile.set(() -> pause(200)); // before the second statement, which reads the control row
+
+            Map<String, Row> read = store.read(hashes, LONG);
+
+            assertThat(executions).as("in two statements").hasValue(2);
+            assertThat(requireNonNull(read.get("a")).age())
+                    .as("written before the control row, so older, and hidden by it")
+                    .isGreaterThanOrEqualTo(requireNonNull(read.get(Store.CONTROL_HASH)).age());
+        }
+    }
+
+    // two instances drawing the same node bits propose the same version in the same millisecond (InternalVersion): the
+    // one whose batch comes second must hear that its values are not the ones stored
+    @Test
+    void a_batch_at_the_versions_of_another_instances_rows_is_refused() {
+        String table = JdbcTestDatabase.freshTable();
+        try (Store store = store(faulty(), table); Store other = store(JdbcTestDatabase.dataSource(), table)) {
+            executions.set(0);
+            meanwhileBefore = 2; // the versions are read, the upsert comes next
+            meanwhile.set(() -> other.write(List.of(write("a", "theirs", 7), write("b", "same", 7),
+                    Write.tombstone("c", 7))));
+
+            WriteResult result = store.write(List.of(write("a", "mine", 7), write("b", "same", 7),
+                    write("c", "mine", 7)));
+
+            assertThat(result.refused()).as("the same value at the same version is the same state")
+                    .containsExactlyInAnyOrder("a", "c");
         }
     }
 

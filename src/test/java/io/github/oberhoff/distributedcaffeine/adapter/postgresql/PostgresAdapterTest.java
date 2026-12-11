@@ -31,6 +31,7 @@ import io.github.oberhoff.distributedcaffeine.spi.RecordingListener;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
+import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.testing.LogCapture;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
 import org.jspecify.annotations.NullMarked;
@@ -44,6 +45,7 @@ import javax.sql.DataSource;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -233,6 +235,50 @@ abstract class PostgresAdapterTest {
             return method.invoke(target, arguments);
         } catch (InvocationTargetException e) {
             throw e.getCause();
+        }
+    }
+
+    // maintenance
+
+    // the rows to prune are chosen first and deleted then: one written in between is the newest, whatever it was before
+    @Test
+    void a_value_written_while_it_is_being_pruned_stays() throws Exception {
+        Store store = track(adapter().build().createStore(TestStoreSettings.of(Format.TEXT, Format.TEXT)));
+        for (String hash : List.of("a", "b", "c")) {
+            byte[] bytes = hash.getBytes(StandardCharsets.UTF_8);
+            store.write(List.of(Write.value(hash, bytes, bytes, 1)));
+            pause(20);
+        }
+
+        try (Connection writer = database.dataSource.getConnection()) {
+            writer.setAutoCommit(false);
+            try (Statement statement = writer.createStatement()) {
+                statement.execute("UPDATE adapter." + table + " SET version = 2, write_time = clock_timestamp() "
+                        + "WHERE id = 'a'");
+                CompletableFuture<Integer> pruned = CompletableFuture.supplyAsync(() ->
+                        store.pruneToSize(1, Duration.ofMillis(1), 100));
+                await(() -> blocked(table)); // it chose the row, and waits for the write to delete it
+                writer.commit();
+                assertThat(pruned.get(20, TimeUnit.SECONDS)).as("b only, the write of a being the newest").isEqualTo(1);
+            } finally {
+                writer.rollback();
+                writer.setAutoCommit(true);
+            }
+        }
+
+        assertThat(store.read(List.of("a", "b", "c"), LONG)).containsOnlyKeys("a", "c");
+    }
+
+    // whether a statement on the table waits for another transaction
+    private boolean blocked(String name) {
+        try (Connection connection = database.dataSource.getConnection();
+             Statement statement = connection.createStatement();
+             ResultSet resultSet = statement.executeQuery("SELECT count(*) FROM pg_stat_activity WHERE "
+                     + "wait_event_type = 'Lock' AND query LIKE '%DELETE FROM%" + name + "%'")) {
+            resultSet.next();
+            return resultSet.getLong(1) > 0;
+        } catch (SQLException e) {
+            throw new IllegalStateException(e);
         }
     }
 

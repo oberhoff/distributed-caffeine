@@ -498,6 +498,49 @@ class InternalMapTest {
         assertThat(stored(second, "d")).isNull();
     }
 
+    // ConcurrentMap's asks replace(key, old, new) until it answers true, which it never does where the store is read
+    // for the decision and the value read back equals no other object, as a byte array does not
+    @Test
+    void replaceAll_ends_also_for_values_without_an_equals() {
+        Adapter<String, byte[]> adapter = settings -> database.openStore("cache");
+        DistributedCache<String, byte[]> cache = track(DistributedCaffeine.newBuilder(adapter)
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString()))
+                .withStore(store -> store.expireStoreOnlyAfterWrite(LONG)).build());
+        cache.putAll(Map.of("a", new byte[]{1}, "b", new byte[]{2}));
+        AtomicInteger calls = new AtomicInteger();
+
+        cache.asMap().replaceAll((key, value) -> {
+            if (calls.incrementAndGet() > 100) {
+                throw new IllegalStateException("asked for ever");
+            }
+            return new byte[]{(byte) (value[0] + 10)};
+        });
+
+        assertThat(calls).as("once per key").hasValue(2);
+        assertThat(cache.getIfPresent("a")).containsExactly(11);
+        assertThat(cache.getIfPresent("b")).containsExactly(12);
+        ConcurrentMap<String, byte[]> map = cache.asMap();
+        assertThatThrownBy(() -> map.replaceAll((key, value) -> null)).isInstanceOf(NullPointerException.class);
+        assertThat(cache.getIfPresent("a")).as("as before").containsExactly(11);
+    }
+
+    // AbstractSet's goes through whichever of the two is smaller, here what this instance holds
+    @Test
+    void removing_several_through_the_views_reaches_keys_not_held_here() {
+        DistributedCache<String, String> first = cache();
+        DistributedCache<String, String> second = cache();
+        first.putAll(Map.of("a", "1", "b", "2", "c", "3"));
+
+        assertThat(second.asMap().keySet().removeAll(List.of("a", "missing"))).as("none of them held here").isFalse();
+        assertThat(stored(first, "a")).isNull();
+        assertThat(second.asMap().entrySet().removeAll(List.of(Map.entry("b", "2"), Map.entry("c", "wrong"))))
+                .isTrue();
+        assertThat(stored(first, "b")).isNull();
+        assertThat(stored(first, "c")).as("another value").isEqualTo("3");
+        assertThat(first.asMap().keySet().removeAll(List.of("c"))).as("held here").isTrue();
+        assertThat(stored(second, "c")).isNull();
+    }
+
     @Test
     void setValue_writes_and_clear_invalidates_everything() {
         DistributedCache<String, String> first = cache();

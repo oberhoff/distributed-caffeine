@@ -84,6 +84,14 @@ final class PostgresConformance implements AdapterConformance {
     }
 
     @Override
+    public Adapter<String, String> running(String host, int port) {
+        PGSimpleDataSource dataSource = dataSource(host, port, PostgresTestDatabase.PASSWORD);
+        HikariDataSource pool = PostgresOutage.pool(dataSource);
+        pools.add(pool);
+        return PostgresAdapter.newBuilder(pool, SCHEMA, table).withListenerDataSource(dataSource).build();
+    }
+
+    @Override
     public List<Adapter<String, String>> sharingThrough(String host, int port, int count) {
         PGSimpleDataSource dataSource = dataSource(host, port, PostgresTestDatabase.PASSWORD);
         List<Adapter<String, String>> adapters = new ArrayList<>();

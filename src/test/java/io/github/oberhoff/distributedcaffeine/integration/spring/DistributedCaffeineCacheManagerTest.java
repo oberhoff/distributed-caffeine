@@ -27,6 +27,7 @@ import io.github.oberhoff.distributedcaffeine.serializer.ForySerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -45,10 +46,14 @@ import org.springframework.cache.interceptor.SimpleKey;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.util.ClassUtils;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -56,6 +61,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
+import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -336,6 +342,61 @@ class DistributedCaffeineCacheManagerTest {
 
         pause(500); // every message delivered
         assertThat(second.state("o1")).as("after the race, which returned " + raced).isEqualTo(sync ? "new" : "old");
+    }
+
+    // Spring's own asks get(key, function) whether the function ran, which says "stored" in one JVM only: two instances
+    // missing the key at once both ran it, and both were told that their value was stored
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void putIfAbsent_tells_one_instance_only_that_it_stored_its_value(boolean async) {
+        AtomicReference<@Nullable Runnable> beforeWrite = new AtomicReference<>();
+        DistributedCaffeineCacheManager first = new DistributedCaffeineCacheManager(name ->
+                DistributedCaffeine.newBuilder(settings -> interrupted(database.openStore(name), beforeWrite)));
+        closeables.add(first::destroy);
+        first.setAsyncCacheMode(async);
+        DistributedCaffeineCacheManager second = manager();
+        second.setAsyncCacheMode(async);
+        org.springframework.cache.Cache mine = requireNonNull(first.getCache("orders"));
+        org.springframework.cache.Cache theirs = requireNonNull(second.getCache("orders"));
+        beforeWrite.set(() -> assertThat(theirs.putIfAbsent("id", "theirs")).as("stored").isNull());
+
+        org.springframework.cache.Cache.ValueWrapper present = mine.putIfAbsent("id", "mine");
+
+        assertThat(beforeWrite.get()).as("the other came first").isNull();
+        assertThat(present).as("not stored").isNotNull();
+        assertThat(present.get()).isEqualTo("theirs");
+        assertThat(requireNonNull(theirs.putIfAbsent("id", "again")).get()).isEqualTo("theirs");
+        assertThat(mine.putIfAbsent("null", null)).isNull();
+        assertThat(requireNonNull(theirs.putIfAbsent("null", "v")).get()).as("a null is a value to Spring").isNull();
+    }
+
+    @Test
+    void in_an_outage_putIfAbsent_fails_rather_than_saying_that_it_stored_its_value() {
+        org.springframework.cache.Cache cache = requireNonNull(manager().getCache("orders"));
+        cache.put("held", "v");
+
+        database.setDown(true);
+
+        assertThatThrownBy(() -> cache.putIfAbsent("id", "v")).isInstanceOf(StoreException.class);
+    }
+
+    // the store with something happening elsewhere, once, right before its next write of a value or a removal
+    private static Store interrupted(Store store, AtomicReference<@Nullable Runnable> beforeWrite) {
+        return (Store) Proxy.newProxyInstance(Store.class.getClassLoader(), ClassUtils.getAllInterfaces(store),
+                (proxy, method, args) -> {
+                    if (method.getName().equals("write") && ((Collection<?>) args[0]).stream()
+                            .noneMatch(write -> ((Write) write).hash().startsWith("#"))) {
+                        Runnable elsewhere = beforeWrite.getAndSet(null);
+                        if (elsewhere != null) {
+                            elsewhere.run();
+                        }
+                    }
+                    try {
+                        return method.invoke(store, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
     }
 
     @Test

@@ -19,6 +19,7 @@ import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.testing.Awaiting;
+import io.github.oberhoff.distributedcaffeine.testing.Calm;
 import io.github.oberhoff.distributedcaffeine.testing.SilencingProxy;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -439,6 +440,35 @@ public abstract class AdapterConformanceTest {
         }
     }
 
+    // one of three instances cut off by a network that drops what its open connections carry, the others going on: its
+    // feed is silent, found by the heartbeat and re-established, once (Calm): the others' beats must not make it start
+    // over at every beat
+    @Test
+    void an_instance_whose_connections_went_silent_is_calm_once_it_is_back() throws IOException {
+        AdapterConformance store = track(conformance());
+        SilencingProxy silenced = proxy(store);
+        SilencingProxy others = proxy(store);
+        List<DistributedCache<String, String>> caches = new ArrayList<>();
+        for (SilencingProxy proxy : List.of(silenced, others, others)) {
+            caches.add(track(DistributedCaffeine.newBuilder(store.running("127.0.0.1", proxy.port()))
+                    .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                            .withValueSerializer(StringSerializer.ofString()))
+                    .withStore(settings -> settings.withOperationTimeout(SHORT)
+                            .withHeartbeatInterval(Calm.HEARTBEAT))
+                    .withCaffeine(CaffeineConfigurer::recordStats)
+                    .build()));
+        }
+        put(caches.get(1), "held", "stored", CONNECT);
+
+        silenced.silenceOpenConnections();
+        pause(Calm.HEARTBEAT.multipliedBy(3).toMillis()); // noticed
+
+        Calm.returnsTo(caches, CONNECT, () -> "");
+        put(caches.get(1), "held", "new", CONNECT);
+        assertThat(Awaiting.awaitUpTo(() -> "new".equals(caches.get(0).getIfPresent("held")), CONNECT,
+                Duration.ofMillis(50))).as("a change reaches it again").isTrue();
+    }
+
     @Test
     void the_adapter_is_named_by_its_product_place_and_discriminator() {
         AdapterConformance store = track(conformance());
@@ -520,6 +550,19 @@ public abstract class AdapterConformanceTest {
          */
         default Adapter<String, String> through(String host, int port) {
             throw new UnsupportedOperationException("not reached through one address");
+        }
+
+        /**
+         * Returns an adapter as {@link #through(String, int)} does, for an instance that runs, as an application has
+         * it: its commands on connections open already, so that they are faster than a feed connecting anew. A beat
+         * overtaking the session that should hear it shows only so.
+         *
+         * @param host the host
+         * @param port the port
+         * @return the adapter
+         */
+        default Adapter<String, String> running(String host, int port) {
+            return through(host, port);
         }
 
         /**

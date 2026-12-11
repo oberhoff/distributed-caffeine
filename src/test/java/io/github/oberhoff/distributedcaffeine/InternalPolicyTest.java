@@ -261,6 +261,27 @@ class InternalPolicyTest {
         assertThat(expiration.oldest(5)).containsOnlyKeys("k");
     }
 
+    // checked before the write, as by Caffeine: checked after it, the call failed with the value written everywhere
+    @Test
+    @SuppressWarnings("DataFlowIssue") // null where Caffeine rejects it
+    void a_write_with_an_invalid_duration_writes_nothing() {
+        DistributedCache<String, String> cache = track(builder().withCaffeine(caffeine -> caffeine
+                .expireAfter(Expiry.writing((String key, String value) -> Duration.ofMinutes(5)))).build());
+        Policy.VarExpiration<String, String> expiration = cache.policy().expireVariably().orElseThrow();
+
+        assertThatThrownBy(() -> expiration.put("k", "v", -1, TimeUnit.SECONDS))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> expiration.putIfAbsent("k", "v", -1, TimeUnit.SECONDS))
+                .isInstanceOf(IllegalArgumentException.class);
+        Duration negative = Duration.ofSeconds(-1);
+        assertThatThrownBy(() -> expiration.compute("k", (key, value) -> "v", negative))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> expiration.put("k", "v", 1, null)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> expiration.putIfAbsent("k", "v", 1, null)).isInstanceOf(NullPointerException.class);
+
+        assertThat(cache.distributedPolicy().store().get("k")).isNull();
+    }
+
     @Test
     void refresh_after_write_follows_a_changed_duration() {
         DistributedLoadingCache<String, String> cache = track(builder().withCaffeine(caffeine -> caffeine

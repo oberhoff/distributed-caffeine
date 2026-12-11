@@ -15,6 +15,8 @@
  */
 package io.github.oberhoff.distributedcaffeine.adapter.postgresql;
 
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
 import io.github.oberhoff.distributedcaffeine.AdapterOutageTest.Interruption;
 import io.github.oberhoff.distributedcaffeine.AdapterOutageTest.Outage;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
@@ -22,8 +24,11 @@ import io.github.oberhoff.distributedcaffeine.testing.PausedContainers;
 import org.jspecify.annotations.NullMarked;
 import org.postgresql.ds.PGSimpleDataSource;
 
+import javax.sql.DataSource;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
 
@@ -47,6 +52,7 @@ final class PostgresOutage implements Outage {
 
     private final PostgresTestDatabase database = PostgresTestDatabase.get();
     private final String table = PostgresTestDatabase.freshTable();
+    private final List<HikariDataSource> pools = new ArrayList<>();
     // whether withoutPrimary promoted the standby, which leaves the topology to be built anew
     private boolean promoted;
 
@@ -66,6 +72,32 @@ final class PostgresOutage implements Outage {
         }
         return PostgresAdapter.newBuilder(dataSource(PostgresTestDatabase.HOST, database.port(), ""), SCHEMA, table)
                 .build();
+    }
+
+    // the commands through a pool, the listener's session connecting by itself. With a standby, the primary only, as
+    // the README says: a pool keeps a connection made to the standby during the outage long after it
+    @Override
+    public Adapter<String, String> running() {
+        boolean pooler = database.topology == PostgresTopology.SINGLE_SERVER_BEHIND_TRANSACTION_POOLER;
+        PGSimpleDataSource direct = database.topology.hasStandby()
+                ? dataSource(PostgresTestDatabase.HOST + ":" + database.port() + "," + PostgresTestDatabase.HOST,
+                database.standbyPort(), "&targetServerType=primary")
+                : dataSource(PostgresTestDatabase.HOST, database.port(), "");
+        HikariDataSource pool = pool(pooler ? dataSource(database.poolerHost(), database.poolerPort(),
+                "&prepareThreshold=0") : direct);
+        pools.add(pool);
+        return PostgresAdapter.newBuilder(pool, SCHEMA, table).withListenerDataSource(direct).build();
+    }
+
+    // waiting at most a second for a connection, and finding a server out without failing at once
+    static HikariDataSource pool(DataSource dataSource) {
+        HikariConfig config = new HikariConfig();
+        config.setDataSource(dataSource);
+        config.setMaximumPoolSize(4);
+        config.setConnectionTimeout(1_000);
+        config.setValidationTimeout(500);
+        config.setInitializationFailTimeout(-1);
+        return new HikariDataSource(config);
     }
 
     // a connection of its own per use, waiting at most a second to connect and to log in (PostgresConformance)
@@ -140,7 +172,9 @@ final class PostgresOutage implements Outage {
 
     @Override
     public void close() {
-        // the data sources hold no connections between uses; a promoted standby leaves the topology to be built anew
+        pools.forEach(HikariDataSource::close);
+        // the other data sources hold no connections between uses; a promoted standby leaves the topology to be built
+        // anew
         if (promoted) {
             database.ensureIntact();
         }

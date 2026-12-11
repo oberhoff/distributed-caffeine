@@ -39,13 +39,14 @@ class InternalHeartbeatTest {
     // the version of the last beat sent
     private final AtomicLong version = new AtomicLong();
     private final AtomicInteger silenced = new AtomicInteger();
+    private final AtomicInteger stillSilent = new AtomicInteger();
     private final AtomicInteger resumed = new AtomicInteger();
     // the instance an echo goes to while its beat is still being sent
     private final AtomicReference<@Nullable InternalHeartbeat> echoTo = new AtomicReference<>();
     private final InternalHeartbeat heartbeat = new InternalHeartbeat(new InternalVersion(), beat -> {
         version.set(beat);
         return beat;
-    }, () -> true, silenced::incrementAndGet, resumed::incrementAndGet);
+    }, () -> true, silenced::incrementAndGet, stillSilent::incrementAndGet, resumed::incrementAndGet);
 
     @Test
     void a_beat_announced_before_the_next_tick_keeps_the_feed_up() {
@@ -63,7 +64,7 @@ class InternalHeartbeatTest {
     void a_beat_counts_at_the_version_the_store_announced_it_at() {
         // a store assigning versions of its own (a sequence): the proposal is not what is announced
         InternalHeartbeat assigned = new InternalHeartbeat(new InternalVersion(), beat -> 7, () -> true,
-                silenced::incrementAndGet, resumed::incrementAndGet);
+                silenced::incrementAndGet, stillSilent::incrementAndGet, resumed::incrementAndGet);
         assigned.tick();
         assigned.received(7);
         assigned.tick();
@@ -92,7 +93,7 @@ class InternalHeartbeatTest {
             version.set(beat);
             requireNonNull(echoTo.get()).received(beat);
             return beat;
-        }, () -> true, silenced::incrementAndGet, resumed::incrementAndGet);
+        }, () -> true, silenced::incrementAndGet, stillSilent::incrementAndGet, resumed::incrementAndGet);
         echoTo.set(early);
 
         early.tick();
@@ -109,7 +110,7 @@ class InternalHeartbeatTest {
         InternalHeartbeat polled = new InternalHeartbeat(new InternalVersion(), beat -> {
             version.set(beat);
             return beat;
-        }, () -> false, silenced::incrementAndGet, resumed::incrementAndGet);
+        }, () -> false, silenced::incrementAndGet, stillSilent::incrementAndGet, resumed::incrementAndGet);
         polled.tick();
         polled.received(version.get() + 1);
 
@@ -125,7 +126,7 @@ class InternalHeartbeatTest {
         InternalHeartbeat polled = new InternalHeartbeat(new InternalVersion(), beat -> {
             version.set(beat);
             return beat;
-        }, () -> false, silenced::incrementAndGet, resumed::incrementAndGet);
+        }, () -> false, silenced::incrementAndGet, stillSilent::incrementAndGet, resumed::incrementAndGet);
         polled.tick();
         polled.received(Long.MAX_VALUE / 2);
         polled.tick();
@@ -172,6 +173,7 @@ class InternalHeartbeatTest {
 
         assertThat(heartbeat.isSilent()).isTrue();
         assertThat(silenced).hasValue(1);
+        assertThat(stillSilent).as("missed again").hasValue(1);
 
         heartbeat.received(version.get());
         heartbeat.received(version.get() + 1);
@@ -180,11 +182,47 @@ class InternalHeartbeatTest {
         assertThat(resumed).hasValue(1);
     }
 
+    // a beat sent before the feed was re-established may be lost with the rest, whether it was on its way then or not:
+    // another instance's beat ends the silence, and the lost one must not start it again
+    @Test
+    void a_beat_sent_before_the_feed_was_re_established_proves_nothing() {
+        heartbeat.tick();
+        heartbeat.tick(); // the first one missed, the second sent
+        heartbeat.reestablished();
+        heartbeat.received(version.get() + 1); // another instance's
+
+        heartbeat.tick();
+
+        assertThat(heartbeat.isSilent()).isFalse();
+        assertThat(silenced).hasValue(1);
+        heartbeat.tick(); // the one sent since, missed
+        assertThat(silenced).hasValue(2);
+    }
+
+    @Test
+    void a_beat_on_its_way_while_the_feed_is_re_established_proves_nothing() {
+        AtomicReference<@Nullable InternalHeartbeat> beating = new AtomicReference<>();
+        InternalHeartbeat racing = new InternalHeartbeat(new InternalVersion(), beat -> {
+            InternalHeartbeat reestablished = beating.getAndSet(null);
+            if (reestablished != null) {
+                reestablished.reestablished();
+            }
+            return beat;
+        }, () -> true, silenced::incrementAndGet, stillSilent::incrementAndGet, resumed::incrementAndGet);
+        beating.set(racing);
+        racing.tick();
+
+        racing.tick();
+        assertThat(silenced).hasValue(0);
+        racing.tick();
+        assertThat(silenced).hasValue(1);
+    }
+
     // the guard open: no beat is asked for, and the store being down is the guard's business
     @Test
     void no_beat_while_the_guard_is_open_and_so_no_silence() {
         InternalHeartbeat unasked = new InternalHeartbeat(new InternalVersion(), beat -> 0, () -> true,
-                silenced::incrementAndGet, resumed::incrementAndGet);
+                silenced::incrementAndGet, stillSilent::incrementAndGet, resumed::incrementAndGet);
 
         unasked.tick();
         unasked.tick();
@@ -205,7 +243,7 @@ class InternalHeartbeatTest {
             }
             version.set(beat);
             return beat;
-        }, () -> true, silenced::incrementAndGet, resumed::incrementAndGet);
+        }, () -> true, silenced::incrementAndGet, stillSilent::incrementAndGet, resumed::incrementAndGet);
 
         failing.set(true);
         flaky.tick();

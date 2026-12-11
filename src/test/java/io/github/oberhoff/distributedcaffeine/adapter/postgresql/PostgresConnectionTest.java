@@ -17,6 +17,7 @@ package io.github.oberhoff.distributedcaffeine.adapter.postgresql;
 
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import io.github.oberhoff.distributedcaffeine.CaffeineConfigurer;
 import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
 import io.github.oberhoff.distributedcaffeine.DistributionMode;
@@ -52,6 +53,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
+import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -168,6 +170,26 @@ abstract class PostgresConnectionTest {
         awaitState(holder, SynchronizationState.DEGRADED);
         awaitState(holder, SynchronizationState.SYNCHRONIZED);
         assertThat(holder.getIfPresent("k")).isEqualTo("written while the session was silent");
+    }
+
+    // the beat sent with the reconnect may commit before the new session listens, and is lost then. Another instance's
+    // beat ends the silence meanwhile, so the lost one counted as a new silence, and so on at every beat
+    @Test
+    void a_listening_session_that_went_silent_is_replaced_once_also_with_other_instances() throws Exception {
+        SilencingProxy proxy = track(new SilencingProxy(PostgresTestDatabase.HOST, database.port()));
+        DistributedCache<String, String> holder = track(strings(adapter(database.dataSource, listener("127.0.0.1",
+                proxy.port(), PostgresTestDatabase.DATABASE, application())))
+                .withCaffeine(CaffeineConfigurer::recordStats).build());
+        cache(listener(application()));
+        cache(listener(application()));
+
+        proxy.silenceOpenConnections();
+        awaitState(holder, SynchronizationState.DEGRADED);
+        awaitState(holder, SynchronizationState.SYNCHRONIZED);
+        pause(HEARTBEAT.multipliedBy(8).toMillis());
+
+        assertThat(holder.distributedStats().interruptionCount()).as("silent once").isEqualTo(1);
+        assertThat(holder.distributedPolicy().synchronizationState()).isEqualTo(SynchronizationState.SYNCHRONIZED);
     }
 
     @Test
