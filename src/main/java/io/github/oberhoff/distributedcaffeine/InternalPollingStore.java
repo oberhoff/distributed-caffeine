@@ -328,7 +328,10 @@ final class InternalPollingStore implements Store, ChangeFeed {
         try {
             executor.execute(task);
         } catch (RejectedExecutionException e) {
-            // closed with the cache: nothing left to announce
+            // shut down with the cache: nothing left to announce; otherwise once a thread is to be had
+            if (!InternalExecutors.isShutdown(executor)) {
+                InternalMaintenance.scheduleOnce(environment, () -> execute(task), interval);
+            }
         }
     }
 
@@ -411,11 +414,12 @@ final class InternalPollingStore implements Store, ChangeFeed {
         // polled now, not the one the group was made with: that member may have left, and an adapter may release what
         // its store holds on close, which would fail every later poll of the others. Members are keyed by their scan:
         // the core subscribes each store once (InternalCore, InternalPendingStore)
+        @SuppressWarnings("java:S1181") // an error is a failed poll, must not end the polls for good
         private void scanAndHand(long start, Map<ChangeScan, Duration> windows, Map<ChangeScan, Poller> polling) {
             Map<ChangeScan, List<Change>> changes;
             try {
                 changes = windows.keySet().iterator().next().changedWithin(windows);
-            } catch (RuntimeException e) {
+            } catch (RuntimeException | Error e) {
                 windows.keySet().forEach(memberScan -> requireNonNull(polling.get(memberScan)).polled(start, null, e));
                 return;
             }
@@ -473,8 +477,12 @@ final class InternalPollingStore implements Store, ChangeFeed {
                 try {
                     executor.execute(this::poll);
                 } catch (RejectedExecutionException e) {
-                    // a closed executor ends the polling with the caches using it
-                    end();
+                    if (InternalExecutors.isShutdown(executor)) {
+                        // ends the polling with the caches using it
+                        end();
+                    } else {
+                        scheduleNext();
+                    }
                 }
             }, interval);
         }
@@ -498,9 +506,30 @@ final class InternalPollingStore implements Store, ChangeFeed {
             }
         }
 
-        // one poll of every member that polls (not lost, not closed), each by its own window from the same start, in
-        // one call; then the next one scheduled while a member is left
+        // one poll; then the next one scheduled while a member is left, however this one ended
         private void poll() {
+            try {
+                pollOnce();
+            } finally {
+                scheduleNext();
+            }
+        }
+
+        private void scheduleNext() {
+            lock.lock();
+            try {
+                if (ended || members.isEmpty()) {
+                    active = false;
+                } else {
+                    scheduleLocked();
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        // every member that polls (not lost, not closed), each by its own window from the same start, in one call
+        private void pollOnce() {
             long start = environment.nanoTime();
             Map<ChangeScan, Poller> polling = new java.util.LinkedHashMap<>();
             lock.lock();
@@ -519,16 +548,6 @@ final class InternalPollingStore implements Store, ChangeFeed {
             if (!windows.isEmpty()) {
                 scanAndHand(start, windows, polling);
             }
-            lock.lock();
-            try {
-                if (ended || members.isEmpty()) {
-                    active = false;
-                } else {
-                    scheduleLocked();
-                }
-            } finally {
-                lock.unlock();
-            }
         }
     }
 
@@ -538,6 +557,10 @@ final class InternalPollingStore implements Store, ChangeFeed {
 
         // whether the latest poll failed: changes may be missed until one succeeds
         boolean isFailing();
+
+        // whether changes are polled at all: not for a cache started without a store that has a feed of its own, and
+        // not before it is connected
+        boolean isPolled();
     }
 
     // one subscription: polled by its group on the store executor, one poll at a time
@@ -580,6 +603,11 @@ final class InternalPollingStore implements Store, ChangeFeed {
             return failed;
         }
 
+        @Override
+        public boolean isPolled() {
+            return true;
+        }
+
         // the window of a poll beginning now: since its last successful poll, plus the overlap; null if it does not
         // poll (closed, or lost until resumed)
         @Nullable Duration window(long start) {
@@ -591,9 +619,11 @@ final class InternalPollingStore implements Store, ChangeFeed {
             }
         }
 
-        // the group ended without it (its executor refuses): it polls no more
+        // the group ended without it (its executor was shut down): it polls no more, which shows as failing polls, so
+        // that no copy is trusted
         void stop() {
             closed = true;
+            failed = true;
         }
 
         // what its group's poll found for it: the changes of its scan, or the failure of the call. The control row's
@@ -601,33 +631,30 @@ final class InternalPollingStore implements Store, ChangeFeed {
         // poll and each of its versions delivered once. The version found by a subscription's first poll is delivered
         // too, though it may be older than the subscription: nothing tells, and once more is safe (the core applies a
         // version once, and revalidates)
-        void polled(long start, @Nullable List<Change> changes, @Nullable RuntimeException scanFailure) {
+        void polled(long start, @Nullable List<Change> changes, @Nullable Throwable scanFailure) {
             List<Change> messages = new ArrayList<>();
             Throwable failure = null;
             // the failure that began a run of failed polls, logged once, as the poll succeeding again is
-            RuntimeException began = null;
+            Throwable began = null;
             boolean gap = false;
             lock.lock();
             try {
                 if (closed || lost) {
                     return;
                 }
-                try {
-                    if (scanFailure != null) {
-                        throw scanFailure;
-                    }
+                if (scanFailure == null) {
                     messages.addAll(undelivered(start, requireNonNull(changes)));
                     polled = start;
                     gap = failed;
                     failed = false;
-                } catch (RuntimeException e) {
+                } else {
                     if (!failed) {
-                        began = e;
+                        began = scanFailure;
                     }
                     failed = true;
                     if (Duration.ofNanos(start - polled).compareTo(grace) > 0) {
                         lost = true;
-                        failure = e;
+                        failure = scanFailure;
                     }
                 }
             } finally {

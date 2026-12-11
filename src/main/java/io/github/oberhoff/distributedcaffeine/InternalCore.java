@@ -125,6 +125,8 @@ final class InternalCore<K, V> {
 
     private static final System.Logger LOGGER = System.getLogger(DistributedCaffeine.class.getPackageName());
     private static final long RESUME_MIN_MILLIS = 250;
+    // when a task that neither the store executor nor a thread of its own took is tried again
+    private static final Duration REFUSED_RETRY = Duration.ofMillis(250);
     private static final long RESUME_MAX_MILLIS = 30_000;
     // a cache started without its store: how often it warns that the store is still not reached, and how long it
     // waits after a check of the store failed (another layout, a missing right) before it tries again
@@ -474,9 +476,9 @@ final class InternalCore<K, V> {
             this.subscription = null;
             this.heartbeat = null;
         } else if (store instanceof ChangeFeed feed) {
-            this.heartbeat = new InternalHeartbeat(clock, this::beat, !(store instanceof InternalPollingStore),
-                    this::silenced, this::gap);
-            this.delivery = new InternalDelivery(name, storeExecutor, this::apply, this::gap, this::lost);
+            this.heartbeat = new InternalHeartbeat(clock, this::beat, () -> !isPolled(), this::silenced, this::gap);
+            this.delivery = new InternalDelivery(name, storeExecutor, this::apply, this::gap, this::lost,
+                    this::resumed);
             this.subscription = feed.subscribe(delivery);
             if (pending != null) {
                 // started without its store: no delivery before the connect, which the supervision's resume subscribes
@@ -1586,16 +1588,29 @@ final class InternalCore<K, V> {
         }
     }
 
-    // runs a task on the store executor; one it refuses (shut down, or bounded and full) runs on a thread of its own
-    // instead, never in the caller's thread, which may hold Caffeine's lock of a key: the releases these tasks carry
-    // must run, or a reservation would leak
+    // runs a task on the store executor, whatever it does: shut down, on a thread of its own, and where none can be
+    // started, a little later. Never in the caller's thread, which may hold Caffeine's lock of a key: the releases
+    // these tasks carry must run, or a reservation would leak
+    @SuppressWarnings("FutureReturnValueIgnored") // nothing to cancel or wait for
     private void onStoreExecutor(Runnable task) {
         try {
             storeExecutor.execute(task);
         } catch (RejectedExecutionException e) {
-            Thread fallback = new Thread(task, "distributed-caffeine-fallback");
-            fallback.setDaemon(true);
-            fallback.start();
+            if (InternalExecutors.runOnOwnThread(task) == null) {
+                environment.schedule(() -> onStoreExecutor(task), REFUSED_RETRY);
+            }
+        }
+    }
+
+    // a run of a background loop on the store executor, which schedules the next itself; refused, the loop goes on with
+    // the given step instead, unless the executor was shut down by its owner, which ends it
+    private void loopOnStoreExecutor(Runnable run, Runnable otherwise) {
+        try {
+            storeExecutor.execute(run);
+        } catch (RejectedExecutionException e) {
+            if (!InternalExecutors.isShutdown(storeExecutor)) {
+                otherwise.run();
+            }
         }
     }
 
@@ -3274,9 +3289,16 @@ final class InternalCore<K, V> {
         return value == null || !InternalVersion.atLeast(value.version(), version);
     }
 
-    // continuity lost, delivery continues: messages may have been missed. Everything held becomes unconfirmed (the
-    // epoch moves on) and is checked against the store on its next read and by a background pass. The subscription
-    // is up again here, so every change after the check arrives as a message
+    // delivery is back after a loss: the one step that makes the subscription count as up again. A gap alone does not,
+    // as a feed may report one behind a loss it was still delivering before
+    private void resumed() {
+        subscriptionUp = true;
+        gap();
+    }
+
+    // messages may have been missed, delivery continues. Everything held becomes unconfirmed (the epoch moves on) and is
+    // checked against the store on its next read and by a background pass; every change after the check arrives as a
+    // message, unless the subscription is lost, where every read checks its copy anyway
     private void gap() {
         stats.increment(Counter.GAP);
         // what was heard of the control row may be gone from the store's history (a failover losing it, another
@@ -3289,7 +3311,6 @@ final class InternalCore<K, V> {
         if (absences != null) {
             absences.invalidateAll();
         }
-        subscriptionUp = true;
         revalidations.incrementAndGet();
         revalidateInBackground(revalidating, KEEP_ALL, true);
     }
@@ -3352,6 +3373,7 @@ final class InternalCore<K, V> {
         }
     }
 
+    @SuppressWarnings("java:S1181") // an error must not end the attempts for good
     private void attemptResume() {
         ChangeSubscription current = subscription;
         InternalDelivery queue = delivery;
@@ -3360,11 +3382,17 @@ final class InternalCore<K, V> {
             return;
         }
         long seen = losses.get();
+        long reported = queue.losses();
         // a cache started without its store: its feed cannot resume before the connect, which says so itself
         boolean connectedBefore = pending == null || pending.isConnected();
         try {
             current.resume();
-        } catch (RuntimeException e) {
+            if (!queue.onResumed(reported)) {
+                // lost again while resuming, as on a connection broken at once: not resumed, and its gap, queued behind
+                // that loss, would make the dead feed count as up (found by the review of 2026-12-11)
+                throw new StoreException("lost again at once", null, false, true);
+            }
+        } catch (RuntimeException | Error e) {
             long delay = resumeDelayMillis;
             resumeDelayMillis = Math.min(RESUME_MAX_MILLIS, delay * 2);
             // the cause with its stack trace on the first failed attempt of an outage (the delay still the least), the
@@ -3386,7 +3414,6 @@ final class InternalCore<K, V> {
             return;
         }
         LOGGER.log(System.Logger.Level.INFO, name + ": The change feed resumed");
-        queue.onGap();
         resuming.set(false);
         if (losses.get() != seen) {
             // lost again while resuming: the resumed delivery may be the lost one
@@ -3394,13 +3421,25 @@ final class InternalCore<K, V> {
         }
     }
 
-    // on the store executor; a closed executor ends the supervision with the cache
-    private void execute(Runnable task) {
+    // an attempt to resume on the store executor; refused, again a little later, and an executor shut down ends the
+    // supervision with the cache
+    private void execute(Runnable attempt) {
         try {
-            storeExecutor.execute(task);
+            storeExecutor.execute(attempt);
         } catch (RejectedExecutionException e) {
-            resuming.set(false);
+            if (closed || InternalExecutors.isShutdown(storeExecutor)) {
+                resuming.set(false);
+            } else {
+                resumeTask.set(environment.schedule(() -> execute(attempt), REFUSED_RETRY));
+            }
         }
+    }
+
+    // whether the changes come from polls (InternalHeartbeat#exact). Asked each time: a cache started without its store
+    // knows only once it is connected (found by the review of 2026-12-11: such a polled cache took its feed for silent
+    // whenever another instance's beat came between its own and the next poll)
+    private boolean isPolled() {
+        return subscription instanceof InternalPollingStore.PollStatus polls && polls.isPolled();
     }
 
     // a beat missed: the feed may deliver nothing, without having said so. Re-established like a lost one; trusted
@@ -3596,12 +3635,13 @@ final class InternalCore<K, V> {
 
     // the background pass after a gap: checks everything held in batches, rate-limited so that it does not load a
     // store that has just recovered; stops when a newer gap starts a pass of its own, or the store stops answering
+    @SuppressWarnings("java:S1181") // an error ends this pass as a failure does
     private void revalidateAll(int revalidating, int dropBelow, boolean controlAlways) {
         try {
             if (!revalidateBatches(revalidating, dropBelow) && controlAlways && !closed && !guard.isOpen()) {
                 visible(readWithControl(List.of()));
             }
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             // e.g. the store closed meanwhile: the next read of each value checks it anyway
         }
     }
@@ -3733,8 +3773,8 @@ final class InternalCore<K, V> {
     // through the guard: it is how the guard learns that the store answers again
     private void scheduleMaintenance() {
         if (!closed) {
-            maintenanceTask.set(InternalMaintenance.schedule(environment, () -> storeExecutor.execute(this::maintain),
-                    maintenanceInterval));
+            maintenanceTask.set(InternalMaintenance.schedule(environment,
+                    () -> loopOnStoreExecutor(this::maintain, this::scheduleMaintenance), maintenanceInterval));
         }
     }
 
@@ -3747,6 +3787,7 @@ final class InternalCore<K, V> {
     // (InternalMaintenance): a batch that reached it is followed by the next after a pause as long as it took, so that
     // a large backlog is worked off at most half the time and other store work goes in between; a shorter one moves on
     // to the next phase. A failure ends the run, the next one starts over at its interval
+    @SuppressWarnings("java:S1181") // an error must not end the maintenance for good
     private void maintain(int phase, long expiredVersion) {
         if (closed) {
             return;
@@ -3789,8 +3830,8 @@ final class InternalCore<K, V> {
             guard.failure(e);
             maintenanceFailed(e, InternalStoreGuard.isUnexpected(e));
             next = 3;
-        } catch (RuntimeException e) {
-            // keeps maintenance alive; the next run tries again
+        } catch (RuntimeException | Error e) {
+            // keeps maintenance alive, an Error (the heap full for a moment) included; the next run tries again
             maintenanceFailed(e, true);
             next = 3;
         }
@@ -3798,7 +3839,8 @@ final class InternalCore<K, V> {
             int phaseLeft = next;
             if (!closed) {
                 maintenanceTask.set(InternalMaintenance.scheduleAfter(environment,
-                        () -> storeExecutor.execute(() -> maintain(phaseLeft, expiredVersion)), pause));
+                        () -> loopOnStoreExecutor(() -> maintain(phaseLeft, expiredVersion),
+                                this::scheduleMaintenance), pause));
             }
         } else {
             scheduleMaintenance();
@@ -3810,7 +3852,7 @@ final class InternalCore<K, V> {
     // needs to count the store down, and then not until a run succeeds again. Not while the store is not answering
     // at all, which the guard logs (on an instance without other calls, maintenance's failures are what it counts);
     // an unexpected failure at once, with its stack trace
-    private void maintenanceFailed(RuntimeException e, boolean unexpected) {
+    private void maintenanceFailed(Throwable e, boolean unexpected) {
         int failedRuns = maintenanceFailures.incrementAndGet();
         if (maintenanceFailing
                 || (!unexpected && (failedRuns < InternalStoreGuard.THRESHOLD || guard.isOpen()))) {
@@ -3847,16 +3889,12 @@ final class InternalCore<K, V> {
 
     private void scheduleConnect(Duration delay) {
         if (!closed) {
-            connectTask.set(InternalMaintenance.scheduleAfter(environment, () -> {
-                try {
-                    storeExecutor.execute(this::attemptConnect);
-                } catch (RejectedExecutionException e) {
-                    // a closed executor ends the attempts with the cache
-                }
-            }, delay));
+            connectTask.set(InternalMaintenance.scheduleAfter(environment,
+                    () -> loopOnStoreExecutor(this::attemptConnect, () -> scheduleConnect(delay)), delay));
         }
     }
 
+    @SuppressWarnings("java:S1181") // an error must not end the attempts for good
     private void attemptConnect() {
         InternalPendingStore standIn = pending;
         Connector connecting = connector;
@@ -3877,7 +3915,7 @@ final class InternalCore<K, V> {
             connectDelayMillis = Math.min(RESUME_MAX_MILLIS, delay * 2);
             scheduleConnect(Duration.ofMillis(jittered(delay)));
             return;
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             failedCheck(e);
             return;
         }
@@ -3913,7 +3951,7 @@ final class InternalCore<K, V> {
     // as configured): an error found only now, which no restart repairs, so logged as one at every attempt; tried again
     // after a while, as a right can be granted while the cache runs. The reason is not exposed beyond DEGRADED: only
     // a human can act on it (VISION.md, "Starting without the store")
-    private void failedCheck(RuntimeException e) {
+    private void failedCheck(Throwable e) {
         String message = name + ": The store was reached, but the cache cannot use it (" + e.getMessage() + "); it "
                 + "stays DEGRADED, loading misses from the source, and tries again in " + FAILED_CHECK_RETRY.toMinutes()
                 + " minutes";
@@ -3939,8 +3977,8 @@ final class InternalCore<K, V> {
     // the heartbeat of the change feed: on the store executor, every interval (with jitter), only with distribution
     private void scheduleHeartbeat() {
         if (!closed && heartbeat != null) {
-            heartbeatTask.set(InternalMaintenance.schedule(environment, () -> storeExecutor.execute(this::heartbeat),
-                    heartbeatInterval));
+            heartbeatTask.set(InternalMaintenance.schedule(environment,
+                    () -> loopOnStoreExecutor(this::heartbeat, this::scheduleHeartbeat), heartbeatInterval));
         }
     }
 
@@ -4167,13 +4205,18 @@ final class InternalCore<K, V> {
     @SuppressWarnings("java:S1181") // an error fails the future too, rather than leaving its waiters hanging
     private static <T extends @Nullable Object> CompletableFuture<T> on(Executor executor, Work<T> work) {
         CompletableFuture<T> future = new CompletableFuture<>();
-        executor.execute(() -> {
-            try {
-                future.complete(work.run());
-            } catch (Exception | Error e) {
-                future.completeExceptionally(e);
-            }
-        });
+        try {
+            executor.execute(() -> {
+                try {
+                    future.complete(work.run());
+                } catch (Exception | Error e) {
+                    future.completeExceptionally(e);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            // a refused step fails as one that ran and failed: whoever waits for it is told, and releases its keys
+            future.completeExceptionally(e);
+        }
         return future;
     }
 

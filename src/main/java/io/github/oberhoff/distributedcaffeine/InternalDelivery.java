@@ -51,7 +51,8 @@ final class InternalDelivery implements ChangeListener {
 
     private enum Marker {
         GAP,
-        LOST
+        LOST,
+        RESUMED
     }
 
     private final Executor executor;
@@ -60,6 +61,10 @@ final class InternalDelivery implements ChangeListener {
     private static final System.Logger LOGGER = System.getLogger(DistributedCaffeine.class.getPackageName());
 
     private final Runnable onLost;
+    private final Runnable onResumed;
+    // how many losses the store reported, counted as they are queued (onResumed)
+    @GuardedBy("lock")
+    private long losses;
     // the batches and markers in delivery order, and the messages the batches hold: taken by the store's listening
     // thread and the drain alike, each for a moment (a compaction, rare, for a few milliseconds)
     private final ReentrantLock lock = new ReentrantLock();
@@ -75,12 +80,13 @@ final class InternalDelivery implements ChangeListener {
 
     // name: the cache's, for its log messages (Adapter#toString)
     InternalDelivery(String name, Executor executor, Consumer<List<Change>> onMessages, Runnable onGap,
-                     Runnable onLost) {
+                     Runnable onLost, Runnable onResumed) {
         this.name = name;
         this.executor = executor;
         this.onMessages = onMessages;
         this.onGap = onGap;
         this.onLost = onLost;
+        this.onResumed = onResumed;
     }
 
     @Override
@@ -120,6 +126,36 @@ final class InternalDelivery implements ChangeListener {
         enqueue(Marker.LOST);
     }
 
+    // the losses reported so far, to be given to onResumed
+    long losses() {
+        lock.lock();
+        try {
+            return losses;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    // the core resumed the feed, having seen that many losses before: queued as a gap that ends them, unless another
+    // loss was reported since; false then
+    boolean onResumed(long seen) {
+        lock.lock();
+        try {
+            if (losses != seen) {
+                return false;
+            }
+            if (!closed) {
+                queue.add(Marker.RESUMED);
+            }
+        } finally {
+            lock.unlock();
+        }
+        LOGGER.log(System.Logger.Level.INFO, name + ": Changes may have been missed; what is held is checked against "
+                + "the store");
+        schedule();
+        return true;
+    }
+
     private void enqueue(Marker marker) {
         if (closed) {
             return;
@@ -127,6 +163,9 @@ final class InternalDelivery implements ChangeListener {
         lock.lock();
         try {
             queue.add(marker);
+            if (marker == Marker.LOST) {
+                losses++;
+            }
         } finally {
             lock.unlock();
         }
@@ -159,7 +198,9 @@ final class InternalDelivery implements ChangeListener {
             try {
                 executor.execute(this::drain);
             } catch (RejectedExecutionException e) {
-                draining.set(false); // closing: nothing is drained any more
+                // closing: nothing is drained any more; or no thread to be had: drained with the next message, the
+                // heartbeat's at the latest
+                draining.set(false);
             }
         }
     }
@@ -275,9 +316,9 @@ final class InternalDelivery implements ChangeListener {
             }
         } finally {
             draining.set(false);
-        }
-        if (!closed && (!isEmpty() || overflowed.get())) {
-            schedule();
+            if (!closed && (!isEmpty() || overflowed.get())) {
+                schedule();
+            }
         }
     }
 
@@ -292,6 +333,7 @@ final class InternalDelivery implements ChangeListener {
 
     // one step of draining: an overflow reported, or one item delivered; false once the queue is empty. A listener
     // failing is reported as a gap
+    @SuppressWarnings("java:S1181") // an error must not lose the changes left in the batch
     private boolean drainOne() {
         if (overflowed.getAndSet(false)) {
             LOGGER.log(System.Logger.Level.WARNING, name + ": The cache fell behind the change feed (more than "
@@ -310,7 +352,11 @@ final class InternalDelivery implements ChangeListener {
         }
         try {
             deliver(item);
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
+            // an Error too (the heap full for a moment, a class missing in a value): what was left of the batch was
+            // dropped without a trace before (found by the review of 2026-12-11)
+            LOGGER.log(System.Logger.Level.WARNING, name + ": Applying changes failed; what is held is checked against "
+                    + "the store", e);
             onGap.run();
         }
         return true;
@@ -322,6 +368,7 @@ final class InternalDelivery implements ChangeListener {
             switch (marker) {
                 case GAP -> onGap.run();
                 case LOST -> onLost.run();
+                case RESUMED -> onResumed.run();
             }
         } else {
             onMessages.accept((List<Change>) item);

@@ -109,7 +109,8 @@ final class InternalSerializer<T> {
                     ? ((ByteArraySerializer<T>) serializer).deserialize(bytes)
                     : ((StringSerializer<T>) serializer).deserialize(new String(bytes, StandardCharsets.UTF_8));
             return requireNonNull(object, "deserialized to null");
-        } catch (Exception e) {
+        } catch (Exception | StackOverflowError | LinkageError e) {
+            // unreadable as any other value: nested too deeply, or of a class missing here or changed
             throw new SerializationException("Deserializing " + bytes.length + " bytes in format " + format
                     + " failed", e);
         }

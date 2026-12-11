@@ -249,5 +249,10 @@ final class InternalPendingStore implements Store, ChangeFeed {
         public boolean isFailing() {
             return subscribed instanceof InternalPollingStore.PollStatus status && status.isFailing();
         }
+
+        @Override
+        public boolean isPolled() {
+            return subscribed instanceof InternalPollingStore.PollStatus status && status.isPolled();
+        }
     }
 }

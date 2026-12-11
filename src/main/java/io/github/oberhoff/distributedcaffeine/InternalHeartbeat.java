@@ -19,6 +19,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongUnaryOperator;
 
 /**
@@ -48,7 +49,7 @@ final class InternalHeartbeat {
     private final Runnable silenced;
     private final Runnable resumed;
     // whether only the exact version counts (a feed of its own), or it or a larger one (polled)
-    private final boolean exact;
+    private final BooleanSupplier exact;
     // since the last tick: the largest version announced, polled; the versions announced, with a feed of its own. The
     // own beat's echo may arrive before its version is known here (the store answers after it committed), so arrivals
     // are kept, at most one per beat of each instance in an interval, and cleared when the next beat goes out; so is
@@ -66,7 +67,7 @@ final class InternalHeartbeat {
     // proposed version and returns the version it was announced at (the store's, where it assigns one), 0 if the store
     // cannot be asked now or refused it; exact: whether the feed is the store's own (not polled); silenced and resumed:
     // run once when a beat was missed, and once when the feed delivers again
-    InternalHeartbeat(InternalVersion clock, LongUnaryOperator beat, boolean exact, Runnable silenced,
+    InternalHeartbeat(InternalVersion clock, LongUnaryOperator beat, BooleanSupplier exact, Runnable silenced,
                       Runnable resumed) {
         this.clock = clock;
         this.exact = exact;
@@ -79,9 +80,10 @@ final class InternalHeartbeat {
     // not let through (it returns 0) proves nothing and silences nothing, the store being down the guard's business; a
     // beat failing a second time in a row silences the feed as a missed one would, about as soon (found: a Redis cache
     // left on a demoted node served a value its store had lost for a minute, VISION.md, "Open work")
+    @SuppressWarnings("java:S1181") // an error counts as a failed beat
     void tick() {
         long last = sent;
-        if (last != 0 && !(exact ? arrived.contains(last) : received.get() >= last)
+        if (last != 0 && !(exact.getAsBoolean() ? arrived.contains(last) : received.get() >= last)
                 && silent.compareAndSet(false, true)) {
             silenced.run();
         }
@@ -93,7 +95,7 @@ final class InternalHeartbeat {
         boolean failedNow = false;
         try {
             sentNow = beat.applyAsLong(clock.fresh());
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             sentNow = 0;
             failedNow = true;
         }
@@ -106,7 +108,7 @@ final class InternalHeartbeat {
 
     // the reserved key was announced, by this instance or another
     void received(long version) {
-        if (exact) {
+        if (exact.getAsBoolean()) {
             arrived.add(version);
         } else {
             received.accumulateAndGet(version, Math::max);
