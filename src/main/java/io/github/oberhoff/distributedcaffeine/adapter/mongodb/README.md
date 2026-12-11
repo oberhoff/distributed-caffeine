@@ -11,6 +11,19 @@ change streams and majority reads need one (versions: see
 [Requirements](../../../../../../../../../README.md#requirements)). A standalone server is refused, as is an older
 one. In a sharded cluster, the collection itself must not be sharded; a sharded collection is refused.
 
+In a sharded cluster before MongoDB 9, set
+[`periodicNoopIntervalSecs`](https://www.mongodb.com/docs/manual/administration/change-streams-production-recommendations/)
+to `1` on every shard. Such a cluster delivers a change only once every shard has reported a later time, and a shard
+without writes reports one every 10 seconds by default. With that default:
+
+* **Late changes:** the other cache instances keep serving an old value for several seconds after a write (measured: 8
+  seconds typically, up to 15; with `1` one to two seconds).
+* **False alarms:** the heartbeat can take the change stream for silent. The cache instance is then `DEGRADED` and
+  checks its copies against the store until the next change arrives. If the parameter cannot be changed, a longer
+  heartbeat interval (`withHeartbeatInterval`) makes this rarer, but the changes stay late.
+
+Replica sets are not affected.
+
 ## Names
 
 The database name has up to 63 bytes, without `/`, `\`, `.`, space, `"`, `$`, `*`, `<`, `>`, `:`, `|` or `?`; the
