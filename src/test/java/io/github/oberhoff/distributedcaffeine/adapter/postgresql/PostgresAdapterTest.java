@@ -157,6 +157,29 @@ abstract class PostgresAdapterTest {
         assertThat(cache.distributedPolicy().store().get("k")).as("outside it, as before").isNotNull();
     }
 
+    // a pool handing out connections with auto-commit off (HikariCP's auto-commit=false, common with Spring and JPA),
+    // for everything the cache does: the schema, the listener's check that its messages arrive, writes and reads. After
+    // a pause, as the pool then checks the connection before it hands it out, which must not count as a transaction
+    @Test
+    void a_pool_without_auto_commit_serves_the_cache_like_any_other() {
+        HikariConfig config = new HikariConfig();
+        config.setDataSource(database.listener); // connects directly
+        config.setMaximumPoolSize(2);
+        config.setAutoCommit(false);
+        HikariDataSource pool = track(new HikariDataSource(config));
+        DistributedCache<String, String> cache = track(strings(PostgresAdapter.newBuilder(pool, "adapter", table)
+                .build()).build());
+        DistributedCache<String, String> other = cache(configuration -> configuration);
+
+        cache.put("k", "first");
+        assertThat(other.getIfPresent("k")).isEqualTo("first");
+        pause(700); // HikariCP checks a connection idle for more than 500 ms
+        cache.put("k", "second");
+
+        await(() -> "second".equals(other.getIfPresent("k")));
+        assertThat(cache.distributedPolicy().synchronizationState()).isEqualTo(SynchronizationState.SYNCHRONIZED);
+    }
+
     // the pool's connections, but inside a transaction bound to the thread its connection, closing it left to its owner
     private static DataSource transactionAware(DataSource pool) {
         return (DataSource) Proxy.newProxyInstance(DataSource.class.getClassLoader(), new Class<?>[]{DataSource.class},

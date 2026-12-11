@@ -45,6 +45,7 @@ final class RedisConformance implements AdapterConformance {
     private final RedisOutage.Library library;
     private final String keyspace = RedisTestServer.freshName();
     private final List<AutoCloseable> clients = new ArrayList<>();
+    private boolean memoryLimited;
 
     RedisConformance(RedisTestServer server, RedisOutage.Library library) {
         this.server = server;
@@ -59,6 +60,18 @@ final class RedisConformance implements AdapterConformance {
             case REDISSON -> RedissonRedis.of(server.redisson);
         };
         return RedisAdapter.newBuilder(driver, keyspace).withDiscriminator(discriminator).build();
+    }
+
+    // out of memory, the server refuses every write and goes on answering reads
+    @Override
+    public @Nullable String refusedValue() {
+        if (!server.evictionConfigurable()) {
+            return null; // Dragonfly, Kvrocks: no such limit to set
+        }
+        server.admin.sync().configSet("maxmemory-policy", "noeviction");
+        server.admin.sync().configSet("maxmemory", "1");
+        memoryLimited = true;
+        return "refused";
     }
 
     @Override
@@ -148,6 +161,9 @@ final class RedisConformance implements AdapterConformance {
 
     @Override
     public void close() {
+        if (memoryLimited) {
+            server.admin.sync().configSet("maxmemory", "0");
+        }
         for (AutoCloseable client : clients) {
             try {
                 client.close();

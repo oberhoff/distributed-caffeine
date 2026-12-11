@@ -23,6 +23,7 @@ import org.mariadb.jdbc.MariaDbDataSource;
 
 import java.net.InetSocketAddress;
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
@@ -38,10 +39,38 @@ final class JdbcConformance implements AdapterConformance {
 
     private final String table = JdbcTestDatabase.freshTable();
     private final List<HikariDataSource> pools = new ArrayList<>();
+    private long maxAllowedPacket; // the server's, to restore; 0 while untouched
 
     @Override
     public Adapter<String, String> adapter(String discriminator) {
         return JdbcTestDatabase.adapter(JdbcTestDatabase.dataSource(), table, discriminator);
+    }
+
+    // a value larger than the server takes in one packet, with a limit lower than the default of up to 64 MB; a session
+    // keeps the limit it was opened with, hence a pool of its own
+    @Override
+    public Adapter<String, String> refusing() {
+        maxAllowedPacket(1024 * 1024);
+        return adapterOf(JdbcTestDatabase.pool(JdbcTestDatabase.host(), JdbcTestDatabase.port(), null));
+    }
+
+    @Override
+    public String refusedValue() {
+        return "x".repeat(2 * 1024 * 1024);
+    }
+
+    private void maxAllowedPacket(long bytes) {
+        try (Connection connection = JdbcTestDatabase.root(); Statement statement = connection.createStatement()) {
+            if (maxAllowedPacket == 0) {
+                try (ResultSet resultSet = statement.executeQuery("SELECT @@GLOBAL.max_allowed_packet")) {
+                    resultSet.next();
+                    maxAllowedPacket = resultSet.getLong(1);
+                }
+            }
+            statement.execute("SET GLOBAL max_allowed_packet = " + bytes);
+        } catch (SQLException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     @Override
@@ -100,6 +129,9 @@ final class JdbcConformance implements AdapterConformance {
     @Override
     public void close() {
         pools.forEach(HikariDataSource::close);
+        if (maxAllowedPacket != 0) {
+            maxAllowedPacket(maxAllowedPacket);
+        }
     }
 
     @Override

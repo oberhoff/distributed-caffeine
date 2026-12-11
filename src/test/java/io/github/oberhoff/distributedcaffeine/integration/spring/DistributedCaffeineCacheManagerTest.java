@@ -32,6 +32,8 @@ import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.Cacheable;
 import org.springframework.cache.annotation.CachingConfigurer;
@@ -50,8 +52,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
+import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -87,6 +91,18 @@ class DistributedCaffeineCacheManagerTest {
     // the source behind the cached methods, counting its calls, shared by every instance
     static final class Source {
         final AtomicInteger calls = new AtomicInteger();
+        volatile String state = "old";
+        // what happens elsewhere, once, between a method's read of the state and its return
+        final AtomicReference<@Nullable Runnable> onceRead = new AtomicReference<>();
+
+        String read() {
+            String read = state;
+            Runnable elsewhere = onceRead.getAndSet(null);
+            if (elsewhere != null) {
+                elsewhere.run();
+            }
+            return read;
+        }
     }
 
     static class Service {
@@ -137,6 +153,16 @@ class DistributedCaffeineCacheManagerTest {
         public String orderLoaded(String id) {
             source.calls.incrementAndGet();
             return "loaded order " + id;
+        }
+
+        @Cacheable("orders")
+        public String state(@SuppressWarnings("unused") String id) {
+            return source.read();
+        }
+
+        @Cacheable(value = "orders", sync = true)
+        public String stateLoaded(@SuppressWarnings("unused") String id) {
+            return source.read();
         }
 
         @CacheEvict(value = "orders", allEntries = true)
@@ -290,6 +316,26 @@ class DistributedCaffeineCacheManagerTest {
             second.order("o2");
             return source.calls.get() == 5;
         });
+    }
+
+    // the source changed and the key evicted on another instance while a cached method runs: without sync, Spring reads
+    // the cache, calls the method and puts its result, whatever happened in between, so the old value comes back for
+    // every instance; with sync, the method is the cache's load, which the eviction keeps out of the store
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void an_eviction_during_a_cached_method_keeps_its_old_result_out_only_with_sync(boolean sync) {
+        Source source = new Source();
+        Service first = instance(source);
+        Service second = instance(source);
+        source.onceRead.set(() -> {
+            source.state = "new";
+            second.evict("o1");
+        });
+
+        String raced = sync ? first.stateLoaded("o1") : first.state("o1");
+
+        pause(500); // every message delivered
+        assertThat(second.state("o1")).as("after the race, which returned " + raced).isEqualTo(sync ? "new" : "old");
     }
 
     @Test

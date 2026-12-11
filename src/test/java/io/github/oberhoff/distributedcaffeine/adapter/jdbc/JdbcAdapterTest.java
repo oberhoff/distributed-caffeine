@@ -312,6 +312,10 @@ abstract class JdbcAdapterTest {
         assertThat(JdbcStore.rejected(new SQLException("read only", "HY000", 1290))).isTrue();
         assertThat(JdbcStore.rejected(new SQLException("serialization", "40001", 0))).isTrue();
         assertThat(JdbcStore.rejected(new SQLException("syntax", "42000", 1064))).isFalse();
+        assertThat(JdbcStore.refusedAlone(new SQLException("data too long", "22001", 1406))).isTrue();
+        assertThat(JdbcStore.refusedAlone(new SQLException("the table is full", "HY000", 1114))).isTrue();
+        assertThat(JdbcStore.refusedAlone(new SQLException("syntax", "42000", 1064))).isFalse();
+        assertThat(JdbcStore.refusedAlone(new SQLException("read only", "HY000", 1290))).isFalse();
         assertThat(JdbcStore.connectionLost(new SQLException("link failure", "08S01", 0))).isTrue();
         assertThat(JdbcStore.connectionLost(new SQLException("lock wait timeout", "HY000", 1205))).isFalse();
     }

@@ -387,6 +387,26 @@ public abstract class AdapterConformanceTest {
         assertThatThrownBy(() -> store.adapter("  ")).isInstanceOf(IllegalArgumentException.class);
     }
 
+    // a store that answers, refusing what one call carries, is not a store that does not answer: the cache goes on
+    // calling it for the other keys (VISION.md, the plan's hunt area 4)
+    @Test
+    void a_value_the_store_refuses_does_not_shut_the_store_for_the_other_keys() {
+        AdapterConformance store = track(conformance());
+        DistributedCache<String, String> cache = build(store.refusing());
+        cache.put("good", "v");
+        // read once before: Valkey 9 out of memory refuses to load a script, but runs those it has
+        assertThat(cache.distributedPolicy().store().get("good")).isNotNull();
+        String refused = store.refusedValue();
+        assumeTrue(refused != null, "the store cannot be made to refuse a value here");
+
+        for (int i = 0; i < 5; i++) { // more than the guard's threshold
+            assertThatThrownBy(() -> cache.put("bad", refused)).isInstanceOfSatisfying(StoreException.class,
+                    e -> assertThat(e.isRefusal()).as("refusal: " + e).isTrue());
+            assertThat(cache.distributedPolicy().synchronizationState()).isEqualTo(SynchronizationState.SYNCHRONIZED);
+            assertThat(cache.distributedPolicy().store().get("good")).isNotNull();
+        }
+    }
+
     // the heartbeat counts an instance's own beat only at the exact version its write was applied at (VISION.md,
     // "Heartbeat"): a feed announcing a write at another version than the write reported would make every instance
     // find its feed silent, again and again, while it delivers. Three instances beating meanwhile, so that each also
@@ -440,6 +460,22 @@ public abstract class AdapterConformanceTest {
          * @return the adapter
          */
         Adapter<String, String> adapter(String discriminator);
+
+        /**
+         * Returns an adapter on the test's place whose server refuses the {@link #refusedValue()}.
+         *
+         * @return the adapter
+         */
+        default Adapter<String, String> refusing() {
+            return adapter("refusing");
+        }
+
+        /**
+         * Returns a value the server refuses to write from now on, while it goes on answering reads.
+         *
+         * @return the value, or {@code null} where the server cannot be made to refuse one
+         */
+        @Nullable String refusedValue();
 
         /**
          * Marks the place, created by a cache built before, as written by another version of the library.

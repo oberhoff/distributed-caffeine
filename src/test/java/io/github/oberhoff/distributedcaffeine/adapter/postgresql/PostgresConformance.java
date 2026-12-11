@@ -46,6 +46,12 @@ final class PostgresConformance implements AdapterConformance {
                 .withListenerDataSource(database.listener).withDiscriminator(discriminator).build();
     }
 
+    // text cannot hold a NUL in PostgreSQL
+    @Override
+    public String refusedValue() {
+        return "nul \0";
+    }
+
     @Override
     public void markOtherVersion() {
         database.execute("COMMENT ON TABLE " + SCHEMA + ".\"" + table + "\" IS 'distributed-caffeine schema 2'");

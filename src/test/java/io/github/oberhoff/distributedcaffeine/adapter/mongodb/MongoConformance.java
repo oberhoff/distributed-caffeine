@@ -51,6 +51,12 @@ final class MongoConformance implements AdapterConformance {
         return MongoAdapter.newBuilder(client, DATABASE, collection).withDiscriminator(discriminator).build();
     }
 
+    // a document holds at most 16 MB
+    @Override
+    public String refusedValue() {
+        return "x".repeat(17 * 1024 * 1024);
+    }
+
     @Override
     public void markOtherVersion() {
         documents().updateOne(Filters.eq("_id", MongoLocation.MARKER_ID),

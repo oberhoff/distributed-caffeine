@@ -40,6 +40,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLTransientConnectionException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.List;
@@ -76,6 +77,7 @@ abstract class JdbcRetryTest {
     private final AtomicInteger passingStatements = new AtomicInteger();
     private final AtomicInteger failingStatements = new AtomicInteger();
     private final AtomicInteger failingConnections = new AtomicInteger();
+    private volatile SQLException connectionFailure = new SQLException("injected: cannot connect", "08001");
     private final AtomicInteger executions = new AtomicInteger();
     private volatile SQLException injected = deadlock();
 
@@ -105,7 +107,7 @@ abstract class JdbcRetryTest {
                 (proxy, method, args) -> {
                     if (method.getName().equals("getConnection")) {
                         if (failingConnections.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
-                            throw new SQLException("injected: cannot connect", "08001");
+                            throw connectionFailure;
                         }
                         return connection((Connection) invoke(real, method, args));
                     }
@@ -201,6 +203,19 @@ abstract class JdbcRetryTest {
             failingConnections.set(1);
 
             assertFailure(() -> store.write(List.of(WRITE)), false, true);
+        }
+    }
+
+    // a pool that found no connection has waited its whole timeout (HikariCP: 30 s by default), which three attempts
+    // would triple for the caller
+    @Test
+    void a_pool_that_waited_for_a_connection_in_vain_is_not_retryable() {
+        try (Store store = store()) {
+            connectionFailure = new SQLTransientConnectionException("injected: Connection is not available, request "
+                    + "timed out after 30000ms");
+            failingConnections.set(1);
+
+            assertFailure(() -> store.write(List.of(WRITE)), false, false);
         }
     }
 
