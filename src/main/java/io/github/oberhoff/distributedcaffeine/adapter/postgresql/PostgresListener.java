@@ -374,6 +374,8 @@ final class PostgresListener {
         // that lost it, who learn of it when they resume)
         void listen(Registration registration) {
             List<Registration> delivering = List.of();
+            List<Registration> orphaned = List.of();
+            StoreException failure = null;
             synchronized (this) {
                 if (held != null) {
                     try {
@@ -384,12 +386,43 @@ final class PostgresListener {
                     }
                 }
                 if (held == null) {
-                    connect(registration.dataSource);
-                    delivering = replaced(registration);
+                    try {
+                        connect(registration.dataSource);
+                        delivering = replaced(registration);
+                    } catch (StoreException e) {
+                        failure = e;
+                        orphaned = orphaned(registration);
+                    }
                 }
-                registration.generation = generation;
+                if (failure == null) {
+                    registration.generation = generation;
+                }
             }
             delivering.forEach(other -> notify(other, other.listener::onGap));
+            requireConnected(failure, orphaned);
+        }
+
+        // no connection could be had in place of one let go of: the others that were delivering on it, and were not
+        // told, hear nothing from now on (found by the review of 2026-12-11: they trusted their copies until their own
+        // heartbeat failed). Told outside the lock, then the failure is the caller's
+        private void requireConnected(@Nullable StoreException failure, List<Registration> orphaned) {
+            if (failure != null) {
+                orphaned.forEach(other -> notify(other, () -> other.listener.onLost(failure)));
+                throw failure;
+            }
+        }
+
+        // the others not told of a loss yet, now lost; none that does not listen yet (generation zero)
+        @GuardedBy("this")
+        private List<Registration> orphaned(Registration connecting) {
+            List<Registration> orphaned = new ArrayList<>();
+            forEachRegistration(other -> {
+                if (other != connecting && !other.lost && other.generation != 0) {
+                    other.lost = true;
+                    orphaned.add(other);
+                }
+            });
+            return orphaned;
         }
 
         // re-establishes the session for a registration (VISION.md, "Supervision"): if another one did since this one
@@ -399,6 +432,8 @@ final class PostgresListener {
         // a gap either way
         void resume(Registration registration) {
             List<Registration> delivering = List.of();
+            List<Registration> orphaned = List.of();
+            StoreException failure = null;
             synchronized (this) {
                 if (closed) {
                     return;
@@ -408,19 +443,27 @@ final class PostgresListener {
                         LOGGER.log(Level.WARNING, "{0}: The listener is suspected silent; reconnecting", serving());
                         discard(held);
                     }
-                    connect(registration.dataSource);
-                    LOGGER.log(Level.INFO, "{0}: The listener reconnected", serving());
-                    delivering = replaced(registration);
+                    try {
+                        connect(registration.dataSource);
+                        LOGGER.log(Level.INFO, "{0}: The listener reconnected", serving());
+                        delivering = replaced(registration);
+                    } catch (StoreException e) {
+                        failure = e;
+                        orphaned = orphaned(registration);
+                    }
                 }
-                registration.generation = generation;
-                registration.lost = false;
+                if (failure == null) {
+                    registration.generation = generation;
+                    registration.lost = false;
+                }
             }
             delivering.forEach(other -> notify(other, other.listener::onGap));
+            requireConnected(failure, orphaned);
         }
 
         // the others delivering on a connection before this one, which were not told of its loss (those told resume by
         // themselves): now on this one, to be told a gap. By their generation, not by who was there when the old
-        // connection was let go of: a first attempt to connect may have failed since
+        // connection was let go of
         @GuardedBy("this")
         private List<Registration> replaced(Registration connecting) {
             List<Registration> delivering = new ArrayList<>();

@@ -520,6 +520,7 @@ final class RedisFeed {
         }
 
         // the entries of a read to each subscription it was for, a gap pending reported first
+        @SuppressWarnings("java:S1181") // an error must not end the reader
         private static void deliverAll(List<Registration> delivering,
                                        Map<String, List<RedisStreamReader.Entry>> entries) {
             for (Registration registration : delivering) {
@@ -531,8 +532,9 @@ final class RedisFeed {
                 if (of != null) {
                     try {
                         registration.deliver(of);
-                    } catch (RuntimeException e) {
-                        // an entry this reader cannot parse, or a listener failing: the others go on
+                    } catch (RuntimeException | Error e) {
+                        // an entry this reader cannot parse, a listener failing, or an Error (the heap full for a
+                        // moment): the others go on, and so does the reader
                         LOGGER.log(Logger.Level.WARNING, registration.store.name() + ": Delivering the changes failed; "
                                 + "the cache checks what it holds against the store", e);
                         registration.listener.onGap();

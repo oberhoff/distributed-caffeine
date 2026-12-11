@@ -15,6 +15,7 @@
  */
 package io.github.oberhoff.distributedcaffeine.adapter.mongodb;
 
+import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.mongodb.ClientSessionOptions;
 import com.mongodb.MongoException;
@@ -461,7 +462,8 @@ final class MongoWatcher {
             }
         }
 
-        @SuppressWarnings({"java:S3776", "java:S135"}) // the watching loop: each way out of a read is a case of its own
+        // the watching loop: each way out of a read is a case of its own, an error among them
+        @SuppressWarnings({"java:S3776", "java:S135", "java:S1181"})
         private void watch() {
             while (!closed) {
                 // the cursor being read, whose failure is the one to report
@@ -507,7 +509,9 @@ final class MongoWatcher {
                             }
                         }
                     }
-                } catch (RuntimeException e) {
+                } catch (RuntimeException | Error e) {
+                    // an Error too (the heap full for a moment): the thread goes on, and the stream is resumed by the
+                    // caches as after any other failure, rather than read by nobody from then on
                     if (closed) {
                         return;
                     }
@@ -629,7 +633,7 @@ final class MongoWatcher {
         // only the cursor that failed counts; the cursors are the watcher's, closed when replaced, not here
         @SuppressWarnings({"ReferenceEquality", "resource"})
         private void failed(@Nullable MongoChangeStreamCursor<ChangeStreamDocument<BsonDocument>> reading,
-                            RuntimeException failure) {
+                            Throwable failure) {
             MongoChangeStreamCursor<ChangeStreamDocument<BsonDocument>> failedCursor = reading != null ? reading
                     : currentCursor();
             if (failedCursor != null && failedCursor != currentCursor()) {
@@ -662,7 +666,7 @@ final class MongoWatcher {
         }
 
         // the history lost: reopened at once without the token, a gap; if that fails, lost (a resume is a gap anyway)
-        private void reopenFresh(Exception failure) {
+        private void reopenFresh(Throwable failure) {
             LOGGER.log(Level.WARNING, "{0}: The change stream lost its history ({1}); reopening, and the caches "
                     + "check what they hold against the store", name(), failure.getMessage());
             List<Registration> told = new ArrayList<>();
@@ -692,6 +696,7 @@ final class MongoWatcher {
         // stream seems alive (suspected silent). Only a registration not told of a loss can suspect the stream: for
         // one told, a stream there now is a newer one. The core counts every resume as a gap
         void resume(Registration registration) {
+            List<Registration> missing = new ArrayList<>();
             synchronized (this) {
                 if (closed) {
                     return;
@@ -700,37 +705,51 @@ final class MongoWatcher {
                     if (cursor != null) {
                         LOGGER.log(Level.WARNING, "{0}: The change stream is suspected silent; reopening", name());
                     }
-                    reopen();
+                    if (!reopen()) {
+                        // without the token: what came since is missed by the others on the stream too (found by the
+                        // review of 2026-12-11: only this one's resume was a gap)
+                        forEachRegistration(other -> {
+                            if (other != registration && !other.lost) {
+                                missing.add(other);
+                            }
+                        });
+                    }
                 }
                 registration.generation = generation;
                 registration.lost = false;
             }
+            missing.forEach(other -> notify(other.listener::onGap));
         }
 
-        // from the token, or without it (a gap) if the history is lost; the caller holds the lock
+        // from the token, or without it (a gap) if the history is lost: whether from the token; the caller holds the
+        // lock
         @GuardedBy("this")
-        private void reopen() {
+        @CanIgnoreReturnValue // a stream every cache was told is lost (cover)
+        private boolean reopen() {
             try {
-                openResuming();
+                boolean resumed = openResuming();
                 joined(null);
                 LOGGER.log(Level.INFO, "{0}: The change stream reopened", name());
+                return resumed;
             } catch (MongoException e) {
                 throw new StoreException("Reopening the change stream on " + databaseName + " failed: "
                         + e.getMessage(), e, false, true);
             }
         }
 
-        // from the token, or without it if the history is lost; the caller holds the lock
+        // from the token, or without it if the history is lost: whether from the token; the caller holds the lock
         @GuardedBy("this")
-        private void openResuming() {
+        private boolean openResuming() {
             try {
                 open(new LinkedHashSet<>(wanted), resumeToken);
+                return true;
             } catch (RuntimeException e) {
                 if (!isHistoryLost(e)) {
                     throw e;
                 }
                 resumeToken = null;
                 open(new LinkedHashSet<>(wanted), null);
+                return false;
             }
         }
 
@@ -747,7 +766,7 @@ final class MongoWatcher {
             }
         }
 
-        private static boolean isHistoryLost(Exception failure) {
+        private static boolean isHistoryLost(Throwable failure) {
             // a getMore reports it as a MongoQueryException, opening or resuming as a MongoCommandException: both are
             // server exceptions (CappedPositionLost on an open cursor was taken for an interruption, and the stream
             // resumed past the lost events without a gap, found by the oplog rollover test)
