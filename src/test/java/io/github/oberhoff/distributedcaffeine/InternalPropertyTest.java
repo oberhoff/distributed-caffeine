@@ -1023,6 +1023,18 @@ public class InternalPropertyTest {
         }
     }
 
+    // what a read of each key finds in the store, past L1
+    private static Map<String, String> readEach(DistributedLoadingCache<String, String> instance) {
+        Map<String, String> read = new TreeMap<>();
+        for (int key = 0; key < KEYS; key++) {
+            StoredValue<String> stored = instance.distributedPolicy().store().get(key(key));
+            if (stored != null) {
+                read.put(key(key), stored.value());
+            }
+        }
+        return read;
+    }
+
     private void check(long seed, int phase, List<DistributedLoadingCache<String, String>> instances) {
         long renewed = 0;
         for (DistributedLoadingCache<String, String> instance : instances) {
@@ -1053,18 +1065,16 @@ public class InternalPropertyTest {
         }
         // the scan of the store (entries) at rest: exactly what a read of each key finds, once each, the rows an
         // invalidateAll hid, expired and invalidated ones left out alike
-        Map<String, String> read = new TreeMap<>();
-        for (int key = 0; key < KEYS; key++) {
-            StoredValue<String> stored = instances.get(0).distributedPolicy().store().get(key(key));
-            if (stored != null) {
-                read.put(key(key), stored.value());
-            }
-        }
+        Map<String, String> read = readEach(instances.get(0));
         List<Map.Entry<String, StoredValue<String>>> scanned =
                 instances.get(instances.size() - 1).distributedPolicy().store().entries().toList();
         Map<String, String> scannedValues = new TreeMap<>();
         scanned.forEach(entry -> scannedValues.put(entry.getKey(), entry.getValue().value()));
-        if (scanned.size() != scannedValues.size() || !scannedValues.equals(read)) {
+        // an entry may expire between its read and the scan: then the scan lies between two rounds of reads, with
+        // nothing the first did not find and everything the second still finds (equal to both where nothing expires)
+        if (scanned.size() != scannedValues.size() || (!scannedValues.equals(read)
+                && !(read.entrySet().containsAll(scannedValues.entrySet())
+                && scannedValues.entrySet().containsAll(readEach(instances.get(0)).entrySet())))) {
             violations.add("scan: entries() returns " + scanned.size() + " entries " + scannedValues
                     + ", a read of each key " + read);
         }

@@ -59,7 +59,7 @@ class InternalDeliveryTest {
     private final List<String> events = new ArrayList<>();
     private final InternalDelivery delivery = new InternalDelivery("test", executor,
             messages -> events.add("messages " + messages.size()), () -> events.add("gap"),
-            () -> events.add("lost"));
+            () -> events.add("lost"), () -> events.add("resumed"));
 
     private static Change written(int index) {
         return new Change(Change.Kind.WRITTEN, "h" + index, index + 1L);
@@ -105,7 +105,7 @@ class InternalDeliveryTest {
     void a_cache_behind_on_few_keys_compacts_to_the_newest_message_per_key_and_kind() {
         List<List<Change>> delivered = new ArrayList<>();
         InternalDelivery compacting = new InternalDelivery("test", executor, delivered::add,
-                () -> events.add("gap"), () -> events.add("lost"));
+                () -> events.add("gap"), () -> events.add("lost"), () -> events.add("resumed"));
         compacting.onChanges(List.of(new Change(Change.Kind.EXPIRED, "h0", 1)));
         for (int index = 0; index <= InternalDelivery.MAXIMUM_PENDING / 2; index++) {
             compacting.onChanges(List.of(new Change(Change.Kind.WRITTEN, "h" + index % 10, index + 2L)));
@@ -140,7 +140,7 @@ class InternalDeliveryTest {
     void a_cache_behind_keeps_every_beat_compacted_or_dropped() {
         List<Change> delivered = new ArrayList<>();
         InternalDelivery behind = new InternalDelivery("test", executor, delivered::addAll,
-                () -> events.add("gap"), () -> events.add("lost"));
+                () -> events.add("gap"), () -> events.add("lost"), () -> events.add("resumed"));
         List<Change> beats = List.of(new Change(Change.Kind.INVALIDATED, InternalHeartbeat.HASH, 5),
                 new Change(Change.Kind.INVALIDATED, InternalHeartbeat.HASH, 6),
                 new Change(Change.Kind.INVALIDATED, InternalHeartbeat.HASH, 7));
@@ -172,6 +172,7 @@ class InternalDeliveryTest {
         };
         List<String> received = new ArrayList<>();
         InternalDelivery refused = new InternalDelivery("test", refusing, messages -> received.add("messages"), () -> {
+        }, () -> {
         }, () -> {
         });
 

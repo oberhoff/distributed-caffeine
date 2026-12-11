@@ -503,10 +503,11 @@ abstract class PostgresAdapterTest {
         await(() -> "new".equals(holder.getIfPresent("k")));
     }
 
-    // a session replaced by one cache is a gap for the others on it, also where the first attempt to connect failed:
-    // the old connection was let go of by then, and the second attempt told nobody (found 2026-12-10, reading)
+    // a cache suspecting the session silent lets go of it; where no new one can be connected, the others on it, which
+    // suspect nothing, hear nothing from then on: told of a loss at once, rather than trusting their copies until their
+    // own heartbeat fails (found by the review of 2026-12-11), so each resumes by itself, which is a gap
     @Test
-    void a_session_replaced_at_the_second_attempt_is_a_gap_for_the_other_caches_on_it() {
+    void a_session_let_go_of_and_not_replaced_is_a_loss_for_the_other_caches_on_it() {
         AtomicBoolean refusing = new AtomicBoolean();
         DataSource listening = (DataSource) Proxy.newProxyInstance(DataSource.class.getClassLoader(),
                 new Class<?>[]{DataSource.class}, (proxy, method, arguments) -> {
@@ -517,14 +518,18 @@ abstract class PostgresAdapterTest {
                 });
         RecordingListener other = new RecordingListener();
         ChangeSubscription suspecting = subscribe(listening, new RecordingListener());
-        subscribe(listening, other);
+        ChangeSubscription unsuspecting = subscribe(listening, other);
 
         refusing.set(true);
         assertThatThrownBy(suspecting::resume).isInstanceOf(StoreException.class).hasMessageContaining("refused");
+
+        assertThat(other.awaitLosses(1, Duration.ofSeconds(5))).isEqualTo(1);
+        assertThatThrownBy(unsuspecting::resume).isInstanceOf(StoreException.class);
+        assertThatThrownBy(suspecting::resume).isInstanceOf(StoreException.class);
         refusing.set(false);
         suspecting.resume();
-
-        assertThat(other.awaitGaps(1, Duration.ofSeconds(10))).isEqualTo(1);
+        unsuspecting.resume();
+        assertThat(other.losses()).as("told once").isEqualTo(1);
     }
 
     private ChangeSubscription subscribe(DataSource listening, RecordingListener listener) {

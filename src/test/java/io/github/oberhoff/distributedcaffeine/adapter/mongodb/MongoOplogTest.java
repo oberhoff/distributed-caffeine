@@ -23,6 +23,12 @@ import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
 import io.github.oberhoff.distributedcaffeine.DistributionMode;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeFeed;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
+import io.github.oberhoff.distributedcaffeine.spi.RecordingListener;
+import io.github.oberhoff.distributedcaffeine.spi.Store;
+import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
+import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
 import org.bson.Document;
 import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.AfterEach;
@@ -95,15 +101,7 @@ abstract class MongoOplogTest {
 
         MongoWatcher.simulateLag(client, true);
         writer.put("k", "written while the stream lagged");
-        // many times the oplog's size, in another collection, until the oplog is truncated past the stream's position
-        MongoCollection<Document> filler = client.getDatabase("oplog").getCollection("filler");
-        String payload = "x".repeat(1_000_000);
-        assertThat(awaitUpTo(() -> {
-            for (int index = 0; index < 5; index++) {
-                filler.insertOne(new Document("payload", payload));
-            }
-            return !oplogHoldsWrites();
-        }, Duration.ofMinutes(2), Duration.ofMillis(500))).as("the oplog truncated past the stream").isTrue();
+        rollOver();
         MongoWatcher.simulateLag(client, false);
 
         // the next getMore fails with CappedPositionLost: the stream reopens without its token, a gap
@@ -113,5 +111,44 @@ abstract class MongoOplogTest {
         writer.put("k", "written after the gap");
         await(() -> holder.policy().getIfPresentQuietly("k") == null);
         assertThat(holder.getIfPresent("k")).isEqualTo("written after the gap");
+    }
+
+    // the history found lost not by the stream but by one cache resuming it, suspecting it silent: the stream reopens
+    // without its token for every cache on it, so each is told of the gap, not the resuming one alone, whose resume is
+    // one anyway (found by the review of 2026-12-11)
+    @Test
+    void an_oplog_rolled_over_found_by_one_caches_resume_is_a_gap_for_the_others_on_the_stream() {
+        RecordingListener other = new RecordingListener();
+        ChangeSubscription suspecting = subscribe(new RecordingListener());
+        subscribe(other);
+        DistributedCache<String, String> writer = cache(DistributionMode.NONE);
+
+        MongoWatcher.simulateLag(client, true);
+        writer.put("k", "written while the stream lagged");
+        rollOver();
+        suspecting.resume();
+
+        assertThat(other.awaitGaps(1, Duration.ofSeconds(5))).isEqualTo(1);
+    }
+
+    private ChangeSubscription subscribe(RecordingListener listener) {
+        Store store = MongoAdapter.newBuilder(client, "oplog", collection).build()
+                .createStore(TestStoreSettings.of(Format.TEXT, Format.TEXT));
+        closeables.add(store);
+        ChangeSubscription subscription = ((ChangeFeed) store).subscribe(listener);
+        closeables.add(subscription);
+        return subscription;
+    }
+
+    // many times the oplog's size, in another collection, until the oplog is truncated past the stream's position
+    private void rollOver() {
+        MongoCollection<Document> filler = client.getDatabase("oplog").getCollection("filler");
+        String payload = "x".repeat(1_000_000);
+        assertThat(awaitUpTo(() -> {
+            for (int index = 0; index < 5; index++) {
+                filler.insertOne(new Document("payload", payload));
+            }
+            return !oplogHoldsWrites();
+        }, Duration.ofMinutes(2), Duration.ofMillis(500))).as("the oplog truncated past the stream").isTrue();
     }
 }

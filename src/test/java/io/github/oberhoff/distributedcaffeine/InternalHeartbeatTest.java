@@ -45,7 +45,7 @@ class InternalHeartbeatTest {
     private final InternalHeartbeat heartbeat = new InternalHeartbeat(new InternalVersion(), beat -> {
         version.set(beat);
         return beat;
-    }, true, silenced::incrementAndGet, resumed::incrementAndGet);
+    }, () -> true, silenced::incrementAndGet, resumed::incrementAndGet);
 
     @Test
     void a_beat_announced_before_the_next_tick_keeps_the_feed_up() {
@@ -62,7 +62,7 @@ class InternalHeartbeatTest {
     @Test
     void a_beat_counts_at_the_version_the_store_announced_it_at() {
         // a store assigning versions of its own (a sequence): the proposal is not what is announced
-        InternalHeartbeat assigned = new InternalHeartbeat(new InternalVersion(), beat -> 7, true,
+        InternalHeartbeat assigned = new InternalHeartbeat(new InternalVersion(), beat -> 7, () -> true,
                 silenced::incrementAndGet, resumed::incrementAndGet);
         assigned.tick();
         assigned.received(7);
@@ -92,7 +92,7 @@ class InternalHeartbeatTest {
             version.set(beat);
             requireNonNull(echoTo.get()).received(beat);
             return beat;
-        }, true, silenced::incrementAndGet, resumed::incrementAndGet);
+        }, () -> true, silenced::incrementAndGet, resumed::incrementAndGet);
         echoTo.set(early);
 
         early.tick();
@@ -109,7 +109,7 @@ class InternalHeartbeatTest {
         InternalHeartbeat polled = new InternalHeartbeat(new InternalVersion(), beat -> {
             version.set(beat);
             return beat;
-        }, false, silenced::incrementAndGet, resumed::incrementAndGet);
+        }, () -> false, silenced::incrementAndGet, resumed::incrementAndGet);
         polled.tick();
         polled.received(version.get() + 1);
 
@@ -125,7 +125,7 @@ class InternalHeartbeatTest {
         InternalHeartbeat polled = new InternalHeartbeat(new InternalVersion(), beat -> {
             version.set(beat);
             return beat;
-        }, false, silenced::incrementAndGet, resumed::incrementAndGet);
+        }, () -> false, silenced::incrementAndGet, resumed::incrementAndGet);
         polled.tick();
         polled.received(Long.MAX_VALUE / 2);
         polled.tick();
@@ -183,7 +183,7 @@ class InternalHeartbeatTest {
     // the guard open: no beat is asked for, and the store being down is the guard's business
     @Test
     void no_beat_while_the_guard_is_open_and_so_no_silence() {
-        InternalHeartbeat unasked = new InternalHeartbeat(new InternalVersion(), beat -> 0, true,
+        InternalHeartbeat unasked = new InternalHeartbeat(new InternalVersion(), beat -> 0, () -> true,
                 silenced::incrementAndGet, resumed::incrementAndGet);
 
         unasked.tick();
@@ -205,7 +205,7 @@ class InternalHeartbeatTest {
             }
             version.set(beat);
             return beat;
-        }, true, silenced::incrementAndGet, resumed::incrementAndGet);
+        }, () -> true, silenced::incrementAndGet, resumed::incrementAndGet);
 
         failing.set(true);
         flaky.tick();

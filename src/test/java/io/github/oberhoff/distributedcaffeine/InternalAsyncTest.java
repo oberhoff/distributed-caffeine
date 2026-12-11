@@ -132,7 +132,7 @@ class InternalAsyncTest {
         return stored == null ? null : stored.value();
     }
 
-    private static InternalCore<String, String> core(DistributedAsyncCache<String, String> cache) {
+    static InternalCore<String, String> core(DistributedAsyncCache<String, String> cache) {
         return ((InternalDistributedAsyncCache<String, String>) cache).core;
     }
 

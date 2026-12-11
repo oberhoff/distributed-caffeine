@@ -421,9 +421,11 @@ final class RedisSentinel implements RedisTopology, AutoCloseable {
         require(() -> primary() == 1 && "master".equals(role(1)) && "master".equals(role(0)), "two primaries");
     }
 
-    // node 0 joined to the others again: Sentinel makes it the replica, and what it took meanwhile is lost
+    // node 0 joined to the others again: Sentinel makes it the replica (or is helped, see tellToFollow), and what it
+    // took meanwhile is lost
     void heal() {
         join(nodes.get(0));
+        tellToFollow(0);
         require(() -> role(0).equals("slave"), "node 0 back as the replica");
         awaitInSync();
     }
@@ -434,9 +436,21 @@ final class RedisSentinel implements RedisTopology, AutoCloseable {
         revive(false);
     }
 
-    // told to follow the new primary (REPLICAOF), as an operator does, unless Sentinel did so within 15 s: after a
-    // failover from a primary dead before Sentinel took it for down, Redis 6.2.0's Sentinel lists no replica for the
-    // old primary (no +slave after +switch-master, unlike Redis 8's) and leaves it a primary of its own for good
+    // tells a returned node to follow the new primary (REPLICAOF), as an operator does, unless Sentinel did so within
+    // 15 s: after a failover from a primary dead or cut off before Sentinel took it for down, Redis 6.2.0's Sentinel
+    // lists no replica for the old primary (no +slave after +switch-master, unlike Redis 8's) and leaves it a primary
+    // of its own for good
+    private void tellToFollow(int node) {
+        if (!awaitUpTo(() -> role(node).equals("slave"), Duration.ofSeconds(15), Duration.ofMillis(200))) {
+            try (StatefulRedisSentinelConnection<String, String> sentinel = sentinel();
+                 StatefulRedisConnection<String, String> direct = direct(node)) {
+                InetSocketAddress primary = (InetSocketAddress) sentinel.sync().getMasterAddrByName(PRIMARY);
+                direct.sync().replicaof(primary.getHostString(), primary.getPort());
+            }
+        }
+    }
+
+    // told: helped where Sentinel does not turn it into the replica (tellToFollow)
     private void revive(boolean told) {
         if (killed < 0) {
             return;
@@ -448,12 +462,8 @@ final class RedisSentinel implements RedisTopology, AutoCloseable {
         }
         int revived = killed;
         killed = -1;
-        if (told && !awaitUpTo(() -> role(revived).equals("slave"), Duration.ofSeconds(15), Duration.ofMillis(200))) {
-            try (StatefulRedisSentinelConnection<String, String> sentinel = sentinel();
-                 StatefulRedisConnection<String, String> direct = direct(revived)) {
-                InetSocketAddress primary = (InetSocketAddress) sentinel.sync().getMasterAddrByName(PRIMARY);
-                direct.sync().replicaof(primary.getHostString(), primary.getPort());
-            }
+        if (told) {
+            tellToFollow(revived);
         }
         // Sentinel turns a returning old primary into a replica of the new one
         try {
