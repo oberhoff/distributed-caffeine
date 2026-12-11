@@ -30,6 +30,11 @@ The schema and the table names have up to 63 bytes each and are quoted, so their
 two tables); the schema is created if missing. The discriminator is not blank. A name outside these is rejected when
 the adapter is built.
 
+## Values
+
+A value has at most 1 GB, or 255 MB as JSON, by PostgreSQL's own limits. Text and JSON cannot hold the character NUL
+(`\0`), bytes can. A write with such a value fails with a `StoreException`; other calls are not affected.
+
 ## Listening
 
 The caches on one data source (the same object) share one connection for listening, held for as long as they listen. A
@@ -108,6 +113,17 @@ With asynchronous replication, the default, a failover can lose writes the prima
 drop them as well. The same holds for a server that runs with `synchronous_commit = off` and crashes. With synchronous
 replication nothing confirmed is lost, but every write waits for the standby, so the operation timeout bounds writes
 that would otherwise wait for as long as the standby is gone.
+
+## Access rights
+
+To create the table, the user needs the right to create objects in the schema (and the schema itself, if it is missing).
+On a table that exists already, these rights suffice:
+
+* `USAGE` on the schema,
+* `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the table,
+* `USAGE` on its sequence.
+
+Listening and notifying need no rights of their own.
 
 ## Managed and cloud databases
 

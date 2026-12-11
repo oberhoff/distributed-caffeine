@@ -4,7 +4,9 @@ Details of the Spring integration, listed in the [main README](../../../../../..
 
 `DistributedCaffeineCacheManager` replaces Spring's `CaffeineCacheManager`: the caching annotations (`@Cacheable`,
 `@CachePut`, `@CacheEvict`) stay as they are, and each cache is built from a builder the application supplies by the
-cache's name. For example, with MongoDB (each cache a collection; any other adapter works the same way):
+cache's name. For values that are evicted, use `@Cacheable(sync = true)`, so that an eviction during the method call is
+not undone by its outdated result (see [Distribution and failures](#distribution-and-failures)). For example, with
+MongoDB (each cache a collection; any other adapter works the same way):
 
 ```java
 @Bean

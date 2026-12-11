@@ -21,15 +21,24 @@ commit would then commit.
 
 ## Table
 
-The table and its index are created if missing; several caches can share a table, told apart by their discriminator. The
-table name consists of letters, digits and underscores and does not start with a digit; the discriminator is not blank
-and has up to 200 characters. A name outside these is rejected when the adapter is built. If the user lacks the right to
-create the table, building fails with the DDL to run instead, which also suits migration tools. A table without this
-version's schema marker (a table comment, which also records the hash format of the keys) is refused, naming the DDL;
-there is no `withSchemaReset()`.
+The table and its index are created if missing; several caches can share a table, told apart by their discriminator. If
+the user lacks the right to create the table, building fails with the DDL to run instead, which also suits migration
+tools. A table without this version's schema marker (a table comment, which also records the hash format of the keys) is
+refused, naming the DDL; there is no `withSchemaReset()`.
 
 Keys and values are stored as bytes whatever their format (bytes, text or JSON), so caches with different serializers
 can share a table.
+
+## Names
+
+The table name consists of letters, digits and underscores and does not start with a digit; the discriminator is not
+blank and has up to 200 characters. A name outside these is rejected when the adapter is built.
+
+## Values
+
+A write has to fit into one packet, whose size the server bounds with `max_allowed_packet` (by default 16 MB on MariaDB
+and 64 MB on MySQL, 4 MB on MySQL 5.7). Keep values below half of it, as the drivers may count a value twice. A write
+with a larger value fails with a `StoreException`; other calls are not affected.
 
 ## Polling
 
@@ -39,6 +48,25 @@ caches of an instance that share a table, with the same data source and operatio
 shorter interval delivers changes sooner. The interval must be at most half the heartbeat interval
 (`withHeartbeatInterval(...)`, 10 seconds by default), which is checked when the cache is built. While polls fail, the
 instance's state is `DEGRADED`, and after the next successful poll it checks what it holds against the store.
+
+## Read-only servers and proxies
+
+A read-only server (`read_only=ON`, as replicas usually run, and a primary briefly during a failover) is refused as
+retryable: a cache built then starts without its store and connects once the address reaches a writable server (with
+`withFailFast()` the build fails); writes reaching it fail and are retried.
+
+Polls reaching a read-only server leave the cache `DEGRADED`, with a warning, until they reach a writable one again.
+A read/write-splitting proxy (such as ProxySQL's query rules or MaxScale's readwritesplit) or a load balancer may send
+the plain `SELECT`s of the polls to a replica, which shows changes late, so some would be missed. Route the caches'
+connections to the primary, for example with a ProxySQL query rule for the cache's table or user. A replica that runs
+without `read_only` cannot be recognized.
+
+## Galera Cluster
+
+Galera Cluster (MariaDB Galera Cluster, Percona XtraDB Cluster) is refused when a cache is built. Galera can lose
+updates and serve stale reads across nodes even in a healthy cluster, as Jepsen found in 2026 and MariaDB now documents
+among its known limitations; that would break the conditional writes the cache relies on. The fixes (MDEV-38977,
+MDEV-38976) were still open in November 2026. A single writer behind a proxy is untested.
 
 ## Connection pool
 
@@ -65,27 +93,17 @@ crashed host, a cut network), waits until the operating system gives up (about 1
 `net.ipv4.tcp_retries2`) and fails only then. To shorten it, lower `net.ipv4.tcp_retries2` on the application's hosts
 (8, the lowest value RFC 1122 allows, gives about 100 seconds), or keep batches small.
 
-## Replication and failovers
+## Failovers
 
 A failover that promotes an asynchronous replica, the default replication of both databases, may lose writes the primary
 had confirmed. The instances notice that another server answers (each poll reads the server's `server_id`, which is
 distinct on every server that replicates) and check what they hold against the store, so they drop the lost writes as
 well. MySQL's semi-synchronous replication (`AFTER_SYNC`) loses no confirmed write.
 
-A read-only server (`read_only=ON`, as replicas usually run, and a primary briefly during a failover) is refused as
-retryable: a cache built then starts without its store and connects once the address reaches a writable server (with
-`withFailFast()` the build fails); writes reaching it fail and are retried.
+## Access rights
 
-Polls reaching a read-only server leave the cache `DEGRADED`, with a warning, until they reach a writable one again.
-A read/write-splitting proxy (such as ProxySQL's query rules or MaxScale's readwritesplit) or a load balancer may send
-the plain `SELECT`s of the polls to a replica, which shows changes late, so some would be missed. Route the caches'
-connections to the primary, for example with a ProxySQL query rule for the cache's table or user. A replica that runs
-without `read_only` cannot be recognized.
-
-Galera Cluster (MariaDB Galera Cluster, Percona XtraDB Cluster) is refused when a cache is built. Galera can lose
-updates and serve stale reads across nodes even in a healthy cluster, as Jepsen found in 2026 and MariaDB now documents
-among its known limitations; that would break the conditional writes the cache relies on. The fixes (MDEV-38977,
-MDEV-38976) were still open in November 2026. A single writer behind a proxy is untested.
+To create the table, the user needs the right `CREATE` on the database. On a table that exists already, `SELECT`,
+`INSERT`, `UPDATE` and `DELETE` on it suffice.
 
 ## Managed and cloud databases
 
@@ -101,6 +119,6 @@ By their documentation (not tested against them):
 * PlanetScale: With safe migrations on, tables are created through deploy requests only, so the cache cannot create its
   table. Building fails with the DDL to run, which is then deployed like any other schema change.
 * ProxySQL: In front of MySQL or Aurora, a query reading a server variable ends multiplexing for its connection, which
-  then keeps a server connection of its own. The adapter reads two (`@@server_id`, `@@read_only`) when a cache is built,
-  so this concerns the connections used then.
+  then keeps a server connection of its own. Every poll reads two (`@@server_id`, `@@read_only`), so each connection of
+  the pool that has polled keeps one.
 * Azure Database for MariaDB is being retired and is not supported.

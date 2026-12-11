@@ -24,11 +24,22 @@ without writes reports one every 10 seconds by default. With that default:
 
 Replica sets are not affected.
 
+## Collection
+
+The collection and its index are created when the first cache is built. A collection created by another version of this
+library is refused. `withSchemaReset()` drops and recreates one created by an earlier version, or an empty one; never
+one of a later version or one holding other documents.
+
 ## Names
 
 The database name has up to 63 bytes, without `/`, `\`, `.`, space, `"`, `$`, `*`, `<`, `>`, `:`, `|` or `?`; the
 collection name has no `$` and does not begin with `system.`; together they have up to 255 bytes. The discriminator is
 not blank. A name outside these is rejected when the adapter is built.
+
+## Values
+
+A document holds at most 16 MB, so a key and its value together have to stay a little below that. A write with a
+larger value fails with a `StoreException`; other calls are not affected.
 
 ## Consistency
 
@@ -37,16 +48,13 @@ client's defaults are. A write the store has confirmed therefore survives a fail
 keep changes fast: change streams deliver only majority-committed writes, so with `w:1` every change would wait for a
 periodic journal flush and arrive about a hundred times later.
 
-## Collection and change streams
-
-The collection and its index are created when the first cache is built. A collection created by another version of this
-library is refused. `withSchemaReset()` drops and recreates one created by an earlier version, or an empty one; never
-one of a later version or one holding other documents.
+## Change streams
 
 The caches on one client share one change stream per database, whatever the number of caches and collections.
 
-The user needs the built-in role `readWrite` on the database (through `mongos`, also `read` on the `config` database);
-without it, building a cache fails naming the role.
+If an instance falls behind further than the oplog reaches, its change stream cannot resume. The instance notices,
+checks what it holds against the store and goes on, which costs loads, never a wrong answer. A larger oplog
+(`minSnapshotHistoryWindowInSeconds` on MongoDB 5.0 or newer, or the oplog size) lets instances fall further behind.
 
 ## Timeouts
 
@@ -72,11 +80,10 @@ a new primary waits for catching up with an unreachable old one indefinitely by 
 that. A cache built while the replica set has no primary, such as without the majority of its members, starts without
 its store and connects once one is elected (with `withFailFast()` the build fails).
 
-## Change history
+## Access rights
 
-If an instance falls behind further than the oplog reaches, its change stream cannot resume. The instance notices,
-checks what it holds against the store and goes on, which costs loads, never a wrong answer. A larger oplog
-(`minSnapshotHistoryWindowInSeconds` on MongoDB 5.0 or newer, or the oplog size) lets instances fall further behind.
+The user needs the built-in role `readWrite` on the database (through `mongos`, also `read` on the `config` database);
+without it, building a cache fails naming the role.
 
 ## Managed and cloud databases
 
