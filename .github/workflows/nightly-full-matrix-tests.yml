@@ -397,6 +397,11 @@ jobs:
             tests: "JdbcIntegrationTest$MariaDB_13_0_2"
           - name: Test MariaDB 13, other topologies
             tests: "JdbcIntegrationTest$MariaDB_13_*,!JdbcIntegrationTest$MariaDB_13_0_2"
+          # a rolling upgrade: the latest release on Maven Central and the current state on one cache
+          - name: Test a rolling upgrade from the latest release
+            tests: "PreviousReleaseInteropTest"
+            interop: true
+            flags: -Dinterop.jar=target/interop/distributed-caffeine.jar
     steps:
       - name: Checkout the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -415,6 +420,15 @@ jobs:
         with:
           path: ~/.m2/repository
           key: ${{ needs.dependencies.outputs.key }}
+      - name: Download the latest release
+        if: matrix.interop
+        # RELEASE: the newest released version, no snapshot; -U, as the restored repository may know an older one. Maven
+        # does not say which version that was, the jar does
+        run: |
+          mvn -B -U dependency:copy \
+            -Dartifact=io.github.oberhoff.distributed-caffeine:distributed-caffeine:RELEASE \
+            -DoutputDirectory=target/interop -Dmdep.stripVersion=true
+          unzip -p target/interop/distributed-caffeine.jar 'META-INF/maven/*/*/pom.properties' | grep version
       - name: Run the group
         # no failIfNoSpecifiedTests=false: a group whose pattern matches no test (a typo, or a branch without these
         # tests) fails instead of passing with nothing tested. Single quotes: in double quotes bash expands the nested
