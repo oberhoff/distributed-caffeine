@@ -89,6 +89,15 @@ abstract class RedisSentinelTests {
     }
 
     @Nested
+    class Split extends RedisSplitTests {
+
+        @Override
+        protected String image() {
+            return sentinel.image;
+        }
+    }
+
+    @Nested
     class StoreContract extends RedisStoreContractTest {
 
         @Override

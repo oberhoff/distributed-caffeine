@@ -393,6 +393,10 @@ public abstract class AdapterConformanceTest {
     void a_value_the_store_refuses_does_not_shut_the_store_for_the_other_keys() {
         AdapterConformance store = track(conformance());
         DistributedCache<String, String> cache = build(store.refusing());
+        // on a slow machine the first connection may take longer than its pool waits, and the cache then starts without
+        // its store
+        assertThat(Awaiting.awaitUpTo(() -> cache.distributedPolicy().synchronizationState()
+                == SynchronizationState.SYNCHRONIZED, CONNECT, Duration.ofMillis(100))).as("connected").isTrue();
         cache.put("good", "v");
         // read once before: Valkey 9 out of memory refuses to load a script, but runs those it has
         assertThat(cache.distributedPolicy().store().get("good")).isNotNull();

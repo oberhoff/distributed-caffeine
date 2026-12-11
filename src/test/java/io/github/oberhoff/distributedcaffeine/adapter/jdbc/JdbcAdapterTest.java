@@ -35,6 +35,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.util.Map;
 import javax.sql.DataSource;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
@@ -130,6 +131,32 @@ abstract class JdbcAdapterTest {
             assertThatThrownBy(builder::build)
                     .isInstanceOf(StoreException.class).hasMessageContaining("create it with")
                     .hasMessageContaining("COMMENT='" + JdbcStore.MARKER + "'");
+        }
+    }
+
+    // the rights the README names, on a table another user created (JdbcTestDatabase#readerDataSource: SELECT, INSERT,
+    // UPDATE, DELETE)
+    @Test
+    void a_user_with_the_documented_rights_on_an_existing_table_uses_the_cache() throws SQLException {
+        DistributedCache<String, String> other = cache(JdbcTestDatabase.DEFAULT_DISCRIMINATOR);
+        try (HikariDataSource restricted = JdbcTestDatabase.readerDataSource();
+             DistributedCache<String, String> cache = DistributedCaffeine.<String, String>newBuilder(
+                             JdbcTestDatabase.adapter(restricted, table, JdbcTestDatabase.DEFAULT_DISCRIMINATOR))
+                     .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                             .withValueSerializer(StringSerializer.ofString()))
+                     .withStore(store -> store.withPollInterval(Duration.ofMillis(100))
+                             .withMaintenanceInterval(Duration.ofMillis(200)))
+                     .build()) {
+            assertThat(cache.distributedPolicy().synchronizationState()).isEqualTo(SynchronizationState.SYNCHRONIZED);
+            cache.putAll(Map.of("a", "1", "b", "2"));
+            assertThat(other.getIfPresent("a")).isEqualTo("1");
+            other.put("a", "3");
+            await(() -> "3".equals(cache.getIfPresent("a")));
+            cache.invalidate("a");
+            assertThat(cache.distributedPolicy().store().get("b")).isNotNull();
+            cache.invalidateAll();
+            await(() -> other.getIfPresent("b") == null);
+            assertThat(cache.distributedPolicy().synchronizationState()).isEqualTo(SynchronizationState.SYNCHRONIZED);
         }
     }
 

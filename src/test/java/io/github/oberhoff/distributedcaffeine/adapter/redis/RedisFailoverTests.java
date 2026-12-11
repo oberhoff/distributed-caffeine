@@ -27,6 +27,7 @@ import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
+import io.github.oberhoff.distributedcaffeine.testing.FailoverLoad;
 import io.github.oberhoff.distributedcaffeine.testing.TestHashes;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
 import org.jspecify.annotations.NullMarked;
@@ -36,6 +37,8 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -268,6 +271,18 @@ abstract class RedisFailoverTests {
         converges(holder, "revived");
     }
 
+    // calls in flight on three instances while the primary goes (FailoverLoad)
+    @Test
+    @SuppressWarnings("java:S2699") // FailoverLoad asserts
+    void every_cache_agrees_with_the_store_after_a_failover_under_load() throws Throwable {
+        Assumptions.assumeTrue(topology.revives(), "a killed node does not return as a replica here");
+        try {
+            FailoverLoad.across(List.of(cache(), cache(), cache()), () -> topology.kill(row));
+        } finally {
+            topology.revive();
+        }
+    }
+
     // a refill across the primary dying (VISION.md, "Refill while serving"): the mark and the fill replicated before,
     // invalidateAllBeforeMark retried until the replica that took over takes it, as an application retries a failed
     // call (it is idempotent); then both caches drop what the refill did not write and keep what it did
@@ -346,6 +361,77 @@ abstract class RedisFailoverTests {
         put(writer, "after");
         converges(holder, "after");
         converges(writer, "after");
+    }
+
+    // what a subscription compares with every heartbeat: the same while a server leads, another after a failover. The
+    // old primary killed and started again first where it returns, so that the servers' start times, all Kvrocks tells,
+    // lie apart
+    @Test
+    void the_server_told_changes_with_a_failover_only() {
+        assertThat(RedisStore.sameServer("started:100:5", "started:101:5")).as("known to the second").isTrue();
+        assertThat(RedisStore.sameServer("started:100:5", "started:102:5")).as("started later").isFalse();
+        assertThat(RedisStore.sameServer("started:100:5", "started:100:6")).as("other memory").isFalse();
+        put(cache(), "v");
+        if (topology.revives()) {
+            topology.kill(row);
+            topology.revive();
+        }
+        RedisStore store = (RedisStore) track(adapter().createStore(TestStoreSettings.of(Format.TEXT, Format.TEXT)));
+        AtomicReference<@Nullable String> told = new AtomicReference<>();
+        assertThat(awaitUpTo(() -> {
+            told.set(store.server());
+            return told.get() != null;
+        }, CONVERGENCE, Duration.ofMillis(200))).as("the server tells which it is").isTrue();
+        String before = String.valueOf(told.get());
+        for (int i = 0; i < 8; i++) {
+            pause(300); // across the turn of a second
+            assertThat(store.server()).satisfies(now -> assertThat(RedisStore.sameServer(before, String.valueOf(now)))
+                    .as(before + " and " + now).isTrue());
+        }
+
+        topology.failover(row);
+
+        assertThat(awaitUpTo(() -> {
+            String now = store.server();
+            told.set(now);
+            return now != null && !RedisStore.sameServer(before, now);
+        }, CONVERGENCE, Duration.ofMillis(200))).as(() -> "another server than " + before + ": " + told.get())
+                .isTrue();
+    }
+
+    // a write the failover loses that no reader heard of: the primary confirmed it and an instance holds it (read here,
+    // as the writer itself would), but its entry never reached the reader, which reads from the replica (Redisson's
+    // default) or had not read it yet. Where the replica takes over, the stream goes on without a skipped number, and
+    // the reader's connection may never break, so nothing in the feed tells of the failover
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void a_write_the_failover_lost_unheard_is_dropped_by_the_instance_holding_it(boolean killed) {
+        Assumptions.assumeTrue(topology.losesWritesOnDemand(), "no redis.set_repl to keep a write from the replica");
+        DistributedCache<String, String> holder = cache();
+        put(holder, "kept");
+        String unheard = "unheard";
+        RedisStore store = (RedisStore) track(adapter().createStore(TestStoreSettings.of(Format.TEXT, Format.TEXT)));
+        topology.awaitInSync(row);
+        byte[] lost = "lost".getBytes(StandardCharsets.UTF_8);
+        store.write(List.of(Write.value(TestHashes.of(unheard).toHex(), unheard.getBytes(StandardCharsets.UTF_8), lost,
+                1)), "unreplicated", UNREPLICATED);
+        assertThat(holder.getIfPresent(unheard)).isEqualTo("lost");
+
+        try {
+            if (killed) {
+                topology.kill(row);
+            } else {
+                topology.failover(row);
+            }
+            boolean dropped = awaitUpTo(() -> holder.policy().getIfPresentQuietly(unheard) == null, CONVERGENCE,
+                    Duration.ofMillis(20));
+            assertThat(dropped).as(() -> "the lost value dropped" + diagnosis(holder) + "; "
+                    + topology.describe(row)).isTrue();
+        } finally {
+            if (killed) {
+                topology.revive();
+            }
+        }
     }
 
     @Test

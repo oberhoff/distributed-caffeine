@@ -32,6 +32,7 @@ import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
+import io.github.oberhoff.distributedcaffeine.testing.FailoverLoad;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -197,6 +198,18 @@ abstract class MongoFailoverTest {
             replicaSet.start(0);
             replicaSet.handBack();
         });
+    }
+
+    // calls in flight on three instances while the primary goes (FailoverLoad)
+    @Test
+    @SuppressWarnings({"java:S2699", "resource"}) // FailoverLoad asserts; the client is closed after the test (track)
+    void every_cache_agrees_with_the_store_after_a_failover_under_load() throws Throwable {
+        MongoClient client = client(Duration.ofSeconds(10));
+        checkThenHandBack(() -> FailoverLoad.across(List.of(cache(client), cache(client), cache(client)), () -> {
+            replicaSet.killPreferred();
+            replicaSet.awaitFailover();
+            replicaSet.start(0);
+        }));
     }
 
     // a renewal after a read (DistributedExpiry#expireAfterRead) due while the primary dies: it rides out the failover

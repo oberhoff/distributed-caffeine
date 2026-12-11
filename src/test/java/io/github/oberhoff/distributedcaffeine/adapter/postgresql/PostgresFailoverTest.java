@@ -24,6 +24,7 @@ import io.github.oberhoff.distributedcaffeine.DistributionMode;
 import io.github.oberhoff.distributedcaffeine.SynchronizationState;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.testing.FailoverLoad;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
@@ -188,6 +189,18 @@ abstract class PostgresFailoverTest {
         writer.put("k", "after the failover");
         await(() -> holder.policy().getIfPresentQuietly("k") == null);
         assertThat(holder.getIfPresent("k")).isEqualTo("after the failover");
+    }
+
+    // calls in flight on three instances while the primary goes (FailoverLoad)
+    @Test
+    @SuppressWarnings("java:S2699") // FailoverLoad asserts
+    void every_cache_agrees_with_the_store_after_a_failover_under_load() throws Throwable {
+        HikariDataSource pool = pool();
+        FailoverLoad.across(List.of(cache(pool, DistributionMode.INVALIDATE), cache(pool, DistributionMode.INVALIDATE),
+                cache(pool(), DistributionMode.INVALIDATE)), () -> {
+            database.killPrimary();
+            database.promoteStandby();
+        });
     }
 
     // a refill across a failover (VISION.md, "Refill while serving"): the mark taken and the fill replicated before

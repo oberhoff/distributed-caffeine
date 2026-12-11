@@ -154,6 +154,11 @@ final class JdbcReplication implements AutoCloseable {
     // what the primary confirms from now on never reaches the replica, as when a primary fails before it shipped
     void holdBackReplication() {
         awaitInSync();
+        stopReplication();
+    }
+
+    // the replica takes nothing more, wherever it stands: under load it is never quite in sync
+    void stopReplication() {
         executeFirst(replica, "STOP REPLICA", "STOP SLAVE");
     }
 

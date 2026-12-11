@@ -38,6 +38,7 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.postgresql.ds.PGSimpleDataSource;
 
 import javax.sql.DataSource;
 import java.lang.reflect.InvocationTargetException;
@@ -155,6 +156,37 @@ abstract class PostgresAdapterTest {
                 .isNull();
         cache.put("k", "v");
         assertThat(cache.distributedPolicy().store().get("k")).as("outside it, as before").isNotNull();
+    }
+
+    // the rights the README names, on a table another user created: everything a cache does with them, listening and
+    // maintenance included
+    @Test
+    void a_user_with_the_documented_rights_on_an_existing_table_uses_the_cache() {
+        cache(configuration -> configuration).close();
+        database.execute("DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'user_of_it') THEN "
+                + "CREATE ROLE user_of_it LOGIN PASSWORD 'user_of_it'; END IF; END $$");
+        database.execute("GRANT USAGE ON SCHEMA adapter TO user_of_it");
+        database.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON adapter.\"" + table + "\" TO user_of_it");
+        database.execute("GRANT USAGE ON ALL SEQUENCES IN SCHEMA adapter TO user_of_it");
+        PGSimpleDataSource restricted = new PGSimpleDataSource();
+        restricted.setUrl(database.jdbcUrl());
+        restricted.setUser("user_of_it");
+        restricted.setPassword("user_of_it");
+        DistributedCache<String, String> cache = track(strings(PostgresAdapter.newBuilder(restricted, "adapter", table)
+                .build()).withStore(store -> store.withMaintenanceInterval(Duration.ofMillis(200))).build());
+        DistributedCache<String, String> other = cache(configuration -> configuration);
+
+        assertThat(cache.distributedPolicy().synchronizationState()).isEqualTo(SynchronizationState.SYNCHRONIZED);
+        cache.putAll(Map.of("a", "1", "b", "2"));
+        assertThat(other.getIfPresent("a")).isEqualTo("1");
+        other.put("a", "3");
+        await(() -> "3".equals(cache.getIfPresent("a")));
+        cache.invalidate("a");
+        assertThat(cache.distributedPolicy().store().get("b")).isNotNull();
+        cache.invalidateAll();
+        await(() -> other.getIfPresent("b") == null);
+        pause(500); // maintenance runs
+        assertThat(cache.distributedPolicy().synchronizationState()).isEqualTo(SynchronizationState.SYNCHRONIZED);
     }
 
     // a pool handing out connections with auto-commit off (HikariCP's auto-commit=false, common with Spring and JPA),

@@ -15,9 +15,12 @@
  */
 package io.github.oberhoff.distributedcaffeine.adapter.redis;
 
+import com.github.dockerjava.api.command.ConnectToNetworkCmd;
+import com.github.dockerjava.api.command.DisconnectFromNetworkCmd;
 import com.github.dockerjava.api.command.InspectContainerCmd;
 import com.github.dockerjava.api.command.KillContainerCmd;
 import com.github.dockerjava.api.command.StartContainerCmd;
+import com.github.dockerjava.api.model.ContainerNetwork;
 import com.github.dockerjava.api.model.ExposedPort;
 import com.github.dockerjava.api.model.HostConfig;
 import com.github.dockerjava.api.model.PortBinding;
@@ -52,6 +55,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -90,6 +94,10 @@ final class RedisSentinel implements RedisTopology, AutoCloseable {
     // the tests' own, to each node directly
     private final RedisClient admin = RedisClient.create();
     private final Network network = Network.newNetwork();
+    // node 0 is on this one too, which nothing else is on: cut off from the network of the others, it is still reached
+    // from here (split). Docker publishes a container's ports through the first of its networks by name, hence the name
+    private final Network outside = Network.builder().createNetworkCmdModifier(cmd ->
+            cmd.withName("0-outside-" + UUID.randomUUID())).build();
     private final List<GenericContainer<?>> nodes = new ArrayList<>();
     private final List<Integer> ports;
     // the tests' own connections to each data node, opened on first use (primaryCommands)
@@ -119,10 +127,11 @@ final class RedisSentinel implements RedisTopology, AutoCloseable {
     }
 
     // a node's IP on the topology's network
-    private static String ip(GenericContainer<?> node) {
+    private String ip(GenericContainer<?> node) {
         try (InspectContainerCmd inspect = node.getDockerClient().inspectContainerCmd(node.getContainerId())) {
-            return String.valueOf(inspect.exec().getNetworkSettings().getNetworks().values().iterator().next()
-                    .getIpAddress());
+            return inspect.exec().getNetworkSettings().getNetworks().values().stream()
+                    .filter(on -> network.getId().equals(on.getNetworkID())).findFirst()
+                    .map(on -> String.valueOf(on.getIpAddress())).orElse("none");
         }
     }
 
@@ -175,6 +184,9 @@ final class RedisSentinel implements RedisTopology, AutoCloseable {
                     : node(image, "node0", primary, ready, server, "--port", String.valueOf(primary));
             nodes.add(first);
             first.start();
+            if (!foreign) {
+                join(first);
+            }
             String primaryAddress = foreign ? ip(first) : "node0";
             if (kvrocks()) {
                 // Kvrocks takes the primary as one option value
@@ -220,7 +232,8 @@ final class RedisSentinel implements RedisTopology, AutoCloseable {
     private GenericContainer<?> node(String nodeImage, String alias, int port, String ready, String... command) {
         boolean dragonflyNode = nodeImage.contains("dragonfly");
         return new GenericContainer<>(nodeImage)
-                .withNetwork(network)
+                // node 0 starts on the network reached from outside and joins the others' then
+                .withNetwork(alias.equals("node0") && !kvrocks() && !dragonfly() ? outside : network)
                 .withNetworkAliases(alias)
                 .withCommand(command)
                 .withExposedPorts(port)
@@ -387,6 +400,32 @@ final class RedisSentinel implements RedisTopology, AutoCloseable {
         }
         killed = before;
         require(() -> primary() == 1 - before, "Sentinel promoting node " + (1 - before));
+    }
+
+    // node 0 onto the network of the others, under the name they know
+    private void join(GenericContainer<?> first) {
+        try (ConnectToNetworkCmd connect = first.getDockerClient().connectToNetworkCmd()) {
+            connect.withContainerId(first.getContainerId()).withNetworkId(network.getId())
+                    .withContainerNetwork(new ContainerNetwork().withAliases("node0")).exec();
+        }
+    }
+
+    // cuts node 0, the primary of a topology just started, off from the others, clients still reaching it, and waits
+    // until its replica took over: two nodes take writes. Only node 0 is reached from outside the others' network, and
+    // only in a topology no node of which was killed before. Not for Kvrocks and Dragonfly, which follow by address
+    void split() {
+        awaitInSync();
+        try (DisconnectFromNetworkCmd cut = nodes.get(0).getDockerClient().disconnectFromNetworkCmd()) {
+            cut.withContainerId(nodes.get(0).getContainerId()).withNetworkId(network.getId()).withForce(true).exec();
+        }
+        require(() -> primary() == 1 && "master".equals(role(1)) && "master".equals(role(0)), "two primaries");
+    }
+
+    // node 0 joined to the others again: Sentinel makes it the replica, and what it took meanwhile is lost
+    void heal() {
+        join(nodes.get(0));
+        require(() -> role(0).equals("slave"), "node 0 back as the replica");
+        awaitInSync();
     }
 
     // Sentinel turns the old primary into a replica of the new one once it is back
@@ -604,5 +643,6 @@ final class RedisSentinel implements RedisTopology, AutoCloseable {
         }
         nodes.forEach(GenericContainer::stop);
         network.close();
+        outside.close();
     }
 }

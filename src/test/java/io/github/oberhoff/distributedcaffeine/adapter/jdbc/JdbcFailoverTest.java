@@ -21,6 +21,7 @@ import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
 import io.github.oberhoff.distributedcaffeine.DistributedPolicy;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.testing.FailoverLoad;
 import io.github.oberhoff.distributedcaffeine.testing.TestHashes;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -152,6 +153,20 @@ abstract class JdbcFailoverTest {
         put(writer, "after");
         assertThat(converges(holder, "after")).as("the holder converges on the write after the failover").isTrue();
         assertThat(converges(writer, "after")).isTrue();
+    }
+
+    // calls in flight on three instances while the primary goes (FailoverLoad)
+    @Test
+    @SuppressWarnings("java:S2699") // FailoverLoad asserts
+    void every_cache_agrees_with_the_store_after_a_failover_under_load() throws Throwable {
+        JdbcReplication topology = replication();
+        String table = "failover_" + TABLES.incrementAndGet();
+        FailoverLoad.across(List.of(cache(topology, table), cache(topology, table), cache(topology, table)),
+                () -> {
+                    topology.stopReplication();
+                    pause(Duration.ofMillis(500)); // written meanwhile on the old primary alone, so lost
+                    topology.failover();
+                });
     }
 
     @Test
