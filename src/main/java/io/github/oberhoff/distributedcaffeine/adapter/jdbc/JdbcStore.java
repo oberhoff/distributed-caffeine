@@ -60,9 +60,11 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.CRC32;
 
 import static java.util.Objects.requireNonNull;
 
@@ -92,6 +94,7 @@ final class JdbcStore extends PrimitiveStore {
     static final String MARKER = StoreMarker.CURRENT;
 
     private static final int CHUNK = 1_000;
+    private static final String VERSION_COLUMN = "version";
     // an insert of rows (advanceRow, insertRow, write): the table formatted into it, then the rows, each the values
     // of ROW with the write time and the expiry time formatted in
     private static final String INSERT = "INSERT INTO %s (discriminator, id, k, v, state, version, write_time, "
@@ -440,10 +443,14 @@ final class JdbcStore extends PrimitiveStore {
         });
     }
 
+    // in chunks, each a statement with a time of its own, every age measured at the first one's (the first that found
+    // a row), as the core compares them: measured each at its own, a row of the first chunk looked younger than the
+    // control row of the last by the time in between, and a value invalidateAll had removed came back (2026-12-11)
     @Override
     @SuppressWarnings("java:S6909") // each chunk prepares a statement of its own, the discriminator set on each
     protected Map<String, Row> readRows(Collection<String> hashes) {
         Map<String, Row> rows = new LinkedHashMap<>();
+        AtomicReference<@Nullable Instant> measuredAt = new AtomicReference<>();
         List<String> all = new ArrayList<>(hashes);
         for (int from = 0; from < all.size(); from += CHUNK) {
             List<String> chunk = all.subList(from, Math.min(all.size(), from + CHUNK));
@@ -463,8 +470,10 @@ final class JdbcStore extends PrimitiveStore {
                             byte[] key = resultSet.getBytes(2);
                             byte[] value = state == State.VALUE ? resultSet.getBytes(3) : null;
                             String hash = resultSet.getString(1);
+                            measuredAt.compareAndSet(null, dialect.time(resultSet, 7));
                             found.put(hash, new Row(hash, key == null ? new byte[0] : key, value, state,
-                                    resultSet.getLong(5), age(resultSet, 6, 7), expiresAfter(resultSet, 6, 8)));
+                                    resultSet.getLong(5), Duration.between(dialect.time(resultSet, 6),
+                                    requireNonNull(measuredAt.get())), expiresAfter(resultSet, 6, 8)));
                         }
                     }
                 }
@@ -940,8 +949,10 @@ final class JdbcStore extends PrimitiveStore {
     // each column guarded by the version, so that a row written meanwhile by another instance at a larger version
     // keeps it (INSERT ... ON DUPLICATE KEY UPDATE, MariaDB's and MySQL's own; no portable SQL upserts, see
     // advanceRow). Its update count cannot tell an insert from a refusal (with found rows, the drivers' default, both
-    // count 1), so the versions are read once more: a row carrying the write's version took it, as no other write
-    // carries that version, and a row it changed is locked until the commit.
+    // count 1), so the versions are read once more: a row carrying the write's version and value took it, and a row it
+    // changed is locked until the commit. The value too, by its checksum: two instances that drew the same node bits
+    // (one pair in 1,024) can propose the same version in the same millisecond, and the second would take the first
+    // one's row for its own, each holding another value from then on (InternalCore#advance compares them alike)
     // The first read outside the transaction: in it, a consistent read before the upsert would fix the transaction's
     // snapshot, and on MariaDB with innodb_snapshot_isolation (on by default in newer versions, MariaDB 13 among
     // them) the upsert then fails on every row another batch committed after it (1020, "Record has changed since
@@ -961,19 +972,56 @@ final class JdbcStore extends PrimitiveStore {
         if (pending.isEmpty()) {
             return refused;
         }
-        Map<String, Long> written = run(Kind.BATCH, connection -> {
+        Map<String, Written> written = run(Kind.BATCH, connection -> {
             upsert(connection, pending);
-            return versions(connection, pending);
+            return written(connection, pending);
         });
-        pending.stream().filter(write -> !Long.valueOf(write.version()).equals(written.get(write.hash())))
+        pending.stream().filter(write -> !Written.of(write).equals(written.get(write.hash())))
                 .map(Write::hash).forEach(refused::add);
         return refused;
     }
 
+    // what tells a write's row from another's at the same version: the checksum of its value, null for a tombstone.
+    // CRC32, which every version of both products computes alike, also in FIPS mode, where MD5 may be refused
+    private record Written(long version, @Nullable Long checksum) {
+
+        static Written of(Write write) {
+            byte[] value = write.value();
+            if (value == null) {
+                return new Written(write.version(), null);
+            }
+            CRC32 checksum = new CRC32();
+            checksum.update(value);
+            return new Written(write.version(), checksum.getValue());
+        }
+    }
+
+    private Map<String, Written> written(Connection connection, List<Write> writes) throws SQLException {
+        Map<String, Written> written = new HashMap<>();
+        select(connection, "version, CRC32(v)", writes, resultSet -> {
+            long checksum = resultSet.getLong(3);
+            boolean tombstone = resultSet.wasNull(); // of the column read last
+            written.put(resultSet.getString(1), new Written(resultSet.getLong(2), tombstone ? null : checksum));
+        });
+        return written;
+    }
+
     private Map<String, Long> versions(Connection connection, List<Write> writes) throws SQLException {
-        String sql = "SELECT id, version FROM %s WHERE discriminator = ? AND id IN (%s)".formatted(table,
-                String.join(", ", Collections.nCopies(writes.size(), "?")));
         Map<String, Long> versions = new HashMap<>();
+        select(connection, VERSION_COLUMN, writes, resultSet ->
+                versions.put(resultSet.getString(1), resultSet.getLong(2)));
+        return versions;
+    }
+
+    private interface RowReader {
+        void read(ResultSet resultSet) throws SQLException;
+    }
+
+    // the id and the given columns of each write's row there is
+    private void select(Connection connection, String columns, List<Write> writes, RowReader reader)
+            throws SQLException {
+        String sql = "SELECT id, %s FROM %s WHERE discriminator = ? AND id IN (%s)".formatted(columns, table,
+                String.join(", ", Collections.nCopies(writes.size(), "?")));
         try (PreparedStatement statement = prepare(connection, sql)) {
             statement.setString(1, discriminator);
             for (int i = 0; i < writes.size(); i++) {
@@ -981,11 +1029,10 @@ final class JdbcStore extends PrimitiveStore {
             }
             try (ResultSet resultSet = statement.executeQuery()) {
                 while (resultSet.next()) {
-                    versions.put(resultSet.getString(1), resultSet.getLong(2));
+                    reader.read(resultSet);
                 }
             }
         }
-        return versions;
     }
 
     // the rows as advanceRow writes them, the write time the statement's one reading of the clock. ON DUPLICATE KEY
@@ -996,9 +1043,9 @@ final class JdbcStore extends PrimitiveStore {
         String alias = table + "_new";
         UnaryOperator<String> proposed = column -> rowAlias ? alias + "." + column
                 : "VALUES(" + column + ")";
-        String guard = "%s.version < %s".formatted(table, proposed.apply("version"));
+        String guard = "%s.version < %s".formatted(table, proposed.apply(VERSION_COLUMN));
         StringBuilder assignments = new StringBuilder();
-        for (String column : List.of("k", "v", "state", "write_time", "expire_time", "version")) {
+        for (String column : List.of("k", "v", "state", "write_time", "expire_time", VERSION_COLUMN)) {
             String value = column.equals("k") ? "COALESCE(%s, %s.k)".formatted(proposed.apply("k"), table)
                     : proposed.apply(column);
             assignments.append(assignments.isEmpty() ? "" : ", ").append("%1$s = IF(%2$s, %3$s, %4$s.%1$s)"

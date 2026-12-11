@@ -153,10 +153,11 @@ public final class PostgresAdapter<K, V> implements Adapter<K, V> {
         }
 
         /**
-         * Drops and recreates the table if distributed-caffeine 0.x created it, or if it is empty; one of another
-         * layout version from 0.8 on, or holding other rows, is never dropped. Meant for the migration from 0.x:
-         * instances of 0.x still running fail on the new table, so stop them first or accept their errors until they
-         * are replaced. Remove it once the migration is done.
+         * Drops and recreates the table if an earlier version of distributed-caffeine created it, or if it is empty;
+         * one of a later version, or holding other rows, is never dropped. Meant for a migration: instances of the
+         * earlier version still running fail on the new table, so stop them first or accept their errors until they are
+         * replaced. Remove it once the migration is done: left on, it drops the shared values with the next version
+         * that changes the layout.
          *
          * @return this builder
          */

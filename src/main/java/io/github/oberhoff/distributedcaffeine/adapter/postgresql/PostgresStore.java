@@ -560,7 +560,9 @@ final class PostgresStore implements Store, ChangeFeed {
     // those, the ones younger than the minimum age stay. At most the limit, the oldest first: the boundary (the newest
     // row beyond the rank, b) is found by reading the index as far as the rank, then the batch from the old end up to
     // it. Taken from the newest end beyond the rank instead, every batch read past the rows the batches before had
-    // deleted (dead until vacuumed): 26 s for a million rows in batches of 10,000, against 2 s in one statement
+    // deleted (dead until vacuumed): 26 s for a million rows in batches of 10,000, against 2 s in one statement.
+    // Deleted at the version chosen: a row written since the statement began is the newest, and PostgreSQL checks the
+    // conditions of the DELETE again on it, not those it was chosen by (by the id alone, the new value was deleted)
     @Override
     public int pruneToSize(long maxSize, Duration minAge, int limit) {
         String values = "r.discriminator = ? AND r.state = 'VALUE' AND %s AND %s".formatted(NOT_RESERVED,
@@ -570,11 +572,12 @@ final class PostgresStore implements Store, ChangeFeed {
                     SELECT r.write_time, r.id FROM %1$s AS r WHERE %2$s
                     ORDER BY r.write_time DESC, r.id ASC OFFSET ? LIMIT 1),
                 d AS (
-                    SELECT r.id FROM %1$s AS r, b WHERE %2$s
+                    SELECT r.id, r.version FROM %1$s AS r, b WHERE %2$s
                         AND (r.write_time < b.write_time OR r.write_time = b.write_time AND r.id >= b.id)
                         AND r.write_time <= now() - (?::bigint * interval '1 microsecond')
                     ORDER BY r.write_time ASC, r.id DESC LIMIT ?)
-                DELETE FROM %1$s AS r USING d WHERE r.discriminator = ? AND r.id = d.id""".formatted(t, values);
+                DELETE FROM %1$s AS r USING d WHERE r.discriminator = ? AND r.id = d.id AND r.version = d.version"""
+                .formatted(t, values);
         return run(Kind.WRITE, connection -> {
             try (PreparedStatement statement = connection.prepareStatement(sql)) {
                 statement.setString(1, table.discriminator);
@@ -675,8 +678,8 @@ final class PostgresStore implements Store, ChangeFeed {
             throw e;
         } catch (RuntimeException e) {
             // a row this store cannot read (written by hand or by another program), or a driver failing
-            // unexpectedly: a store failure, not one of the caller's own
-            throw new StoreException(accessing() + " failed: " + e, e, false, false);
+            // unexpectedly: a store failure, not one of the caller's own, whatever became of a write
+            throw new StoreException(accessing() + " failed: " + e, e, kind == Kind.WRITE, false);
         }
     }
 

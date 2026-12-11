@@ -22,6 +22,7 @@ import com.mongodb.MongoCommandException;
 import com.mongodb.MongoConnectionPoolClearedException;
 import com.mongodb.MongoException;
 import com.mongodb.MongoExecutionTimeoutException;
+import com.mongodb.MongoInterruptedException;
 import com.mongodb.MongoNodeIsRecoveringException;
 import com.mongodb.MongoNotPrimaryException;
 import com.mongodb.MongoSocketException;
@@ -155,8 +156,9 @@ final class MongoStore implements Store, ChangeFeed {
     // causal consistency: see MongoClusterTime
     private static final ClientSessionOptions CAUSAL = ClientSessionOptions.builder().causallyConsistent(true).build();
 
+    // BATCH: a write of several documents, which the server may apply in part before it fails as a whole
     private enum Kind {
-        READ, WRITE
+        READ, WRITE, BATCH
     }
 
     private final MongoClient client;
@@ -371,7 +373,7 @@ final class MongoStore implements Store, ChangeFeed {
             List<UpdateOneModel<BsonDocument>> models = new ArrayList<>(chunk.size());
             chunk.forEach(write -> models.add(model(write)));
             try {
-                refused.addAll(run(Kind.WRITE, session -> conflicts(chunk, bulkWrite(session, chunk, models))));
+                refused.addAll(run(Kind.BATCH, session -> conflicts(chunk, bulkWrite(session, chunk, models))));
             } catch (StoreException e) {
                 throw from > 0 ? e.afterPartlyApplied() : e;
             }
@@ -721,7 +723,7 @@ final class MongoStore implements Store, ChangeFeed {
     // one attempt, in a causally consistent session; the failure classified for the core, which retries (VISION.md,
     // "Write retries"). The driver retries single-document writes and reads once itself
     private <T> T run(Kind kind, Function<ClientSession, T> work) {
-        boolean write = kind == Kind.WRITE;
+        boolean write = kind != Kind.READ;
         try (ClientSession session = client.startSession(CAUSAL)) {
             BsonTimestamp latest = clusterTime.get();
             if (latest != null) {
@@ -739,7 +741,7 @@ final class MongoStore implements Store, ChangeFeed {
             throw new StoreException("Accessing " + location + " got no answer in time" + (write
                     ? ", the outcome unknown" : "") + ": " + e.getMessage(), e, write, false);
         } catch (MongoException e) {
-            boolean unknown = write && mayHaveCommitted(e);
+            boolean unknown = write && (mayHaveCommitted(e) || (kind == Kind.BATCH && mayBePartlyApplied(e)));
             String message = "Accessing " + location + " failed" + (unknown ? ", the outcome unknown" : "") + ": "
                     + e.getMessage();
             throw refusedAlone(e) ? StoreException.refusal(message, e, unknown, isTransient(e))
@@ -749,8 +751,8 @@ final class MongoStore implements Store, ChangeFeed {
             // send, larger than the server takes: that document alone
             throw StoreException.refusal("Accessing " + location + " failed: " + e, e, false, false);
         } catch (RuntimeException e) {
-            // the driver failing unexpectedly: a store failure, not one of the caller's own
-            throw new StoreException("Accessing " + location + " failed: " + e, e, false, false);
+            // the driver failing unexpectedly: a store failure, not one of the caller's own, whatever became of a write
+            throw new StoreException("Accessing " + location + " failed: " + e, e, write, false);
         }
     }
 
@@ -769,12 +771,20 @@ final class MongoStore implements Store, ChangeFeed {
         return REFUSED_ALONE.contains(e.getCode());
     }
 
-    // sent, and broken before the answer: the write may have committed (a timeout is decided before, in run)
+    // sent, and broken or interrupted before the answer: the write may have committed (a timeout is decided before, in
+    // run)
     private static boolean mayHaveCommitted(MongoException e) {
         return (e instanceof MongoSocketException && !(e instanceof MongoSocketOpenException))
-                || e instanceof MongoWriteConcernException;
+                || e instanceof MongoWriteConcernException || e instanceof MongoInterruptedException;
     }
 
+    // a batch the server gave up on: what it had applied by then stays, and a batch larger than one message may fail in
+    // a later one. A single write given up on is rolled back, and one applied but not confirmed is a write concern's
+    // error, so only a batch is in doubt (2026-12-11). The label says that nothing of it was applied
+    private static boolean mayBePartlyApplied(MongoException e) {
+        return (e instanceof MongoNotPrimaryException || e instanceof MongoNodeIsRecoveringException
+                || e instanceof MongoExecutionTimeoutException) && !e.hasErrorLabel("NoWritesPerformed");
+    }
 
     // a client timeout (CSOT) bounds every batch of a read, not the read as a whole: it is there to notice a store that
     // does not answer, not to limit how much a read returns (pruning reads every value beyond the maximum size)
