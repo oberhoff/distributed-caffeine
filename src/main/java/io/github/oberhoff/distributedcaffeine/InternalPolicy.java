@@ -48,6 +48,8 @@ import static java.util.Objects.requireNonNull;
  */
 final class InternalPolicy<K, V> implements Policy<K, V> {
 
+    private static final String UNIT_CANNOT_BE_NULL = "unit cannot be null";
+
     private final InternalCore<K, V> core;
     private final InternalConcurrentMap<K, V> map;
     private final Policy<InternalKey<K>, InternalValue<V>> policy;
@@ -279,8 +281,18 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
                     expiry.capped(held, expiry.now(), saturatedNanos(duration, unit)), TimeUnit.NANOSECONDS);
         }
 
+        // the arguments of the writes are checked before they write, as by Caffeine: afterwards the call would fail
+        // with the value in the store and on every instance
+        private static void requireDuration(long duration, TimeUnit unit) {
+            requireNonNull(unit, UNIT_CANNOT_BE_NULL);
+            if (duration < 0) {
+                throw new IllegalArgumentException("duration cannot be negative: " + duration + " " + unit);
+            }
+        }
+
         @Override
         public @Nullable V putIfAbsent(K key, V value, long duration, TimeUnit unit) {
+            requireDuration(duration, unit);
             V previous = map.putIfAbsent(key, value);
             if (previous == null) {
                 setExpiresAfter(key, duration, unit);
@@ -290,6 +302,7 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
 
         @Override
         public @Nullable V put(K key, V value, long duration, TimeUnit unit) {
+            requireDuration(duration, unit);
             V previous = map.put(key, value);
             setExpiresAfter(key, duration, unit);
             return previous;
@@ -300,6 +313,9 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
                                    BiFunction<? super K, ? super @Nullable V, ? extends @Nullable V> remappingFunction,
                                    Duration duration) {
             requireNonNull(duration, "duration cannot be null");
+            if (duration.isNegative()) {
+                throw new IllegalArgumentException("duration cannot be negative: " + duration);
+            }
             V value = map.compute(key, remappingFunction);
             if (value != null) {
                 setExpiresAfter(key, duration);
@@ -344,7 +360,7 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
 
         @Override
         public OptionalLong ageOf(K key, TimeUnit unit) {
-            requireNonNull(unit, "unit cannot be null");
+            requireNonNull(unit, UNIT_CANNOT_BE_NULL);
             InternalValue<V> held = policy.getIfPresentQuietly(core.wrap(key));
             return held == null ? OptionalLong.empty()
                     : OptionalLong.of(unit.convert(expiry.now() - since(held), TimeUnit.NANOSECONDS));
@@ -419,7 +435,7 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
 
     // as Caffeine converts a duration with its unit, saturated
     private static long saturatedNanos(long duration, TimeUnit unit) {
-        return requireNonNull(unit, "unit cannot be null").toNanos(duration);
+        return requireNonNull(unit, UNIT_CANNOT_BE_NULL).toNanos(duration);
     }
 
     private final class FixedRefreshView implements FixedRefresh<K, V> {

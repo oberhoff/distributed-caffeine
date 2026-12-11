@@ -30,6 +30,7 @@ import io.github.oberhoff.distributedcaffeine.hasher.HashProvider;
 import io.github.oberhoff.distributedcaffeine.hasher.Hashable;
 import org.jspecify.annotations.Nullable;
 import org.springframework.beans.factory.DisposableBean;
+import org.springframework.cache.caffeine.CaffeineCache;
 import org.springframework.cache.caffeine.CaffeineCacheManager;
 import org.springframework.cache.interceptor.SimpleKey;
 
@@ -240,6 +241,35 @@ public class DistributedCaffeineCacheManager extends CaffeineCacheManager implem
             }
         }
         return builder;
+    }
+
+    @Override
+    protected org.springframework.cache.Cache adaptCaffeineCache(String name, Cache<Object, Object> cache) {
+        return new SharedCache(name, cache, isAllowNullValues());
+    }
+
+    @Override
+    protected org.springframework.cache.Cache adaptCaffeineCache(String name, AsyncCache<Object, Object> cache) {
+        return new SharedCache(name, cache, isAllowNullValues());
+    }
+
+    // Spring's putIfAbsent calls get(key, function) and answers "stored" where the function ran. Here it may run on
+    // several instances at once, the store keeping one value, so every one of them would be told that it stored its
+    // own; and it ran during an outage, with nothing stored at all. The map's method decides in the store
+    private static final class SharedCache extends CaffeineCache {
+
+        SharedCache(String name, Cache<Object, Object> cache, boolean allowNullValues) {
+            super(name, cache, allowNullValues);
+        }
+
+        SharedCache(String name, AsyncCache<Object, Object> cache, boolean allowNullValues) {
+            super(name, cache, allowNullValues);
+        }
+
+        @Override
+        public @Nullable ValueWrapper putIfAbsent(Object key, @Nullable Object value) {
+            return toValueWrapper(getNativeCache().asMap().putIfAbsent(key, toStoreValue(value)));
+        }
     }
 
     // a cache built for a name replaces the one built before, which Spring is about to drop

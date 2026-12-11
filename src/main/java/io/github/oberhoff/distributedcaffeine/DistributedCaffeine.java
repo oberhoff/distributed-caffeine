@@ -230,7 +230,8 @@ public final class DistributedCaffeine<K, V> {
     }
 
     /**
-     * Builds a cache; connects and checks the store synchronously and fails fast.
+     * Builds a cache; connects to the store and checks it before returning. A store that cannot be used fails the
+     * build, one that does not answer only with {@link StoreConfigurer#withFailFast()}.
      *
      * @param <K1> the key type of the cache: the adapter's, or a subtype the assignment names
      * @param <V1> the value type of the cache: the adapter's, or a subtype the assignment names
@@ -241,7 +242,8 @@ public final class DistributedCaffeine<K, V> {
     }
 
     /**
-     * Builds a loading cache; connects and checks the store synchronously and fails fast.
+     * Builds a loading cache; connects to the store and checks it before returning. A store that cannot be used fails
+     * the build, one that does not answer only with {@link StoreConfigurer#withFailFast()}.
      *
      * @param loader the loader of values missing from the store
      * @param <K1>   the key type of the cache: the adapter's, or a subtype the assignment names
@@ -253,7 +255,8 @@ public final class DistributedCaffeine<K, V> {
     }
 
     /**
-     * Builds an asynchronous cache; connects and checks the store synchronously and fails fast.
+     * Builds an asynchronous cache; connects to the store and checks it before returning. A store that cannot be used
+     * fails the build, one that does not answer only with {@link StoreConfigurer#withFailFast()}.
      *
      * @param <K1> the key type of the cache: the adapter's, or a subtype the assignment names
      * @param <V1> the value type of the cache: the adapter's, or a subtype the assignment names
@@ -264,7 +267,8 @@ public final class DistributedCaffeine<K, V> {
     }
 
     /**
-     * Builds an asynchronous loading cache; connects and checks the store synchronously and fails fast.
+     * Builds an asynchronous loading cache; connects to the store and checks it before returning. A store that cannot
+     * be used fails the build, one that does not answer only with {@link StoreConfigurer#withFailFast()}.
      *
      * @param loader the loader of values missing from the store
      * @param <K1>   the key type of the cache: the adapter's, or a subtype the assignment names
@@ -278,7 +282,8 @@ public final class DistributedCaffeine<K, V> {
     }
 
     /**
-     * Builds an asynchronous loading cache; connects and checks the store synchronously and fails fast.
+     * Builds an asynchronous loading cache; connects to the store and checks it before returning. A store that cannot
+     * be used fails the build, one that does not answer only with {@link StoreConfigurer#withFailFast()}.
      *
      * @param loader the loader of values missing from the store
      * @param <K1>   the key type of the cache: the adapter's, or a subtype the assignment names

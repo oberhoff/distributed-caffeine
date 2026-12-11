@@ -18,6 +18,7 @@ package io.github.oberhoff.distributedcaffeine;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongUnaryOperator;
@@ -35,7 +36,8 @@ import java.util.function.LongUnaryOperator;
  * one was stored where the poll reads. Two beats failing in a row count as a missed one: the feed's health cannot be
  * proven, and the store guard does not see the failures, as a beat bypasses it (a connection left on a node taking no
  * writes, whose reads still answer, while its reader receives nothing). The next announcement of the reserved key ends
- * the silence with a gap, since what was announced meanwhile may be lost.
+ * the silence with a gap, since what was announced meanwhile may be lost. A beat sent before the feed was
+ * re-established proves nothing ({@link #reestablished()}).
  *
  * @author Andreas Oberhoff
  */
@@ -47,6 +49,7 @@ final class InternalHeartbeat {
     private final InternalVersion clock;
     private final LongUnaryOperator beat;
     private final Runnable silenced;
+    private final Runnable stillSilent;
     private final Runnable resumed;
     // whether only the exact version counts (a feed of its own), or it or a larger one (polled)
     private final BooleanSupplier exact;
@@ -60,19 +63,23 @@ final class InternalHeartbeat {
     private final AtomicBoolean silent = new AtomicBoolean();
     // the version of the last beat sent, 0 if none was (the store did not answer, or the guard was open)
     private volatile long sent;
+    // counts the times the feed was re-established
+    private final AtomicInteger established = new AtomicInteger();
     // whether the last beat failed (the guard closed, the store refusing or failing it)
     private volatile boolean failed;
 
     // clock: the cache instance's, which proposes its other versions too; beat: invalidates the reserved key at the
     // proposed version and returns the version it was announced at (the store's, where it assigns one), 0 if the store
     // cannot be asked now or refused it; exact: whether the feed is the store's own (not polled); silenced and resumed:
-    // run once when a beat was missed, and once when the feed delivers again
+    // run once when a beat was missed, and once when the feed delivers again; stillSilent: for every further beat
+    // missed in between
     InternalHeartbeat(InternalVersion clock, LongUnaryOperator beat, BooleanSupplier exact, Runnable silenced,
-                      Runnable resumed) {
+                      Runnable stillSilent, Runnable resumed) {
         this.clock = clock;
         this.exact = exact;
         this.beat = beat;
         this.silenced = silenced;
+        this.stillSilent = stillSilent;
         this.resumed = resumed;
     }
 
@@ -83,14 +90,20 @@ final class InternalHeartbeat {
     @SuppressWarnings("java:S1181") // an error counts as a failed beat
     void tick() {
         long last = sent;
-        if (last != 0 && !(exact.getAsBoolean() ? arrived.contains(last) : received.get() >= last)
-                && silent.compareAndSet(false, true)) {
-            silenced.run();
+        if (last != 0 && !(exact.getAsBoolean() ? arrived.contains(last) : received.get() >= last)) {
+            if (silent.compareAndSet(false, true)) {
+                silenced.run();
+            } else {
+                // the feed was re-established, or this beat would not count, and is silent again before anything
+                // arrived on it: asked for once only, the cache stayed without a feed for good
+                stillSilent.run();
+            }
         }
         // before the next beat goes out, so that its echo is never cleared; one of an earlier beat arriving late is
         // dropped, its beat already counted missed
         arrived.clear();
         received.set(0);
+        int before = established.get();
         long sentNow;
         boolean failedNow = false;
         try {
@@ -104,6 +117,19 @@ final class InternalHeartbeat {
         }
         failed = failedNow;
         sent = sentNow;
+        if (established.get() != before) {
+            // re-established while the beat was on its way; looked at after the assignment, as reestablished clears it
+            sent = 0;
+        }
+    }
+
+    // the feed was re-established, or missed something: the beat on its way may be lost with the rest, as where a store
+    // keeps no history (PostgreSQL), and says nothing about the feed there is now. Counted as missed, it made the feed
+    // silent again as soon as another instance's beat had ended the silence, so the healthy session was replaced, the
+    // beat sent meanwhile lost again, and so on at every beat (found by the review of 2026-12-11)
+    void reestablished() {
+        established.incrementAndGet();
+        sent = 0;
     }
 
     // the reserved key was announced, by this instance or another

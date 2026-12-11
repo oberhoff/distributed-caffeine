@@ -476,8 +476,9 @@ final class InternalCore<K, V> {
             this.subscription = null;
             this.heartbeat = null;
         } else if (store instanceof ChangeFeed feed) {
-            this.heartbeat = new InternalHeartbeat(clock, this::beat, () -> !isPolled(), this::silenced, this::gap);
-            this.delivery = new InternalDelivery(name, storeExecutor, this::apply, this::gap, this::lost,
+            this.heartbeat = new InternalHeartbeat(clock, this::beat, () -> !isPolled(), this::silenced,
+                    this::stillSilent, this::gap);
+            this.delivery = new InternalDelivery(name, storeExecutor, this::apply, this::feedGap, this::lost,
                     this::resumed);
             this.subscription = feed.subscribe(delivery);
             if (pending != null) {
@@ -3293,6 +3294,14 @@ final class InternalCore<K, V> {
     // as a feed may report one behind a loss it was still delivering before
     private void resumed() {
         subscriptionUp = true;
+        feedGap();
+    }
+
+    // a gap the feed reports, not the one that ends a silence: the beat on its way may be among what was missed
+    private void feedGap() {
+        if (heartbeat != null) {
+            heartbeat.reestablished();
+        }
         gap();
     }
 
@@ -3450,6 +3459,14 @@ final class InternalCore<K, V> {
         LOGGER.log(System.Logger.Level.WARNING, name + ": The change feed seems silent (no heartbeat arrived in time); "
                 + "it is re-established, and until then every read checks its copy against the store");
         superviseResume();
+    }
+
+    // another beat missed since: the feed was re-established and is silent again. Re-established once more, unless an
+    // attempt is on its way already (which would then count as lost again, and be repeated for nothing)
+    private void stillSilent() {
+        if (!resuming.get()) {
+            superviseResume();
+        }
     }
 
     // the feed delivers, as far as this instance knows: neither reported interrupted nor silent, nor, where it is

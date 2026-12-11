@@ -21,8 +21,10 @@ import org.jspecify.annotations.Nullable;
 import java.util.AbstractCollection;
 import java.util.AbstractMap;
 import java.util.AbstractSet;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentMap;
@@ -168,6 +170,17 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
                 : core.countedAsLoad(remappingFunction).apply(current, value), Unchanged.WRITE.always()).newValue();
     }
 
+    // the values held here, each key once, atomically. ConcurrentMap's asks replace(key, old, new) until it answers
+    // true: never, where the decision reads the store and the value has no equals (a byte array)
+    @Override
+    public void replaceAll(BiFunction<? super K, ? super V, ? extends V> function) {
+        requireNonNull(function, "function cannot be null");
+        for (K key : keySetView) {
+            core.update(key, (k, current) -> current == null ? null : requireNonNull(function.apply(k, current)),
+                    Unchanged.WRITE.always());
+        }
+    }
+
     @Override
     public void clear() {
         core.invalidateAll();
@@ -282,6 +295,18 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
             return held;
         }
 
+        // each key of the collection, held here or not, in one write. AbstractSet's would go through this set instead
+        // where that is the smaller one, leaving the keys not held here in the store and on the other instances
+        @Override
+        @SuppressWarnings("unchecked")
+        public boolean removeAll(Collection<?> keys) {
+            List<K> all = new ArrayList<>(keys.size());
+            keys.forEach(key -> all.add((K) requireNonNull(key)));
+            boolean held = all.stream().anyMatch(this::contains);
+            core.invalidateAll(all);
+            return held;
+        }
+
         @Override
         public void clear() {
             InternalConcurrentMap.this.clear();
@@ -350,6 +375,16 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
                 return false;
             }
             return InternalConcurrentMap.this.remove(e.getKey(), e.getValue());
+        }
+
+        // each entry of the collection, also one not held here, as for the keys
+        @Override
+        public boolean removeAll(Collection<?> entries) {
+            boolean removed = false;
+            for (Object entry : new ArrayList<>(entries)) {
+                removed |= remove(entry);
+            }
+            return removed;
         }
 
         @Override

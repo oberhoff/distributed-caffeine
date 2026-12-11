@@ -20,8 +20,11 @@ import org.jspecify.annotations.Nullable;
 import java.util.AbstractCollection;
 import java.util.AbstractMap;
 import java.util.AbstractSet;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -168,6 +171,16 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
                         CompletableFuture.completedFuture(value)))));
     }
 
+    // the values held, as by the synchronous view; a load in flight is left alone, as it is written when it ends. The
+    // default would ask for its future again and again, calling the function each time, until then
+    @Override
+    public void replaceAll(BiFunction<? super K, ? super CompletableFuture<V>,
+            ? extends CompletableFuture<V>> function) {
+        requireNonNull(function, "function cannot be null");
+        synchronous.replaceAll((key, value) ->
+                InternalCore.join(requireNonNull(function.apply(key, CompletableFuture.completedFuture(value)))));
+    }
+
     @Override
     public void clear() {
         synchronous.clear();
@@ -209,7 +222,7 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
         requireNonNull(value);
         core.checkOpen();
         // the futures handed out are derived from L1's, so completed values are compared
-        Object expected = value instanceof CompletableFuture<?> future ? InternalCore.completedValue(future) : null;
+        Object expected = completedValue(value);
         if (expected == null) {
             return false;
         }
@@ -217,6 +230,23 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
             InternalValue<V> heldValue = InternalCore.completedValue(held);
             return heldValue != null && expected.equals(heldValue.value());
         });
+    }
+
+    // the value of a completed future, null for one in flight or failed, and for anything else
+    private static @Nullable Object completedValue(@Nullable Object value) {
+        return value instanceof CompletableFuture<?> future ? InternalCore.completedValue(future) : null;
+    }
+
+    // the values of the completed futures among them, for the views' bulk methods
+    private static Set<Object> completedValues(Collection<?> futures) {
+        Set<Object> values = new HashSet<>();
+        for (Object future : futures) {
+            Object value = completedValue(future);
+            if (value != null) {
+                values.add(value);
+            }
+        }
+        return values;
     }
 
     @Override
@@ -286,10 +316,51 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
             return InternalAsyncConcurrentMap.this.size();
         }
 
+        // by the value, as containsValue: the futures handed out are derived anew on every access
+        @Override
+        @SuppressWarnings("unchecked")
+        public boolean contains(Object entry) {
+            if (!(entry instanceof Map.Entry<?, ?> e) || e.getKey() == null) {
+                return false;
+            }
+            Object expected = completedValue(e.getValue());
+            CompletableFuture<InternalValue<V>> held = local.get(core.wrap((K) e.getKey()));
+            InternalValue<V> heldValue = held == null ? null : InternalCore.completedValue(held);
+            return expected != null && heldValue != null && expected.equals(heldValue.value());
+        }
+
+        // what the collection does not name by key and value goes; a load in flight, which it cannot name, stays
+        @Override
+        public boolean retainAll(Collection<?> entries) {
+            Set<Map.Entry<?, ?>> retained = new HashSet<>();
+            for (Object entry : entries) {
+                if (entry instanceof Map.Entry<?, ?> e) {
+                    Object value = completedValue(e.getValue());
+                    if (value != null) {
+                        retained.add(new SimpleImmutableEntry<>(e.getKey(), value));
+                    }
+                }
+            }
+            return removeIf(entry -> {
+                Object value = completedValue(entry.getValue());
+                return value != null && !retained.contains(new SimpleImmutableEntry<>(entry.getKey(), value));
+            });
+        }
+
         @Override
         public boolean remove(Object entry) {
             return entry instanceof Map.Entry<?, ?> e && e.getKey() != null
                     && InternalAsyncConcurrentMap.this.remove(e.getKey(), e.getValue());
+        }
+
+        // each entry of the collection, also one not held here, as for the keys
+        @Override
+        public boolean removeAll(Collection<?> entries) {
+            boolean removed = false;
+            for (Object entry : new ArrayList<>(entries)) {
+                removed |= remove(entry);
+            }
+            return removed;
         }
 
         @Override
@@ -330,6 +401,18 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
             return held;
         }
 
+        // each key of the collection, held here or not, in one write. AbstractSet's would go through this set instead
+        // where that is the smaller one, leaving the keys not held here in the store and on the other instances
+        @Override
+        @SuppressWarnings("unchecked")
+        public boolean removeAll(Collection<?> keys) {
+            List<K> all = new ArrayList<>(keys.size());
+            keys.forEach(key -> all.add((K) requireNonNull(key)));
+            boolean held = all.stream().anyMatch(this::contains);
+            core.invalidateAll(all);
+            return held;
+        }
+
         @Override
         public void clear() {
             InternalAsyncConcurrentMap.this.clear();
@@ -351,6 +434,45 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
         @Override
         public int size() {
             return InternalAsyncConcurrentMap.this.size();
+        }
+
+        // by the value, as containsValue: the futures handed out are derived anew on every access. A load in flight
+        // has none yet, so it is neither found nor removed by these
+        @Override
+        @SuppressWarnings("UndefinedEquals") // compares the values, not the futures
+        public boolean contains(Object value) {
+            return containsValue(value);
+        }
+
+        @Override
+        public boolean remove(Object value) {
+            Object expected = completedValue(value);
+            Iterator<CompletableFuture<V>> iterator = iterator();
+            while (expected != null && iterator.hasNext()) {
+                if (expected.equals(completedValue(iterator.next()))) {
+                    iterator.remove();
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        @Override
+        public boolean removeAll(Collection<?> futures) {
+            Set<Object> removed = completedValues(futures);
+            return removeIf(future -> {
+                Object value = completedValue(future);
+                return value != null && removed.contains(value);
+            });
+        }
+
+        @Override
+        public boolean retainAll(Collection<?> futures) {
+            Set<Object> retained = completedValues(futures);
+            return removeIf(future -> {
+                Object value = completedValue(future);
+                return value != null && !retained.contains(value);
+            });
         }
 
         @Override

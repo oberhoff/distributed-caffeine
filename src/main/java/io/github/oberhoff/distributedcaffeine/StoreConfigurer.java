@@ -232,8 +232,9 @@ public final class StoreConfigurer<K, V> {
     }
 
     /**
-     * Sets the executor for the cache's blocking store calls, such as virtual threads on Java 21 or later. It must run
-     * each task on another thread than the submitting one (not {@code Runnable::run}). Owned and closed by the caller.
+     * Sets the executor for the store calls of the asynchronous caches and of the background work, such as virtual
+     * threads on Java 21 or later; a synchronous cache calls the store on the calling thread. It must run each task on
+     * another thread than the submitting one (not {@code Runnable::run}). Owned and closed by the caller.
      * Optional: a pool of daemon threads by default. Once {@code distributedPolicy().store().estimatedSize()} was
      * called, the count of the store's values runs on it too, one at a time, for up to the operation timeout ({@link
      * #withOperationTimeout(Duration)}): an executor with very few threads waits for it meanwhile. The renewals of
