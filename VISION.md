@@ -624,8 +624,19 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   experiment on MongoDB 4 to 9, 8 threads, reads/s without the projection / with it / `$$NOW` only): 4 19,200 /
   17,700 / 18,500; 5 18,700 / 17,200 / 18,200; 6 18,600 / 15,700 / 18,000; 7 18,300 / 16,900 / 17,900; 8 18,000 /
   12,200 / 14,800; 9 17,900 / 12,000 / 14,200. So the projection costs 8 % on 4, 5 and 7, 16 % on 6, a third on 8
-  and 9, where even a projection computing nothing costs about 12 % (presumably MongoDB 8's fast path for simple
-  lookups by `_id`, not taken with a projection; not verified).
+  and 9, where even a projection computing nothing costs about 12 %. **Verified 2026-12-12** (the experiment with a
+  lookup by `_id` alone and each shape's query plan, MongoDB 7 and 9, on the M3 Pro): from MongoDB 8 on, a lookup by
+  `_id` alone takes the server's fast path (`EXPRESS_IXSCAN`), any projection or `$in` the normal one (`IDHACK`,
+  `FETCH` over `IXSCAN`). On MongoDB 9, 8 threads: by `_id` alone 18,300 reads/s (p50 188 µs), with a projection
+  16,400, `$in` over the key and the control document 16,400, the store's read as it is (`$in` and `$$NOW`) 13,700
+  (213 µs): a quarter below the fast path; on MongoDB 7, without one, 9 %. The read keeps both for a reason: `$$NOW` is
+  the one server time in milliseconds the ages and expiry are measured by (the operation and cluster times count
+  seconds), and the control document read with the keys is how a value an `invalidateAll` hid is told apart in the
+  same instant. The fast path would take a change of the core's: the control document's state known from the feed
+  rather than read each time, and another source of the server's time, against "`invalidateAll` by the store's time"
+  and its failover cases; two lookups instead cost a second round trip. **Decided with the user 2026-12-12: not
+  built**, recorded until a user's load shows the gap. What is left between MongoDB's reads and PostgreSQL's is the
+  server's work per query.
 - **Concurrent batches on MariaDB and MySQL:** of concurrent `putAll`s on 10 hot keys MariaDB refuses about 95 % of the
   writes (in memory 38–40 %, MongoDB 60–64 %, PostgreSQL and the Redis family none: they assign), and the batches per
   second vary between runs, MySQL 67 to 391, MariaDB 273 to 736 (PostgreSQL 1,400–1,900, the Redis family a steady
