@@ -59,12 +59,11 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.zip.CRC32;
 
 import static java.util.Objects.requireNonNull;
 
@@ -95,6 +94,7 @@ final class JdbcStore extends PrimitiveStore {
 
     private static final int CHUNK = 1_000;
     private static final String VERSION_COLUMN = "version";
+    private static final String WRITE_TIME_COLUMN = "write_time";
     // an insert of rows (advanceRow, insertRow, write): the table formatted into it, then the rows, each the values
     // of ROW with the write time and the expiry time formatted in
     private static final String INSERT = "INSERT INTO %s (discriminator, id, k, v, state, version, write_time, "
@@ -408,7 +408,7 @@ final class JdbcStore extends PrimitiveStore {
             }
         }
         boolean found = indexes.values().stream().anyMatch(columns -> "discriminator".equalsIgnoreCase(columns.get(1))
-                && "write_time".equalsIgnoreCase(columns.get(2)));
+                && WRITE_TIME_COLUMN.equalsIgnoreCase(columns.get(2)));
         if (!found) {
             LOGGER.log(System.Logger.Level.WARNING, "{0}: Table {1} has no index on (discriminator, write_time); "
                     + "expiry, pruning and polling will be slow. Create it with: CREATE INDEX {1}_written ON {1} "
@@ -897,12 +897,12 @@ final class JdbcStore extends PrimitiveStore {
                 + failure.getMessage(), failure, failure.isOutcomeUnknown(), false);
     }
 
-    // a batch of advancing writes (putAll, invalidateAll of keys) in one transaction per chunk, three statements
+    // a batch of advancing writes (putAll, invalidateAll of keys) in one transaction per chunk, two statements
     // whatever its size, instead of a primitive per key, each committed (and flushed to disk) by itself: a putAll of
     // 100 took 50 ms on MariaDB 13 and 88 ms on MySQL 26 that way, against 1.5 ms on PostgreSQL (the Linux baseline,
-    // VISION.md "Performance: the baseline on Linux"). A single write keeps the primitive, one statement where the row
-    // exists; a batch with conditional writes too, which have no multi-row form here. A chunk failing after earlier
-    // ones committed has its outcome unknown, as PrimitiveStore's loop
+    // VISION.md "Performance: the baseline on Linux"). A single write keeps the primitive, one statement; a batch with
+    // conditional writes too, which have no multi-row form here. A chunk failing after earlier ones committed has its
+    // outcome unknown, as PrimitiveStore's loop
     private WriteResult writeAll(Collection<Write> writes) {
         if (writes.size() < 2 || !writes.stream().allMatch(Write::isAdvance)) {
             return super.write(writes);
@@ -910,18 +910,18 @@ final class JdbcStore extends PrimitiveStore {
         // in the order of their hashes, as the primitives' loop, so that concurrent batches lock rows in one order
         List<Write> ordered = new ArrayList<>(writes);
         ordered.sort(Comparator.comparing(Write::hash));
-        Set<String> refused = new LinkedHashSet<>();
+        Map<String, Long> assigned = new LinkedHashMap<>();
         int from = 0;
         while (from < ordered.size()) {
             List<Write> chunk = ordered.subList(from, chunkEnd(ordered, from));
             try {
-                refused.addAll(advanceChunk(chunk));
+                assigned.putAll(advanceChunk(chunk));
             } catch (StoreException e) {
                 throw from == 0 ? e : e.afterPartlyApplied();
             }
             from += chunk.size();
         }
-        return WriteResult.refused(refused);
+        return new WriteResult(Set.of(), assigned);
     }
 
     // a chunk of up to CHUNK rows and BATCH_BYTES of keys and values, at least one row: a statement stays well below
@@ -944,71 +944,37 @@ final class JdbcStore extends PrimitiveStore {
         return bytes == null ? 0 : bytes.length;
     }
 
-    // one chunk. First the stored versions: a write at a version no larger is refused, as the primitive refuses it,
-    // and stays refused, as a version only grows. Then the others in their transaction (run, Kind.BATCH): one upsert,
-    // each column guarded by the version, so that a row written meanwhile by another instance at a larger version
-    // keeps it (INSERT ... ON DUPLICATE KEY UPDATE, MariaDB's and MySQL's own; no portable SQL upserts, see
-    // advanceRow). Its update count cannot tell an insert from a refusal (with found rows, the drivers' default, both
-    // count 1), so the versions are read once more: a row carrying the write's version and value took it, and a row it
-    // changed is locked until the commit. The value too, by its checksum: two instances that drew the same node bits
-    // (one pair in 1,024) can propose the same version in the same millisecond, and the second would take the first
-    // one's row for its own, each holding another value from then on (InternalCore#advance compares them alike)
-    // The first read outside the transaction: in it, a consistent read before the upsert would fix the transaction's
-    // snapshot, and on MariaDB with innodb_snapshot_isolation (on by default in newer versions, MariaDB 13 among
-    // them) the upsert then fails on every row another batch committed after it (1020, "Record has changed since
-    // last read"). Within the transaction the read comes after the upsert, its snapshot showing its own changes
-    private Set<String> advanceChunk(List<Write> chunk) {
-        Map<String, Long> stored = run(Kind.READ, connection -> versions(connection, chunk));
-        Set<String> refused = new LinkedHashSet<>();
-        List<Write> pending = new ArrayList<>(chunk.size());
+    // one chunk in its transaction (run, Kind.BATCH): one upsert assigning each row its version, the larger of the
+    // stored one plus one and the proposal, as a single write does (assignRow), then the versions read back: the
+    // upsert locks every row it wrote until the commit, so each is read at the version the store gave it. Never
+    // refused. A batch cannot return them through LAST_INSERT_ID (one value per statement), hence the read. Within the
+    // transaction the read comes after the upsert, its snapshot showing its own changes (a consistent read before it
+    // would fix the snapshot, and MariaDB with innodb_snapshot_isolation fail the upsert on rows another batch
+    // committed since: 1020, "Record has changed since last read")
+    private Map<String, Long> advanceChunk(List<Write> chunk) {
+        Map<String, Long> versions = run(Kind.BATCH, connection -> {
+            upsert(connection, chunk);
+            return versions(connection, chunk);
+        });
+        Map<String, Long> assigned = new LinkedHashMap<>();
         for (Write write : chunk) {
-            Long version = stored.get(write.hash());
-            if (version != null && version >= write.version()) {
-                refused.add(write.hash());
-            } else {
-                pending.add(write);
+            Long version = versions.get(write.hash());
+            if (version == null) {
+                // never expected, as the upsert holds the row's lock until the commit: a driver or server answering
+                // otherwise than it should. Written, its version unknown
+                throw new StoreException("A row written to " + table + " was not found right after", null, true,
+                        false);
+            }
+            if (version != write.version()) {
+                assigned.put(write.hash(), version);
             }
         }
-        if (pending.isEmpty()) {
-            return refused;
-        }
-        Map<String, Written> written = run(Kind.BATCH, connection -> {
-            upsert(connection, pending);
-            return written(connection, pending);
-        });
-        pending.stream().filter(write -> !Written.of(write).equals(written.get(write.hash())))
-                .map(Write::hash).forEach(refused::add);
-        return refused;
-    }
-
-    // what tells a write's row from another's at the same version: the checksum of its value, null for a tombstone.
-    // CRC32, which every version of both products computes alike, also in FIPS mode, where MD5 may be refused
-    private record Written(long version, @Nullable Long checksum) {
-
-        static Written of(Write write) {
-            byte[] value = write.value();
-            if (value == null) {
-                return new Written(write.version(), null);
-            }
-            CRC32 checksum = new CRC32();
-            checksum.update(value);
-            return new Written(write.version(), checksum.getValue());
-        }
-    }
-
-    private Map<String, Written> written(Connection connection, List<Write> writes) throws SQLException {
-        Map<String, Written> written = new HashMap<>();
-        select(connection, "version, CRC32(v)", writes, resultSet -> {
-            long checksum = resultSet.getLong(3);
-            boolean tombstone = resultSet.wasNull(); // of the column read last
-            written.put(resultSet.getString(1), new Written(resultSet.getLong(2), tombstone ? null : checksum));
-        });
-        return written;
+        return assigned;
     }
 
     private Map<String, Long> versions(Connection connection, List<Write> writes) throws SQLException {
         Map<String, Long> versions = new HashMap<>();
-        select(connection, VERSION_COLUMN, writes, resultSet ->
+        select(connection, writes, resultSet ->
                 versions.put(resultSet.getString(1), resultSet.getLong(2)));
         return versions;
     }
@@ -1017,10 +983,9 @@ final class JdbcStore extends PrimitiveStore {
         void read(ResultSet resultSet) throws SQLException;
     }
 
-    // the id and the given columns of each write's row there is
-    private void select(Connection connection, String columns, List<Write> writes, RowReader reader)
-            throws SQLException {
-        String sql = "SELECT id, %s FROM %s WHERE discriminator = ? AND id IN (%s)".formatted(columns, table,
+    // the id and the version of each write's row there is
+    private void select(Connection connection, List<Write> writes, RowReader reader) throws SQLException {
+        String sql = "SELECT id, %s FROM %s WHERE discriminator = ? AND id IN (%s)".formatted(VERSION_COLUMN, table,
                 String.join(", ", Collections.nCopies(writes.size(), "?")));
         try (PreparedStatement statement = prepare(connection, sql)) {
             statement.setString(1, discriminator);
@@ -1035,25 +1000,12 @@ final class JdbcStore extends PrimitiveStore {
         }
     }
 
-    // the rows as advanceRow writes them, the write time the statement's one reading of the clock. ON DUPLICATE KEY
-    // UPDATE assigns left to right, each assignment seeing the ones before it: version goes last, so that every guard
-    // compares the stored version. The stored columns named by the table, the proposed ones by the row alias where
-    // the server takes one, else by VALUES(column) (Dialect#rowAlias), so that no server runs a deprecated form
+    // the rows as assignRow writes them, the write time the statement's one reading of the clock
     private void upsert(Connection connection, List<Write> writes) throws SQLException {
-        String alias = table + "_new";
-        UnaryOperator<String> proposed = column -> rowAlias ? alias + "." + column
-                : "VALUES(" + column + ")";
-        String guard = "%s.version < %s".formatted(table, proposed.apply(VERSION_COLUMN));
-        StringBuilder assignments = new StringBuilder();
-        for (String column : List.of("k", "v", "state", "write_time", "expire_time", VERSION_COLUMN)) {
-            String value = column.equals("k") ? "COALESCE(%s, %s.k)".formatted(proposed.apply("k"), table)
-                    : proposed.apply(column);
-            assignments.append(assignments.isEmpty() ? "" : ", ").append("%1$s = IF(%2$s, %3$s, %4$s.%1$s)"
-                    .formatted(column, guard, value, table));
-        }
         String row = ROW.formatted(dialect.now, expiryTime());
         String sql = INSERT.formatted(table) + String.join(", ", Collections.nCopies(writes.size(), row))
-                + (rowAlias ? " AS " + alias : "") + " ON DUPLICATE KEY UPDATE " + assignments;
+                + onDuplicateKeyUpdate(proposed(WRITE_TIME_COLUMN),
+                "GREATEST(%s.%s + 1, %s)".formatted(table, VERSION_COLUMN, proposed(VERSION_COLUMN)));
         try (PreparedStatement statement = prepare(connection, sql)) {
             int next = 1;
             for (Write write : writes) {
@@ -1069,36 +1021,37 @@ final class JdbcStore extends PrimitiveStore {
         }
     }
 
-    // UPDATE over a smaller version (the version only grows), and INSERT where no row matched; a row already there,
-    // inserted meanwhile by another instance, refuses the insert, and the update decides once more (no portable SQL
-    // upserts: MERGE is not MariaDB's, ON DUPLICATE KEY not the standard's). A null key
-    // keeps the row's key (a tombstone)
+    // one upsert, the store assigning the version: the larger of the stored one plus one and the proposal (the
+    // proposal for a new row), returned in the same round trip through LAST_INSERT_ID(expression), which the server
+    // reports with the statement's answer and the drivers as its generated key (measured 2026-12-12 on MariaDB 10.2 and
+    // 13 and MySQL 5.7 and 9, through both drivers). Never refused, so another instance's clock running ahead costs no
+    // refusal, read and write again, and a new key one statement instead of an UPDATE finding nothing and an INSERT
+    // (VISION.md, "Versions applied as well as each store can"). ON DUPLICATE KEY UPDATE assigns left to right, so the
+    // version goes last
     @Override
-    protected boolean advanceRow(String hash, byte @Nullable [] key, byte @Nullable [] value, State state,
-                                 long version, @Nullable Duration expiresAfter) {
-        return advance(hash, key, value, state, version, null, expiresAfter);
+    protected OptionalLong assignRow(String hash, byte @Nullable [] key, byte @Nullable [] value, State state,
+                                     long version, @Nullable Duration expiresAfter) {
+        return OptionalLong.of(assign(hash, key, value, state, version, null, expiresAfter));
     }
 
     // backdated: the last microsecond (DATETIME(6)) before the given time, never earlier than the row's write time
     @Override
-    protected boolean advanceControl(byte[] key, byte[] value, long version, Instant before) {
-        return advance(Store.CONTROL_HASH, key, value, State.VALUE, version,
-                before.minusNanos(1).truncatedTo(ChronoUnit.MICROS), null);
+    protected OptionalLong assignControl(byte[] key, byte[] value, long version, Instant before) {
+        return OptionalLong.of(assign(Store.CONTROL_HASH, key, value, State.VALUE, version,
+                before.minusNanos(1).truncatedTo(ChronoUnit.MICROS), null));
     }
 
     // the write time the server's clock, or the given one (and the row's if later)
-    private boolean advance(String hash, byte @Nullable [] key, byte @Nullable [] value, State state, long version,
-                            @Nullable Instant writeTime, @Nullable Duration expiresAfter) {
-        String update = ("UPDATE %s SET k = COALESCE(?, k), v = ?, state = ?, version = ?, write_time = %s, "
-                + "expire_time = %s WHERE discriminator = ? AND id = ? AND version < ?")
-                .formatted(table, writeTime == null ? dialect.now : "GREATEST(write_time, ?)", expiryTime());
-        String insert = INSERT.formatted(table) + ROW.formatted(writeTime == null ? dialect.now : "?", expiryTime());
-        Advance row = new Advance(hash, key, value, state, version, writeTime, expiresAfter);
+    private long assign(String hash, byte @Nullable [] key, byte @Nullable [] value, State state, long version,
+                        @Nullable Instant writeTime, @Nullable Duration expiresAfter) {
+        String row = "(?, ?, ?, ?, ?, LAST_INSERT_ID(?), %s, %s)".formatted(writeTime == null ? dialect.now : "?",
+                expiryTime());
+        String sql = INSERT.formatted(table) + row + onDuplicateKeyUpdate(writeTime == null
+                        ? proposed(WRITE_TIME_COLUMN)
+                        : "GREATEST(%s.%s, %s)".formatted(table, WRITE_TIME_COLUMN, proposed(WRITE_TIME_COLUMN)),
+                "LAST_INSERT_ID(GREATEST(%s.%s + 1, %s))".formatted(table, VERSION_COLUMN, proposed(VERSION_COLUMN)));
         return run(Kind.WRITE, connection -> {
-            if (updated(connection, update, row)) {
-                return true;
-            }
-            try (PreparedStatement statement = prepare(connection, insert)) {
+            try (PreparedStatement statement = prepare(connection, sql, true)) {
                 statement.setString(1, discriminator);
                 statement.setString(2, hash);
                 bind(statement, 3, key, value, state);
@@ -1109,37 +1062,34 @@ final class JdbcStore extends PrimitiveStore {
                 }
                 bindMicros(statement, next, expiresAfter);
                 statement.executeUpdate();
-                return true;
-            } catch (SQLException e) {
-                if (!isDuplicate(e)) {
-                    throw e;
+                try (ResultSet generated = statement.getGeneratedKeys()) {
+                    if (!generated.next() || generated.getLong(1) <= 0) {
+                        throw new StoreException("Writing to " + table + " returned no version", null, true, false);
+                    }
+                    return generated.getLong(1);
                 }
-                return updated(connection, update, row);
             }
         });
     }
 
-    // an advancing write of one row, its write time null for the server's clock
-    @SuppressWarnings({"ArrayRecordComponent", "java:S6218"}) // never compared or shown, only bound to statements
-    private record Advance(String hash, byte @Nullable [] key, byte @Nullable [] value, State state, long version,
-                           @Nullable Instant writeTime, @Nullable Duration expiresAfter) {
+    // the update of an upsert (assignRow, the batch's upsert) to the proposed row, its write time and version given.
+    // ON DUPLICATE KEY UPDATE assigns left to right, each assignment seeing the ones before it: version goes last, so
+    // that it compares with the stored version. A null key keeps the row's key (a tombstone)
+    private String onDuplicateKeyUpdate(String writeTime, String version) {
+        return (rowAlias ? " AS " + rowAliasName() : "") + (" ON DUPLICATE KEY UPDATE k = COALESCE(%1$s, %2$s.k), "
+                + "v = %3$s, state = %4$s, write_time = %5$s, expire_time = %6$s, version = %7$s")
+                .formatted(proposed("k"), table, proposed("v"), proposed("state"), writeTime, proposed("expire_time"),
+                        version);
     }
 
-    private boolean updated(Connection connection, String update, Advance row) throws SQLException {
-        try (PreparedStatement statement = prepare(connection, update)) {
-            bind(statement, 1, row.key(), row.value(), row.state());
-            statement.setLong(4, row.version());
-            int next = 5;
-            Instant writeTime = row.writeTime();
-            if (writeTime != null) {
-                statement.setObject(next++, dialect.parameter(writeTime));
-            }
-            bindMicros(statement, next++, row.expiresAfter());
-            statement.setString(next++, discriminator);
-            statement.setString(next++, row.hash());
-            statement.setLong(next, row.version());
-            return statement.executeUpdate() > 0;
-        }
+    // a column of the row an upsert proposes: by the row alias where the server takes one, else by VALUES(column)
+    // (Dialect#rowAlias), so that no server runs a deprecated form
+    private String proposed(String column) {
+        return rowAlias ? rowAliasName() + "." + column : "VALUES(" + column + ")";
+    }
+
+    private String rowAliasName() {
+        return table + "_new";
     }
 
     private static boolean isDuplicate(SQLException e) {
@@ -1258,7 +1208,13 @@ final class JdbcStore extends PrimitiveStore {
     }
 
     private PreparedStatement prepare(Connection connection, String sql) throws SQLException {
-        PreparedStatement statement = connection.prepareStatement(sql);
+        return prepare(connection, sql, false);
+    }
+
+    // returnsKeys: whether the statement's generated keys are read (LAST_INSERT_ID, assign)
+    private PreparedStatement prepare(Connection connection, String sql, boolean returnsKeys) throws SQLException {
+        PreparedStatement statement = connection.prepareStatement(sql,
+                returnsKeys ? Statement.RETURN_GENERATED_KEYS : Statement.NO_GENERATED_KEYS);
         try {
             statement.setQueryTimeout(timeoutSeconds);
             return statement;

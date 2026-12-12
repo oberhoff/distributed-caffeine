@@ -27,6 +27,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 
 import static java.util.Objects.requireNonNull;
@@ -34,8 +35,10 @@ import static java.util.Objects.requireNonNull;
 /**
  * A {@link Store}, and a {@link ChangeScan} for the core to poll, built on a few primitives that nearly every store
  * offers (VISION.md, "Design study: portable store primitives", "Two levels"): a plain SQL database through JDBC, a
- * key-value or document store. An adapter implements the primitives (the abstract methods below) and has a
- * distributed cache; it may override any operation of {@link Store} with a native one later (a batch in one round
+ * key-value or document store. An adapter implements the primitives (the abstract methods below, and for advancing
+ * writes one of two pairs: {@link #advanceRow} with {@link #advanceControl}, or {@link #assignRow} with
+ * {@link #assignControl} where the store can return a version its write computed) and has a distributed
+ * cache; it may override any operation of {@link Store} with a native one later (a batch in one round
  * trip, say), one at a time. As built here: one primitive per key and operation, maintenance by scans of the cache's
  * rows without values. The {@link Store#CONTROL_HASH control row} is an ordinary row to the primitives; only
  * maintenance knows it, comparing the ages of one scan: a row at least as old as it is hidden (VISION.md,
@@ -47,7 +50,11 @@ import static java.util.Objects.requireNonNull;
  * <ol>
  *     <li><b>Versions by the core:</b> every write stores the version it is given, and a row's version only grows:
  *     an advancing write applies only over a smaller one; conditions compare the stored version with the expected one
- *     for equality (no {@code +1}, no start value).</li>
+ *     for equality (no {@code +1}, no start value). <b>Or assigned, for advancing writes only:</b> a store that can
+ *     return a version its write computed implements {@link #assignRow} and {@link #assignControl}, both, instead of
+ *     {@link #advanceRow} and {@link #advanceControl}: each such write at the larger of the stored version plus one
+ *     and the given one, never refused, the version returned in the same call. That saves the refusal, and its round
+ *     trips, where another instance's clock runs ahead or two instances write a key at once.</li>
  *     <li><b>Write time by the store:</b> every write sets the row's write time on the store's clock; a read or a
  *     scan returns every row's age measured at one instant, so that the ages of one read or scan compare like the
  *     times of the writes.</li>
@@ -74,6 +81,9 @@ import static java.util.Objects.requireNonNull;
  */
 public abstract class PrimitiveStore implements Store, ChangeScan {
 
+    // what applied answers for a write its condition refused: no version is negative
+    private static final long REFUSED = -1;
+
     /**
      * Constructs the store, for a subclass that implements the primitives.
      */
@@ -92,7 +102,8 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
     protected abstract Map<String, Row> readRows(Collection<String> hashes);
 
     /**
-     * Writes a row only if none exists or its version is smaller than the given one (the version only grows).
+     * Writes a row only if none exists or its version is smaller than the given one (the version only grows). To be
+     * implemented, with {@link #advanceControl}, unless the store assigns ({@link #assignRow}); not called then.
      *
      * @param hash    the hash
      * @param key     the key, as written; {@code null} keeps the row's key (a tombstone), or stores none for a new row
@@ -103,13 +114,16 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
      * @return whether it was written; {@code false} if the row has a version at least as large
      */
     @ForOverride
-    protected abstract boolean advanceRow(String hash, byte @Nullable [] key, byte @Nullable [] value, State state,
-                                          long version, @Nullable Duration expiresAfter);
+    protected boolean advanceRow(String hash, byte @Nullable [] key, byte @Nullable [] value, State state,
+                                 long version, @Nullable Duration expiresAfter) {
+        throw new UnsupportedOperationException("implement advanceRow, or assignRow for a store assigning versions");
+    }
 
     /**
      * Writes the {@link Store#CONTROL_HASH control row} as {@link #advanceRow} writes a value, but backdated: with the
      * write time the later of the row's current one and the last instant of the store's resolution before
-     * {@code before}, a new row with that instant ({@link Store#writeControl}).
+     * {@code before}, a new row with that instant ({@link Store#writeControl}). To be implemented with
+     * {@link #advanceRow}, unless the store assigns ({@link #assignControl}).
      *
      * @param key     the key, as written
      * @param value   the value
@@ -118,7 +132,46 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
      * @return whether it was written; {@code false} if the row has a version at least as large
      */
     @ForOverride
-    protected abstract boolean advanceControl(byte[] key, byte[] value, long version, Instant before);
+    protected boolean advanceControl(byte[] key, byte[] value, long version, Instant before) {
+        throw new UnsupportedOperationException("implement advanceControl, or assignControl for a store assigning "
+                + "versions");
+    }
+
+    /**
+     * Optional, for a store that can return a version its write computed: writes a row as {@link #advanceRow} does,
+     * but whatever the version stored, at the larger of the stored version plus one and the given one (the given one
+     * for a new row), and returns it, all in one atomic step. Never refused. Implemented together with
+     * {@link #assignControl}. The default does not assign, and {@link #advanceRow} applies the write.
+     *
+     * @param hash         the hash
+     * @param key          the key, as written; {@code null} keeps the row's key (a tombstone), or stores none for a new
+     *                     row
+     * @param value        the value, {@code null} unless the state is {@link State#VALUE}
+     * @param state        the state
+     * @param version      the version proposed
+     * @param expiresAfter the value's own maximum age, {@code null} for none
+     * @return the version the row got, or empty where the store does not assign
+     */
+    @ForOverride
+    protected OptionalLong assignRow(String hash, byte @Nullable [] key, byte @Nullable [] value, State state,
+                                     long version, @Nullable Duration expiresAfter) {
+        return OptionalLong.empty();
+    }
+
+    /**
+     * Optional, as {@link #assignRow}: writes the {@link Store#CONTROL_HASH control row} as {@link #advanceControl}
+     * does, backdated, at the version {@link #assignRow} would choose, and returns it.
+     *
+     * @param key     the key, as written
+     * @param value   the value
+     * @param version the version proposed
+     * @param before  the earliest write time that stays visible
+     * @return the version the row got, or empty where the store does not assign
+     */
+    @ForOverride
+    protected OptionalLong assignControl(byte[] key, byte[] value, long version, Instant before) {
+        return OptionalLong.empty();
+    }
 
     /**
      * Writes a row only if it still has the expected version.
@@ -236,17 +289,21 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
         List<Write> ordered = new ArrayList<>(writes);
         ordered.sort(Comparator.comparing(Write::hash));
         Set<String> conflicts = new LinkedHashSet<>();
+        Map<String, Long> assigned = new LinkedHashMap<>();
         for (int i = 0; i < ordered.size(); i++) {
             Write write = ordered.get(i);
             try {
-                if (!applied(write)) {
+                long version = applied(write);
+                if (version == REFUSED) {
                     conflicts.add(write.hash());
+                } else if (version != write.version()) {
+                    assigned.put(write.hash(), version);
                 }
             } catch (StoreException e) {
                 throw i == 0 ? e : e.afterPartlyApplied();
             }
         }
-        return WriteResult.refused(conflicts);
+        return new WriteResult(conflicts, assigned);
     }
 
     // one primitive per touch, as write loops; a touch is silent and idempotent, so a failure part way needs nothing
@@ -267,22 +324,39 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
         if (!CONTROL_HASH.equals(control.hash()) || !control.isAdvance() || control.isTombstone()) {
             throw new IllegalArgumentException("control must be an advancing value write of the control row");
         }
-        boolean applied = advanceControl(requireNonNull(control.key()), requireNonNull(control.value()),
-                control.version(), requireNonNull(before, "before cannot be null"));
+        byte[] key = requireNonNull(control.key());
+        byte[] value = requireNonNull(control.value());
+        requireNonNull(before, "before cannot be null");
+        OptionalLong assigned = assignControl(key, value, control.version(), before);
+        if (assigned.isPresent()) {
+            return assigned.getAsLong() == control.version() ? WriteResult.allApplied()
+                    : new WriteResult(Set.of(), Map.of(CONTROL_HASH, assigned.getAsLong()));
+        }
+        boolean applied = advanceControl(key, value, control.version(), before);
         return WriteResult.refused(applied ? Set.of() : Set.of(CONTROL_HASH));
     }
 
-    // one write by the primitive of its condition: false if the condition refused it
-    private boolean applied(Write write) {
+    // one write by the primitive of its condition: the version applied, REFUSED where its condition refused it. An
+    // advance assigned where the store assigns, else applied over a smaller version
+    private long applied(Write write) {
         State state = write.isTombstone() ? State.TOMBSTONE : State.VALUE;
+        boolean applied;
         if (write.isAdvance()) {
-            return advanceRow(write.hash(), write.key(), write.value(), state, write.version(), write.expiresAfter());
+            OptionalLong assigned = assignRow(write.hash(), write.key(), write.value(), state, write.version(),
+                    write.expiresAfter());
+            if (assigned.isPresent()) {
+                return assigned.getAsLong();
+            }
+            applied = advanceRow(write.hash(), write.key(), write.value(), state, write.version(),
+                    write.expiresAfter());
+        } else if (write.expectsMissing()) {
+            applied = insertRow(write.hash(), write.version(), write.key(), write.value(), state,
+                    write.expiresAfter());
+        } else {
+            applied = replaceRow(write.hash(), write.expected(), write.version(), write.key(), write.value(), state,
+                    write.expiresAfter());
         }
-        if (write.expectsMissing()) {
-            return insertRow(write.hash(), write.version(), write.key(), write.value(), state, write.expiresAfter());
-        }
-        return replaceRow(write.hash(), write.expected(), write.version(), write.key(), write.value(), state,
-                write.expiresAfter());
+        return applied ? write.version() : REFUSED;
     }
 
     // maintenance: one scan each, so that every age compares with the control row's; every change conditional on the
