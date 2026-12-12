@@ -1915,8 +1915,19 @@ final class InternalCore<K, V> {
     // an unknown outcome the keys are dropped from L1 by the caller
     private Map<String, Write> putDecided(Map<InternalKey<K>, V> values) {
         Map<String, Write> applied = new LinkedHashMap<>();
-        Map<InternalKey<K>, V> undecided = new LinkedHashMap<>(values);
         values.keySet().forEach(internalKey -> forgetAbsence(internalKey.hash()));
+        try {
+            decideAndPut(values, applied);
+        } catch (StoreException e) {
+            // a later attempt failing after an earlier one applied keys: applied in part (see advance)
+            throw applied.isEmpty() ? e : e.afterPartlyApplied();
+        }
+        return applied;
+    }
+
+    // the attempts of putDecided, each key's write applied put into applied
+    private void decideAndPut(Map<InternalKey<K>, V> values, Map<String, Write> applied) {
+        Map<InternalKey<K>, V> undecided = new LinkedHashMap<>(values);
         for (int attempt = 1; !undecided.isEmpty(); attempt++) {
             if (attempt > ADVANCE_ATTEMPTS) {
                 throw new StoreException("A write was refused " + ADVANCE_ATTEMPTS + " times, each time by a write "
@@ -1976,7 +1987,6 @@ final class InternalCore<K, V> {
             stats.add(Counter.CONFLICT, refused.size());
             undecided = refused;
         }
-        return applied;
     }
 
     // what a write decides on from a row read (read, without the maximum age for the store only, which a store's
@@ -2007,14 +2017,23 @@ final class InternalCore<K, V> {
     @SuppressWarnings("java:S4449")
     private void advance(Map<String, Write> writes, boolean put, Function<Collection<Write>, WriteResult> writing) {
         Collection<Write> remaining = new ArrayList<>(writes.values());
+        // whether an attempt applied a write: a later one failing leaves the call applied in part, its outcome unknown,
+        // so that the caller drops the keys (taken as not applied, a put without distribution kept its old copy)
+        boolean appliedAny = false;
         for (int attempt = 1; !remaining.isEmpty(); attempt++) {
             if (attempt > ADVANCE_ATTEMPTS) {
-                throw new StoreException("A write was refused " + ADVANCE_ATTEMPTS + " times, each time by a newer "
-                        + "version of the key written concurrently; it can be tried again", null, false, true);
+                StoreException exhausted = new StoreException("A write was refused " + ADVANCE_ATTEMPTS + " times, "
+                        + "each time by a newer version of the key written concurrently; it can be tried again", null,
+                        false, true);
+                throw appliedAny ? exhausted.afterPartlyApplied() : exhausted;
             }
             Collection<Write> attempted = remaining;
-            WriteResult result = put ? guard.put(() -> writing.apply(attempted))
-                    : guard.write(() -> writing.apply(attempted));
+            WriteResult result;
+            try {
+                result = put ? guard.put(() -> writing.apply(attempted)) : guard.write(() -> writing.apply(attempted));
+            } catch (StoreException e) {
+                throw appliedAny ? e.afterPartlyApplied() : e;
+            }
             // applied at the version the store reports: its own, where it assigns one (VISION.md, "Versions applied as
             // well as each store can"). Seen like a version read: an assigning store puts it above a row written ahead,
             // which this clock would otherwise learn only from its own write's message, after the write returned, and
@@ -2029,8 +2048,14 @@ final class InternalCore<K, V> {
             if (refused.isEmpty()) {
                 return;
             }
+            appliedAny |= refused.size() < attempted.size();
             stats.add(Counter.VERSION_REFUSAL, refused.size());
-            Map<String, Row> rows = readRows(refused);
+            Map<String, Row> rows;
+            try {
+                rows = readRows(refused);
+            } catch (StoreException e) {
+                throw appliedAny ? e.afterPartlyApplied() : e;
+            }
             List<Write> again = new ArrayList<>();
             for (String hash : refused) {
                 Write write = requireNonNull(writes.get(hash));
@@ -3514,7 +3539,7 @@ final class InternalCore<K, V> {
             if (stillStored(row, value)) {
                 stats.increment(Counter.REVALIDATION_KEPT);
                 value.confirm(current);
-                capToRow(internalKey, value, row);
+                capToRow(internalKey, value, row, sentAt);
                 return value;
             }
             stats.increment(Counter.REVALIDATION_DROPPED);
@@ -3613,7 +3638,7 @@ final class InternalCore<K, V> {
             if (stillStored(row, value)) {
                 stats.increment(Counter.REVALIDATION_KEPT);
                 value.confirm(confirmingEpoch);
-                capToRow(internalKey, value, row);
+                capToRow(internalKey, value, row, sentAt);
             } else {
                 stats.increment(Counter.REVALIDATION_DROPPED);
                 if (replace) {
@@ -4405,8 +4430,9 @@ final class InternalCore<K, V> {
     // a copy kept by a check, against the row just read (never late): where the copy counts on a later end than the
     // row's own, a renewal of its own the store no longer has (a failover lost the touch, and the instance hears of it
     // as a gap, whose check keeps the copy for its version), it is capped to the row's end, as a failed renewal falls
-    // back. Only a copy a read extended: any other counts from the row it was read or written as
-    private void capToRow(InternalKey<K> internalKey, InternalValue<V> value, @Nullable Row row) {
+    // back. Only a copy a read extended: any other counts from the row it was read or written as. Counted from when
+    // the read was sent, as every copy's time is: from its answer, the copy outlived the row by the read's time
+    private void capToRow(InternalKey<K> internalKey, InternalValue<V> value, @Nullable Row row, long sentAt) {
         InternalValue.Extension extension = value.extension();
         if (extension == null || row == null) {
             return;
@@ -4417,14 +4443,13 @@ final class InternalCore<K, V> {
         }
         long left = InternalExpiry.nanos(expiresAfter) - InternalExpiry.nanos(row.age().isNegative() ? Duration.ZERO
                 : row.age());
-        long now = currentTime();
         long rowEnd;
         if (left <= 0) {
-            rowEnd = now;
-        } else if (left > Long.MAX_VALUE - Math.max(0, now)) {
+            rowEnd = sentAt;
+        } else if (left > Long.MAX_VALUE - Math.max(0, sentAt)) {
             rowEnd = Long.MAX_VALUE;
         } else {
-            rowEnd = now + left;
+            rowEnd = sentAt + left;
         }
         if (rowEnd < extension.rowEnd()) {
             extension.cap(rowEnd);

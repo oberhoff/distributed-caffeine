@@ -61,9 +61,9 @@ import static java.util.Objects.requireNonNullElseGet;
  * <b>Important:</b> Expiry and eviction work differently than in a plain Caffeine cache:
  * <ul>
  *     <li><b>The store's expiry ends a value's validity everywhere.</b> It counts from the value's write to the store,
- *     one for all values or one per entry: the store stops serving the value, every instance drops its copy at the same
- *     moment, no matter when it got the copy and in every distribution mode, and the next read goes to the source.
- *     Without an expiry (the default), a value stays valid until it is overwritten or removed.</li>
+ *     one for all values or one per entry: the store stops serving the value, every instance drops its copy at about
+ *     the same moment, no matter when it got the copy and in every distribution mode, and the next read goes to the
+ *     source. Without an expiry (the default), a value stays valid until it is overwritten or removed.</li>
  *     <li><b>The store's maximum size acts on the store alone.</b> The store removes the values written longest ago,
  *     without telling the instances: their copies stay, and only an instance without a copy loads the value from the
  *     source again.</li>
