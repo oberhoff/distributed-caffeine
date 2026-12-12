@@ -362,7 +362,8 @@ public final class DistributedStats {
     /**
      * Returns the number of unconditional writes ({@code put}, {@code invalidate}) the store refused because it held a
      * newer version, written by a racing write or by an instance whose clock runs ahead; each was written again, at one
-     * more round trip. A measure of contention and clock skew.
+     * more round trip. A measure of contention and clock skew, only with a store that takes the versions the instances
+     * propose: one that assigns them refuses none, and the count stays 0.
      *
      * @return the count
      */
