@@ -348,10 +348,12 @@ deleted on GitHub drops out of its listing, so this table is the record. Kinds: 
 when rerun up to 2026-12-09; the first on the aligned matrix (2026-12-10, run 48507512360, its tests in the rerun
 after the downloads failed) failed 16 jobs, fixed or open below; the run of 2026-12-11 (48734268803, 9ae59c5) failed 1
 of 113, the second on the aligned matrix before it 22 of 112; the one after it (48771460694, d4a808f) 2 of 115, both
-the tests' own:
+the tests' own; the scheduled one of 2026-12-12 (48964856670, 2c024c4, the third review's fixes and the calm check)
+6 of 116, one test's own, every database group green:
 
 | Since 2026-11-17 | Seen | Last | Kind | Status |
 |---|---|---|---|---|
+| In-memory, every profile's group (6 jobs), `an_expiry_and_a_size_of_zero_read_every_value_from_the_store`: the asynchronous cache returned the read that had just finished | 6 | 12-12 | test model | fixed 12-12 (8859710): Caffeine sets an asynchronous value's expiry in its future's callback, so a read right after may still get it (plain Caffeine in 3,591 of 20,000 reads); the test checks synchronous caches only, the README says so. Failed in CI the night before too |
 | Redis 6.2.0 Sentinel, `with_two_primaries_every_copy_follows…` (all three libraries): the old primary never a replica again after the split | 3 | 12-11 | test isolation | fixed 12-11: that release's Sentinel lists no replica for it, known since the kill tests, which tell it to follow (`REPLICAOF`); the split's end now does too. What the test checks had passed before |
 | Redis 6 latest, the property test with an expiry renewed by reads, seed 1: the scan without an entry the reads found | 1 | 12-11 | test model | fixed 12-11: it expired between its read and the scan (its message 8 ms before the read's answer); where they differ, the scan is now compared with a second round of reads too |
 | MySQL 5.7, `a_value_the_store_refuses…` (its first write refused) | 1 | 12-11 | test timing | fixed 12-11: opening the first connection took longer than the test's pool waits (1 s), so the cache started without its store, as designed; the test now waits until it is connected |
@@ -648,10 +650,17 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   rows and writes the keys above them (`clock.beyond`), so the earlier put lands on top after all. The outcome is the
   one a store assigning versions in commit order gives (PostgreSQL, the Redis family), at a read and a write more per
   refused key: under this contention about twice the writes. Not a fault, and the rate is not stable between servers
-  or runs (how often batches overtake each other). An option if a user's load shows it: unconditional writes assigned
-  in the store on MariaDB and MySQL as well (`GREATEST` of the proposed version and one above the stored, in the
-  upsert), the refusal and its round trips gone; a change of the versioning profile (`jdbc`), so with the store
-  contract's tests and the model checking.
+  or runs (how often batches overtake each other). **Built 2026-12-12** (decided with the user): MariaDB and MySQL
+  assign their advancing writes, the larger of the stored version plus one and the proposal, so they are never
+  refused. A single write is one upsert returning its version through `LAST_INSERT_ID(expression)`, which both
+  servers report with the statement's answer and both drivers as its generated key (probed on MariaDB 10.2 and 13,
+  MySQL 5.7 and 9); a new key one statement instead of two (an `UPDATE` finding nothing, then an `INSERT`). A batch
+  upserts with `GREATEST` and reads the versions back in its transaction, two statements instead of three; the
+  checksum of 2026-12-11 is gone with the refusal it served. Conditional writes and maintenance keep the proposal.
+  `PrimitiveStore` got the optional primitives `assignRow` and `assignControl` for it, so an adapter on it chooses;
+  the proposing way stays tested on the profile `proposing` (model checking, property test, a nightly group) and the
+  reference adapter `ProposingPrimitiveStore` (the store and change scan contracts, the cache suites), the profile
+  `jdbc` models the assigning.
 - **MongoDB's batches:** `putAll` of 100 takes 14.0 ms in every run (the server's work, see above), and concurrent
   `putAll`s refuse 60–64 %: the numbers the two "MongoDB batches" options below waited for. Decided 2026-12-09:
   neither for now. The refusals are correct (the core retries a refused key as any refused write) and would end
@@ -997,7 +1006,59 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   already shares its loads through Caffeine's `AsyncCache`, see "Shared loads"). FusionCache has it as an opt-in
   distributed locker (a Redis lock), for efficiency, not correctness ("don't use the distributed stampede protection
   as a locking mechanism"; checked 2026-11-18): of 100,000 requests on 10 nodes, at most 10 loads per-node, 1 with
-  the locker;
+  the locker. **Weighed with the user 2026-12-12, on demand as an opt-in:**
+  - *What it costs:* one more round trip on every miss, contended or not (the marker before the load; today a load
+    writes once, at its end), about 0.2 to 1 ms (MongoDB's journal about 1 ms); the instances that lost wait for the
+    winner's load and its delivery (milliseconds with a feed, up to a poll interval on MariaDB and MySQL unless they
+    read the store meanwhile); a timeout for a winner that crashed or is slow, too short protecting nothing, too long
+    waiting in vain; hits cost nothing. A core mechanism of its own (several days: its interplay with `invalidateAll`,
+    versions and failovers, stale markers, model checking). It pays only for an expensive source missed by many
+    instances at once (a cold start, after `invalidateAll`, a popular key expiring everywhere); `refreshAfterWrite`
+    and the store's shared value already cover most of it (only the instances missing within the same milliseconds
+    call the source).
+  - *Without a new schema or SPI:* a marker value in the key's own row, written on "missing" with a short lifetime of
+    its own (`Write#expiring`), replaced by the value conditional on its version, expiring by itself where its writer
+    died. But a marker cannot be told from a value with certainty (values are the serializer's bytes), every reader
+    of rows would have to skip it (reads, `entries()`, the count, size pruning, `UPDATE`'s population), and older
+    versions in a rolling upgrade would take it for an unreadable value. Rows of their own under reserved hashes
+    (`#…`) collide with nothing, but maintenance never touches reserved rows, so markers of crashed writers would stay
+    for good: an SPI change.
+  - *How others do it* (checked 2026-12-12): FusionCache keeps it out of its cache store, a distributed locker of its
+    own (a lock key with a lifetime in Redis, which expires it by itself, through the DistributedLock library), always
+    an opt-in, "an optimization, not a lock"; Redis's documentation shows 4 nodes with 20 calls each for one missing
+    key reading the database 4 times without it, once with it. JetCache's `penetrationProtect` covers one JVM only,
+    as Caffeine's shared loads do here; its distributed lock (`tryLock`) serves its automatic refresh, not loads.
+  - *A state of its own for the marker* (`LOADING` beside `VALUE`, `TOMBSTONE`, `EXPIRED`; text in every store, so no
+    DDL) makes it clean, not cheap: the state is the SPI's (`State`), so every adapter writes, reads and leaves it out
+    of maintenance, scans and counts (Redis in its scripts); older versions in a rolling upgrade refuse a row of an
+    unknown state with an error rather than missing it (upgrade notes); and the mechanism itself is no schema at all:
+    the marker before every miss, the waiting with its timeout, the load's write on the marker's version (marker
+    expired, overwritten, an `invalidateAll` between), the marker hidden from every read path, the contract on every
+    adapter, model checking and failovers. Still days, the state the smallest part.
+  - *Not necessarily a round trip more, but never free:* the miss's first read could become "read, and claim where
+    missing" in one atomic call (PostgreSQL `INSERT … ON CONFLICT … RETURNING`, MongoDB `findOneAndUpdate`, a Redis
+    script; not MariaDB or MySQL, which return no row from it), two round trips per miss as today. But every miss is
+    then a write instead of a read (MongoDB's journal about 1 ms against 0.2, a commit and replication on the SQL
+    stores), and every marker a message to every instance. Any coordination across instances costs on the misses.
+  - *Without coordination,* most of a stampede is avoided already or cheaply: `refreshAfterWrite` (built) reloads
+    popular keys in the background before they expire; an early reload by chance (XFetch, probabilistic early
+    expiration: each instance reloads a key shortly before its end with a probability growing towards it, so mostly
+    one does); expiry times spread a little, so that keys written together do not end at once. These come first if
+    users ask.
+  - *If built:* as FusionCache, an optional locker the user plugs in (a Redis lock, whatever store holds the values),
+    a small extension point of the API rather than a change of the stores, an opt-in for expensive sources. It saves
+    no round trips: FusionCache's miss takes the lock, reads its store again, loads, writes and releases, and the
+    waiting nodes read again after the lock; what it gains is calls that are cheap (Redis about 0.1 to 0.3 ms against a
+    write with a commit or journal), stores left untouched (no state, no schema, no maintenance, no upgrade notes), a
+    lock that expires by itself where its holder died, and nothing paid by whoever leaves it off. Without Redis it is
+    harder: PostgreSQL's advisory locks belong to a session or a transaction, which would hold a pooled connection
+    for the whole source call.
+  - *Batches* (`getAll`, a bulk loader): FusionCache has no batch operations, so its protection is per key (checked
+    2026-12-12 through its package and issue mirrors, not its own issue list). With a locker, a batch would take one
+    lock per key (100 calls for 100 keys, or one Redis script trying them all), load the keys it holds and wait for
+    those another instance loads, as slow as the slowest of them, and take its locks in one order (by hash) so that
+    two batches overlapping do not wait for each other; nothing to copy there. The ways without coordination work
+    per key, in a batch as alone (`refreshAll` too);
 - tags: entries written with tags, and an invalidation of every entry of a tag (FusionCache's `RemoveByTag`, checked
   2026-11-18: a marker entry with the time of the call, entries created before it hidden on read, tags looked up
   lazily, untagged entries paying nothing; coherent across nodes only with its backplane). Here it would be a cut-off
@@ -1612,7 +1673,9 @@ versions and stores that cannot; stores with a global counter and stores without
    - MongoDB: assigning for a single write (`findOneAndUpdate` with a pipeline: `$max` of version + 1 and the
      proposal), conditional for `putAll` (the bulk write of step 5, one round trip);
    - Redis / Valkey (a candidate): assigning in bulk (one Lua script, the server's `TIME`);
-   - generic JDBC, DynamoDB batches: conditional; dialects with `RETURNING` / `OUTPUT` may assign later.
+   - MariaDB and MySQL: assigning for advances since 2026-12-12 (`LAST_INSERT_ID(expression)` for a single write, a
+     read in the batch's transaction for several), conditional for the conditional writes;
+   - an adapter on `PrimitiveStore` without `assignRow`, DynamoDB batches: conditional.
 5. **A global counter is a way to assign, not a dimension of the SPI.** It helps only inside the write (an extra round
    trip to draw it costs more than a refusal). Its cheapest form is the server's clock in the version format, taken
    into the maximum of an assigning write. It adds two guarantees the instances' clocks cannot give: the edge of a
@@ -7714,8 +7777,12 @@ MariaDB and MySQL: servers, replication, compatibility), which starts its store 
 shared per-JVM databases before, stopped only by a shutdown hook, ran next to the containers of single test classes).
 
 - **Images:** each major version's first release and its latest tag, from MongoDB `4.4.0` and PostgreSQL `9.6.5` (9.6.0
-  to 9.6.4 crash in their `gosu`, built with a Go runtime of 2016) to `mongo:9` and `postgres:18`. With
-  `-DrunsOnGitHub=true` only the latest image of each store runs, every topology of it.
+  to 9.6.4 crash in their `gosu`, built with a Go runtime of 2016) to `mongo:9` and `postgres:19`. With
+  `-DrunsOnGitHub=true` only the latest image of each store runs, every topology of it. A major's latest is its
+  floating tag (`postgres:19`, `redis:8`, `valkey/valkey:9`), which follows each release of that major, so only a new
+  major needs new entries. Dragonfly and Kvrocks publish no such tag, only exact versions and `latest`, so their
+  newest major runs on `latest`; when their next major comes out, the last release of the previous one is pinned in
+  its place (decided 2026-12-12).
 - **MongoDB topologies:** single-node replica set; three-node replica set (fixed host ports, members announced as
   `memberN:port` and resolved to localhost, member 0 preferred, elections and catch-up shortened to 2 s); the same
   with an arbiter; a sharded cluster (config server, two shards writing a no-op every second, router); a single node
@@ -7858,7 +7925,7 @@ fails there first.
 | A change is delivered about as soon as it is committed | an idle shard holding up a sharded cluster's change stream | the delay measured by the no-op interval (`MongoShardedDelayExperimentTest`) | MongoDB (2026-12-10): up to 15 s before MongoDB 9 on its defaults, documented |
 | The store executor runs every task it is given | a bounded one refusing while it is full; no thread left for another | an executor refusing on demand (`InternalBackgroundFailureTest`) | yes (2026-12-11): keys hung, heartbeat and polls ended; refused tasks now run on a thread of their own |
 | One read has one time | a read sent in several statements, each with the time the server runs it at | a pause before the second statement (`JdbcRetryTest`) | MariaDB and MySQL (2026-12-11): a value `invalidateAll` had removed was visible again; every age is now measured at the first statement's time, as on Redis; PostgreSQL and MongoDB read in one statement |
-| A version belongs to one write | two instances that drew the same node bits (one pair in 1,024) proposing in the same millisecond | the same versions given by the test (`JdbcRetryTest`, Lincheck with two instances) | yes: the core compares the content at an equal version, and since 2026-12-11 the MariaDB and MySQL batch too, by its checksum |
+| A version belongs to one write | two instances that drew the same node bits (one pair in 1,024) proposing in the same millisecond | the same versions given by the test (`JdbcRetryTest`, Lincheck with two instances) | yes: the core compares the content at an equal version; MariaDB and MySQL assign their advances since 2026-12-12, each its own version under the row's lock (a checksum told them apart the day before) |
 | What a statement chose is what it changes | a write between PostgreSQL's choosing of rows and its changing them (READ COMMITTED checks the conditions again on the new row, only those of the changing part) | the write held open while the pruning waits for it (`PostgresAdapterTest`) | yes (2026-12-11): size pruning deleted the new value; it now deletes at the version chosen, as MongoDB, or takes the rows' locks while choosing, as expiry |
 | What fails fails with an exception | an `Error`: the heap full for a moment, a value nested too deeply for a serializer, a class missing | errors thrown by the store, a serializer and while a change is applied (`InternalBackgroundFailureTest`) | yes (2026-12-11): the background loops ended, the rest of a batch was lost; now a failure like any other |
 | Nothing is lost between a feed's loss and the resume that follows | the feed lost again while it is being resumed | a loss reported during `resume()` (`InternalBackgroundFailureTest`) | yes (2026-12-11): the resume's gap covered it up, the cache `SYNCHRONIZED` on a dead feed; the attempt now counts as failed |
@@ -7894,7 +7961,7 @@ and with a scan only (polled).
 | Dimension                                 | Values                                                                       | Found in                                                                      |
 |-------------------------------------------|------------------------------------------------------------------------------|-------------------------------------------------------------------------------|
 | Applying an advance                       | conditional / assigning, chosen per call (single, batch)                     | all; MongoDB mixes (single assigning, bulk conditional)                       |
-| Floor of a new row                        | the proposal / a sequence of its own / the store's time in the core's format | generic JDBC / PostgreSQL / MongoDB, Redis                                    |
+| Floor of a new row                        | the proposal / a sequence of its own / the store's time in the core's format | MariaDB, MySQL / PostgreSQL / MongoDB, Redis                                  |
 | Batch                                     | atomic / per row, partly failing                                             | PostgreSQL / MongoDB's unordered bulk write                                   |
 | Version-conditioned write on a purged row | nothing / a tombstone                                                        | MongoDB (step 5)                                                              |
 | Store clock                               | resolution (micro- or milliseconds), stepping back by up to an amount        | PostgreSQL µs, MongoDB ms; NTP                                                |
@@ -8165,8 +8232,9 @@ What follows for the plan:
   hard to consume), `etcd` (row on refusal, a logical clock only, snapshot reads, no loss, watch until compaction).
   Dragonfly fits `redis` (only `EVAL`, no Functions; keys declared; `disable-atomicity` must stay off); KeyDB too,
   but only with one master, and it has not been released since 2023.
-- **MySQL and MariaDB differ in assigning** (checked 2026-10-29): MySQL has no `RETURNING` (`LAST_INSERT_ID(expr)`
-  returns one value per statement) and no sequence, so `mysql` stays conditional; MariaDB has `INSERT … RETURNING`,
+- **MySQL and MariaDB differ in assigning** (checked 2026-10-29; since 2026-12-12 both assign their advances through
+  `LAST_INSERT_ID(expr)`, one value per statement, a batch reading its versions back): MySQL has no `RETURNING` and no
+  sequence; MariaDB has `INSERT … RETURNING`,
   multi-row and syntactically with `ON DUPLICATE KEY UPDATE` (whether the updated values come back is not stated),
   `UPDATE … RETURNING` only from 13.0 (single-table), and sequences, so `mariadb` could assign from 13.0 and stays
   conditional below, as our JDBC store is now. Both: `NOW(6)` in microseconds (a wall clock), one snapshot per
