@@ -20,6 +20,7 @@ import com.mongodb.ReadConcern;
 import com.mongodb.ReadPreference;
 import com.mongodb.WriteConcern;
 import com.mongodb.client.ClientSession;
+import com.mongodb.client.FindIterable;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
@@ -58,7 +59,9 @@ import java.util.function.IntConsumer;
  * {@code _id} to the whole of it: read concern majority, {@code $in} over the key and the control document, a causally
  * consistent session per read (its operation time advanced to the latest seen), and the projection computing each
  * document's age and expiry from {@code $$NOW}. Keys absent but the control document, as the baseline's "store reads,
- * threads rising" reads them; on one thread (p50, p99) and on 8 (reads/s), the variants alternating in rounds.
+ * threads rising" reads them; on one thread (p50, p99) and on 8 (reads/s), the variants alternating in rounds. Also a
+ * lookup by {@code _id} alone, with and without a projection, and each shape's query plan: from MongoDB 8 on only the
+ * lookup by {@code _id} alone takes the server's fast path ({@code EXPRESS_IXSCAN}).
  * <p>
  * Not run by default, only with {@code -Dexperiments=true}; run with
  * {@code mvn test -Dtest=MongoReadPathExperimentTest -Dexperiments=true}.
@@ -114,6 +117,20 @@ class MongoReadPathExperimentTest {
                         .first());
                 variants.put("+ read concern majority", i -> sink = majority.find(Filters.eq("_id", absent()))
                         .first());
+                variants.put("eq, majority, causal session, no projection", i -> {
+                    try (ClientSession session = client.startSession(CAUSAL)) {
+                        advance(session, latest);
+                        sink = majority.find(session, Filters.eq("_id", absent())).first();
+                        latest.set(session.getOperationTime());
+                    }
+                });
+                variants.put("eq, majority, causal session, inclusion and $$NOW", i -> {
+                    try (ClientSession session = client.startSession(CAUSAL)) {
+                        advance(session, latest);
+                        sink = majority.find(session, Filters.eq("_id", absent())).projection(NOW_ONLY).first();
+                        latest.set(session.getOperationTime());
+                    }
+                });
                 variants.put("+ $in over the key and the control document", i -> {
                     for (BsonDocument document : majority.find(Filters.in("_id", absent(), CONTROL)).batchSize(3)) {
                         sink = document;
@@ -166,6 +183,17 @@ class MongoReadPathExperimentTest {
                     }
                 });
 
+                // the server's plan of each shape: whether it takes the fast path for a lookup by _id
+                for (Map.Entry<String, FindIterable<BsonDocument>> shape : Map.of(
+                        "eq", majority.find(Filters.eq("_id", absent())),
+                        "eq + projection", majority.find(Filters.eq("_id", absent())).projection(NOW_ONLY),
+                        "in", majority.find(Filters.in("_id", absent(), CONTROL)),
+                        "in + projection", majority.find(Filters.in("_id", absent(), CONTROL)).projection(PROJECTION))
+                        .entrySet()) {
+                    Document plan = shape.getValue().explain().get("queryPlanner", Document.class);
+                    System.out.println("Plan on " + image + ", " + shape.getKey() + ": "
+                            + plan.get("winningPlan", Document.class).toJson());
+                }
                 Map<String, List<String>> results = new LinkedHashMap<>();
                 variants.keySet().forEach(name -> results.put(name, new ArrayList<>()));
                 for (int round = 0; round < ROUNDS; round++) {

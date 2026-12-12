@@ -48,6 +48,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
@@ -175,8 +176,19 @@ class InternalBackgroundFailureTest {
         }
         refuse.set(0);
         int before = beats.get();
-        environment.advance(Duration.ofMinutes(5));
+        advanceUntil(() -> beats.get() > before, Duration.ofMinutes(5));
         assertThat(beats.get()).isGreaterThan(before);
+    }
+
+    // A task the executor refused runs on a thread of its own (InternalExecutors#accepting), a real one outside the
+    // simulated time: advanced in one jump, the time passed before that thread had scheduled the next run, which then
+    // came only after the jump (seen 2026-12-12 under load, never alone). So in steps of a second, each giving the
+    // real threads a moment, until the condition holds or the time is up
+    private void advanceUntil(BooleanSupplier condition, Duration within) {
+        for (long seconds = 0; seconds < within.toSeconds() && !condition.getAsBoolean(); seconds++) {
+            pause(1);
+            environment.advance(Duration.ofSeconds(1));
+        }
     }
 
     @Test
@@ -193,7 +205,8 @@ class InternalBackgroundFailureTest {
         }
         refuse.set(0);
         writer.put("k", "new");
-        environment.advance(Duration.ofMinutes(10));
+        // until the old copy is gone: dropped by the write's message, or replaced
+        advanceUntil(() -> !"old".equals(holder.policy().getIfPresentQuietly("k")), Duration.ofMinutes(10));
         assertThat(holder.getIfPresent("k")).as(String.valueOf(holder.distributedPolicy().synchronizationState()))
                 .isEqualTo("new");
     }
