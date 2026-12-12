@@ -34,6 +34,10 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
 import java.util.List;
+import java.util.Set;
+import java.util.Map;
+import io.github.oberhoff.distributedcaffeine.testing.TestHashes;
+import io.github.oberhoff.distributedcaffeine.spi.Row;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
@@ -204,6 +208,52 @@ class InternalRetryTest {
         AtomicInteger read = new AtomicInteger();
         assertThatThrownBy(() -> GUARD.retrying(failing(read, bug), Operation.READ))
                 .isInstanceOfSatisfying(StoreException.class, e -> assertThat(e.isOutcomeUnknown()).isFalse());
+    }
+
+    // a putAll whose first attempt applied one key and found the other's version taken, its second attempt failing:
+    // applied in part, so the keys are dropped here. Taken as not applied, this instance kept serving its old copy of
+    // the key applied, without distribution until that copy expired
+    @Test
+    void a_putAll_failing_after_a_part_of_it_was_applied_drops_its_keys() {
+        AtomicInteger step = new AtomicInteger();
+        Adapter<String, String> adapter = settings -> new InternalCoreTest.DelegatingStore(
+                database.openStore("cache")) {
+            @Override
+            public WriteResult write(Collection<Write> writes) {
+                if (step.get() == 1 && writes.size() == 2) {
+                    step.set(2);
+                    String a = TestHashes.of("a").toHex();
+                    Write applied = writes.stream().filter(write -> write.hash().equals(a)).findFirst().orElseThrow();
+                    super.write(List.of(applied));
+                    return WriteResult.refused(Set.of(TestHashes.of("b").toHex()));
+                }
+                return super.write(writes);
+            }
+
+            @Override
+            public Map<String, Row> read(Collection<String> hashes, Duration maxAge) {
+                if (step.get() == 2) {
+                    throw failed;
+                }
+                return super.read(hashes, maxAge);
+            }
+        };
+        DistributedCache<String, String> cache = DistributedCaffeine.newBuilder(adapter)
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withHashProvider((key, hasher) -> TestHashes.of(key))
+                .withDistributionMode(DistributionMode.NONE)
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG))
+                .build();
+        closeables.add(cache);
+        cache.put("a", "old");
+        step.set(1);
+
+        assertThatThrownBy(() -> cache.putAll(Map.of("a", "new", "b", "new")))
+                .isInstanceOfSatisfying(StoreException.class, e -> assertThat(e.isOutcomeUnknown()).isTrue());
+        step.set(0);
+
+        assertThat(cache.getIfPresent("a")).as("the value applied, not the old copy").isEqualTo("new");
     }
 
     // through a cache

@@ -21,6 +21,7 @@ import io.github.oberhoff.distributedcaffeine.spi.Change;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.spi.Touch;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
@@ -33,7 +34,10 @@ import org.junit.jupiter.api.Timeout;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
+import io.github.oberhoff.distributedcaffeine.testing.TestHashes;
+import io.github.oberhoff.distributedcaffeine.spi.Row;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
@@ -307,6 +311,68 @@ class InternalBackgroundFailureTest {
         assertThat(resumes).as("the second resume delivers").hasValue(2);
         assertThat(cache.distributedPolicy().synchronizationState()).isEqualTo(SynchronizationState.SYNCHRONIZED);
         assertThat(cache.distributedStats().silenceCount()).as("one silence, however many attempts").isEqualTo(1);
+    }
+
+    // a copy a read extended, whose row the store holds with an earlier end (a failover lost the renewal), is capped to
+    // that end by the check after the gap: counted from when the check's read was sent, not from its answer, which
+    // came seconds later here, or the copy outlived its row by that long. Its renewal failing meanwhile, as the store
+    // does not answer it, so that none raises it again
+    @Test
+    void a_copy_capped_to_its_row_ends_with_the_row_however_long_the_read_took() {
+        InMemoryDatabase database = database(StoreProfile.POSTGRESQL);
+        AtomicBoolean slowAndShorter = new AtomicBoolean();
+        AtomicBoolean renewalsFail = new AtomicBoolean();
+        List<ChangeListener> listeners = new ArrayList<>();
+        DistributedCache<String, String> cache = DistributedCaffeine.<String, String>newBuilder(settings ->
+                        new InternalCoreTest.DelegatingStore(database.openStore("cache")) {
+                            @Override
+                            public ChangeSubscription subscribe(ChangeListener listener) {
+                                listeners.add(listener);
+                                return super.subscribe(listener);
+                            }
+
+                            @Override
+                            public int touch(Collection<Touch> touches) {
+                                if (renewalsFail.get()) {
+                                    throw new StoreException("no answer", null, false, true);
+                                }
+                                return super.touch(touches);
+                            }
+
+                            @Override
+                            public Map<String, Row> read(Collection<String> hashes, Duration maxAge) {
+                                Map<String, Row> rows = new LinkedHashMap<>(super.read(hashes, maxAge));
+                                Row row = rows.get(TestHashes.of("k").toHex());
+                                if (row != null && slowAndShorter.getAndSet(false)) {
+                                    environment.advance(Duration.ofSeconds(5)); // the answer takes 5 s
+                                    rows.put(row.hash(), new Row(row.hash(), row.key(), row.value(), row.state(),
+                                            row.version(), row.age(), row.age().plus(Duration.ofSeconds(20))));
+                                }
+                                return rows;
+                            }
+                        })
+                .withSerializers(s -> s.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withHashProvider((key, hasher) -> TestHashes.of(key))
+                .withStore(store -> store.expireEverywhereAfter(DistributedExpiry.accessing((key, value) ->
+                        Duration.ofSeconds(60))).withExecutor(Runnable::run))
+                .withCaffeine(caffeine -> caffeine.executor(Runnable::run).ticker(environment::nanoTime).recordStats())
+                .withEnvironment(environment).build();
+        closeables.add(cache);
+        cache.put("k", "v");
+        environment.advance(Duration.ofSeconds(10));
+        assertThat(cache.getIfPresent("k")).as("read: the copy extended to 60 s from now").isEqualTo("v");
+
+        slowAndShorter.set(true);
+        renewalsFail.set(true);
+        listeners.get(0).onGap(); // checked: the row ends 20 s from the check's read, which takes 5 s
+        assertThat(slowAndShorter).as("checked").isFalse();
+
+        environment.advance(Duration.ofSeconds(17)); // 22 s after the read was sent, 2 s after the row's end
+        long reads = cache.distributedStats().storeReadCount();
+        cache.getIfPresent("k");
+        assertThat(cache.distributedStats().storeReadCount()).as("the copy ended with its row: read from the store")
+                .isGreaterThan(reads);
     }
 
     @Test
