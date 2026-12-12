@@ -48,8 +48,8 @@ How the operations use the two levels:
 **Important:** Expiry and eviction work differently than in a plain Caffeine cache:
 
 * **The store's expiry ends a value's validity everywhere.** It counts from the value's write to the store, one for all
-  values or one per entry: the store stops serving the value, every instance drops its copy at the same moment, no
-  matter when it got the copy and in every distribution mode, and the next read goes to the source. Without an expiry
+  values or one per entry: the store stops serving the value, every instance drops its copy at about the same moment,
+  no matter when it got the copy and in every distribution mode, and the next read goes to the source. Without an expiry
   (the default), a value stays valid until it is overwritten or removed.
 * **The store's maximum size acts on the store alone.** The store removes the values written longest ago, without
   telling the instances: their copies stay, and only an instance without a copy loads the value from the source again.
@@ -477,9 +477,9 @@ Which setting serves which goal; the rest can stay at their defaults:
 value in the store again. The store's `expireEverywhereAfter(...)` does: the store serves the value no longer after its
 time, and every instance drops its copy then.
 
-² Set both: `maximumSize(0)` alone evicts a copy only shortly after it was stored, and under load many reads still get
-it; `expireAfterWrite(Duration.ZERO)` alone keeps expired copies in memory for a while. Reads of one key at the same
-time on one instance still share one read of the store.
+² Both are needed: the expiry keeps copies from being served, the size removes them from memory at once instead of at
+Caffeine's next cleanup. Simultaneous reads of a key on one instance still share one read of the store, and an
+asynchronous cache may return a read that just finished.
 
 ### Integrations
 
@@ -610,7 +610,8 @@ optional, like the drivers; each integration's details say what it covers and wh
   serializers run side by side, they may replace each other's values in turn. `asMap().containsKey(key)` checks only
   whether a value exists, so it answers `true` for an unreadable one.
 * **Text values:** stored as UTF-8, so a write of text holding a lone surrogate (half of a character) fails.
-* **Clocks:** keep them synchronized (NTP). Correctness does not depend on them, but a clock running ahead costs writes
+* **Clocks:** keep them synchronized (NTP). Correctness does not depend on the instances' clocks; only with a store
+  that takes the versions the instances propose, one running ahead makes other instances' writes of the same keys take
   one more round trip (`versionRefusalCount`, `clockAheadCount`).
 * **Health checks:** keep the store and the cache's state out of liveness checks. A store outage is what `DEGRADED`
   is for: running instances ride it out, and instances restarted meanwhile start without the store.
