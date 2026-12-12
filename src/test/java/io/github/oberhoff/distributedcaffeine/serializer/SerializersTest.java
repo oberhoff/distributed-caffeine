@@ -15,7 +15,6 @@
  */
 package io.github.oberhoff.distributedcaffeine.serializer;
 
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 import tools.jackson.core.type.TypeReference;
 
@@ -33,7 +32,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * @author Andreas Oberhoff
  */
-@NullMarked
 class SerializersTest {
 
     record Order(String id, List<String> items) implements Serializable {

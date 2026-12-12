@@ -30,7 +30,6 @@ import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.LogCapture;
 import io.lettuce.core.RedisClient;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 
 import javax.sql.DataSource;
@@ -46,7 +45,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 class AdapterNameTest {
 
     // a data source the adapters keep but never call while built

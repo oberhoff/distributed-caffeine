@@ -32,7 +32,6 @@ import io.lettuce.core.StreamMessage;
 import io.lettuce.core.XAddArgs;
 import io.lettuce.core.XTrimArgs;
 import io.lettuce.core.cluster.api.sync.RedisClusterCommands;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -58,7 +57,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @Timeout(120)
 @SuppressWarnings("resource") // every cache and store a test opens is closed after it (@AfterEach)
 abstract class RedisFeedTests {

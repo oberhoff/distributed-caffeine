@@ -17,7 +17,6 @@ package io.github.oberhoff.distributedcaffeine.adapter.jdbc;
 
 import io.github.oberhoff.distributedcaffeine.spi.ChangeScanContractTest;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
-import org.jspecify.annotations.NullMarked;
 
 /**
  * The change scan contract on the plain JDBC adapter over MariaDB: the generic store built from its primitives, a fresh
@@ -25,7 +24,6 @@ import org.jspecify.annotations.NullMarked;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 abstract class JdbcChangeScanContractTest extends ChangeScanContractTest {
 
     @Override

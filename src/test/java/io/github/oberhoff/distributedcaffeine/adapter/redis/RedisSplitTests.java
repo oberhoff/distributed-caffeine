@@ -26,7 +26,6 @@ import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.testing.TestHashes;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -48,7 +47,6 @@ import static org.junit.jupiter.api.Assumptions.assumeFalse;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @Timeout(300)
 abstract class RedisSplitTests {
 

@@ -18,7 +18,6 @@ package io.github.oberhoff.distributedcaffeine.adapter.postgresql;
 import io.github.oberhoff.distributedcaffeine.CacheBackend;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
-import org.jspecify.annotations.NullMarked;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 
@@ -28,7 +27,6 @@ import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 public final class PostgresCacheBackend implements CacheBackend {
 
     private final PostgresTestDatabase database = PostgresTestDatabase.get();

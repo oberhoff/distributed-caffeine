@@ -34,7 +34,6 @@ import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.testing.FailoverLoad;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
@@ -76,7 +75,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @Timeout(300)
 abstract class MongoFailoverTest {
 

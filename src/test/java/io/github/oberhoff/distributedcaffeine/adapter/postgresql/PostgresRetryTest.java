@@ -23,7 +23,6 @@ import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 
 import javax.sql.DataSource;
@@ -53,7 +52,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 abstract class PostgresRetryTest {
 
     private static final Duration LONG = Duration.ofHours(1);

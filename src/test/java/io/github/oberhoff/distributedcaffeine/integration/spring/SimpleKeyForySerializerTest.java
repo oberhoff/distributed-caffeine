@@ -16,7 +16,6 @@
 package io.github.oberhoff.distributedcaffeine.integration.spring;
 
 import io.github.oberhoff.distributedcaffeine.serializer.ForySerializer;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.springframework.cache.interceptor.SimpleKey;
@@ -33,7 +32,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 class SimpleKeyForySerializerTest {
 
     private static final SimpleKeyForySerializer SERIALIZER = new SimpleKeyForySerializer();

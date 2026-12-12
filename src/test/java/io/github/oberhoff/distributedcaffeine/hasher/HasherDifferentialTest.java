@@ -20,7 +20,6 @@ import com.dynatrace.hash4j.hashing.HashSink;
 import com.dynatrace.hash4j.hashing.HashStream128;
 import com.dynatrace.hash4j.hashing.HashValue128;
 import com.dynatrace.hash4j.hashing.Hashing;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 
@@ -53,7 +52,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 class HasherDifferentialTest {
 
     // per build; the nightly runs 100,000 (-Dhasher.sequences=100000)

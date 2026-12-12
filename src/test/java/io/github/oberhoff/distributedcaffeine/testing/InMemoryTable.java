@@ -305,6 +305,9 @@ final class InMemoryTable {
     // backdated: the write time of a backdated control row, else null (the clock's)
     private WriteResult write(Collection<Write> writes, @Nullable Long backdated) {
         boolean assigns = database.profile().assigns(writes.size());
+        // conditional writes assigned too, unless only advances are (MariaDB, MySQL)
+        boolean assignsConditions = assigns
+                && database.profile().versioning() != StoreProfile.Versioning.ASSIGNING_ADVANCES;
         // a batch failing part way (InMemoryDatabase#failNextWritesPartly): where the store writes row by row, the
         // first half applies, the rest does not; otherwise nothing does
         boolean partly = writes.size() > 1 && database.faults.takePartialFailure();
@@ -347,7 +350,8 @@ final class InMemoryTable {
                     }
                     continue;
                 }
-                long version = assigns ? assign(current, write.version()) : write.version();
+                long version = (write.isAdvance() ? assigns : assignsConditions) ? assign(current, write.version())
+                        : write.version();
                 if (version != write.version()) {
                     assigned.put(write.hash(), version);
                 }
@@ -409,6 +413,9 @@ final class InMemoryTable {
     // store's time in the core's format, the floor; the proposal bounded to a minute ahead of it, so that no instance's
     // clock far ahead carries the key's versions with it)
     private long assign(@Nullable StoredRow current, long proposed) {
+        if (database.profile().versioning() == StoreProfile.Versioning.ASSIGNING_ADVANCES) {
+            return current == null ? proposed : Math.max(current.version + 1, proposed);
+        }
         long sequence = database.nextSequence();
         if (database.profile().versioning() == StoreProfile.Versioning.ASSIGNING_OWN) {
             return current == null ? sequence : current.version + 1;
@@ -432,7 +439,8 @@ final class InMemoryTable {
                 StoredRow current = rows.get(hash);
                 // an assigning store assigns every expiry too, the given version a proposal (or nothing, in a domain
                 // of the store's own); a conditional one expires only below it
-                boolean assigning = database.profile().versioning() != StoreProfile.Versioning.CONDITIONAL;
+                boolean assigning = database.profile().versioning() != StoreProfile.Versioning.CONDITIONAL
+                        && database.profile().versioning() != StoreProfile.Versioning.ASSIGNING_ADVANCES;
                 if (maintained(hash) && current.state == State.VALUE && !hidden(current)
                         && !current.live(maxAge, now) && (assigning || current.version < version)) {
                     long expired = assigning ? assign(current, version) : version;

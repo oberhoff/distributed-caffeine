@@ -17,7 +17,6 @@ package io.github.oberhoff.distributedcaffeine.hasher;
 
 import com.dynatrace.hash4j.hashing.HashValue128;
 import com.dynatrace.hash4j.hashing.Hashing;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -40,7 +39,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 class Xxh3VectorsTest {
 
     private static final long PRIME32 = 2654435761L;

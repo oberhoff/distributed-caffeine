@@ -22,7 +22,6 @@ import io.github.oberhoff.distributedcaffeine.testing.Awaiting;
 import io.github.oberhoff.distributedcaffeine.testing.Calm;
 import io.github.oberhoff.distributedcaffeine.testing.PausedContainers;
 import io.github.oberhoff.distributedcaffeine.testing.TestHashes;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -52,7 +51,6 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @Timeout(600)
 @SuppressWarnings("resource") // every cache and outage a test opens is closed after it (@AfterEach)
 public abstract class AdapterOutageTest {

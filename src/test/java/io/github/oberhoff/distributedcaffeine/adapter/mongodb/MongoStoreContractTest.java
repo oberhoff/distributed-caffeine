@@ -19,7 +19,6 @@ import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreContractTest;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
-import org.jspecify.annotations.NullMarked;
 
 /**
  * The storage contract on MongoDB, on the image and topology of the enclosing {@link MongoIntegrationTest} class:
@@ -29,7 +28,6 @@ import org.jspecify.annotations.NullMarked;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 abstract class MongoStoreContractTest extends StoreContractTest {
 
     @Override

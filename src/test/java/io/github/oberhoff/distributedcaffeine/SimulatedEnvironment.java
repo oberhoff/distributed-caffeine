@@ -16,7 +16,6 @@
 package io.github.oberhoff.distributedcaffeine;
 
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
@@ -37,7 +36,6 @@ import java.util.concurrent.TimeUnit;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 final class SimulatedEnvironment implements InternalEnvironment {
 
     // 2026-11-03T00:00:00Z: a fixed wall clock, so that versions repeat with the seed

@@ -29,7 +29,6 @@ import io.lettuce.core.codec.StringCodec;
 import io.lettuce.core.output.StatusOutput;
 import io.lettuce.core.protocol.CommandArgs;
 import io.lettuce.core.protocol.CommandType;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assumptions;
@@ -61,7 +60,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @SuppressWarnings("resource") // the server is the enclosing image's; the clients are closed after the tests
 abstract class RedisAclTests {

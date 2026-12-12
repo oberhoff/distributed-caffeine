@@ -15,7 +15,6 @@
  */
 package io.github.oberhoff.distributedcaffeine.adapter.jdbc;
 
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Nested;
 
 /**
@@ -24,7 +23,6 @@ import org.junit.jupiter.api.Nested;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 abstract class JdbcReplicationTests {
 
     private final String image;

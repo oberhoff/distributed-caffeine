@@ -24,7 +24,6 @@ import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -50,7 +49,6 @@ import java.util.concurrent.locks.LockSupport;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @EnabledIfSystemProperty(named = "experiments", matches = "true")
 @Timeout(600)
 @SuppressWarnings("java:S2699") // an experiment reports what it measures
@@ -69,7 +67,7 @@ class HotKeyPutExperimentTest {
     }
 
     private static void measure(long latencyMicros) throws Exception {
-        InMemoryDatabase database = new InMemoryDatabase(StoreProfile.JDBC);
+        InMemoryDatabase database = new InMemoryDatabase(StoreProfile.PROPOSING);
         List<DistributedCache<String, String>> caches = new ArrayList<>();
         for (int index = 0; index < INSTANCES; index++) {
             Adapter<String, String> adapter = settings -> new Slow(database.openStore("cache"), latencyMicros);

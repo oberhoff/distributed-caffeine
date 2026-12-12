@@ -20,7 +20,6 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
 import org.bson.Document;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
@@ -54,7 +53,6 @@ import static java.util.Objects.requireNonNull;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 final class MongoTestDatabase implements AutoCloseable {
 
     // the idle shards' no-op interval of a sharded cluster, where an experiment asks for another than the tests'

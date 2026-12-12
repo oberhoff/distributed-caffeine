@@ -22,7 +22,6 @@ import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreContractTest;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
-import org.jspecify.annotations.NullMarked;
 
 /**
  * The storage contract on PostgreSQL, on the image and topology of the enclosing {@link PostgresIntegrationTest}
@@ -31,7 +30,6 @@ import org.jspecify.annotations.NullMarked;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 abstract class PostgresStoreContractTest extends StoreContractTest {
 
     @Override

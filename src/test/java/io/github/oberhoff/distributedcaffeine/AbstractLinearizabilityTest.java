@@ -19,6 +19,7 @@ import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.ShardedScenarios;
+import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
 import io.github.oberhoff.distributedcaffeine.testing.TestHashes;
 import org.jetbrains.lincheck.Lincheck;
 import org.jetbrains.lincheck.LincheckSettings;
@@ -28,7 +29,6 @@ import org.jetbrains.lincheck.datastructures.IntGen;
 import org.jetbrains.lincheck.datastructures.Operation;
 import org.jetbrains.lincheck.datastructures.Param;
 import org.jetbrains.lincheck.datastructures.Validate;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
@@ -47,7 +47,6 @@ import java.util.Map;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @Param(name = "key", gen = IntGen.class, conf = "1:3")
 @Param(name = "value", gen = IntGen.class, conf = "1:3")
 @SuppressWarnings("unused") // the operations and the model's methods are called by Lincheck, through reflection
@@ -66,7 +65,9 @@ public abstract class AbstractLinearizabilityTest {
     @SuppressWarnings("StaticAssignmentInConstructor") // Lincheck owns the instances: only so is the last one closed
     protected AbstractLinearizabilityTest() {
         closePrevious();
-        InMemoryDatabase database = new InMemoryDatabase();
+        // a store applying the versions the core proposes: its refusals are where the interleavings of the advances
+        // show (the equal versions of two instances were found so)
+        InMemoryDatabase database = new InMemoryDatabase(StoreProfile.PROPOSING);
         Adapter<String, String> adapter = settings -> database.openStore("cache");
         cache = DistributedCaffeine.newBuilder(adapter)
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())

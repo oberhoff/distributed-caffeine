@@ -15,7 +15,6 @@
  */
 package io.github.oberhoff.distributedcaffeine.spi;
 
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
@@ -42,7 +41,6 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @SuppressWarnings("resource") // every store a test opens is closed after it (@AfterEach)
 public abstract class StoreContractTest extends AbstractContractTest {
 

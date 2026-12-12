@@ -22,7 +22,6 @@ import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryStore;
 import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -60,7 +59,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @Timeout(60)
 @SuppressWarnings("resource") // every cache a test opens is closed after it (@AfterEach)
 class InternalStoreProfileTest {
@@ -230,7 +228,7 @@ class InternalStoreProfileTest {
     // dimension 3: a batch applied in part
 
     static Stream<StoreProfile> perRowBatches() {
-        return Stream.of(StoreProfile.JDBC.with(StoreProfile.Changes.FEED), StoreProfile.MONGODB);
+        return Stream.of(StoreProfile.PROPOSING.with(StoreProfile.Changes.FEED), StoreProfile.MONGODB);
     }
 
     // a putAll or an invalidateAll of keys failing after part of it applied: every key's outcome unknown, and every
@@ -396,7 +394,7 @@ class InternalStoreProfileTest {
     @ParameterizedTest
     @EnumSource(value = Tombstone.class)
     void a_load_conditioned_on_a_purged_row_is_refused_and_loads_again(Tombstone tombstone) {
-        InMemoryDatabase database = new InMemoryDatabase(StoreProfile.JDBC.with(StoreProfile.Changes.FEED)
+        InMemoryDatabase database = new InMemoryDatabase(StoreProfile.PROPOSING.with(StoreProfile.Changes.FEED)
                 .withTombstoneOnPurgedRow(tombstone == Tombstone.LEFT));
         DistributedCache<String, String> cache = cache(database);
         cache.invalidate("k"); // a tombstone the load reads and conditions its write on
@@ -419,7 +417,7 @@ class InternalStoreProfileTest {
 
     static Stream<StoreProfile> evicting() {
         return Stream.of(StoreProfile.REDIS_HOSTILE, StoreProfile.POSTGRESQL, StoreProfile.MONGODB,
-                StoreProfile.JDBC.with(StoreProfile.Changes.FEED));
+                StoreProfile.PROPOSING.with(StoreProfile.Changes.FEED));
     }
 
     // a holder may keep a value the store forgot (no newer write exists); a write after the eviction starts the row
@@ -451,7 +449,7 @@ class InternalStoreProfileTest {
     // write; the holder asks the store and takes what it holds now
     @Test
     void a_write_after_an_eviction_below_the_held_version_reaches_the_holder() {
-        InMemoryDatabase database = new InMemoryDatabase(StoreProfile.JDBC.with(StoreProfile.Changes.FEED));
+        InMemoryDatabase database = new InMemoryDatabase(StoreProfile.PROPOSING.with(StoreProfile.Changes.FEED));
         DistributedCache<String, String> writer = cache(database);
         DistributedCache<String, String> holder = cache(database);
         writer.put("k", "v1");

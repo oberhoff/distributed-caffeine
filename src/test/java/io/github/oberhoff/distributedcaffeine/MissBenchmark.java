@@ -18,7 +18,6 @@ package io.github.oberhoff.distributedcaffeine;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 import java.lang.reflect.InvocationTargetException;
@@ -40,7 +39,6 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 public final class MissBenchmark {
 
     private static final Duration LONG = Duration.ofHours(1);

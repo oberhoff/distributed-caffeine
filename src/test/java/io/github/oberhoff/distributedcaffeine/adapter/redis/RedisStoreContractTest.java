@@ -21,7 +21,6 @@ import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
 import io.lettuce.core.cluster.api.sync.RedisClusterCommands;
-import org.jspecify.annotations.NullMarked;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -32,7 +31,6 @@ import java.util.List;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 abstract class RedisStoreContractTest extends StoreContractTest {
 
     // the tests' own commands on the server or cluster of the enclosing image

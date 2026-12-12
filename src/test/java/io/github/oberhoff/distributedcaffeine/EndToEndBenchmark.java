@@ -19,7 +19,6 @@ import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 import java.lang.reflect.InvocationTargetException;
@@ -56,7 +55,6 @@ import java.util.function.Supplier;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 public final class EndToEndBenchmark {
 
     private static final Duration LONG = Duration.ofHours(1);

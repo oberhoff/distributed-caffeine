@@ -40,7 +40,6 @@ import io.lettuce.core.protocol.CommandArgs;
 import io.lettuce.core.protocol.ProtocolKeyword;
 import io.lettuce.core.resource.ClientResources;
 import io.lettuce.core.resource.MappingSocketAddressResolver;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.redisson.Redisson;
 import org.redisson.api.RedissonClient;
@@ -85,7 +84,6 @@ import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 final class RedisCluster implements RedisTopology, AutoCloseable {
 
     enum Kind {

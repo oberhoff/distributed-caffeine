@@ -19,7 +19,6 @@ import io.github.oberhoff.distributedcaffeine.hasher.Hash;
 import io.github.oberhoff.distributedcaffeine.hasher.HashProvider;
 import io.github.oberhoff.distributedcaffeine.hasher.Hashable;
 import io.github.oberhoff.distributedcaffeine.hasher.Hasher;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -40,7 +39,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * @author Andreas Oberhoff
  */
-@NullMarked
 class InternalKeyTest {
 
     private final InternalHasher<Object> hasher = new InternalHasher<>(null);

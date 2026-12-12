@@ -27,7 +27,6 @@ import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
 import io.lettuce.core.KillArgs;
 import io.lettuce.core.api.sync.RedisCommands;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -51,7 +50,6 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @Timeout(60)
 @SuppressWarnings("resource") // every store and subscription a test opens is closed after it (@AfterEach)
 abstract class RedisStoreTests {

@@ -27,7 +27,6 @@ import com.mongodb.client.MongoDatabase;
 import com.mongodb.spi.dns.InetAddressResolver;
 import io.github.oberhoff.distributedcaffeine.testing.Ports;
 import org.bson.Document;
-import org.jspecify.annotations.NullMarked;
 import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
@@ -53,7 +52,6 @@ import static java.util.stream.Collectors.joining;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 final class MongoReplicaSet implements AutoCloseable {
 
     private static final Duration HEALTHY = Duration.ofMinutes(2);

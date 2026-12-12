@@ -27,7 +27,6 @@ import io.github.oberhoff.distributedcaffeine.testing.Ports;
 import io.github.oberhoff.distributedcaffeine.testing.TestHashes;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.api.StatefulRedisConnection;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -56,7 +55,6 @@ import static org.junit.jupiter.api.Assumptions.assumeFalse;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @Timeout(300)
 abstract class RedisRestartTests {
 

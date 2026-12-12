@@ -22,7 +22,6 @@ import io.github.oberhoff.distributedcaffeine.testing.SilencingProxy;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.sync.RedisCommands;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -50,7 +49,6 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @Timeout(120)
 @SuppressWarnings("resource") // every session, reader, client and proxy a test opens is closed after it (@AfterEach)
 abstract class RedisBindingTests {

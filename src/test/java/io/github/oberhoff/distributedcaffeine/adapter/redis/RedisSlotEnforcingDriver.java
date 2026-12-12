@@ -15,7 +15,6 @@
  */
 package io.github.oberhoff.distributedcaffeine.adapter.redis;
 
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
@@ -32,7 +31,6 @@ import java.util.concurrent.atomic.AtomicInteger;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 final class RedisSlotEnforcingDriver extends RedisDriver {
 
     private final RedisDriver inner;

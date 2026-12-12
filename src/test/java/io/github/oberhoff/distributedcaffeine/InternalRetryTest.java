@@ -18,12 +18,13 @@ package io.github.oberhoff.distributedcaffeine;
 import io.github.oberhoff.distributedcaffeine.InternalStoreGuard.Operation;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
+import io.github.oberhoff.distributedcaffeine.spi.Row;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
-import org.jspecify.annotations.NullMarked;
+import io.github.oberhoff.distributedcaffeine.testing.TestHashes;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -34,10 +35,8 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
 import java.util.List;
-import java.util.Set;
 import java.util.Map;
-import io.github.oberhoff.distributedcaffeine.testing.TestHashes;
-import io.github.oberhoff.distributedcaffeine.spi.Row;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
@@ -52,7 +51,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @Timeout(30)
 @SuppressWarnings("resource") // every cache a test opens is closed after it (@AfterEach)
 class InternalRetryTest {
@@ -395,9 +393,10 @@ class InternalRetryTest {
         assertThat(requireNonNull(cache.distributedPolicy().store().get("k")).value()).isEqualTo("ab");
     }
 
-    // a store applying the versions the core proposes (as MariaDB/MySQL), whatever profile the suite runs under
+    // a store applying the versions the core proposes (an adapter on PrimitiveStore by default), whatever profile the
+    // suite runs under
     private static InMemoryDatabase proposing() {
-        return new InMemoryDatabase(StoreProfile.JDBC);
+        return new InMemoryDatabase(StoreProfile.PROPOSING);
     }
 
     private static String sum(String a, String b) {

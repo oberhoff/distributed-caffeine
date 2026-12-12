@@ -19,7 +19,6 @@ import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 import java.lang.reflect.InvocationTargetException;
@@ -44,7 +43,6 @@ import java.util.concurrent.TimeoutException;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 public final class StoreDeadlineBenchmark {
 
     private static final Duration DEADLINE = Duration.ofSeconds(30);

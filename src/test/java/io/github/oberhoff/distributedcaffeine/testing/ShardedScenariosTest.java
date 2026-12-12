@@ -21,7 +21,6 @@ import io.github.oberhoff.distributedcaffeine.InternalLinearizabilityTwoInstance
 import org.jetbrains.lincheck.LincheckSettings;
 import org.jetbrains.lincheck.datastructures.ParameterGenerator;
 import org.jetbrains.lincheck.scenario.ConcurrentTestStructure;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -37,7 +36,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 class ShardedScenariosTest {
 
     private static final int ITERATIONS = 10;

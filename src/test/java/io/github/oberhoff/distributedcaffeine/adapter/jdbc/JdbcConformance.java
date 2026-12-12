@@ -18,7 +18,6 @@ package io.github.oberhoff.distributedcaffeine.adapter.jdbc;
 import com.zaxxer.hikari.HikariDataSource;
 import io.github.oberhoff.distributedcaffeine.AdapterConformanceTest.AdapterConformance;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
-import org.jspecify.annotations.NullMarked;
 import org.mariadb.jdbc.MariaDbDataSource;
 
 import java.net.InetSocketAddress;
@@ -34,7 +33,6 @@ import java.util.List;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 final class JdbcConformance implements AdapterConformance {
 
     private final String table = JdbcTestDatabase.freshTable();

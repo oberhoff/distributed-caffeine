@@ -19,7 +19,6 @@ import io.github.oberhoff.distributedcaffeine.CacheBackend;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
-import org.jspecify.annotations.NullMarked;
 
 import java.time.Duration;
 
@@ -31,7 +30,6 @@ import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 public final class MongoCacheBackend implements CacheBackend {
 
     private static final String DATABASE = "suite";

@@ -19,7 +19,6 @@ import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.testing.SilencingProxy;
-import org.jspecify.annotations.NullMarked;
 import org.testcontainers.containers.JdbcDatabaseContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.mariadb.MariaDBContainer;
@@ -32,6 +31,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -46,7 +46,6 @@ import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 final class JdbcReplication implements AutoCloseable {
 
     private static final Duration SETTLING = Duration.ofSeconds(60);
@@ -84,12 +83,18 @@ final class JdbcReplication implements AutoCloseable {
         JdbcDatabaseContainer<?> node = mariadb
                 ? new MariaDBContainer(image).withUrlParam("sslMode", "disable") : new MySQLContainer(image);
         node.withNetwork(network).withNetworkAliases(alias);
-        if (mariadb) {
-            node.withCommand("--server-id=" + serverId, "--log-bin=binlog");
-        } else {
-            node.withCommand("--server-id=" + serverId, "--log-bin=binlog", "--gtid-mode=ON",
-                    "--enforce-gtid-consistency=ON");
+        List<String> command = new ArrayList<>(List.of("--server-id=" + serverId, "--log-bin=binlog"));
+        if (!mariadb) {
+            command.addAll(List.of("--gtid-mode=ON", "--enforce-gtid-consistency=ON"));
         }
+        // the binary log's format where a run names one (jdbc.binlog.format): the servers' default is row-based on
+        // MySQL and mixed on MariaDB, and STATEMENT replays each statement on the replica, LAST_INSERT_ID(expression)
+        // of the assigning upsert included (JdbcStore#assignRow)
+        String format = System.getProperty("jdbc.binlog.format");
+        if (format != null) {
+            command.add("--binlog-format=" + format);
+        }
+        node.withCommand(command.toArray(String[]::new));
         return node;
     }
 

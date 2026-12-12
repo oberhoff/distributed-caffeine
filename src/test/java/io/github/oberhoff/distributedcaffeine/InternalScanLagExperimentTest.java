@@ -18,7 +18,6 @@ package io.github.oberhoff.distributedcaffeine;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
@@ -34,7 +33,6 @@ import java.util.concurrent.locks.LockSupport;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @EnabledIfSystemProperty(named = "experiments", matches = "true")
 // every cache is closed at the end of its round; an experiment reports what it measures
 @SuppressWarnings({"resource", "java:S2699"})

@@ -17,7 +17,6 @@ package io.github.oberhoff.distributedcaffeine;
 
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
-import org.jspecify.annotations.NullMarked;
 
 import java.util.Random;
 import java.util.function.Consumer;
@@ -28,7 +27,6 @@ import java.util.function.Consumer;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 public interface PropertyBackend extends AutoCloseable {
 
     /**

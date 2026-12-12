@@ -16,14 +16,12 @@
 package io.github.oberhoff.distributedcaffeine.adapter.mongodb;
 
 import io.github.oberhoff.distributedcaffeine.spi.ChangeFeedContractTest;
-import org.jspecify.annotations.NullMarked;
 
 /**
  * The change feed contract on MongoDB's change streams, on the fixture of the {@link MongoStoreContractTest}.
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 abstract class MongoChangeFeedContractTest extends ChangeFeedContractTest {
 
     @Override

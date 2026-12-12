@@ -15,7 +15,6 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -33,7 +32,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 class ArchitectureTest {
 
     private static final Path SOURCES = Path.of("src/main/java/io/github/oberhoff/distributedcaffeine");

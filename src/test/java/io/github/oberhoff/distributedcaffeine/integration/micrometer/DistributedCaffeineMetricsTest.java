@@ -29,7 +29,6 @@ import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -57,7 +56,6 @@ import static org.assertj.core.api.Assertions.within;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @Timeout(30)
 class DistributedCaffeineMetricsTest {
 

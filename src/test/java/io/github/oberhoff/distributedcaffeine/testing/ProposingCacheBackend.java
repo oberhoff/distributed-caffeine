@@ -22,7 +22,6 @@ import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Assumptions;
 
 import java.time.Duration;
@@ -40,7 +39,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 public final class ProposingCacheBackend implements CacheBackend {
 
     private final ProposingPrimitiveStore.Table table = new ProposingPrimitiveStore.Table();

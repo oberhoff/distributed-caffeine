@@ -24,7 +24,6 @@ import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.LogCapture;
 import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
@@ -50,7 +49,6 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @Timeout(30)
 @SuppressWarnings("resource") // every cache and store a test opens is closed after it (@AfterEach)
 class InternalStatsTest {
@@ -91,11 +89,6 @@ class InternalStatsTest {
     private <C extends AutoCloseable> C track(C closeable) {
         closeables.add(closeable);
         return closeable;
-    }
-
-    // a store numbering its own versions: no proposal, and so no clock, reaches its rows
-    private boolean ownVersions() {
-        return database.profile().versioning() == StoreProfile.Versioning.ASSIGNING_OWN;
     }
 
     // a row written by an instance whose clock runs ahead, at the given version: in a batch, which a store assigning
@@ -197,8 +190,12 @@ class InternalStatsTest {
 
     @Test
     void an_assigning_store_takes_a_proposal_at_most_a_minute_ahead_of_its_time() {
-        Assumptions.assumeTrue(database.profile().assigns(1) && !ownVersions(),
-                "a store assigning single writes in the core's domain");
+        // MariaDB and MySQL (ASSIGNING_ADVANCES) assign above the proposal without a bound by their time, as they did
+        // when they applied it as proposed
+        StoreProfile.Versioning versioning = database.profile().versioning();
+        Assumptions.assumeTrue(versioning == StoreProfile.Versioning.ASSIGNING_SHARED
+                        || versioning == StoreProfile.Versioning.MIXED,
+                "a store assigning single writes in the core's domain, bounded by its time");
         long farAhead = new InternalVersion().fresh() + (TimeUnit.DAYS.toMillis(365) << 20);
         Write write = Write.tombstone(hash("k"), farAhead);
 

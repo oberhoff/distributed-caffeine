@@ -20,7 +20,6 @@ import io.github.oberhoff.distributedcaffeine.MissBenchmark;
 import io.github.oberhoff.distributedcaffeine.StoreDeadlineBenchmark;
 import io.github.oberhoff.distributedcaffeine.experiments.ManyCachesExperiment;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -32,7 +31,6 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @EnabledIfSystemProperty(named = "experiments", matches = "true")
 @Timeout(1_800)
 @SuppressWarnings("java:S2699") // an experiment reports what it measures, it asserts nothing

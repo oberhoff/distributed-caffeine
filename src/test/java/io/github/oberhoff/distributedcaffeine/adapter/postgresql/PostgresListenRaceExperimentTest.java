@@ -15,7 +15,6 @@
  */
 package io.github.oberhoff.distributedcaffeine.adapter.postgresql;
 
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.postgresql.PGConnection;
@@ -42,7 +41,6 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @EnabledIfSystemProperty(named = "experiments", matches = "true")
 // an experiment reports what it measures, over a fixed time per round
 @SuppressWarnings({"SqlNoDataSourceInspection", "SqlSourceToSinkFlow", "java:S2699", "java:S2925"})

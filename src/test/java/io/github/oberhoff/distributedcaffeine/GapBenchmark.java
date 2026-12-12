@@ -23,7 +23,6 @@ import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.testing.Awaiting;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 import java.io.IOException;
@@ -60,7 +59,6 @@ import java.util.function.BooleanSupplier;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @SuppressWarnings("JavaPrintToLogpoint") // a benchmark prints its table
 public final class GapBenchmark {
 

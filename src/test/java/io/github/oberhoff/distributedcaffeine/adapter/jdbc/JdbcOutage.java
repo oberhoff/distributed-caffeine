@@ -20,7 +20,6 @@ import io.github.oberhoff.distributedcaffeine.AdapterOutageTest.Interruption;
 import io.github.oberhoff.distributedcaffeine.AdapterOutageTest.Outage;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.testing.PausedContainers;
-import org.jspecify.annotations.NullMarked;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -38,7 +37,6 @@ import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 final class JdbcOutage implements Outage {
 
     private static final Duration BACK = Duration.ofMinutes(1);

@@ -22,19 +22,17 @@ import io.github.oberhoff.distributedcaffeine.RefillBenchmark;
 import io.github.oberhoff.distributedcaffeine.StoreDeadlineBenchmark;
 import io.github.oberhoff.distributedcaffeine.experiments.ManyCachesExperiment;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
 /**
- * The end-to-end benchmark (see {@link EndToEndBenchmark}) on PostgreSQL 18, a single server in a container. Run
+ * The end-to-end benchmark (see {@link EndToEndBenchmark}) on PostgreSQL 19, a single server in a container. Run
  * with {@code -Dexperiments=true}.
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @EnabledIfSystemProperty(named = "experiments", matches = "true")
 @Timeout(1_800)
 @SuppressWarnings("java:S2699") // an experiment reports what it measures, it asserts nothing
@@ -42,42 +40,42 @@ class PostgresBenchmarkExperimentTest {
 
     @Test
     void measures_the_operations_end_to_end() throws Exception {
-        try (PostgresTestDatabase ignored = PostgresTestDatabase.start("postgres:18", PostgresTopology.SINGLE_SERVER);
+        try (PostgresTestDatabase ignored = PostgresTestDatabase.start("postgres:19", PostgresTopology.SINGLE_SERVER);
              PostgresCacheBackend backend = new PostgresCacheBackend()) {
-            EndToEndBenchmark.run("PostgreSQL 18 (single server, local container)", backend);
+            EndToEndBenchmark.run("PostgreSQL 19 (single server, local container)", backend);
         }
     }
 
     @Test
     void measures_a_deadline_for_store_calls() throws Exception {
-        try (PostgresTestDatabase ignored = PostgresTestDatabase.start("postgres:18", PostgresTopology.SINGLE_SERVER)) {
-            StoreDeadlineBenchmark.run("PostgreSQL 18 (single server, local container)", PostgresCacheBackend::new);
+        try (PostgresTestDatabase ignored = PostgresTestDatabase.start("postgres:19", PostgresTopology.SINGLE_SERVER)) {
+            StoreDeadlineBenchmark.run("PostgreSQL 19 (single server, local container)", PostgresCacheBackend::new);
         }
     }
 
     @Test
     void measures_a_refill_while_serving() throws Exception {
-        try (PostgresTestDatabase ignored = PostgresTestDatabase.start("postgres:18", PostgresTopology.SINGLE_SERVER);
+        try (PostgresTestDatabase ignored = PostgresTestDatabase.start("postgres:19", PostgresTopology.SINGLE_SERVER);
              PostgresCacheBackend backend = new PostgresCacheBackend()) {
-            RefillBenchmark.run("PostgreSQL 18 (single server, local container)", backend, 3, 10_000, 100_000);
-            RefillBenchmark.run("PostgreSQL 18 (single server, local container)", backend, 1_024, 10_000,
+            RefillBenchmark.run("PostgreSQL 19 (single server, local container)", backend, 3, 10_000, 100_000);
+            RefillBenchmark.run("PostgreSQL 19 (single server, local container)", backend, 1_024, 10_000,
                     100_000);
         }
     }
 
     @Test
     void measures_catching_up_after_a_gap() {
-        try (PostgresTestDatabase ignored = PostgresTestDatabase.start("postgres:18", PostgresTopology.SINGLE_SERVER);
+        try (PostgresTestDatabase ignored = PostgresTestDatabase.start("postgres:19", PostgresTopology.SINGLE_SERVER);
              PostgresCacheBackend backend = new PostgresCacheBackend()) {
-            GapBenchmark.run("PostgreSQL 18 (single server, local container)", backend, 1_024, 10_000, 100_000);
+            GapBenchmark.run("PostgreSQL 19 (single server, local container)", backend, 1_024, 10_000, 100_000);
         }
     }
 
     @Test
     void measures_a_miss_split_into_its_parts() {
-        try (PostgresTestDatabase ignored = PostgresTestDatabase.start("postgres:18", PostgresTopology.SINGLE_SERVER);
+        try (PostgresTestDatabase ignored = PostgresTestDatabase.start("postgres:19", PostgresTopology.SINGLE_SERVER);
              PostgresCacheBackend backend = new PostgresCacheBackend()) {
-            MissBenchmark.run("PostgreSQL 18 (single server, local container)", backend);
+            MissBenchmark.run("PostgreSQL 19 (single server, local container)", backend);
         }
     }
 
@@ -86,9 +84,9 @@ class PostgresBenchmarkExperimentTest {
     @Tag(ManyCachesExperiment.TAG)
     void measures_many_caches_on_one_store() throws Exception {
         try (PostgresTestDatabase database =
-                PostgresTestDatabase.start("postgres:18", PostgresTopology.SINGLE_SERVER)) {
+                PostgresTestDatabase.start("postgres:19", PostgresTopology.SINGLE_SERVER)) {
             String table = PostgresTestDatabase.freshTable();
-            ManyCachesExperiment.run("PostgreSQL 18 (single server, local container)",
+            ManyCachesExperiment.run("PostgreSQL 19 (single server, local container)",
                     new ManyCachesExperiment.Backend() {
                         @Override
                         public Adapter<String, String> adapter(String discriminator) {

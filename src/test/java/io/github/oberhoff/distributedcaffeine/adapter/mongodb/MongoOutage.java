@@ -20,7 +20,6 @@ import io.github.oberhoff.distributedcaffeine.AdapterOutageTest.Interruption;
 import io.github.oberhoff.distributedcaffeine.AdapterOutageTest.Outage;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.testing.PausedContainers;
-import org.jspecify.annotations.NullMarked;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -34,7 +33,6 @@ import java.util.List;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 final class MongoOutage implements Outage {
 
     private final MongoTestDatabase database = MongoTestDatabase.get();

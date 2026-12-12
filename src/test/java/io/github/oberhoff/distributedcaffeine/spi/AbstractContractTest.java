@@ -15,7 +15,6 @@
  */
 package io.github.oberhoff.distributedcaffeine.spi;
 
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -43,7 +42,6 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @SuppressWarnings("resource") // every cache and store a test opens is closed after it (@AfterEach)
 public abstract class AbstractContractTest {
 
@@ -141,7 +139,7 @@ public abstract class AbstractContractTest {
     // no limit to what one maintenance call changes
     protected static final int ALL = Integer.MAX_VALUE;
 
-    @SuppressWarnings("NotNullFieldNotInitialized") // set before each test (@BeforeEach), the way JUnit sets up
+    // set before each test (@BeforeEach), the way JUnit sets up
     protected Fixture fixture;
     private final List<Store> stores = new ArrayList<>();
 

@@ -21,7 +21,6 @@ import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Assumptions;
 
@@ -33,7 +32,6 @@ import java.time.Duration;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 public interface CacheBackend extends AutoCloseable {
 
     /**

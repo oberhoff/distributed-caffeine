@@ -17,7 +17,6 @@ package io.github.oberhoff.distributedcaffeine.adapter.postgresql;
 
 import io.github.oberhoff.distributedcaffeine.testing.Suite.Kind;
 import io.github.oberhoff.distributedcaffeine.testing.Topology;
-import org.jspecify.annotations.NullMarked;
 
 import java.util.EnumSet;
 import java.util.Set;
@@ -27,7 +26,6 @@ import java.util.Set;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 enum PostgresTopology implements Topology {
 
     SINGLE_SERVER,

@@ -19,7 +19,6 @@ import com.github.dockerjava.api.model.Ulimit;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.api.StatefulRedisConnection;
-import org.jspecify.annotations.NullMarked;
 import org.redisson.Redisson;
 import org.redisson.api.RedissonClient;
 import org.redisson.config.Config;
@@ -39,7 +38,6 @@ import static java.util.Objects.requireNonNull;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 final class RedisTestServer implements AutoCloseable {
 
     private static final AtomicInteger NAMES = new AtomicInteger();

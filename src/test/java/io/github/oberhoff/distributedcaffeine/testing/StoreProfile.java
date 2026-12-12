@@ -57,9 +57,15 @@ public record StoreProfile(String name, Versioning versioning, Changes changes, 
     public enum Versioning {
         /**
          * At the proposed version, only above the stored one (an advance) or under its condition; refused otherwise.
-         * Generic JDBC, DynamoDB batches.
+         * An adapter on {@code PrimitiveStore} by default, DynamoDB batches.
          */
         CONDITIONAL,
+        /**
+         * An advance assigned, the larger of the stored version plus one and the proposal (the proposal for a new row),
+         * never refused; a conditional write and maintenance at the proposal, as {@link #CONDITIONAL}. MariaDB and
+         * MySQL ({@code PrimitiveStore#assignRow} through {@code LAST_INSERT_ID}).
+         */
+        ASSIGNING_ADVANCES,
         /**
          * Every write applied by assigning, in a domain of the store's own: a new row at the next value of a sequence
          * drawn by every write, an existing one at its version plus one; the proposal ignored. Conditions on a missing
@@ -153,9 +159,19 @@ public record StoreProfile(String name, Versioning versioning, Changes changes, 
     }
 
     /**
-     * Generic JDBC: conditional writes at the proposed versions, polled through its scan.
+     * MariaDB and MySQL: advances assigned above the stored version and the proposal, conditional writes at the
+     * proposed versions, polled through its scan. The default.
      */
-    public static final StoreProfile JDBC = new StoreProfile("jdbc", Versioning.CONDITIONAL, Changes.SCAN,
+    public static final StoreProfile JDBC = new StoreProfile("jdbc", Versioning.ASSIGNING_ADVANCES, Changes.SCAN,
+            Clock.MICROS, stepBack(Clock.MICROS), true, Batch.PER_ROW, false, false, false, false);
+
+    /**
+     * A store applying every version as proposed, polled through its scan: an adapter on {@code PrimitiveStore}
+     * without assigning, as MariaDB and MySQL were until 2026-12-12; none shipped applies every write so, but the
+     * core's handling of refused advances stays tested on it (the model checking, the property test, a nightly group,
+     * and {@code ProposingPrimitiveStoreTests}).
+     */
+    public static final StoreProfile PROPOSING = new StoreProfile("proposing", Versioning.CONDITIONAL, Changes.SCAN,
             Clock.MICROS, stepBack(Clock.MICROS), true, Batch.PER_ROW, false, false, false, false);
 
     /**
@@ -216,7 +232,7 @@ public record StoreProfile(String name, Versioning versioning, Changes changes, 
      * @return the names
      */
     public static List<String> names() {
-        return List.of(JDBC.name(), POSTGRESQL.name(), MONGODB.name(), REDIS.name(), REDIS_HOSTILE.name(),
+        return List.of(JDBC.name(), PROPOSING.name(), POSTGRESQL.name(), MONGODB.name(), REDIS.name(), REDIS_HOSTILE.name(),
                 POSTGRESQL_STEPPING.name());
     }
 
@@ -230,6 +246,7 @@ public record StoreProfile(String name, Versioning versioning, Changes changes, 
         String name = profileName.toLowerCase(Locale.ROOT);
         return switch (name) {
             case "jdbc" -> JDBC;
+            case "proposing" -> PROPOSING;
             case "postgresql" -> POSTGRESQL;
             case "mongodb" -> MONGODB;
             case "redis" -> REDIS;
@@ -289,7 +306,7 @@ public record StoreProfile(String name, Versioning versioning, Changes changes, 
     public boolean assigns(int batchSize) {
         return switch (versioning) {
             case CONDITIONAL -> false;
-            case ASSIGNING_OWN, ASSIGNING_SHARED -> true;
+            case ASSIGNING_ADVANCES, ASSIGNING_OWN, ASSIGNING_SHARED -> true;
             case MIXED -> batchSize == 1;
         };
     }

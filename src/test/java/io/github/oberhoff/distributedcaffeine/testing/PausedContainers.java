@@ -16,7 +16,6 @@
 package io.github.oberhoff.distributedcaffeine.testing;
 
 import com.github.dockerjava.api.DockerClient;
-import org.jspecify.annotations.NullMarked;
 import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.GenericContainer;
 
@@ -33,7 +32,6 @@ import java.util.List;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 public final class PausedContainers implements AutoCloseable {
 
     private final DockerClient docker = DockerClientFactory.instance().client();

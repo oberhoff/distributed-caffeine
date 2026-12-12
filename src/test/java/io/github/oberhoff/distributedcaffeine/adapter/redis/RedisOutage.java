@@ -20,7 +20,6 @@ import io.github.oberhoff.distributedcaffeine.AdapterOutageTest.Outage;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.testing.PausedContainers;
 import io.github.oberhoff.distributedcaffeine.testing.TestHashes;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.testcontainers.containers.GenericContainer;
 
@@ -43,7 +42,6 @@ import java.util.function.Supplier;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 final class RedisOutage implements Outage {
 
     /**

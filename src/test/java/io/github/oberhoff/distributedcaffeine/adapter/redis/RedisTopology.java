@@ -15,8 +15,6 @@
  */
 package io.github.oberhoff.distributedcaffeine.adapter.redis;
 
-import org.jspecify.annotations.NullMarked;
-
 /**
  * Replicated servers whose primary can be changed on demand ({@link RedisSentinel}, {@link RedisCluster}), for the
  * failover tests. Each method is about the primary holding the given key and its replica: in a cluster, the shard
@@ -24,7 +22,6 @@ import org.jspecify.annotations.NullMarked;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 interface RedisTopology {
 
     /**

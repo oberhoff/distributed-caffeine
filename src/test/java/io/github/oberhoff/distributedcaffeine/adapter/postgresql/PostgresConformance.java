@@ -19,7 +19,6 @@ import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import io.github.oberhoff.distributedcaffeine.AdapterConformanceTest.AdapterConformance;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
-import org.jspecify.annotations.NullMarked;
 import org.postgresql.ds.PGSimpleDataSource;
 
 import java.net.InetSocketAddress;
@@ -31,7 +30,6 @@ import java.util.List;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 final class PostgresConformance implements AdapterConformance {
 
     private static final String SCHEMA = "conformance";

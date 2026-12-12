@@ -19,7 +19,6 @@ import io.github.oberhoff.distributedcaffeine.AdapterConformanceTest.AdapterConf
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.redisson.Redisson;
 import org.redisson.config.Config;
@@ -38,7 +37,6 @@ import java.util.function.Supplier;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 final class RedisConformance implements AdapterConformance {
 
     private final RedisTestServer server;

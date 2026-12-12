@@ -24,7 +24,6 @@ import com.mongodb.client.model.Updates;
 import io.github.oberhoff.distributedcaffeine.AdapterConformanceTest.AdapterConformance;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import org.bson.Document;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 import java.net.InetSocketAddress;
@@ -36,7 +35,6 @@ import java.util.List;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 final class MongoConformance implements AdapterConformance {
 
     private static final String DATABASE = "conformance";

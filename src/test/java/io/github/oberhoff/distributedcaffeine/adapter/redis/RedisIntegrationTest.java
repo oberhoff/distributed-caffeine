@@ -15,7 +15,6 @@
  */
 package io.github.oberhoff.distributedcaffeine.adapter.redis;
 
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.condition.DisabledIfSystemProperty;
@@ -42,7 +41,6 @@ import static io.github.oberhoff.distributedcaffeine.testing.Topology.Tests.RUNS
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 class RedisIntegrationTest {
 
 
@@ -324,32 +322,35 @@ class RedisIntegrationTest {
         }
     }
 
+    // Kvrocks publishes no floating major tag (no "2"), only exact versions and "latest", so "latest" stands in for
+    // "2 latest" and follows every 2.x release as "redis:8" does. Once Kvrocks 3 is out, pin the last 2.x here and add
+    // Kvrocks 3 entries on "latest"
     @Nested
-    @DisplayName("Kvrocks 2 latest (2.17.0)")
+    @DisplayName("Kvrocks 2 latest")
     class Kvrocks_2_latest extends RedisServerTests {
 
         Kvrocks_2_latest() {
-            super("apache/kvrocks:2.17.0");
+            super("apache/kvrocks:latest");
         }
     }
 
     @Nested
-    @DisplayName("Kvrocks 2 latest (2.17.0, Primary, Replica and Sentinel)")
+    @DisplayName("Kvrocks 2 latest (Primary, Replica and Sentinel)")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
     class Kvrocks_2_latest__Sentinel extends RedisSentinelTests {
 
         Kvrocks_2_latest__Sentinel() {
-            super("apache/kvrocks:2.17.0");
+            super("apache/kvrocks:latest");
         }
     }
 
     @Nested
-    @DisplayName("Kvrocks 2 latest (2.17.0, Cluster)")
+    @DisplayName("Kvrocks 2 latest (Cluster)")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
     class Kvrocks_2_latest__Cluster extends RedisClusterTests {
 
         Kvrocks_2_latest__Cluster() {
-            super("apache/kvrocks:2.17.0", RedisCluster.Kind.KVROCKS);
+            super("apache/kvrocks:latest", RedisCluster.Kind.KVROCKS);
         }
     }
 
@@ -413,42 +414,45 @@ class RedisIntegrationTest {
         }
     }
 
+    // Dragonfly publishes no floating major tag (no "v2"), only exact versions and "latest", so "latest" stands in for
+    // "2 latest" and follows every 2.x release as "redis:8" does. Once Dragonfly 3 is out, pin the last 2.x here and
+    // add Dragonfly 3 entries on "latest"
     @Nested
-    @DisplayName("Dragonfly 2 latest (2.0.2)")
+    @DisplayName("Dragonfly 2 latest")
     class Dragonfly_2_latest extends RedisServerTests {
 
         Dragonfly_2_latest() {
-            super("docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.2");
+            super("docker.dragonflydb.io/dragonflydb/dragonfly:latest");
         }
     }
 
     @Nested
-    @DisplayName("Dragonfly 2 latest (2.0.2, --lock_on_hashtags)")
+    @DisplayName("Dragonfly 2 latest (--lock_on_hashtags)")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
     class Dragonfly_2_latest__LockOnHashtags extends RedisServerTests {
 
         Dragonfly_2_latest__LockOnHashtags() {
-            super("docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.2", "--lock_on_hashtags");
+            super("docker.dragonflydb.io/dragonflydb/dragonfly:latest", "--lock_on_hashtags");
         }
     }
 
     @Nested
-    @DisplayName("Dragonfly 2 latest (2.0.2, Cluster)")
+    @DisplayName("Dragonfly 2 latest (Cluster)")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
     class Dragonfly_2_latest__Cluster extends RedisClusterTests {
 
         Dragonfly_2_latest__Cluster() {
-            super("docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.2", RedisCluster.Kind.DRAGONFLY);
+            super("docker.dragonflydb.io/dragonflydb/dragonfly:latest", RedisCluster.Kind.DRAGONFLY);
         }
     }
 
     @Nested
-    @DisplayName("Dragonfly 2 latest (2.0.2, emulated Cluster)")
+    @DisplayName("Dragonfly 2 latest (emulated Cluster)")
     @DisabledIfSystemProperty(named = RUNS_ON_GITHUB, matches = "true")
     class Dragonfly_2_latest__EmulatedCluster extends RedisClusterTests {
 
         Dragonfly_2_latest__EmulatedCluster() {
-            super("docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.2", RedisCluster.Kind.DRAGONFLY_EMULATED);
+            super("docker.dragonflydb.io/dragonflydb/dragonfly:latest", RedisCluster.Kind.DRAGONFLY_EMULATED);
         }
     }
 }

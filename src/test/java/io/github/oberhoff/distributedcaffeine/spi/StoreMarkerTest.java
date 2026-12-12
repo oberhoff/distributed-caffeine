@@ -16,7 +16,6 @@
 package io.github.oberhoff.distributedcaffeine.spi;
 
 import io.github.oberhoff.distributedcaffeine.spi.StoreMarker.Relation;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -31,7 +30,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 class StoreMarkerTest {
 
     static Stream<Arguments> markers() {

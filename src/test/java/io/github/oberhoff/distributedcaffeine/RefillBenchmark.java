@@ -19,7 +19,6 @@ import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.testing.Awaiting;
-import org.jspecify.annotations.NullMarked;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
@@ -42,7 +41,6 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @SuppressWarnings("JavaPrintToLogpoint") // a benchmark prints its table
 public final class RefillBenchmark {
 

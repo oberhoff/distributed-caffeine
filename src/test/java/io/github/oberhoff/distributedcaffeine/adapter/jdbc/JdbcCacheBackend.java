@@ -23,7 +23,6 @@ import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
 import io.github.oberhoff.distributedcaffeine.testing.ScanOnlyStore;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Assumptions;
 
 import java.time.Duration;
@@ -42,7 +41,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 final class JdbcCacheBackend implements CacheBackend {
 
     private final String table = JdbcTestDatabase.freshTable();

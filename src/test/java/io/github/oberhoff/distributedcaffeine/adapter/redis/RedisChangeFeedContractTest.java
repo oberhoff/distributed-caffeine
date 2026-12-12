@@ -24,7 +24,6 @@ import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.testing.Awaiting;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
 import io.lettuce.core.cluster.api.sync.RedisClusterCommands;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 
@@ -39,7 +38,6 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 abstract class RedisChangeFeedContractTest extends ChangeFeedContractTest {
 
     // the tests' own commands on the server or cluster of the enclosing image

@@ -29,7 +29,6 @@ import com.mongodb.client.model.ReturnDocument;
 import org.bson.BsonDocument;
 import org.bson.BsonTimestamp;
 import org.bson.Document;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -53,7 +52,6 @@ import static java.util.Objects.requireNonNull;
  */
 @EnabledIfSystemProperty(named = "experiments", matches = "true")
 // a measurement: it prints what it measures rather than asserting it
-@NullMarked
 @SuppressWarnings("java:S2699")
 class MongoClusterTimeExperimentTest {
 

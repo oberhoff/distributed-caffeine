@@ -34,7 +34,6 @@ import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.ScanOnlyStore;
 import io.github.oberhoff.distributedcaffeine.testing.StorageOnlyStore;
 import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -108,7 +107,6 @@ import static org.assertj.core.api.Assertions.fail;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @Timeout(120)
 public class InternalPropertyTest {
 

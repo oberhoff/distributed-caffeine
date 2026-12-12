@@ -19,7 +19,6 @@ import io.github.oberhoff.distributedcaffeine.spi.PrimitiveStore;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
 import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
@@ -43,7 +42,6 @@ import java.util.Map;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 public final class ProposingPrimitiveStore extends PrimitiveStore {
 
     /**

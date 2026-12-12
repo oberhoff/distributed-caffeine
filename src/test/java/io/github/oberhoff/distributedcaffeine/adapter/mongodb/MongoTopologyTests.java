@@ -26,7 +26,6 @@ import io.github.oberhoff.distributedcaffeine.testing.Suite;
 import io.github.oberhoff.distributedcaffeine.testing.Suite.Kind;
 import io.github.oberhoff.distributedcaffeine.testing.SuiteCondition;
 import io.github.oberhoff.distributedcaffeine.testing.Topology;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -47,7 +46,6 @@ import static java.util.Objects.requireNonNull;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @ExtendWith(SuiteCondition.class)
 abstract class MongoTopologyTests implements Topology.Tests {

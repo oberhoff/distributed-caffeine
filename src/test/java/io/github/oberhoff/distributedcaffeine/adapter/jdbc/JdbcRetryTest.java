@@ -26,7 +26,6 @@ import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -69,7 +68,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @Timeout(120)
 // the SQL runs against the test database, unknown to the IDE
 @SuppressWarnings("SqlNoDataSourceInspection")
@@ -272,7 +270,7 @@ abstract class JdbcRetryTest {
     @Test
     void a_batch_of_advances_failing_within_a_chunk_is_not_applied() {
         try (Store store = store()) {
-            passingStatements.set(1); // the versions read before the transaction, then its upsert fails
+            passingStatements.set(1); // its upsert, then the read in the same transaction fails
             failingStatements.set(1);
             injected = deadlock();
 
@@ -289,9 +287,8 @@ abstract class JdbcRetryTest {
             for (int i = 0; i < 1_001; i++) {
                 writes.add(write(String.format("h%04d", i), "v", 1));
             }
-            // the first chunk of 1,000: its versions read, its upsert and the read after it; the second's versions
-            // read, then its upsert fails
-            passingStatements.set(4);
+            // the first chunk of 1,000: its upsert and the read after it; then the second's upsert fails
+            passingStatements.set(2);
             failingStatements.set(1);
             injected = deadlock();
 
@@ -299,6 +296,26 @@ abstract class JdbcRetryTest {
                     .isInstanceOfSatisfying(StoreException.class, e -> assertThat(e.isOutcomeUnknown()).isTrue())
                     .hasMessageContaining("part of the write");
             assertThat(store.read(List.of("h0000", "h0999", "h1000"), LONG)).containsOnlyKeys("h0000", "h0999");
+        }
+    }
+
+    // an advancing write in one statement, which assigns its version and returns it: an UPDATE finding no row and an
+    // INSERT after it took two for a new key, and a refusal (another instance's clock ahead) a read and a write more
+    @Test
+    void an_advancing_write_is_one_statement_new_key_or_not_and_never_refused() {
+        try (Store store = store()) {
+            Write first = write("a", "v", 100);
+            WriteResult created = store.write(List.of(first));
+            assertThat(executions).as("a new key").hasValue(1);
+
+            executions.set(0);
+            Write below = write("a", "w", 50);
+            WriteResult raised = store.write(List.of(below));
+            assertThat(executions).as("a key there, the proposal below its version").hasValue(1);
+            assertThat(raised.refused()).isEmpty();
+            assertThat(raised.version(below)).as("above the stored version").isGreaterThan(created.version(first));
+            assertThat(requireNonNull(store.read(List.of("a"), LONG).get("a")).version())
+                    .isEqualTo(raised.version(below));
         }
     }
 
@@ -328,21 +345,28 @@ abstract class JdbcRetryTest {
     }
 
     // two instances drawing the same node bits propose the same version in the same millisecond (InternalVersion): the
-    // one whose batch comes second must hear that its values are not the ones stored
+    // batch coming second gets versions of its own above the first one's, each row its value, never another's at the
+    // same version (before the store assigned, it read the rows back with a checksum of their values to tell them apart)
     @Test
-    void a_batch_at_the_versions_of_another_instances_rows_is_refused() {
+    void a_batch_at_the_versions_of_another_instances_rows_gets_versions_of_its_own() {
         String table = JdbcTestDatabase.freshTable();
         try (Store store = store(faulty(), table); Store other = store(JdbcTestDatabase.dataSource(), table)) {
             executions.set(0);
-            meanwhileBefore = 2; // the versions are read, the upsert comes next
+            meanwhileBefore = 1; // before the upsert
             meanwhile.set(() -> other.write(List.of(write("a", "theirs", 7), write("b", "same", 7),
                     Write.tombstone("c", 7))));
+            List<Write> mine = List.of(write("a", "mine", 7), write("b", "same", 7), write("c", "mine", 7));
 
-            WriteResult result = store.write(List.of(write("a", "mine", 7), write("b", "same", 7),
-                    write("c", "mine", 7)));
+            WriteResult result = store.write(mine);
 
-            assertThat(result.refused()).as("the same value at the same version is the same state")
-                    .containsExactlyInAnyOrder("a", "c");
+            assertThat(result.refused()).isEmpty();
+            Map<String, Row> rows = store.read(List.of("a", "b", "c"), LONG);
+            for (Write write : mine) {
+                assertThat(result.version(write)).as(write.hash() + " above the other's").isGreaterThan(7);
+                Row row = requireNonNull(rows.get(write.hash()));
+                assertThat(row.version()).isEqualTo(result.version(write));
+                assertThat(row.value()).isEqualTo(write.value());
+            }
         }
     }
 

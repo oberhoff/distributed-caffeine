@@ -15,8 +15,6 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
-import org.jspecify.annotations.NullMarked;
-
 import java.time.Duration;
 
 /**
@@ -27,7 +25,6 @@ import java.time.Duration;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 public class InternalLinearizabilityDistributedExpiryTest extends AbstractTwoInstanceLinearizabilityTest {
 
     public InternalLinearizabilityDistributedExpiryTest() {

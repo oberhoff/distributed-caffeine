@@ -16,7 +16,6 @@
 package io.github.oberhoff.distributedcaffeine.adapter.postgresql;
 
 import io.github.oberhoff.distributedcaffeine.spi.ChangeFeedContractTest;
-import org.jspecify.annotations.NullMarked;
 
 /**
  * The change feed contract on PostgreSQL's LISTEN/NOTIFY, on the fixture of the {@link PostgresStoreContractTest}
@@ -24,7 +23,6 @@ import org.jspecify.annotations.NullMarked;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 abstract class PostgresChangeFeedContractTest extends ChangeFeedContractTest {
 
     @Override

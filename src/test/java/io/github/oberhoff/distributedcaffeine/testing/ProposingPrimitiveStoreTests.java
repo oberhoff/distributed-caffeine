@@ -23,7 +23,6 @@ import io.github.oberhoff.distributedcaffeine.InternalRecoveryTest;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeScanContractTest;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreContractTest;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
@@ -36,7 +35,6 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 // seven minutes, most of it Caffeine's parity waiting for polls: in the nightly's group of the proposing profile only
 @EnabledIfSystemProperty(named = "inmemory.profile", matches = "proposing")
 class ProposingPrimitiveStoreTests {

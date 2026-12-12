@@ -21,7 +21,6 @@ import io.github.oberhoff.distributedcaffeine.InternalCoreTest;
 import io.github.oberhoff.distributedcaffeine.InternalDistributionTest;
 import io.github.oberhoff.distributedcaffeine.InternalRecoveryTest;
 import io.lettuce.core.cluster.api.sync.RedisClusterCommands;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.TestInstance;
@@ -36,7 +35,6 @@ import java.time.Duration;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 abstract class RedisClusterTests {
 

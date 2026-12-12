@@ -16,7 +16,6 @@
 package io.github.oberhoff.distributedcaffeine;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.Touch;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
@@ -36,7 +35,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 class InternalRenewalsTest {
 
     private static final long SECOND = TimeUnit.SECONDS.toNanos(1);

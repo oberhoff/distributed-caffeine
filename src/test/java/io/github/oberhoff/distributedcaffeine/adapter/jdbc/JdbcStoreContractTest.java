@@ -17,7 +17,6 @@ package io.github.oberhoff.distributedcaffeine.adapter.jdbc;
 
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreContractTest;
-import org.jspecify.annotations.NullMarked;
 
 /**
  * The store contract on the plain JDBC adapter over MariaDB: the generic store built from its primitives, a fresh table
@@ -25,7 +24,6 @@ import org.jspecify.annotations.NullMarked;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 abstract class JdbcStoreContractTest extends StoreContractTest {
 
     @Override
@@ -40,6 +38,13 @@ abstract class JdbcStoreContractTest extends StoreContractTest {
             @Override
             public Store openStoreOfAnotherCache() {
                 return JdbcTestDatabase.open(table, "other");
+            }
+
+            // advancing writes assigned by the store, above the stored version and the proposal (JdbcStore#assignRow),
+            // while conditional writes and maintenance stay at the proposal
+            @Override
+            public boolean assigns(int batchSize) {
+                return true;
             }
 
             // maintenance row by row, every change a primitive of its own (PrimitiveStore)

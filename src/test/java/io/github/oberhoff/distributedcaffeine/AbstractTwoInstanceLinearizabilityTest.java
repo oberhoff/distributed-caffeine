@@ -19,6 +19,7 @@ import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.ShardedScenarios;
+import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
 import io.github.oberhoff.distributedcaffeine.testing.TestHashes;
 import org.jetbrains.lincheck.Lincheck;
 import org.jetbrains.lincheck.LincheckSettings;
@@ -28,7 +29,6 @@ import org.jetbrains.lincheck.datastructures.IntGen;
 import org.jetbrains.lincheck.datastructures.Operation;
 import org.jetbrains.lincheck.datastructures.Param;
 import org.jetbrains.lincheck.datastructures.Validate;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
@@ -60,7 +60,6 @@ import java.util.function.UnaryOperator;
 @Param(name = "value", gen = IntGen.class, conf = "1:3")
 // unused: the operations and the model's methods are called by Lincheck, through reflection; resource: the caches
 // are closed by the next instance, or after the test (closePrevious)
-@NullMarked
 @SuppressWarnings({"unused", "resource"})
 public abstract class AbstractTwoInstanceLinearizabilityTest {
 
@@ -80,7 +79,9 @@ public abstract class AbstractTwoInstanceLinearizabilityTest {
     @SuppressWarnings("StaticAssignmentInConstructor") // Lincheck owns the instances: only so are the last closed
     protected AbstractTwoInstanceLinearizabilityTest(UnaryOperator<StoreConfigurer<String, String>> expiry) {
         closePrevious();
-        InMemoryDatabase database = new InMemoryDatabase();
+        // a store applying the versions the core proposes: its refusals are where the interleavings of the advances
+        // show (the equal versions of two instances were found so)
+        InMemoryDatabase database = new InMemoryDatabase(StoreProfile.PROPOSING);
         caches = List.of(open(database, expiry), open(database, expiry));
         previous = caches;
     }

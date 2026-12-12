@@ -25,7 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * Pulls a cached image again where its tag floats ({@code mongo:9}, {@code redis:8}, {@code valkey/valkey:7.2},
  * {@code latest}): once per test JVM, so that a local run tests the image the tag names today, as a CI runner without a
  * cache does. A pull of an image that is current transfers no layers, only its manifest's digest is compared. Pinned
- * tags ({@code mongo:4.4.0}, {@code dragonfly:v2.0.2}) never change and are taken from the cache. Missing images are
+ * tags ({@code mongo:4.4.0}, {@code dragonfly:v2.0.0}) never change and are taken from the cache. Missing images are
  * pulled anyway ({@link AbstractImagePullPolicy}). Found 2026-11-24: {@code redis:8} became 8.12.0, which refuses
  * cluster mode without an option, while the local cache still held 8.10.3, so the local matrix passed and the nightly
  * failed. Set as Testcontainers' {@code pull.policy} in {@code testcontainers.properties}.

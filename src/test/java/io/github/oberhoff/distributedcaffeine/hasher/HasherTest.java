@@ -15,7 +15,6 @@
  */
 package io.github.oberhoff.distributedcaffeine.hasher;
 
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -38,7 +37,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 class HasherTest {
 
     static Stream<Arguments> knownAnswers() {

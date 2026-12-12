@@ -18,7 +18,6 @@ package io.github.oberhoff.distributedcaffeine.testing;
 import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedStats;
 import io.github.oberhoff.distributedcaffeine.SynchronizationState;
-import org.jspecify.annotations.NullMarked;
 
 import java.time.Duration;
 import java.util.List;
@@ -36,7 +35,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 public final class Calm {
 
     /** The heartbeat of the instances observed: above the delivery delay of every topology tested. */

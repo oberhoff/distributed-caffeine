@@ -37,7 +37,6 @@ import io.lettuce.core.internal.HostAndPort;
 import io.lettuce.core.resource.ClientResources;
 import io.lettuce.core.resource.MappingSocketAddressResolver;
 import io.lettuce.core.sentinel.api.StatefulRedisSentinelConnection;
-import org.jspecify.annotations.NullMarked;
 import org.redisson.Redisson;
 import org.redisson.api.RedissonClient;
 import org.redisson.config.Config;
@@ -73,7 +72,6 @@ import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 final class RedisSentinel implements RedisTopology, AutoCloseable {
 
     static final String PRIMARY = "primary";

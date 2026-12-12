@@ -22,7 +22,6 @@ import io.github.oberhoff.distributedcaffeine.RefillBenchmark;
 import io.github.oberhoff.distributedcaffeine.StoreDeadlineBenchmark;
 import io.github.oberhoff.distributedcaffeine.experiments.ManyCachesExperiment;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -39,7 +38,6 @@ import java.util.function.Function;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @EnabledIfSystemProperty(named = "experiments", matches = "true")
 @Timeout(1_800)
 @SuppressWarnings({"java:S2699", "JavaPrintToLogpoint"}) // an experiment prints what it measures, it asserts nothing
@@ -113,23 +111,23 @@ class RedisBenchmarkExperimentTest {
 
     @Test
     void measures_dragonfly_through_lettuce() throws Exception {
-        measure("docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.2",
-                "Dragonfly 2.0.2 through Lettuce (single server, local container)",
+        measure("docker.dragonflydb.io/dragonflydb/dragonfly:latest",
+                "Dragonfly 2 latest through Lettuce (single server, local container)",
                 server -> LettuceRedis.of(server.client));
     }
 
     // as RedisAdapter advises: the cache's keys locked by their hashtag, not one by one across Dragonfly's threads
     @Test
     void measures_dragonfly_locking_on_hashtags_through_lettuce() throws Exception {
-        measure("docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.2",
-                "Dragonfly 2.0.2 with --lock_on_hashtags through Lettuce (single server, local container)",
+        measure("docker.dragonflydb.io/dragonflydb/dragonfly:latest",
+                "Dragonfly 2 latest with --lock_on_hashtags through Lettuce (single server, local container)",
                 server -> LettuceRedis.of(server.client), "--lock_on_hashtags");
     }
 
     // on disk (RocksDB), unlike the in-memory servers above
     @Test
     void measures_kvrocks_through_lettuce() throws Exception {
-        measure("apache/kvrocks:2.17.0", "Kvrocks 2.17.0 through Lettuce (single server, local container)",
+        measure("apache/kvrocks:latest", "Kvrocks 2 latest through Lettuce (single server, local container)",
                 server -> LettuceRedis.of(server.client));
     }
 

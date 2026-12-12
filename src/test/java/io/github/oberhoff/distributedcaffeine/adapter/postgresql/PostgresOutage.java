@@ -21,7 +21,6 @@ import io.github.oberhoff.distributedcaffeine.AdapterOutageTest.Interruption;
 import io.github.oberhoff.distributedcaffeine.AdapterOutageTest.Outage;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.testing.PausedContainers;
-import org.jspecify.annotations.NullMarked;
 import org.postgresql.ds.PGSimpleDataSource;
 
 import javax.sql.DataSource;
@@ -44,7 +43,6 @@ import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 final class PostgresOutage implements Outage {
 
     private static final String SCHEMA = "outage";

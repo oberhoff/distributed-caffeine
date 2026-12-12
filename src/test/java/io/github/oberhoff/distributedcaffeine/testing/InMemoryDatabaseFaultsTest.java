@@ -44,7 +44,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class InMemoryDatabaseFaultsTest {
 
     // the faults at the versions written: a store applying writes at the versions proposed
-    private static final StoreProfile PROFILE = StoreProfile.JDBC;
+    private static final StoreProfile PROFILE = StoreProfile.PROPOSING;
 
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
     private static final Duration QUIET = Duration.ofMillis(300);

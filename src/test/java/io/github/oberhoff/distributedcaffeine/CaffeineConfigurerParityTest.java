@@ -16,7 +16,6 @@
 package io.github.oberhoff.distributedcaffeine;
 
 import com.github.benmanes.caffeine.cache.Caffeine;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Method;
@@ -36,7 +35,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 class CaffeineConfigurerParityTest {
 
     // the configurer's own: the counterparts of Caffeine's static from(...), which is no configuration method

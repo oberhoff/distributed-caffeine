@@ -16,7 +16,6 @@
 package io.github.oberhoff.distributedcaffeine.testing;
 
 import io.github.oberhoff.distributedcaffeine.hasher.Hash;
-import org.jspecify.annotations.NullMarked;
 
 /**
  * A test key's hash computed without hash4j, whose byte-array VarHandles Lincheck's model checking cannot run: the
@@ -24,7 +23,6 @@ import org.jspecify.annotations.NullMarked;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 public final class TestHashes {
 
     private TestHashes() {

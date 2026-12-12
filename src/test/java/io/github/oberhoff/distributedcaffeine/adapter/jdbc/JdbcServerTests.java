@@ -22,7 +22,6 @@ import io.github.oberhoff.distributedcaffeine.CaffeineParityTest;
 import io.github.oberhoff.distributedcaffeine.InternalCoreTest;
 import io.github.oberhoff.distributedcaffeine.InternalDistributionTest;
 import io.github.oberhoff.distributedcaffeine.InternalRecoveryTest;
-import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -38,7 +37,6 @@ import org.junit.jupiter.api.TestInstance;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 abstract class JdbcServerTests {
 

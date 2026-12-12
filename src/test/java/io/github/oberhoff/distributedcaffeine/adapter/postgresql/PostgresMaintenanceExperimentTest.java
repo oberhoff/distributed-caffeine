@@ -19,7 +19,6 @@ import io.github.oberhoff.distributedcaffeine.experiments.MaintenanceExperiment;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
-import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -30,7 +29,6 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
  *
  * @author Andreas Oberhoff
  */
-@NullMarked
 @EnabledIfSystemProperty(named = "experiments", matches = "true")
 @Timeout(3_600)
 // the SQL runs against a test container, unknown to the IDE; an experiment reports what it measures, it asserts nothing
