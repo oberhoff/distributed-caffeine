@@ -202,6 +202,13 @@ jobs:
           - name: Test in-memory
             tests: "!%regex[.*(IntegrationTest|jmh_generated).*],!InternalPropertyTest"
             flags: -Dhasher.sequences=100000
+          - name: Test in-memory, proposing, properties
+            tests: "InternalPropertyTest"
+            flags: -Dinmemory.profile=proposing
+          # with the reference adapter on PrimitiveStore (ProposingPrimitiveStoreTests), which runs on this profile only
+          - name: Test in-memory, proposing
+            tests: "!%regex[.*(IntegrationTest|jmh_generated).*],!InternalPropertyTest"
+            flags: -Dinmemory.profile=proposing
           - name: Test in-memory, postgresql, properties
             tests: "InternalPropertyTest"
             flags: -Dinmemory.profile=postgresql
