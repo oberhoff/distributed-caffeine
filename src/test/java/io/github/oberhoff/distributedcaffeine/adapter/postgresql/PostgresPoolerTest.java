@@ -20,6 +20,7 @@ import com.zaxxer.hikari.HikariDataSource;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.testing.TestPools;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -66,7 +67,7 @@ abstract class PostgresPoolerTest {
 
     @Test
     void a_data_source_behind_a_pooler_in_statement_mode_fails_the_build() {
-        HikariConfig config = new HikariConfig();
+        HikariConfig config = TestPools.postgresqlConfig();
         config.setJdbcUrl("jdbc:postgresql://" + database.poolerHost() + ":" + database.poolerPort() + "/"
                 + PostgresTestDatabase.STATEMENT_POOLED + "?prepareThreshold=0");
         config.setUsername(PostgresTestDatabase.USER);

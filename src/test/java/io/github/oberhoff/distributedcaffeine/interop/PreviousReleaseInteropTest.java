@@ -18,6 +18,7 @@ package io.github.oberhoff.distributedcaffeine.interop;
 import com.mongodb.client.MongoClients;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import io.github.oberhoff.distributedcaffeine.testing.TestPools;
 import io.lettuce.core.RedisClient;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -127,7 +128,8 @@ class PreviousReleaseInteropTest {
     }
 
     private static HikariDataSource pool(String url) {
-        HikariConfig config = new HikariConfig();
+        HikariConfig config = url.startsWith("jdbc:postgresql:") ? TestPools.postgresqlConfig()
+                : TestPools.mysqlConfig();
         config.setJdbcUrl(url);
         config.setUsername("test");
         config.setPassword("test");

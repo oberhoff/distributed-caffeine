@@ -55,6 +55,10 @@ public final class RecordingListener implements ChangeListener {
         losses.incrementAndGet();
     }
 
+    public int gaps() {
+        return gaps.get();
+    }
+
     public int losses() {
         return losses.get();
     }

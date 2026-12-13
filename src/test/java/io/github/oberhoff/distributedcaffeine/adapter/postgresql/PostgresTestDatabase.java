@@ -21,6 +21,7 @@ import com.github.dockerjava.api.model.Ports.Binding;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import io.github.oberhoff.distributedcaffeine.testing.Ports;
+import io.github.oberhoff.distributedcaffeine.testing.TestPools;
 import org.jspecify.annotations.Nullable;
 import org.postgresql.ds.PGSimpleDataSource;
 import org.testcontainers.DockerClientFactory;
@@ -150,7 +151,7 @@ final class PostgresTestDatabase implements AutoCloseable {
         if (topology == PostgresTopology.SINGLE_SERVER_BEHIND_TRANSACTION_POOLER) {
             startPooler();
         }
-        HikariConfig config = new HikariConfig();
+        HikariConfig config = TestPools.postgresqlConfig();
         config.setJdbcUrl(pooler == null ? jdbcUrl() : "jdbc:postgresql://" + pooler.getHost() + ":"
                 + pooler.getMappedPort(POOLER_PORT) + "/" + DATABASE + "?prepareThreshold=0");
         config.setUsername(USER);

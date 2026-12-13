@@ -23,6 +23,7 @@ import io.github.oberhoff.distributedcaffeine.DistributionMode;
 import io.github.oberhoff.distributedcaffeine.SynchronizationState;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.testing.TestPools;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -70,7 +71,7 @@ abstract class PostgresRestartTest {
 
 
     private HikariDataSource pool() {
-        HikariConfig config = new HikariConfig();
+        HikariConfig config = TestPools.postgresqlConfig();
         config.setJdbcUrl(database.jdbcUrl());
         config.setUsername(PostgresTestDatabase.USER);
         config.setPassword(PostgresTestDatabase.PASSWORD);

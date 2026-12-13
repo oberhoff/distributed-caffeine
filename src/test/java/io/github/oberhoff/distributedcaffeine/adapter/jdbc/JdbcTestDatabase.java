@@ -24,6 +24,7 @@ import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.testing.Ports;
+import io.github.oberhoff.distributedcaffeine.testing.TestPools;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
 import org.jspecify.annotations.Nullable;
 import org.testcontainers.DockerClientFactory;
@@ -71,7 +72,7 @@ final class JdbcTestDatabase implements AutoCloseable {
         List<JdbcDatabaseContainer<?>> started = new ArrayList<>(1);
         Ports.startOnFree(1, ports -> started.add(server(image, ports.get(0))));
         this.container = started.get(0);
-        HikariConfig config = new HikariConfig();
+        HikariConfig config = TestPools.mysqlConfig();
         config.setJdbcUrl(urlOf(driver, container.getHost(), container.getMappedPort(3306)));
         config.setUsername(container.getUsername());
         config.setPassword(container.getPassword());
@@ -143,7 +144,7 @@ final class JdbcTestDatabase implements AutoCloseable {
         asRoot("CREATE USER IF NOT EXISTS 'reader'@'%' IDENTIFIED BY 'reader'",
                 "GRANT SELECT, INSERT, UPDATE, DELETE ON " + database.container.getDatabaseName()
                         + ".* TO 'reader'@'%'");
-        HikariConfig config = new HikariConfig();
+        HikariConfig config = TestPools.mysqlConfig();
         config.setJdbcUrl(database.urlOf(database.driver, database.container.getHost(),
                 database.container.getMappedPort(3306)));
         config.setUsername("reader");
@@ -174,7 +175,7 @@ final class JdbcTestDatabase implements AutoCloseable {
 
     private static HikariDataSource pool(String driver, String host, int port) {
         JdbcTestDatabase database = get();
-        HikariConfig config = new HikariConfig();
+        HikariConfig config = TestPools.mysqlConfig();
         config.setJdbcUrl(url(driver, host, port));
         config.setUsername(database.container.getUsername());
         config.setPassword(database.container.getPassword());
@@ -189,7 +190,7 @@ final class JdbcTestDatabase implements AutoCloseable {
     // waiting at most a second for a connection; closed by the caller
     static HikariDataSource pool(String host, int port, @Nullable String password) {
         JdbcTestDatabase database = get();
-        HikariConfig config = new HikariConfig();
+        HikariConfig config = TestPools.mysqlConfig();
         config.setJdbcUrl(url(database.driver, host, port));
         config.setUsername(database.container.getUsername());
         config.setPassword(password != null ? password : database.container.getPassword());
@@ -203,7 +204,7 @@ final class JdbcTestDatabase implements AutoCloseable {
     // connecting on first use and waiting at most 2 s for a connection, so that a server down fails fast
     static HikariDataSource pool(int size, @Nullable String sessionSql) {
         JdbcTestDatabase database = get();
-        HikariConfig config = new HikariConfig();
+        HikariConfig config = TestPools.mysqlConfig();
         config.setJdbcUrl(url(database.driver, host(), port()));
         config.setUsername(database.container.getUsername());
         config.setPassword(database.container.getPassword());

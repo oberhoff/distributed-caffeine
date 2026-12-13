@@ -19,7 +19,6 @@ import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.ShardedScenarios;
-import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
 import io.github.oberhoff.distributedcaffeine.testing.TestHashes;
 import org.jetbrains.lincheck.Lincheck;
 import org.jetbrains.lincheck.LincheckSettings;
@@ -79,9 +78,8 @@ public abstract class AbstractTwoInstanceLinearizabilityTest {
     @SuppressWarnings("StaticAssignmentInConstructor") // Lincheck owns the instances: only so are the last closed
     protected AbstractTwoInstanceLinearizabilityTest(UnaryOperator<StoreConfigurer<String, String>> expiry) {
         closePrevious();
-        // a store applying the versions the core proposes: its refusals are where the interleavings of the advances
-        // show (the equal versions of two instances were found so)
-        InMemoryDatabase database = new InMemoryDatabase(StoreProfile.PROPOSING);
+        // proposed versions on a monotonic clock, as for one instance (AbstractLinearizabilityTest.STORE_PROFILE)
+        InMemoryDatabase database = new InMemoryDatabase(AbstractLinearizabilityTest.STORE_PROFILE);
         caches = List.of(open(database, expiry), open(database, expiry));
         previous = caches;
     }

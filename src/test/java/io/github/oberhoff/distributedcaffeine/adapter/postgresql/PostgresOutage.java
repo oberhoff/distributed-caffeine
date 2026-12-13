@@ -21,6 +21,7 @@ import io.github.oberhoff.distributedcaffeine.AdapterOutageTest.Interruption;
 import io.github.oberhoff.distributedcaffeine.AdapterOutageTest.Outage;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.testing.PausedContainers;
+import io.github.oberhoff.distributedcaffeine.testing.TestPools;
 import org.postgresql.ds.PGSimpleDataSource;
 
 import javax.sql.DataSource;
@@ -89,7 +90,7 @@ final class PostgresOutage implements Outage {
 
     // waiting at most a second for a connection, and finding a server out without failing at once
     static HikariDataSource pool(DataSource dataSource) {
-        HikariConfig config = new HikariConfig();
+        HikariConfig config = TestPools.postgresqlConfig();
         config.setDataSource(dataSource);
         config.setMaximumPoolSize(4);
         config.setConnectionTimeout(1_000);

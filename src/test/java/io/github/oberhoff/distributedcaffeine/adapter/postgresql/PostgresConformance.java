@@ -19,6 +19,7 @@ import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import io.github.oberhoff.distributedcaffeine.AdapterConformanceTest.AdapterConformance;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
+import io.github.oberhoff.distributedcaffeine.testing.TestPools;
 import org.postgresql.ds.PGSimpleDataSource;
 
 import java.net.InetSocketAddress;
@@ -102,7 +103,7 @@ final class PostgresConformance implements AdapterConformance {
     // through a pool, which reports the refusal as its own timeout with the server's answer as the cause
     @Override
     public Adapter<String, String> wrongCredentials() {
-        HikariConfig config = new HikariConfig();
+        HikariConfig config = TestPools.postgresqlConfig();
         config.setDataSource(dataSource(PostgresTestDatabase.HOST, database.port(), "wrong"));
         config.setConnectionTimeout(1_000);
         config.setInitializationFailTimeout(-1);

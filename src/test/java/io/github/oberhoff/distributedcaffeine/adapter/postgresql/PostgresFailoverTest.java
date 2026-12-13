@@ -25,6 +25,7 @@ import io.github.oberhoff.distributedcaffeine.SynchronizationState;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.testing.FailoverLoad;
+import io.github.oberhoff.distributedcaffeine.testing.TestPools;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -77,7 +78,7 @@ abstract class PostgresFailoverTest {
 
     // both servers, the primary wanted: whichever is primary now is used
     private HikariDataSource pool() {
-        HikariConfig config = new HikariConfig();
+        HikariConfig config = TestPools.postgresqlConfig();
         config.setJdbcUrl("jdbc:postgresql://localhost:" + database.port() + ",localhost:" + database.standbyPort()
                 + "/" + PostgresTestDatabase.DATABASE + "?targetServerType=primary");
         config.setUsername(PostgresTestDatabase.USER);

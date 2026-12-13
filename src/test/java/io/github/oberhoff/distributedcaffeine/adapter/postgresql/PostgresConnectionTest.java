@@ -31,6 +31,7 @@ import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.testing.SilencingProxy;
+import io.github.oberhoff.distributedcaffeine.testing.TestPools;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -150,6 +151,20 @@ abstract class PostgresConnectionTest {
                 Duration.ofMillis(50))).as("state " + state).isTrue();
     }
 
+    // an interruption found and repaired: counted rather than seen as the state DEGRADED, which a reconnect within a
+    // few milliseconds ends before a poll of the state sees it (8 ms on a GitHub runner); the cache records stats
+    private static void awaitRepairedInterruption(DistributedCache<?, ?> cache, long before) {
+        assertThat(awaitUpTo(() -> cache.distributedStats().interruptionCount() > before, DETECTION,
+                Duration.ofMillis(50))).as("interrupted").isTrue();
+        awaitState(cache, SynchronizationState.SYNCHRONIZED);
+    }
+
+    // a cache recording stats, for awaitRepairedInterruption
+    private DistributedCache<String, String> recordingCache(DataSource listener) {
+        return track(strings(adapter(database.dataSource, listener)).withCaffeine(CaffeineConfigurer::recordStats)
+                .build());
+    }
+
     // a listening session the network silently stops carrying
 
     @Test
@@ -157,16 +172,16 @@ abstract class PostgresConnectionTest {
         SilencingProxy proxy = track(new SilencingProxy(PostgresTestDatabase.HOST,
                 database.port()));
         DistributedCache<String, String> writer = writer();
-        DistributedCache<String, String> holder = cache(listener("127.0.0.1", proxy.port(),
+        DistributedCache<String, String> holder = recordingCache(listener("127.0.0.1", proxy.port(),
                 PostgresTestDatabase.DATABASE, application()));
         writer.put("k", "old");
         assertThat(holder.getIfPresent("k")).isEqualTo("old");
+        long interruptions = holder.distributedStats().interruptionCount();
 
         proxy.silenceOpenConnections();
         writer.put("k", "written while the session was silent");
 
-        awaitState(holder, SynchronizationState.DEGRADED);
-        awaitState(holder, SynchronizationState.SYNCHRONIZED);
+        awaitRepairedInterruption(holder, interruptions);
         assertThat(holder.getIfPresent("k")).isEqualTo("written while the session was silent");
     }
 
@@ -175,15 +190,13 @@ abstract class PostgresConnectionTest {
     @Test
     void a_listening_session_that_went_silent_is_replaced_once_also_with_other_instances() throws Exception {
         SilencingProxy proxy = track(new SilencingProxy(PostgresTestDatabase.HOST, database.port()));
-        DistributedCache<String, String> holder = track(strings(adapter(database.dataSource, listener("127.0.0.1",
-                proxy.port(), PostgresTestDatabase.DATABASE, application())))
-                .withCaffeine(CaffeineConfigurer::recordStats).build());
+        DistributedCache<String, String> holder = recordingCache(listener("127.0.0.1", proxy.port(),
+                PostgresTestDatabase.DATABASE, application()));
         cache(listener(application()));
         cache(listener(application()));
 
         proxy.silenceOpenConnections();
-        awaitState(holder, SynchronizationState.DEGRADED);
-        awaitState(holder, SynchronizationState.SYNCHRONIZED);
+        awaitRepairedInterruption(holder, 0);
         pause(HEARTBEAT.multipliedBy(8).toMillis());
 
         assertThat(holder.distributedStats().interruptionCount()).as("silent once").isEqualTo(1);
@@ -195,17 +208,17 @@ abstract class PostgresConnectionTest {
         SilencingProxy proxy = track(new SilencingProxy(PostgresTestDatabase.HOST,
                 database.port()));
         DistributedCache<String, String> writer = writer();
-        DistributedCache<String, String> holder = cache(listener("127.0.0.1", proxy.port(),
+        DistributedCache<String, String> holder = recordingCache(listener("127.0.0.1", proxy.port(),
                 PostgresTestDatabase.DATABASE, application()));
         writer.put("k", "old");
         assertThat(holder.getIfPresent("k")).isEqualTo("old");
+        long interruptions = holder.distributedStats().interruptionCount();
 
         // the next notification is cut off after its first byte, which leaves the session waiting for the rest
         proxy.silenceOpenConnectionsAfter(1);
         writer.put("k", "cut off");
 
-        awaitState(holder, SynchronizationState.DEGRADED);
-        awaitState(holder, SynchronizationState.SYNCHRONIZED);
+        awaitRepairedInterruption(holder, interruptions);
         assertThat(holder.getIfPresent("k")).isEqualTo("cut off");
     }
 
@@ -215,7 +228,7 @@ abstract class PostgresConnectionTest {
     void a_statement_on_a_silent_connection_fails_within_the_timeout_instead_of_hanging() throws Exception {
         SilencingProxy proxy = track(new SilencingProxy(PostgresTestDatabase.HOST,
                 database.port()));
-        HikariConfig config = new HikariConfig();
+        HikariConfig config = TestPools.postgresqlConfig();
         config.setJdbcUrl("jdbc:postgresql://127.0.0.1:" + proxy.port() + "/" + PostgresTestDatabase.DATABASE);
         config.setUsername(PostgresTestDatabase.USER);
         config.setPassword(PostgresTestDatabase.PASSWORD);
@@ -246,7 +259,7 @@ abstract class PostgresConnectionTest {
     void a_slow_database_is_waited_for_and_not_taken_for_a_broken_one() throws Exception {
         SilencingProxy proxy = track(new SilencingProxy(PostgresTestDatabase.HOST,
                 database.port()));
-        HikariConfig config = new HikariConfig();
+        HikariConfig config = TestPools.postgresqlConfig();
         config.setJdbcUrl("jdbc:postgresql://127.0.0.1:" + proxy.port() + "/" + PostgresTestDatabase.DATABASE);
         config.setUsername(PostgresTestDatabase.USER);
         config.setPassword(PostgresTestDatabase.PASSWORD);
@@ -370,7 +383,7 @@ abstract class PostgresConnectionTest {
     void a_cache_slow_to_apply_what_arrives_holds_up_no_other_cache_on_the_session() throws Exception {
         SilencingProxy proxy = track(new SilencingProxy(PostgresTestDatabase.HOST,
                 database.port()));
-        HikariConfig config = new HikariConfig();
+        HikariConfig config = TestPools.postgresqlConfig();
         config.setJdbcUrl("jdbc:postgresql://127.0.0.1:" + proxy.port() + "/" + PostgresTestDatabase.DATABASE);
         config.setUsername(PostgresTestDatabase.USER);
         config.setPassword(PostgresTestDatabase.PASSWORD);
@@ -483,7 +496,7 @@ abstract class PostgresConnectionTest {
 
     @Test
     void a_pool_that_timed_out_waiting_for_a_connection_is_not_asked_again() throws Exception {
-        HikariConfig config = new HikariConfig();
+        HikariConfig config = TestPools.postgresqlConfig();
         config.setJdbcUrl(database.jdbcUrl());
         config.setUsername(PostgresTestDatabase.USER);
         config.setPassword(PostgresTestDatabase.PASSWORD);

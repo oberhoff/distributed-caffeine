@@ -33,6 +33,7 @@ import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.testing.LogCapture;
+import io.github.oberhoff.distributedcaffeine.testing.TestPools;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
@@ -194,7 +195,7 @@ abstract class PostgresAdapterTest {
     // a pause, as the pool then checks the connection before it hands it out, which must not count as a transaction
     @Test
     void a_pool_without_auto_commit_serves_the_cache_like_any_other() {
-        HikariConfig config = new HikariConfig();
+        HikariConfig config = TestPools.postgresqlConfig();
         config.setDataSource(database.listener); // connects directly
         config.setMaximumPoolSize(2);
         config.setAutoCommit(false);
@@ -382,7 +383,7 @@ abstract class PostgresAdapterTest {
     @Test
     void listening_holds_one_connection_of_the_data_source_for_all_caches_and_gives_it_back_as_broken() {
         String application = "dc-adapter-" + table;
-        HikariConfig config = new HikariConfig();
+        HikariConfig config = TestPools.postgresqlConfig();
         config.setJdbcUrl(database.jdbcUrl());
         config.setUsername(PostgresTestDatabase.USER);
         config.setPassword(PostgresTestDatabase.PASSWORD);
@@ -781,7 +782,7 @@ abstract class PostgresAdapterTest {
                 + "CREATE ROLE reader LOGIN PASSWORD 'reader'; END IF; END $$");
         database.execute("CREATE SCHEMA IF NOT EXISTS adapter");
         database.execute("GRANT USAGE ON SCHEMA adapter TO reader");
-        HikariConfig config = new HikariConfig();
+        HikariConfig config = TestPools.postgresqlConfig();
         config.setJdbcUrl(database.jdbcUrl());
         config.setUsername("reader");
         config.setPassword("reader");

@@ -62,12 +62,23 @@ public abstract class AbstractLinearizabilityTest {
     // more than the operations of a scenario (threads x actors, before and after included)
     private static final int LOAD_ATTEMPTS = 32;
 
+    // The store of every model-checked test (also AbstractTwoInstanceLinearizabilityTest). It applies the versions
+    // the core proposes, so its refusals are where the interleavings of the advances show (the equal versions of two
+    // instances were found so). Its clock is monotonic, which makes the clock allowance zero: with any allowance,
+    // even the microsecond of a clock that never steps back, invalidateAll() sleeps it out and schedules the epoch's
+    // next move on the JVM's shared scheduler (InternalEnvironment.Real), whose thread Lincheck does not control.
+    // That thread changes the scheduler's queue between invocations, and Lincheck 4.0 then fails restoring a value it
+    // never recorded (a NullPointerException in SnapshotTracker.restoreValues, in every run of the invalidateAll
+    // shards 2 and 3, nightly 2026-12-12). Model checking could not explore that thread's steps anyway. The
+    // allowance's handling is tested where time is the test's: the property tests on the wall-clock profiles, and the
+    // simulation.
+    static final StoreProfile STORE_PROFILE = StoreProfile.PROPOSING.with(StoreProfile.Clock.MONOTONIC,
+            Duration.ZERO);
+
     @SuppressWarnings("StaticAssignmentInConstructor") // Lincheck owns the instances: only so is the last one closed
     protected AbstractLinearizabilityTest() {
         closePrevious();
-        // a store applying the versions the core proposes: its refusals are where the interleavings of the advances
-        // show (the equal versions of two instances were found so)
-        InMemoryDatabase database = new InMemoryDatabase(StoreProfile.PROPOSING);
+        InMemoryDatabase database = new InMemoryDatabase(STORE_PROFILE);
         Adapter<String, String> adapter = settings -> database.openStore("cache");
         cache = DistributedCaffeine.newBuilder(adapter)
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())

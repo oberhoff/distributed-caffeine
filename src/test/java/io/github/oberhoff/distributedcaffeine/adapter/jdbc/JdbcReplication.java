@@ -19,6 +19,7 @@ import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.testing.SilencingProxy;
+import io.github.oberhoff.distributedcaffeine.testing.TestPools;
 import org.testcontainers.containers.JdbcDatabaseContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.mariadb.MariaDBContainer;
@@ -69,7 +70,7 @@ final class JdbcReplication implements AutoCloseable {
         replica.start();
         replicate();
         proxy = new SilencingProxy(primary.getHost(), primary.getMappedPort(3306));
-        HikariConfig config = new HikariConfig();
+        HikariConfig config = TestPools.mysqlConfig();
         config.setJdbcUrl("jdbc:" + driver + "://127.0.0.1:" + proxy.port() + "/" + primary.getDatabaseName()
                 + (mariadb ? "?sslMode=disable" : "?allowPublicKeyRetrieval=true&useSSL=false"));
         config.setUsername(primary.getUsername());
