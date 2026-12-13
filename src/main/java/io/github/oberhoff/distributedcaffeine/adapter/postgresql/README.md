@@ -87,6 +87,12 @@ per second stopped rising at about the pool's size (16 connections) and only gre
 the threads that miss or write at the same time, plus the listening connection, within the server's
 `max_connections`.
 
+With HikariCP, set the pool's `transactionIsolation` (`TRANSACTION_READ_COMMITTED`, PostgreSQL's default). Without it,
+HikariCP asks only the pool's first connection for the isolation level. If that connection fails while being set up,
+for example because the server is restarting or cannot be reached, HikariCP sets every later connection to an invalid
+level, which the driver refuses. The pool then never yields a connection again, and every cache on it stays without
+its store until the application restarts.
+
 ## Timeouts
 
 The cache's operation timeout (`withOperationTimeout(...)`, 10 seconds by default) becomes the network timeout of each
