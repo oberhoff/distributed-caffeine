@@ -25,8 +25,10 @@ import com.zaxxer.hikari.HikariConfig;
  * logged and swallowed, the check marked done: the isolation stays -1, which every later connection is set to and
  * which the driver refuses ("Transaction isolation level -1 not supported"). The pool never yields a connection
  * again, and every later test on it fails (PostgreSQL 15, nightly 2026-12-13: the shared pool of a topology, rebuilt
- * after one outage test and cut off by the next while it opened its first connection). The defaults keep the
- * isolation the tests ran under, as every connection is set to it.
+ * after one outage test and cut off by the next while it opened its first connection). Only a pool started without
+ * connecting ({@code initializationFailTimeout} below zero, as the tests' shared pools are) is left so: by default the
+ * first connection is opened at the pool's start, which such a failure fails, and the next start is a new pool. The
+ * defaults keep the isolation the tests ran under, as every connection is set to it.
  *
  * @author Andreas Oberhoff
  */
