@@ -103,6 +103,7 @@ final class InternalStoreGuard {
     }
 
     private <T> T call(Supplier<T> call, Operation operation, Runnable repeatingUnknown) {
+        assert !InternalCore.insideCaffeine() : "a store call in one of Caffeine's calls into the core, under its lock";
         admit();
         boolean write = write(operation);
         long start = environment.nanoTime();

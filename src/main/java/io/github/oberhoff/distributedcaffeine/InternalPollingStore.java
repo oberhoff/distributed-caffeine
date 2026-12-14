@@ -35,19 +35,18 @@ import org.jspecify.annotations.Nullable;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
-import java.util.stream.Collectors;
 
 import static java.util.Objects.requireNonNull;
 
@@ -81,6 +80,8 @@ final class InternalPollingStore implements Store, ChangeFeed {
     // slower than the overlap for longer than that loses the writes of that time to the polls, as no rewrite lands in
     // time then
     private static final int LATE_REWRITES = 3;
+    // how often the check of a rewrite that could not be checked is tried, a timeout apart
+    private static final int UNDO_ATTEMPTS = 100;
 
     // the cache's, for its log messages (Adapter#toString)
     private final String name;
@@ -172,15 +173,15 @@ final class InternalPollingStore implements Store, ChangeFeed {
 
     @Override
     public WriteResult write(Collection<Write> writes) {
-        Set<String> hashes = new LinkedHashSet<>();
-        writes.forEach(write -> hashes.add(write.hash()));
         long start = environment.nanoTime();
         WriteResult result;
         try {
             result = store.write(writes);
         } catch (StoreException e) {
             if (e.isOutcomeUnknown()) {
-                rewriteLater(timeout.multipliedBy(2), () -> hashes); // by then it has landed or never will
+                Map<String, Expected> landed = new LinkedHashMap<>();
+                writes.forEach(write -> landed.put(write.hash(), new Expected(write.version(), write)));
+                rewriteLater(timeout.multipliedBy(2), () -> landed); // by then it has landed or never will
             }
             throw e;
         }
@@ -190,8 +191,11 @@ final class InternalPollingStore implements Store, ChangeFeed {
         // returned: committed, but maybe after a poll's window. Rewritten before the write returns, as part of it, not
         // in the background: an invalidateAll its caller issues afterwards then comes after the rewrite, which in the
         // background could rewrite rows after it and bring them back (found on MariaDB and MySQL, a large putAll; see
-        // rewriteValues for one running concurrently)
-        return asRewritten(writes, result, rewriteNow(hashes));
+        // rewriteValues for one running concurrently). Only the rows it applied, at the versions it applied them
+        Map<String, Expected> applied = new LinkedHashMap<>();
+        writes.stream().filter(write -> !result.isRefused(write))
+                .forEach(write -> applied.put(write.hash(), new Expected(result.version(write), null)));
+        return asRewritten(writes, result, rewriteNow(applied));
     }
 
     // the write's result with each row the rewrite repeated at the write's own version reported at the rewrite's: the
@@ -240,9 +244,31 @@ final class InternalPollingStore implements Store, ChangeFeed {
         }
     }
 
-    private Set<String> expiredWithin(Duration window) {
-        return scan.changedWithin(window).stream().filter(change -> change.kind() == Change.Kind.EXPIRED)
-                .map(change -> requireNonNull(change.hash())).collect(Collectors.toCollection(LinkedHashSet::new));
+    // the rows expired within the window, each at the version its expiry gave it
+    private Map<String, Expected> expiredWithin(Duration window) {
+        Map<String, Expected> expired = new LinkedHashMap<>();
+        scan.changedWithin(window).stream().filter(change -> change.kind() == Change.Kind.EXPIRED)
+                .forEach(change -> expired.put(requireNonNull(change.hash()), new Expected(change.version(), null)));
+        return expired;
+    }
+
+    // a row as the write a rewrite repeats left it: at the version that write applied, or, where its outcome is
+    // unknown, at the version it proposed or with its content (a store applying a version of its own). A row found
+    // otherwise was written again since and announced itself: rewritten, its rewrite came above the version its writer
+    // holds, which took it for another writer's change and dropped or read again its own copy; so was a row a
+    // conditional write was refused by (found 2026-12-14 by the review of an instance's own action taken for another's)
+    private record Expected(long version, @Nullable Write write) {
+
+        boolean matches(Row row) {
+            if (row.version() == version) {
+                return true;
+            }
+            Write unknown = write;
+            if (unknown == null || (row.state() == State.TOMBSTONE) != unknown.isTombstone()) {
+                return false;
+            }
+            return unknown.isTombstone() || Arrays.equals(row.value(), unknown.value());
+        }
     }
 
     // rewrites the keys as they are now, conditionally on their version and at a version above it: a newer write
@@ -250,12 +276,12 @@ final class InternalPollingStore implements Store, ChangeFeed {
     // would come back); best effort, a failure only leaves what the overlap left. Never the control row: every scan
     // reports it, whatever its write time (ChangeScan), so a poll finds it however late it commits. Rewriting it would
     // give it a new write time and hide every row written since (found 2026-11-12 with the rewrite this replaced)
-    private void rewriteLater(Duration delay, Supplier<Set<String>> hashes) {
+    private void rewriteLater(Duration delay, Supplier<Map<String, Expected>> hashes) {
         rewriteLater(delay, hashes, LATE_REWRITES);
     }
 
     @SuppressWarnings("FutureReturnValueIgnored") // the delayed rewrite is scheduled for its effect, never cancelled
-    private void rewriteLater(Duration delay, Supplier<Set<String>> hashes, int lateRewrites) {
+    private void rewriteLater(Duration delay, Supplier<Map<String, Expected>> hashes, int lateRewrites) {
         Runnable rewrite = () -> {
             try {
                 rewrite(hashes.get(), lateRewrites);
@@ -272,7 +298,7 @@ final class InternalPollingStore implements Store, ChangeFeed {
 
     // best effort, as rewriteLater: a store not answering leaves the late write unannounced, as it would without the
     // rewrite
-    private Rewritten rewriteNow(Set<String> hashes) {
+    private Rewritten rewriteNow(Map<String, Expected> hashes) {
         try {
             return rewrite(hashes, LATE_REWRITES);
         } catch (RuntimeException e) {
@@ -291,15 +317,18 @@ final class InternalPollingStore implements Store, ChangeFeed {
     // repeated, in the background, up to lateRewrites times (a store slow for a while; found 2026-12-13, an experiment
     // after a nightly whose MySQL was slow: the write and its one rewrite both missed, the other instances kept their
     // copies). Never in normal operation, where a rewrite is as fast as any write
-    private Rewritten rewrite(Set<String> hashes, int lateRewrites) {
-        Set<String> values = new LinkedHashSet<>(hashes);
+    private Rewritten rewrite(Map<String, Expected> hashes, int lateRewrites) {
+        Map<String, Expected> values = new LinkedHashMap<>(hashes);
         values.remove(Store.CONTROL_HASH);
         if (values.isEmpty()) {
             return Rewritten.NONE;
         }
         Rewritten rewritten = rewriteValues(values);
         if (rewritten.late() && lateRewrites > 0) {
-            rewriteLater(Duration.ZERO, () -> values, lateRewrites - 1);
+            // the rows as this rewrite left them
+            Map<String, Expected> again = new LinkedHashMap<>();
+            rewritten.applied().forEach((hash, version) -> again.put(hash, new Expected(version, null)));
+            rewriteLater(Duration.ZERO, () -> again, lateRewrites - 1);
         }
         return rewritten;
     }
@@ -313,8 +342,8 @@ final class InternalPollingStore implements Store, ChangeFeed {
     // cut-off is a backdated one, which may not have hidden the row, that costs a load of it, never a value that should
     // be gone
     // what it applied, and whether its write was late (slower than the overlap)
-    private Rewritten rewriteValues(Set<String> hashes) {
-        List<String> toRead = new ArrayList<>(hashes);
+    private Rewritten rewriteValues(Map<String, Expected> hashes) {
+        List<String> toRead = new ArrayList<>(hashes.keySet());
         toRead.add(Store.CONTROL_HASH);
         Map<String, Row> read = store.read(toRead, Duration.ofNanos(Long.MAX_VALUE));
         Row control = read.get(Store.CONTROL_HASH);
@@ -322,7 +351,9 @@ final class InternalPollingStore implements Store, ChangeFeed {
         Map<String, Long> versionsRead = new HashMap<>();
         read.forEach((hash, row) -> {
             // a row the control row hides stays hidden (rewritten, it would come back)
-            if (!hash.equals(Store.CONTROL_HASH) && (control == null || row.age().compareTo(control.age()) < 0)) {
+            Expected expected = hashes.get(hash);
+            if (expected != null && expected.matches(row)
+                    && (control == null || row.age().compareTo(control.age()) < 0)) {
                 writes.add(rewrite(hash, row));
                 versionsRead.put(hash, row.version());
             }
@@ -331,24 +362,69 @@ final class InternalPollingStore implements Store, ChangeFeed {
             return Rewritten.NONE;
         }
         long start = environment.nanoTime();
-        WriteResult result = store.write(writes);
+        WriteResult result;
+        try {
+            result = store.write(writes);
+        } catch (StoreException e) {
+            if (e.isOutcomeUnknown()) {
+                // it may have applied, conditional writes at the versions proposed
+                Map<String, Long> proposed = new HashMap<>();
+                writes.forEach(write -> proposed.put(write.hash(), write.version()));
+                undoLater(control, proposed, UNDO_ATTEMPTS);
+            }
+            throw e;
+        }
         boolean late = environment.nanoTime() - start > overlap.toNanos();
         // per row the version the rewrite applied it at, the refused ones left out
         Map<String, Long> applied = new HashMap<>();
         writes.stream().filter(write -> !result.isRefused(write))
                 .forEach(write -> applied.put(write.hash(), result.version(write)));
+        try {
+            if (!undoIfOvertaken(control, applied)) {
+                return new Rewritten(versionsRead, applied, late);
+            }
+        } catch (RuntimeException e) {
+            // the check could not tell: settled in the background, the rewrite reported as none
+            undoLater(control, applied, UNDO_ATTEMPTS);
+            throw e;
+        }
+        // undone: the rows invalidated, nothing left to repeat
+        return Rewritten.NONE;
+    }
+
+    // whether an invalidateAll overtook the rewrite (the control row moved since it was read before the rewrite): then
+    // every row it applied is invalidated, conditionally on the version it applied, so that a newer write meanwhile
+    // stays
+    private boolean undoIfOvertaken(@Nullable Row control, Map<String, Long> applied) {
         Row after = store.read(List.of(Store.CONTROL_HASH), Duration.ofNanos(Long.MAX_VALUE))
                 .get(Store.CONTROL_HASH);
         if (after == null || (control != null && after.version() == control.version())) {
-            return new Rewritten(versionsRead, applied, late);
+            return false;
         }
         List<Write> undo = new ArrayList<>();
         applied.forEach((hash, version) -> undo.add(Write.tombstone(hash, clock.next(version)).ifVersion(version)));
         if (!undo.isEmpty()) {
             store.write(undo);
         }
-        // undone: the rows invalidated, nothing left to repeat
-        return Rewritten.NONE;
+        return true;
+    }
+
+    // the check of a rewrite that may have applied but could not be checked (its write's outcome unknown, or the
+    // control row's second read failing), in the background until the store answers: taken for "nothing applied", a
+    // row from before an invalidateAll landing meanwhile came back with the rewrite's write time, after the
+    // invalidateAll had returned (found 2026-12-14 by the review of state changed before a call that fails)
+    @SuppressWarnings("FutureReturnValueIgnored") // scheduled for its effect, never cancelled
+    private void undoLater(@Nullable Row control, Map<String, Long> applied, int attempts) {
+        if (applied.isEmpty() || attempts == 0) {
+            return;
+        }
+        InternalMaintenance.schedule(environment, () -> execute(() -> {
+            try {
+                undoIfOvertaken(control, applied);
+            } catch (RuntimeException e) {
+                undoLater(control, applied, attempts - 1);
+            }
+        }), timeout);
     }
 
     // a row written again as it is, at a version above its own and only if it still has that version: a newer write
@@ -725,11 +801,15 @@ final class InternalPollingStore implements Store, ChangeFeed {
 
         // the changes not delivered yet, each now remembered as delivered by the poll beginning at start. A change
         // written before the last poll's start minus the overlap is outside every later window (with twice the overlap
-        // for the clocks: the window is measured by the store's), so forgotten
+        // for the clocks: the window is measured by the store's), so forgotten. Not the control row's, which every
+        // scan reports: forgotten over a loss (no poll renewed it), its unchanged version came again after the resume,
+        // and the core, which a gap makes take the next control row whatever its version, cleared L1 once more (found
+        // 2026-12-14 by the review of an instance's own action taken for another's). A new version still comes
         @GuardedBy("lock")
         private List<Change> undelivered(long start, List<Change> changes) {
             long reportable = polled - overlap.toNanos() * 2;
-            delivered.values().removeIf(entry -> entry.polled() - reportable < 0);
+            delivered.entrySet().removeIf(entry -> !Store.CONTROL_HASH.equals(entry.getKey())
+                    && entry.getValue().polled() - reportable < 0);
             List<Change> fresh = new ArrayList<>();
             for (Change change : changes) {
                 Delivered before = delivered.put(change.hash(), new Delivered(change.version(), start));

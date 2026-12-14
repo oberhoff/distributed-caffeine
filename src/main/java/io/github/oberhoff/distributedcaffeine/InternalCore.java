@@ -56,6 +56,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.Spliterator;
 import java.util.Spliterators;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -274,6 +275,11 @@ final class InternalCore<K, V> {
     // L1's expiry, if it is this library's (CaffeineConfigurer#caffeine): the policy shows its fixed durations
     private final @Nullable InternalExpiry<K, V> expiry;
     private final Executor storeExecutor;
+    // the store executor as the hop of a future's stage: a task it refuses runs as onStoreExecutor runs it, never
+    // thrown. A refused hop was thrown into the thread completing the future before it (the source's, the user's), and
+    // the stage never ran: a load's future in L1 never completed, its key waiting for good, its reservation leaked
+    // (found 2026-12-14 by the review of the paths running in the caller or under Caffeine's lock)
+    private final Executor storeHop = this::onStoreExecutor;
     private final int loadAttempts;
     private volatile @Nullable Duration refreshAfterWrite;
     private final Runnable onClose;
@@ -1600,7 +1606,7 @@ final class InternalCore<K, V> {
     @SuppressWarnings("FutureReturnValueIgnored") // nothing to cancel or wait for
     private void onStoreExecutor(Runnable task) {
         try {
-            storeExecutor.execute(task);
+            storeExecutor.execute(outsideCaffeine(task));
         } catch (RejectedExecutionException e) {
             if (InternalExecutors.runOnOwnThread(task) == null) {
                 environment.schedule(() -> onStoreExecutor(task), REFUSED_RETRY);
@@ -2269,7 +2275,7 @@ final class InternalCore<K, V> {
         });
         CompletableFuture<InternalValue<V>> created = owned[0];
         if (created != null) {
-            runLoad(internalKey, created, singleLoader, storeExecutor);
+            runLoad(internalKey, created, singleLoader, storeHop);
             return future;
         }
         if (!future.isDone() || future.isCompletedExceptionally()) {
@@ -2332,7 +2338,7 @@ final class InternalCore<K, V> {
                     return null;
                 })
                 : CompletableFuture.completedFuture(null);
-        return checked.thenCompose(ignored -> getAllOrLoad(requested, bulkLoader, storeExecutor)).thenApply(values -> {
+        return checked.thenCompose(ignored -> getAllOrLoad(requested, bulkLoader, storeHop)).thenApply(values -> {
             Map<K, V> result = new LinkedHashMap<>();
             for (InternalKey<K> internalKey : requested) {
                 InternalValue<V> value = values.get(internalKey);
@@ -3351,7 +3357,7 @@ final class InternalCore<K, V> {
             absences.invalidateAll();
         }
         revalidations.incrementAndGet();
-        revalidateInBackground(revalidating, KEEP_ALL, true);
+        revalidateInBackground(revalidating, KEEP_ALL, true, true);
     }
 
     // the pass after an invalidateAll that may keep L1 (backdated here, or announced), once the store clock's
@@ -3372,17 +3378,22 @@ final class InternalCore<K, V> {
 
     // counted by the caller (revalidations), uncounted when done
     private void revalidateInBackground(int revalidating, int dropBelow) {
-        revalidateInBackground(revalidating, dropBelow, false);
+        revalidateInBackground(revalidating, dropBelow, false, false);
     }
 
     // controlAlways: after a gap, the control row read even where nothing is held, as a failover reports one and may
     // have moved the store onto a clock behind its cut-off (aheadOfClock), which an instance that only writes would
-    // otherwise never read: one row, once per gap
-    private void revalidateInBackground(int revalidating, int dropBelow, boolean controlAlways) {
+    // otherwise never read: one row, once per gap. atStart: the epoch moved once more when the pass begins, so that it checks the copies written since the epoch
+    // given too. A gap's pass does: a failover onto a store's clock behind its cut-off hides a write stamped meanwhile,
+    // and the instance's own copy of it, installed after the gap's epoch and before its pass, counted as confirmed and
+    // was served while every other instance found nothing (found 2026-12-14 by the deterministic simulation once its
+    // store executor deferred tasks: the pass ran 21 ms after the gap, the store's clock past the cut-off again by
+    // then, so aheadOfClock had nothing to see)
+    private void revalidateInBackground(int revalidating, int dropBelow, boolean controlAlways, boolean atStart) {
         try {
             storeExecutor.execute(() -> {
                 try {
-                    revalidateAll(revalidating, dropBelow, controlAlways);
+                    revalidateAll(atStart ? epoch.incrementAndGet() : revalidating, dropBelow, controlAlways);
                 } finally {
                     revalidations.decrementAndGet();
                 }
@@ -4119,19 +4130,36 @@ final class InternalCore<K, V> {
         }
 
         @Override
-        @SuppressWarnings("FutureReturnValueIgnored") // the release is attached for its effect
         public CompletableFuture<? extends InternalValue<V>> asyncLoad(InternalKey<K> key, Executor executor) {
+            IN_CAFFEINE.set(Boolean.TRUE);
+            try {
+                return startLoad(key);
+            } finally {
+                IN_CAFFEINE.remove();
+            }
+        }
+
+        @SuppressWarnings("FutureReturnValueIgnored") // the release is attached for its effect
+        private CompletableFuture<InternalValue<V>> startLoad(InternalKey<K> key) {
             // only a refresh of a key not held gets here (every other load passes its own function to Caffeine);
             // reserved until the future Caffeine holds completed (see runLoad). Reserved on the store executor, not
             // here: Caffeine calls this under its lock of the key, and the registry takes its own lock before L1's
             // (install, dropOlder, release), so reserving here deadlocked (found by the property test; the locks are
             // ConcurrentHashMap bins, so even two different keys could). A message before the reservation drops this
-            // future from L1 (dropOlder), and the store is read only after it, so nothing is missed meanwhile
+            // future from L1 (dropOlder), and the store is read only after it, so nothing is missed meanwhile. The load
+            // runs on the store executor too, never in the caller: composed synchronously, it ran there whenever the
+            // reservation was done before the composition was attached, under Caffeine's lock of the key, and
+            // completed before Caffeine had put this future into L1; the release then found nothing to check, and
+            // Caffeine put the value in afterwards, a removal announced during the load missed for good (Dragonfly 2,
+            // the property test with an expiry renewed by reads, nightly 2026-12-14). Now the load would have to
+            // complete before the caller returns from Caffeine's insertion, a store round trip and a source load. Its
+            // steps hop to the store executor too: inline, those after an asynchronous loader's answer ran in the
+            // thread completing it, Caffeine's common pool by default (found 2026-12-14, the same review)
             AtomicBoolean reserved = new AtomicBoolean();
             CompletableFuture<@Nullable InternalValue<V>> loaded = CompletableFuture.runAsync(() -> {
                 reserve(key);
                 reserved.set(true);
-            }, storeExecutor).thenCompose(ignored -> load(key, singleLoader, null, INLINE, true))
+            }, storeHop).thenComposeAsync(ignored -> load(key, singleLoader, null, storeHop, true), storeHop)
                     .thenApply(result -> result.cacheable && result.value != null ? result.value.bind(key) : null);
             // on the very future Caffeine holds, so that it is complete when the release checks it (a chained one would
             // complete after the release); on the store executor, as the future may complete before this attaches,
@@ -4159,6 +4187,25 @@ final class InternalCore<K, V> {
         @Override
         public CompletableFuture<? extends InternalValue<V>> asyncReload(InternalKey<K> key, InternalValue<V> oldValue,
                                                                         Executor executor) {
+            IN_CAFFEINE.set(Boolean.TRUE);
+            try {
+                return startReload(key, oldValue);
+            } finally {
+                IN_CAFFEINE.remove();
+            }
+        }
+
+        private CompletableFuture<InternalValue<V>> startReload(InternalKey<K> key, InternalValue<V> oldValue) {
+            if (peeking()) {
+                // a lookup of the core's own (peek), past refreshAfterWrite: no read of the user's, so no refresh, as
+                // plain Caffeine refreshes on reads only. Started, it asked the source once more for every write and
+                // message on the key, and the user's reloader ran under the core's own locks (found 2026-12-14 by the
+                // review of the paths under Caffeine's lock). Declined as cancelled: Caffeine logs nothing, puts the
+                // entry's write time back, so that the next read refreshes as in Caffeine, and records a load
+                // failure, left out of the user's stats
+                caffeineStats.skipLoadFailure();
+                return CompletableFuture.failedFuture(new CancellationException("a lookup of the core's own"));
+            }
             stats.increment(Counter.SOURCE_RELOAD);
             // the epoch before the source, the value's in L1
             int reloadEpoch = epoch.get();
@@ -4230,7 +4277,7 @@ final class InternalCore<K, V> {
                 } finally {
                     release(key);
                 }
-            }, storeExecutor));
+            }, storeHop));
         }
     }
 
@@ -4344,6 +4391,32 @@ final class InternalCore<K, V> {
     // whether this thread looks at L1 for the core's own sake (peek), not for a read of the user's: Caffeine counts
     // every lookup as a read of the entry and asks the expiry, which must not take it for an access
     private static final ThreadLocal<Boolean> PEEKING = ThreadLocal.withInitial(() -> Boolean.FALSE);
+    // whether this thread runs one of Caffeine's calls into the core (Loader#asyncLoad, Loader#asyncReload), under
+    // Caffeine's lock of the key: no store call may run there, which the guard asserts (InternalStoreGuard), so that
+    // every test fails where one does. One did on 2026-12-14: a refresh's whole load ran there, and completed before
+    // Caffeine had put its future into L1, an invalidation meanwhile lost for good. A task handed to the store
+    // executor runs elsewhere, also where an executor runs it at once (onStoreExecutor)
+    private static final ThreadLocal<Boolean> IN_CAFFEINE = ThreadLocal.withInitial(() -> Boolean.FALSE);
+
+    // whether this thread runs one of Caffeine's calls into the core (IN_CAFFEINE)
+    static boolean insideCaffeine() {
+        return IN_CAFFEINE.get();
+    }
+
+    // the task as run outside Caffeine's calls into the core, by an executor that runs it at once included
+    private static Runnable outsideCaffeine(Runnable task) {
+        return () -> {
+            boolean inside = IN_CAFFEINE.get();
+            IN_CAFFEINE.remove();
+            try {
+                task.run();
+            } finally {
+                if (inside) {
+                    IN_CAFFEINE.set(Boolean.TRUE);
+                }
+            }
+        };
+    }
 
     // whether the lookup asking L1's expiry now is a peek (InternalExpiry#expireAfterRead leaves the copy's times)
     static boolean peeking() {
@@ -4356,7 +4429,8 @@ final class InternalCore<K, V> {
     // user's Expiry nor the store's expiry per entry hears of it, and the emulated fixed expiries see no access (a
     // refresh's own lookup counted as a read of the refreshed copy: found 2026-12-08 by the parity test). Caffeine
     // still moves the entry in its own access order, which only its size eviction reads; work in the background on
-    // entries it may keep (messages, checks, revalidation) reads them with heldQuietly instead
+    // entries it may keep (messages, checks, revalidation) reads them with heldQuietly instead. Past refreshAfterWrite
+    // Caffeine's lookup also starts a refresh, which Loader#asyncReload declines for a peek
     private @Nullable CompletableFuture<InternalValue<V>> peek(InternalKey<K> internalKey) {
         PEEKING.set(Boolean.TRUE);
         try {

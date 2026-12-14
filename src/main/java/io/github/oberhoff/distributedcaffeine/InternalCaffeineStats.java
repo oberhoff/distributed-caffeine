@@ -33,6 +33,7 @@ final class InternalCaffeineStats implements StatsCounter {
 
     private final StatsCounter delegate;
     private final AtomicInteger loadSuccessesToSkip = new AtomicInteger();
+    private final AtomicInteger loadFailuresToSkip = new AtomicInteger();
 
     InternalCaffeineStats(StatsCounter delegate) {
         this.delegate = delegate;
@@ -41,6 +42,12 @@ final class InternalCaffeineStats implements StatsCounter {
     // the next load success Caffeine records is left out (which one does not matter, only the count)
     void skipLoadSuccess() {
         loadSuccessesToSkip.incrementAndGet();
+    }
+
+    // the next load failure Caffeine records is left out: a refresh the core declined (Loader#asyncReload during one of
+    // its own lookups), which plain Caffeine would not have started
+    void skipLoadFailure() {
+        loadFailuresToSkip.incrementAndGet();
     }
 
     @Override
@@ -63,6 +70,9 @@ final class InternalCaffeineStats implements StatsCounter {
 
     @Override
     public void recordLoadFailure(long loadTime) {
+        if (loadFailuresToSkip.getAndUpdate(skip -> Math.max(0, skip - 1)) > 0) {
+            return;
+        }
         delegate.recordLoadFailure(loadTime);
     }
 

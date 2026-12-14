@@ -241,16 +241,18 @@ final class RedisFeed {
             boolean gap = false;
             Position at = position;
             for (RedisStreamReader.Entry entry : entries) {
-                if (!after(entry.id(), at.id())) {
-                    // read for another subscription of the stream, further behind
-                    continue;
+                // an entry not after the position was read for another subscription of the stream, further behind
+                if (after(entry.id(), at.id())) {
+                    long number = numberOf(entry, at.number());
+                    Change change = readable(entry);
+                    if (change == null || number != at.number() + 1) {
+                        gap = true;
+                    }
+                    if (change != null) {
+                        changes.add(change);
+                    }
+                    at = new Position(entry.id(), number);
                 }
-                long number = Long.parseLong(text(entry, "n"));
-                if (number != at.number() + 1) {
-                    gap = true;
-                }
-                changes.add(change(entry));
-                at = new Position(entry.id(), number);
             }
             if (!closed) {
                 if (gap) {
@@ -261,6 +263,28 @@ final class RedisFeed {
                 }
             }
             position = at;
+        }
+
+        // the entry's number; unnumbered, the one before, so that the next one is a gap
+        private static long numberOf(RedisStreamReader.Entry entry, long before) {
+            try {
+                return Long.parseLong(text(entry, "n"));
+            } catch (RuntimeException e) {
+                return before;
+            }
+        }
+
+        // the entry's change, or null where this reader cannot read it (a later version's kind of change, or damaged):
+        // passed over as a gap. The position stayed before it, so every read returned it again, a gap each round and
+        // nothing after it delivered (found 2026-12-14 by the review of state changed before a call that fails)
+        private @Nullable Change readable(RedisStreamReader.Entry entry) {
+            try {
+                return change(entry);
+            } catch (RuntimeException e) {
+                LOGGER.log(Logger.Level.WARNING, store.name() + ": A change in the stream could not be read and is "
+                        + "passed over; the cache checks what it holds against the store: " + e.getMessage());
+                return null;
+            }
         }
 
         // after each heartbeat, never two at once. Another server than before: the gap comes with the next round, not

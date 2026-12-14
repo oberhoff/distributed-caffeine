@@ -18,8 +18,10 @@ package io.github.oberhoff.distributedcaffeine.adapter.mongodb;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.mongodb.ClientSessionOptions;
+import com.mongodb.MongoCommandException;
 import com.mongodb.MongoException;
 import com.mongodb.MongoServerException;
+import com.mongodb.ServerAddress;
 import com.mongodb.client.ChangeStreamIterable;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoChangeStreamCursor;
@@ -34,6 +36,8 @@ import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import org.bson.BsonDocument;
+import org.bson.BsonInt32;
+import org.bson.BsonString;
 import org.bson.BsonTimestamp;
 import org.bson.BsonValue;
 import org.jspecify.annotations.Nullable;
@@ -173,6 +177,21 @@ final class MongoWatcher {
             Watcher watcher = byDatabase == null ? null : byDatabase.get(location.databaseName);
             if (watcher != null) {
                 watcher.interrupted = true;
+            }
+        }
+    }
+
+    /**
+     * Has the watcher of the location's database refuse its next reopen without a resume token (tests), as the server
+     * may right after truncating the history (error 286 also at the majority time, MongoDB 4.4.0), which a test cannot
+     * provoke on demand.
+     */
+    static void simulateRefusedFreshOpen(MongoClient client, MongoLocation location) {
+        synchronized (WATCHERS) {
+            Map<String, Watcher> byDatabase = WATCHERS.get(client);
+            Watcher watcher = byDatabase == null ? null : byDatabase.get(location.databaseName);
+            if (watcher != null) {
+                watcher.refuseFreshOpen = true;
             }
         }
     }
@@ -325,6 +344,7 @@ final class MongoWatcher {
         private volatile boolean historyLost;
         private volatile boolean interrupted;
         private volatile boolean lagging;
+        private volatile boolean refuseFreshOpen;
         // counts the streams opened, so that a loss is re-established once, whoever asks first
         @GuardedBy("this")
         private long generation;
@@ -430,6 +450,11 @@ final class MongoWatcher {
             if (token != null) {
                 stream = stream.resumeAfter(token);
             } else {
+                if (refuseFreshOpen) {
+                    refuseFreshOpen = false;
+                    throw new MongoCommandException(new BsonDocument("code", new BsonInt32(286))
+                            .append("errmsg", new BsonString("simulated: the history is lost")), new ServerAddress());
+                }
                 BsonTimestamp start = majorityTime(client, database, collections.iterator().next());
                 if (start != null) {
                     stream = stream.startAtOperationTime(start);
@@ -445,7 +470,7 @@ final class MongoWatcher {
             generation++;
             covered = Set.copyOf(collections);
             BsonDocument position = opened.getResumeToken();
-            if (position != null) {
+            if (position != null || token == null) {
                 resumeToken = position;
             }
         }
@@ -747,7 +772,11 @@ final class MongoWatcher {
                 if (!isHistoryLost(e)) {
                     throw e;
                 }
-                resumeToken = null;
+                // the token is dropped by the open without it, once it went through: a refused one (the server may
+                // refuse it too for a moment right after truncating the history) keeps it, so that the next attempt
+                // finds the history lost again and is a gap for the others on the stream. Dropped before, the next
+                // attempt opened without a token and counted as resumed from it, the others told of nothing (MongoDB
+                // 4.4.0, nightly 2026-12-14)
                 open(new LinkedHashSet<>(wanted), null);
                 return false;
             }
