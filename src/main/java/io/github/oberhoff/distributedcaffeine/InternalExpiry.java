@@ -226,15 +226,15 @@ final class InternalExpiry<K, V> implements Expiry<InternalKey<K>, InternalValue
             return left(value, currentTime);
         }
         return capped(value, currentTime, updatedFrom >= 0
-                ? expiry.expireAfterUpdate(key.key(), value.value(), currentTime, updatedFrom)
-                : expiry.expireAfterCreate(key.key(), value.value(), currentTime));
+                ? expiry.expireAfterUpdate(key.userKey(value), value.value(), currentTime, updatedFrom)
+                : expiry.expireAfterCreate(key.userKey(value), value.value(), currentTime));
     }
 
     @Override
     public long expireAfterUpdate(InternalKey<K> key, InternalValue<V> value, long currentTime, long currentDuration) {
         value.installed(currentTime);
         return expiry == null ? left(value, currentTime) : capped(value, currentTime,
-                expiry.expireAfterUpdate(key.key(), value.value(), currentTime, currentDuration));
+                expiry.expireAfterUpdate(key.userKey(value), value.value(), currentTime, currentDuration));
     }
 
     @Override
@@ -249,7 +249,7 @@ final class InternalExpiry<K, V> implements Expiry<InternalKey<K>, InternalValue
         }
         if (expiry != null) {
             return capped(value, currentTime,
-                    expiry.expireAfterRead(key.key(), value.value(), currentTime, currentDuration));
+                    expiry.expireAfterRead(key.userKey(value), value.value(), currentTime, currentDuration));
         }
         if (afterAccess != NONE) {
             value.accessed(currentTime);

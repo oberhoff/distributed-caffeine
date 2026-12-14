@@ -770,6 +770,11 @@ final class InternalCore<K, V> {
             }
             // the provisional copy of a load or write here, confirmed now at its version: the same entry to Caffeine's
             // policy, its times kept (InternalValue#succeeding). A write of the same instance again is a write
+            if (!internalKey.hasKey() && value.key() == null) {
+                // a lookup key (population) over a failed or empty future: nothing held to update, and Caffeine's
+                // replace would ask the user's expiry and weigher with the hash alone (InternalKey#userKey)
+                return;
+            }
             value.succeeding(byItself != null && byItself.version() == InternalVersion.UNCONFIRMED ? byItself : null);
             if (l1.asMap().replace(internalKey, current, fresh)) {
                 return;

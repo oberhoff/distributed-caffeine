@@ -122,6 +122,27 @@ final class InternalKey<K> {
     }
 
     /**
+     * Returns the user's key for Caffeine's callbacks on an entry (expiry, weigher): this key's own, or for a lookup
+     * key the one the value held under it was bound to. Caffeine hands them the key a call was made with, not the
+     * entry's, so a replace under a lookup key (population) reaches them with the hash alone.
+     *
+     * @param value the value of the entry
+     * @return the key
+     * @throws IllegalStateException for a lookup key whose value is bound to none
+     */
+    @SuppressWarnings("unchecked") // a value is bound to the user key of its entry (InternalValue#bind)
+    K userKey(InternalValue<?> value) {
+        if (key != null) {
+            return key;
+        }
+        Object bound = value.key();
+        if (bound == null) {
+            throw new IllegalStateException("A lookup key holds no user key, and its value is bound to none");
+        }
+        return (K) bound;
+    }
+
+    /**
      * Returns the hash string, as stored and announced.
      *
      * @return the hash

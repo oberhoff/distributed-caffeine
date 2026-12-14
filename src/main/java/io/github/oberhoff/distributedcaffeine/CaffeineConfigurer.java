@@ -151,7 +151,7 @@ public final class CaffeineConfigurer<K, V> {
     public CaffeineConfigurer<K, V> weigher(Weigher<? super K, ? super V> weigher) {
         requireNonNull(weigher);
         caffeine.weigher((Weigher<InternalKey<K>, InternalValue<V>>) (key, value) ->
-                weigher.weigh(key.key(), value.value()));
+                weigher.weigh(key.userKey(value), value.value()));
         return this;
     }
 
