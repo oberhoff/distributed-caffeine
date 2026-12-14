@@ -367,46 +367,80 @@ final class InternalPollingStore implements Store, ChangeFeed {
             result = store.write(writes);
         } catch (StoreException e) {
             if (e.isOutcomeUnknown()) {
-                // it may have applied, conditional writes at the versions proposed
-                Map<String, Long> proposed = new HashMap<>();
-                writes.forEach(write -> proposed.put(write.hash(), write.version()));
-                undoLater(control, proposed, UNDO_ATTEMPTS);
+                // it may have applied, at versions unknown (a store assigning its own applies none proposed)
+                Map<String, Landed> unknown = new HashMap<>();
+                writes.forEach(write -> unknown.put(write.hash(),
+                        new Landed(Landed.UNKNOWN, requireNonNull(versionsRead.get(write.hash())), write)));
+                undoLater(control, unknown, UNDO_ATTEMPTS);
             }
             throw e;
         }
         boolean late = environment.nanoTime() - start > overlap.toNanos();
         // per row the version the rewrite applied it at, the refused ones left out
         Map<String, Long> applied = new HashMap<>();
-        writes.stream().filter(write -> !result.isRefused(write))
-                .forEach(write -> applied.put(write.hash(), result.version(write)));
+        Map<String, Landed> landed = new HashMap<>();
+        writes.stream().filter(write -> !result.isRefused(write)).forEach(write -> {
+            applied.put(write.hash(), result.version(write));
+            landed.put(write.hash(), new Landed(result.version(write), requireNonNull(versionsRead.get(write.hash())),
+                    write));
+        });
         try {
-            if (!undoIfOvertaken(control, applied)) {
+            if (!undoIfOvertaken(control, landed)) {
                 return new Rewritten(versionsRead, applied, late);
             }
         } catch (RuntimeException e) {
             // the check could not tell: settled in the background, the rewrite reported as none
-            undoLater(control, applied, UNDO_ATTEMPTS);
+            undoLater(control, landed, UNDO_ATTEMPTS);
             throw e;
         }
         // undone: the rows invalidated, nothing left to repeat
         return Rewritten.NONE;
     }
 
+    // a row the rewrite wrote: at the version it applied, or, where its outcome is unknown, at a version unknown
+    // (UNKNOWN), told by the content it wrote at a version other than the one it read
+    private record Landed(long version, long read, Write write) {
+
+        static final long UNKNOWN = -1;
+    }
+
     // whether an invalidateAll overtook the rewrite (the control row moved since it was read before the rewrite): then
     // every row it applied is invalidated, conditionally on the version it applied, so that a newer write meanwhile
-    // stays
-    private boolean undoIfOvertaken(@Nullable Row control, Map<String, Long> applied) {
+    // stays. A row of a rewrite whose outcome is unknown is found by its content: a store assigning its own versions
+    // applies none the rewrite proposed (found 2026-12-14, the CI's PostgreSQL profile). A newer write of the same
+    // content meanwhile is invalidated as well: a miss, never a value that should be gone
+    private boolean undoIfOvertaken(@Nullable Row control, Map<String, Landed> rewritten) {
         Row after = store.read(List.of(Store.CONTROL_HASH), Duration.ofNanos(Long.MAX_VALUE))
                 .get(Store.CONTROL_HASH);
         if (after == null || (control != null && after.version() == control.version())) {
             return false;
         }
+        List<String> unknown = rewritten.entrySet().stream()
+                .filter(entry -> entry.getValue().version() == Landed.UNKNOWN).map(Map.Entry::getKey).toList();
+        Map<String, Row> rows = unknown.isEmpty() ? Map.of()
+                : store.read(unknown, Duration.ofNanos(Long.MAX_VALUE));
         List<Write> undo = new ArrayList<>();
-        applied.forEach((hash, version) -> undo.add(Write.tombstone(hash, clock.next(version)).ifVersion(version)));
+        rewritten.forEach((hash, landed) -> {
+            long version = landed.version();
+            if (version == Landed.UNKNOWN) {
+                Row row = rows.get(hash);
+                version = row != null && row.version() != landed.read() && wrote(row, landed.write())
+                        ? row.version() : Landed.UNKNOWN;
+            }
+            if (version != Landed.UNKNOWN) {
+                undo.add(Write.tombstone(hash, clock.next(version)).ifVersion(version));
+            }
+        });
         if (!undo.isEmpty()) {
             store.write(undo);
         }
         return true;
+    }
+
+    // whether the row holds what the write wrote: a tombstone, or its value
+    private static boolean wrote(Row row, Write write) {
+        return write.isTombstone() ? row.state() != State.VALUE
+                : row.state() == State.VALUE && Arrays.equals(row.value(), write.value());
     }
 
     // the check of a rewrite that may have applied but could not be checked (its write's outcome unknown, or the
@@ -414,15 +448,15 @@ final class InternalPollingStore implements Store, ChangeFeed {
     // row from before an invalidateAll landing meanwhile came back with the rewrite's write time, after the
     // invalidateAll had returned (found 2026-12-14 by the review of state changed before a call that fails)
     @SuppressWarnings("FutureReturnValueIgnored") // scheduled for its effect, never cancelled
-    private void undoLater(@Nullable Row control, Map<String, Long> applied, int attempts) {
-        if (applied.isEmpty() || attempts == 0) {
+    private void undoLater(@Nullable Row control, Map<String, Landed> rewritten, int attempts) {
+        if (rewritten.isEmpty() || attempts == 0) {
             return;
         }
         InternalMaintenance.schedule(environment, () -> execute(() -> {
             try {
-                undoIfOvertaken(control, applied);
+                undoIfOvertaken(control, rewritten);
             } catch (RuntimeException e) {
-                undoLater(control, applied, attempts - 1);
+                undoLater(control, rewritten, attempts - 1);
             }
         }), timeout);
     }

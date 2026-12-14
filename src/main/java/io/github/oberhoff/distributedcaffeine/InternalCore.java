@@ -381,6 +381,7 @@ final class InternalCore<K, V> {
     // an attempt calls for another), the wait before the next attempt, and its task
     private final AtomicBoolean resuming = new AtomicBoolean();
     private final AtomicLong losses = new AtomicLong();
+    private final AtomicLong gapsTold = new AtomicLong();
     private volatile long resumeDelayMillis = RESUME_MIN_MILLIS;
     private final AtomicReference<@Nullable ScheduledFuture<?>> resumeTask = new AtomicReference<>();
     // a cache started without its store (VISION.md, "Starting without the store"): the stand-in until the store is
@@ -1214,8 +1215,10 @@ final class InternalCore<K, V> {
         int writeEpoch = epoch.get();
         reserve(internalKey);
         try {
+            CompletableFuture<InternalValue<V>> before = peek(internalKey);
             long sentAt = currentTime();
             Write written = requireNonNull(putValues(Map.of(internalKey, value), duration).get(internalKey.hash()));
+            dropOutlived(internalKey, before, written.version());
             commit(internalKey, InternalValue.written(value, written.version(), writeEpoch, written, sentAt));
         } finally {
             release(internalKey);
@@ -1250,10 +1253,13 @@ final class InternalCore<K, V> {
         int writeEpoch = epoch.get();
         values.keySet().forEach(this::reserve);
         try {
+            Map<InternalKey<K>, @Nullable CompletableFuture<InternalValue<V>>> before = new HashMap<>();
+            values.keySet().forEach(internalKey -> before.put(internalKey, peek(internalKey)));
             long sentAt = currentTime();
             Map<String, Write> written = putValues(values);
             values.forEach((internalKey, value) -> {
                 Write write = requireNonNull(written.get(internalKey.hash()));
+                dropOutlived(internalKey, before.get(internalKey), write.version());
                 commit(internalKey, InternalValue.written(value, write.version(), writeEpoch, write, sentAt));
             });
         } finally {
@@ -1325,6 +1331,8 @@ final class InternalCore<K, V> {
         clearing.lockShared();
         reserve(internalKey);
         try {
+            // the copy held before the operation: one its write applies below has outlived its row (dropOutlived)
+            CompletableFuture<InternalValue<V>> before = peek(internalKey);
             // while the store does not answer, a held copy is decided on as a read serves it, unconfirmed: a decision
             // to write nothing (putIfAbsent on a present key, a replace or remove whose value does not match) is
             // answered from it, as computeIfAbsent and get answer; a decision to write throws, as every write then.
@@ -1403,6 +1411,7 @@ final class InternalCore<K, V> {
                                     : tombstone.ifVersion(current.version()));
                             if (applied != REFUSED) {
                                 dropOlder(internalKey, applied);
+                                dropOutlived(internalKey, before, applied);
                                 return Update.removed(current.value());
                             }
                         } else {
@@ -1412,6 +1421,7 @@ final class InternalCore<K, V> {
                             long applied = decide(current.version() == 0 ? write.ifMissing()
                                     : write.ifVersion(current.version()));
                             if (applied != REFUSED) {
+                                dropOutlived(internalKey, before, applied);
                                 // at the epoch of the read: after an invalidateAll here since, the value is checked
                                 // on its next read
                                 commit(internalKey, InternalValue.written(newValue, applied, current.epoch(), write,
@@ -1626,6 +1636,12 @@ final class InternalCore<K, V> {
         }
     }
 
+    // the gaps this instance was told of, counted whether or not statistics are recorded: after one, the specification
+    // allows answers older than before (a failover lost writes), so its checks start anew (tests)
+    long gapsTold() {
+        return gapsTold.get();
+    }
+
     // the number of keys reserved: zero whenever no operation runs (tests check it, a leak would show)
     int reservedKeys() {
         return reservations.size();
@@ -1696,6 +1712,7 @@ final class InternalCore<K, V> {
         InternalKey<K> internalKey = wrap(key);
         Map<String, Write> tombstone = new LinkedHashMap<>(Map.of(internalKey.hash(),
                 Write.tombstone(internalKey.hash(), clock.fresh())));
+        CompletableFuture<InternalValue<V>> before = peek(internalKey);
         try {
             advance(tombstone, false);
         } catch (RuntimeException | Error e) {
@@ -1707,7 +1724,31 @@ final class InternalCore<K, V> {
         // only what is older than the tombstone: a value written after it (another write here, committed while this
         // one ran) stays. Removing it too left a gap in which a write between the two installed its older value, held
         // stale from then on (found by Lincheck, stress)
-        dropOlder(internalKey, requireNonNull(tombstone.get(internalKey.hash())).version());
+        long applied = requireNonNull(tombstone.get(internalKey.hash())).version();
+        dropOlder(internalKey, applied);
+        dropOutlived(internalKey, before, applied);
+    }
+
+    // after this instance's own write of the key applied at the given version (an advance: the store applies it above
+    // any version it holds for the row; a conditional write: above the version it was conditioned on, which was the
+    // row's then, or with no row), the copy L1 held before the write, if L1 still holds it at a higher version:
+    // the row it came from is gone (pruned, expired, evicted: no tombstone kept its version), so the copy is older than
+    // the write, whatever its version says, and goes. Versions from a clock ahead by more than the store's lead (a batch
+    // MongoDB applies at the proposal) stay above what the store applies afterwards to a row created anew, and the core,
+    // keeping the higher version, answered the old value after its own put or invalidate (found 2026-12-14 by the
+    // specification's read your writes, VISION.md "Specification"). Only that very copy: one installed while the
+    // write ran is newer and stays (removing it left a gap a write in between could fill with its older value, found
+    // by Lincheck for invalidate)
+    private void dropOutlived(InternalKey<K> internalKey, @Nullable CompletableFuture<InternalValue<V>> before,
+                              long applied) {
+        if (before == null || !before.isDone() || before.isCompletedExceptionally()) {
+            return;
+        }
+        InternalValue<V> value = completedValue(before);
+        if (value != null && InternalVersion.newer(value.version(), applied)
+                && value.version() != InternalVersion.ANYTHING) {
+            l1.asMap().remove(internalKey, before);
+        }
     }
 
     @SuppressWarnings("java:S1181") // whatever fails, the keys are dropped locally before it is rethrown
@@ -1720,6 +1761,8 @@ final class InternalCore<K, V> {
         Map<String, Write> tombstones = new LinkedHashMap<>();
         internalKeys.forEach(internalKey -> tombstones.put(internalKey.hash(),
                 Write.tombstone(internalKey.hash(), clock.fresh())));
+        Map<InternalKey<K>, @Nullable CompletableFuture<InternalValue<V>>> before = new HashMap<>();
+        internalKeys.forEach(internalKey -> before.put(internalKey, peek(internalKey)));
         try {
             advance(tombstones, false);
         } catch (RuntimeException | Error e) {
@@ -1727,9 +1770,12 @@ final class InternalCore<K, V> {
             internalKeys.forEach(internalKey -> dropOlder(internalKey, InternalVersion.ANYTHING));
             throw e;
         }
-        // only what is older than each tombstone, as for one key (invalidate)
-        internalKeys.forEach(internalKey -> dropOlder(internalKey,
-                requireNonNull(tombstones.get(internalKey.hash())).version()));
+        // only what is older than each tombstone, and a copy the row outlived, as for one key (invalidate)
+        internalKeys.forEach(internalKey -> {
+            long applied = requireNonNull(tombstones.get(internalKey.hash())).version();
+            dropOlder(internalKey, applied);
+            dropOutlived(internalKey, before.get(internalKey), applied);
+        });
     }
 
     void invalidateAll() {
@@ -3346,6 +3392,7 @@ final class InternalCore<K, V> {
     // message, unless the subscription is lost, where every read checks its copy anyway
     private void gap() {
         stats.increment(Counter.GAP);
+        gapsTold.incrementAndGet();
         // what was heard of the control row may be gone from the store's history (a failover losing it, another
         // primary): a later invalidateAll may come at a version at or below it (a store's own sequence set back) and
         // must still apply, so the next one is taken whatever its version; at worst an echo clears once more
