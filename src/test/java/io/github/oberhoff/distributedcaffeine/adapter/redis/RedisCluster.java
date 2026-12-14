@@ -119,9 +119,9 @@ final class RedisCluster implements RedisTopology, AutoCloseable {
     // by default since Lettuce 7) and every few seconds besides; and the tests' own connection through it
     final io.lettuce.core.cluster.RedisClusterClient client;
     final StatefulRedisClusterConnection<String, String> admin;
-    // Jedis's and Redisson's, each mapping the addresses the cluster reports
+    // Jedis's, mapping the addresses the cluster reports (Redisson's are each suite's own: ownRedisson)
     final RedisClusterClient jedis;
-    final RedissonClient redisson;
+    private final Map<Class<?>, RedissonClient> ownRedissons = new ConcurrentHashMap<>();
     // the tests' own, to each node directly
     private final RedisClient direct;
     private final Network network = Network.newNetwork();
@@ -168,13 +168,25 @@ final class RedisCluster implements RedisTopology, AutoCloseable {
                                 address.getPort()))
                         .build())
                 .build();
+    }
+
+    private RedissonClient newRedisson() {
         Config config = new Config();
         config.useClusterServers()
                 .addNodeAddress("redis://127.0.0.1:" + ports.get(0))
                 .setScanInterval(1_000)
                 .setNatMapper(address -> new org.redisson.misc.RedisURI(address.getScheme(), "127.0.0.1",
                         address.getPort()));
-        this.redisson = Redisson.create(config);
+        return Redisson.create(config);
+    }
+
+    // a Redisson client of the suite's own, mapping the addresses the cluster reports, created on the suite's first
+    // use and shut down with the cluster: a client shared by the suites inherits the view of the cluster that an
+    // earlier suite's failover left it with, and one was twice left with none at all ("Last cluster nodes topology:
+    // null", contract5 on Redis 8 on 2026-12-10 and on Valkey 7.2 on 2026-12-14) while the cluster itself served the
+    // other suites; a client created after a failover discovers the cluster as it is
+    RedissonClient ownRedisson(Class<?> suite) {
+        return ownRedissons.computeIfAbsent(suite, ignored -> newRedisson());
     }
 
     private String server() {
@@ -980,7 +992,7 @@ final class RedisCluster implements RedisTopology, AutoCloseable {
 
     @Override
     public void close() {
-        redisson.shutdown();
+        ownRedissons.values().forEach(RedissonClient::shutdown);
         jedis.close();
         admin.close();
         client.shutdown();

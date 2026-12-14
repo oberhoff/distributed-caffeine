@@ -56,6 +56,7 @@ import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -644,9 +645,16 @@ public class InternalPropertyTest {
         DistributedCaffeine<String, String> builder = DistributedCaffeine.newBuilder(adapter);
         SimulatedEnvironment simulated = simulation;
         if (simulated != null) {
-            // everything on the simulation: the core's executor and Caffeine's direct, Caffeine's clock the simulated
+            // everything on the simulation: Caffeine's executor direct, Caffeine's clock the simulated. The core's store
+            // executor runs a task at once or defers it by a time up to 2 ms, chosen from the seed, so that both orders
+            // of a hop and what follows it come up: at once, a task is done before its caller attaches the next step
+            // (as a fast thread finishes first); deferred, what it does (a load's steps, a refresh, a release)
+            // interleaves with deliveries and other instances' work. Always at once (Runnable::run, before
+            // 2026-12-14), no message could arrive between two steps of an operation: a refresh completing before
+            // Caffeine had put its future into L1, an invalidation meanwhile lost, was out of reach here and found
+            // only by nightlies on slow runners
             builder.withEnvironment(new SkewedEnvironment(simulated, skews.getOrDefault(label, 0L)))
-                    .withStore(store -> store.withExecutor(Runnable::run))
+                    .withStore(store -> store.withExecutor(task -> atOnceOrLater(simulated, task)))
                     .withCaffeine(caffeine -> caffeine.executor(Runnable::run).ticker(simulated::nanoTime));
         }
         if (deciding != null) {
@@ -852,6 +860,29 @@ public class InternalPropertyTest {
         }
     }
 
+    // the simulation's store executor: the task run at once or deferred by up to 2 ms, from the seed (see build)
+    @SuppressWarnings("FutureReturnValueIgnored") // a deferred task is never cancelled
+    private static void atOnceOrLater(SimulatedEnvironment simulated, Runnable task) {
+        if (simulated.random(10) < 3) {
+            task.run();
+        } else {
+            simulated.schedule(task, Duration.ofNanos(1 + simulated.random(2_000_000)));
+        }
+    }
+
+    // the future's result: on threads within 10 s; on the simulation, the time moved on until it is done (its store
+    // steps run as tasks of the simulation, deliveries and other work between them), within 10 simulated minutes
+    private <T extends @Nullable Object> T awaited(CompletableFuture<T> future) throws Exception {
+        SimulatedEnvironment simulated = simulation;
+        if (simulated == null) {
+            return future.get(10, TimeUnit.SECONDS);
+        }
+        for (int step = 0; !future.isDone() && step < 600_000; step++) {
+            simulated.advance(Duration.ofMillis(1));
+        }
+        return future.get(0, TimeUnit.SECONDS);
+    }
+
     // one operation of a loader; its results are not checked here (the phase check decides)
     @SuppressWarnings({"CheckReturnValue", "ReturnValueIgnored", "ResultOfMethodCallIgnored"})
     private void loadOnce(DistributedLoadingCache<String, String> cache,
@@ -867,15 +898,15 @@ public class InternalPropertyTest {
             } else if (choice < 0.60) {
                 served(cache, k, cache.getIfPresent(k));
             } else if (choice < 0.70) {
-                cache.refresh(k).get(10, TimeUnit.SECONDS);
+                awaited(cache.refresh(k));
             } else if (choice < 0.78) {
                 cache.asMap().containsKey(k);
             } else if (choice < 0.86) {
                 served(cache, k, cache.get(k, ignored -> readSource(k)));
             } else if (choice < 0.93) {
-                served(async.synchronous(), k, async.get(k).get(10, TimeUnit.SECONDS));
+                served(async.synchronous(), k, awaited(async.get(k)));
             } else {
-                served(async.synchronous(), k, async.getIfPresent(k).get(10, TimeUnit.SECONDS));
+                served(async.synchronous(), k, awaited(async.getIfPresent(k)));
             }
         } catch (StoreException e) {
             // an injected fault; the phase check decides

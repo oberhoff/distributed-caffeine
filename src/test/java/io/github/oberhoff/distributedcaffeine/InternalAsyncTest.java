@@ -188,6 +188,62 @@ class InternalAsyncTest {
         refusing.set(false);
     }
 
+    // a refresh's store steps after an asynchronous loader's answer run on the store executor, as every store call of
+    // the core: they ran in the thread completing the loader's future, Caffeine's common pool by default, blocking it
+    // on the store (found 2026-12-14 by the review of the paths running in the caller or under Caffeine's lock)
+    @Test
+    void a_refresh_writes_on_the_store_executor_not_on_the_loaders_thread() throws Exception {
+        List<String> writers = new java.util.concurrent.CopyOnWriteArrayList<>();
+        ExecutorService loaderThread = Executors.newSingleThreadExecutor(task -> new Thread(task, "the loader's"));
+        try {
+            DistributedAsyncLoadingCache<String, String> cache = track(builder(store ->
+                    new InternalCoreTest.DelegatingStore(store) {
+                        @Override
+                        public io.github.oberhoff.distributedcaffeine.spi.WriteResult write(
+                                java.util.Collection<io.github.oberhoff.distributedcaffeine.spi.Write> writes) {
+                            writers.add(Thread.currentThread().getName());
+                            return super.write(writes);
+                        }
+                    }).buildAsync((key, executor) -> CompletableFuture.supplyAsync(() -> {
+                        pause(50); // answering after the core attached its next step
+                        return "loaded";
+                    }, loaderThread)));
+
+            assertThat(cache.synchronous().refresh("k").get(5, TimeUnit.SECONDS)).isEqualTo("loaded");
+
+            assertThat(writers).isNotEmpty().noneMatch("the loader's"::equals);
+        } finally {
+            loaderThread.shutdown();
+        }
+    }
+
+    // the steps after the source's answer hop back to the store executor; one shut down by its owner meanwhile refused
+    // the hop, which CompletableFuture throws into the thread completing the source's future, and the load's future in
+    // L1 never completed: every reader of the key waited for good (found 2026-12-14 by the review of the paths running
+    // in the caller or under Caffeine's lock). They hop as every task of the core goes there, on a thread of its own
+    @Test
+    void a_load_whose_store_executor_was_shut_down_meanwhile_still_completes() throws Exception {
+        ExecutorService storeExecutor = Executors.newSingleThreadExecutor();
+        CompletableFuture<String> source = new CompletableFuture<>();
+        CountDownLatch asked = new CountDownLatch(1);
+        DistributedAsyncLoadingCache<String, String> cache = track(builder(Function.identity())
+                .withStore(store -> store.withExecutor(storeExecutor)).buildAsync((key, executor) -> {
+                    asked.countDown();
+                    return source;
+                }));
+        CompletableFuture<String> loading = cache.get("k");
+        assertThat(asked.await(5, TimeUnit.SECONDS)).isTrue();
+
+        storeExecutor.shutdown();
+        try {
+            source.complete("v");
+        } catch (RejectedExecutionException e) {
+            // thrown into this thread by the refused hop: what the test is about, the future then hangs
+        }
+
+        assertThat(loading).as("the load completes").succeedsWithin(Duration.ofSeconds(5));
+    }
+
     private static <T extends @Nullable Object> T get(CompletableFuture<T> future) throws Exception {
         return future.get(10, TimeUnit.SECONDS);
     }

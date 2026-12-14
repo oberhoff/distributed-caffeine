@@ -44,6 +44,7 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.charset.StandardCharsets;
@@ -2180,6 +2181,122 @@ public class InternalCoreTest {
 
         assertThat(refresh.get(5, TimeUnit.SECONDS)).isEqualTo("newer");
         assertThat(requireNonNull(first.distributedPolicy().store().get("k")).value()).isEqualTo("newer");
+    }
+
+    // the core's own lookups of L1 (before a put's install, for a message, at a release) are no reads of the user's:
+    // past refreshAfterWrite they started a refresh in Caffeine, the source asked once more for every write and
+    // message, which plain Caffeine refreshes only on a read (found 2026-12-14 by the review of the paths running
+    // under Caffeine's lock: Caffeine's map lookup refreshes, and the reloader then ran under the core's own locks)
+    @Test
+    void the_cores_own_lookups_start_no_refresh() {
+        AtomicInteger loads = new AtomicInteger();
+        AtomicInteger reloads = new AtomicInteger();
+        DistributedLoadingCache<String, String> cache = builder(LONG)
+                .withCaffeine(caffeine -> caffeine.refreshAfterWrite(Duration.ofMillis(100)).recordStats())
+                .build(new CacheLoader<>() {
+                    @Override
+                    public String load(String key) {
+                        loads.incrementAndGet();
+                        return "loaded";
+                    }
+
+                    @Override
+                    public String reload(String key, String oldValue) {
+                        reloads.incrementAndGet();
+                        return "reloaded";
+                    }
+                });
+        closeables.add(cache);
+        DistributedCache<String, String> other = plain();
+        assertThat(cache.get("remote")).isEqualTo("loaded");
+        assertThat(cache.get("local")).isEqualTo("loaded");
+        pause(300); // past refreshAfterWrite
+
+        long written = cache.distributedStats().writtenMessageCount();
+        other.put("remote", "elsewhere"); // a message for a copy held
+        cache.put("local", "put here"); // an install over a copy held
+        await(() -> cache.distributedStats().writtenMessageCount() >= written + 2);
+        pause(300);
+
+        assertThat(reloads).as("refreshed without a read").hasValue(0);
+        assertThat(cache.stats().loadFailureCount()).isZero();
+        assertThat(cache.stats().loadSuccessCount()).isEqualTo(2);
+    }
+
+    // a refresh whose write a newer one elsewhere refused takes what the store holds now, read again; an invalidation
+    // arriving while that read is on its way announces a newer version than the read answers, so the value read must
+    // not stay (Dragonfly 2, the property test with an expiry renewed by reads, nightly 2026-12-14: an instance kept
+    // a value whose removal had arrived during the refresh's second read)
+    @ParameterizedTest
+    @CsvSource({"false, INVALIDATE", "true, INVALIDATE", "false, UPDATE", "true, UPDATE"})
+    void a_refresh_reading_again_after_a_conflict_keeps_nothing_invalidated_during_that_read(boolean held,
+                                                                                         DistributionMode mode)
+            throws Exception {
+        AtomicBoolean holdNextRead = new AtomicBoolean();
+        AtomicBoolean holdLoader = new AtomicBoolean();
+        Thread caller = Thread.currentThread();
+        AtomicBoolean loadedInCaller = new AtomicBoolean();
+        CountDownLatch loading = new CountDownLatch(1);
+        CountDownLatch loaderGoes = new CountDownLatch(1);
+        CountDownLatch reading = new CountDownLatch(1);
+        CountDownLatch readGoes = new CountDownLatch(1);
+        Adapter<String, String> pausing = settings -> new DelegatingStore(backend.open(settings)) {
+            @Override
+            public Map<String, Row> read(Collection<String> hashes, Duration maxAge) {
+                Map<String, Row> rows = super.read(hashes, maxAge);
+                if (hashes.stream().anyMatch(hash -> !hash.startsWith("#") && !hash.equals(Store.CONTROL_HASH))
+                        && holdNextRead.getAndSet(false)) {
+                    // read, its answer on its way
+                    reading.countDown();
+                    awaitQuietly(readGoes);
+                }
+                return rows;
+            }
+        };
+        DistributedLoadingCache<String, String> cache = DistributedCaffeine.newBuilder(offered(pausing))
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withDistributionMode(mode)
+                .withCaffeine(CaffeineConfigurer::recordStats)
+                .withStore(store -> store.withPollInterval(Duration.ofMillis(10))
+                        .expireEverywhereAfterWrite(LONG).withMaximumSize(10))
+                .build(key -> {
+                    if (holdLoader.getAndSet(false)) {
+                        loadedInCaller.set(Thread.currentThread() == caller);
+                        loading.countDown();
+                        if (!loadedInCaller.get()) {
+                            awaitQuietly(loaderGoes);
+                        }
+                    }
+                    return "loaded";
+                });
+        closeables.add(cache);
+        DistributedCache<String, String> other = plain();
+        other.put("k", "first");
+        if (held) {
+            assertThat(cache.get("k")).isEqualTo("first");
+        }
+
+        holdLoader.set(true);
+        CompletableFuture<@Nullable String> refresh = cache.refresh("k");
+        assertThat(loading.await(5, TimeUnit.SECONDS)).isTrue();
+        // run there, the load completed before Caffeine put the refresh's future into L1, under its lock of the key
+        assertThat(loadedInCaller).as("the refresh's load ran in the caller").isFalse();
+        long written = cache.distributedStats().writtenMessageCount();
+        other.put("k", "second"); // refuses the refresh's write
+        await(() -> cache.distributedStats().writtenMessageCount() > written);
+        holdNextRead.set(true);
+        loaderGoes.countDown();
+        assertThat(reading.await(5, TimeUnit.SECONDS)).as("read again after the conflict").isTrue();
+        long invalidated = cache.distributedStats().invalidatedMessageCount();
+        other.invalidate("k");
+        await(() -> cache.distributedStats().invalidatedMessageCount() > invalidated);
+        readGoes.countDown();
+        refresh.get(5, TimeUnit.SECONDS);
+
+        pause(200); // Caffeine installs a refresh's value in a callback after its future
+        assertThat(cache.policy().getIfPresentQuietly("k")).as("removed during the read").isNull();
+        assertThat(cache.getIfPresent("k")).isNull();
     }
 
     @Test

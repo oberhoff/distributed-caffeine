@@ -117,7 +117,8 @@ abstract class MongoOplogTest {
     // one anyway (found by the review of 2026-12-11). Right after the truncation the server may refuse to reopen for a
     // moment, also without the token (MongoDB 4.4.0, nightly 2026-12-13: error 286 also at the majority time, the next
     // open 24 ms later fine): the resume then fails retryably and leaves the stream as it was, and the core resumes
-    // again after a pause, as here. Once a resume went through, the other cache has learned that it may have missed
+    // again after a pause, as here; simulated, so that it happens every time (the next attempt counted as resumed from
+    // the token and told the others nothing, nightly 2026-12-14). Once a resume went through, the other cache has learned that it may have missed
     // something: of the gap, or of the stream's loss where the stream failed on its own first, which the core resumes
     // and counts as a gap too
     @Test
@@ -130,6 +131,8 @@ abstract class MongoOplogTest {
         MongoWatcher.simulateLag(client, true);
         writer.put("k", "written while the stream lagged");
         rollOver();
+        MongoWatcher.simulateRefusedFreshOpen(client, new MongoLocation("oplog", collection,
+                MongoAdapter.DEFAULT_DISCRIMINATOR, Format.TEXT, Format.TEXT));
         List<String> refusals = new ArrayList<>();
         assertThat(awaitUpTo(() -> {
             try {
@@ -141,6 +144,7 @@ abstract class MongoOplogTest {
                 return false;
             }
         }, Duration.ofSeconds(30), Duration.ofMillis(250))).as("resumed; refused before: %s", refusals).isTrue();
+        assertThat(refusals).as("the first resume refused").isNotEmpty();
 
         assertThat(awaitUpTo(() -> other.gaps() + other.losses() > 0, Duration.ofSeconds(5), Duration.ofMillis(5)))
                 .as("the other cache told of a gap or a loss; refusals: %s", refusals).isTrue();

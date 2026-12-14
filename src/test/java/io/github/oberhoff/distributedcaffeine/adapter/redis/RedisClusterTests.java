@@ -189,7 +189,7 @@ abstract class RedisClusterTests {
 
         @Override
         protected RedisDriver driver() {
-            return RedissonRedis.of(cluster.redisson);
+            return RedissonRedis.of(cluster.ownRedisson(getClass()));
         }
     }
 
@@ -208,7 +208,7 @@ abstract class RedisClusterTests {
 
         @Override
         protected RedisDriver driver() {
-            return RedissonRedis.of(cluster.redisson);
+            return RedissonRedis.of(cluster.ownRedisson(getClass()));
         }
     }
 
@@ -264,7 +264,7 @@ abstract class RedisClusterTests {
 
         @Override
         protected RedisDriver driver() {
-            return RedissonRedis.of(cluster.redisson);
+            return RedissonRedis.of(cluster.ownRedisson(getClass()));
         }
     }
 }

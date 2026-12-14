@@ -35,9 +35,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -299,6 +301,88 @@ class InternalPollingTest {
         await(() -> version() != landed);
     }
 
+    // a rewrite that an invalidateAll overtook is undone; where the rewrite cannot tell (the control row's second read
+    // fails, or the rewrite's own write is of unknown outcome), the rows it may have rewritten are invalidated all the
+    // same: a row from before the invalidateAll would otherwise come back (found 2026-12-14 by the review of state
+    // changed before a call that fails: the failure was taken for "nothing happened" and the undo skipped)
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void a_rewrite_overtaken_by_an_invalidate_all_brings_nothing_back_when_its_check_fails(boolean writeUnknown) {
+        InMemoryStore other = track(database.openFeed("cache"));
+        java.util.concurrent.atomic.AtomicInteger writes = new java.util.concurrent.atomic.AtomicInteger();
+        AtomicBoolean checkFails = new AtomicBoolean();
+        Store slow = new io.github.oberhoff.distributedcaffeine.testing.StorageOnlyStore(track(database.openStore(
+                "cache"))) {
+            @Override
+            public WriteResult write(Collection<Write> batch) {
+                int write = writes.incrementAndGet();
+                if (write == 2) {
+                    // the rewrite: the core's invalidateAll lands between its read and its write
+                    other.write(List.of(Write.value(Store.CONTROL_HASH, new byte[0], new byte[0], 1L << 41)));
+                    pause(5);
+                }
+                WriteResult result = super.write(batch);
+                if (write == 1) {
+                    pause(60); // the put, later than the overlap: rewritten
+                } else if (write == 2) {
+                    if (writeUnknown) {
+                        throw new StoreException("the rewrite's answer lost", null, true, true);
+                    }
+                    checkFails.set(true);
+                }
+                return result;
+            }
+
+            @Override
+            public Map<String, Row> read(Collection<String> hashes, Duration maxAge) {
+                if (checkFails.getAndSet(false)) {
+                    throw new StoreException("the control row's second read failed", null, true, false);
+                }
+                return super.read(hashes, maxAge);
+            }
+        };
+        InternalPollingStore store = polling(slow, LONG);
+
+        put(store);
+        await(() -> hiddenOrGone(other));
+        assertThat(hiddenOrGone(other)).as("the row from before the invalidateAll hidden or gone").isTrue();
+    }
+
+    // a late write is rewritten so that a poll finds it, but only the rows it applied, at the version it applied them:
+    // a conditional write refused by another instance's newer row, or a row written again since, announced itself, and
+    // its rewrite came above the version that instance holds, which took it for a third writer's change and dropped
+    // or read again its own copy (found 2026-12-14 by the review of an instance's own action taken for another's)
+    // whether the one key's row is gone, no value, or hidden by the control row (at least as old)
+    private static boolean hiddenOrGone(InMemoryStore store) {
+        Map<String, Row> read = store.read(List.of("h1", Store.CONTROL_HASH), LONG);
+        Row row = read.get("h1");
+        return row == null || row.state() != State.VALUE
+                || row.age().compareTo(read.get(Store.CONTROL_HASH).age()) >= 0;
+    }
+
+    @Test
+    void a_late_write_refused_by_a_newer_row_leaves_that_row_alone() {
+        InMemoryStore other = track(database.openFeed("cache"));
+        Store slow = new io.github.oberhoff.distributedcaffeine.testing.StorageOnlyStore(track(database.openStore(
+                "cache"))) {
+            @Override
+            public WriteResult write(Collection<Write> writes) {
+                WriteResult result = super.write(writes);
+                pause(60); // later than the overlap
+                return result;
+            }
+        };
+        InternalPollingStore store = polling(slow, LONG);
+        long first = put(other);
+        long newer = put(other);
+
+        WriteResult result = store.write(List.of(entry("h1", "decided on the first").ifVersion(first)));
+
+        assertThat(result.refused()).as("refused by the newer row").isNotEmpty();
+        pause(100);
+        assertThat(version()).as("the newer row as its writer wrote it").isEqualTo(newer);
+    }
+
     @Test
     void a_row_hidden_by_the_cut_off_is_not_touched_back() {
         InMemoryStore other = track(database.openFeed("cache"));
@@ -383,6 +467,33 @@ class InternalPollingTest {
         List<Change> messages = observer.await(received -> received.stream()
                 .anyMatch(message -> "h2".equals(message.hash())), Duration.ofSeconds(5));
         assertThat(messages).anyMatch(message -> message.kind() == Change.Kind.WRITTEN && "h2".equals(message.hash()));
+    }
+
+    // the control row is in every scan, and each of its versions delivered once, also over a loss: forgotten while the
+    // polls failed, its unchanged version was delivered again after the resume, which the core, its record of the
+    // control row cleared by the resume's gap, took for a new invalidateAll and dropped every copy confirmed by that gap
+    // (found 2026-12-14 by the review of an instance's own action taken for another's)
+    @Test
+    void the_control_row_is_not_delivered_again_after_a_loss() {
+        InternalPollingStore store = polling(track(database.openStore("cache")), Duration.ofMillis(300));
+        RecordingListener observer = new RecordingListener();
+        ChangeSubscription subscription = track(store.subscribe(observer));
+        store.writeControl(Write.value(Store.CONTROL_HASH, new byte[0], new byte[0], CLOCK.fresh()), Instant.now());
+        observer.await(messages -> messages.stream().anyMatch(message -> Store.CONTROL_HASH.equals(message.hash())),
+                Duration.ofSeconds(5));
+
+        database.setDown(true);
+        observer.awaitLosses(1, Duration.ofSeconds(5));
+        pause(200); // past twice the overlap: what the polls delivered before is forgotten
+        database.setDown(false);
+        subscription.resume();
+        store.write(List.of(entry("h1", "after the resume")));
+        observer.await(received -> received.stream().anyMatch(message -> "h1".equals(message.hash())),
+                Duration.ofSeconds(5));
+        pause(100);
+
+        assertThat(observer.messages()).filteredOn(message -> Store.CONTROL_HASH.equals(message.hash()))
+                .as("the control row's one version").hasSize(1);
     }
 
     // polling together (VISION.md, "One poll per table, not per cache"): the stores of one table, one call per poll

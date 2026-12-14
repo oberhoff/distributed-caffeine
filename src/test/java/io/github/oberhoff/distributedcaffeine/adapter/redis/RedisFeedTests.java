@@ -47,6 +47,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
+import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -260,6 +261,34 @@ abstract class RedisFeedTests {
     }
 
     // the reader caches share
+
+    // an entry the reader cannot read (another version's kind of change, or damaged) is passed over as a gap: the
+    // position stayed before it, so every read returned it again, a gap each round and nothing after it delivered
+    // (found 2026-12-14 by the review of state changed before a call that fails)
+    @Test
+    void an_entry_the_reader_cannot_read_is_one_gap_and_what_follows_arrives() {
+        DistributedCache<String, String> holder = track(DistributedCaffeine.<String, String>newBuilder(
+                        RedisAdapter.newBuilder(shared, name).build())
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG))
+                .withCaffeine(CaffeineConfigurer::recordStats)
+                .build());
+        DistributedCache<String, String> writer = writer();
+        writer.put("k", "old");
+        assertThat(holder.getIfPresent("k")).isEqualTo("old");
+        long gaps = holder.distributedStats().gapCount();
+
+        long number = admin().incr(keys.sequence());
+        admin().xadd(keys.stream(), Map.of("n", Long.toString(number), "c", "a kind of a later version",
+                "h", "#elsewhere", "vh", "0", "vl", "1"));
+        long written = holder.distributedStats().writtenMessageCount();
+        writer.put("k", "new");
+
+        await(() -> holder.distributedStats().writtenMessageCount() > written);
+        pause(500);
+        assertThat(holder.distributedStats().gapCount() - gaps).as("gaps").isLessThanOrEqualTo(1);
+    }
 
     @Test
     void a_listener_failing_on_its_changes_leaves_the_others_on_the_reader_undisturbed() {
