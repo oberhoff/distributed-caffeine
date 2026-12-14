@@ -16,6 +16,7 @@
 package io.github.oberhoff.distributedcaffeine;
 
 import com.github.benmanes.caffeine.cache.CacheLoader;
+import com.github.benmanes.caffeine.cache.Expiry;
 import io.github.oberhoff.distributedcaffeine.InternalCoreTest.DelegatingStore;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
@@ -36,6 +37,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -139,6 +141,42 @@ public class InternalDistributionTest {
         first.put("k", "new");
 
         await(() -> "new".equals(held(second, "k")));
+    }
+
+    // a message names the key by its hash alone (a lookup key), and Caffeine's replace hands the user's expiry and
+    // weigher the key it was called with, not the entry's: the user's key has to come from the held value (found by the
+    // nightly 2026-12-13, MySQL 26 parity: applying the message failed with "A lookup key holds no user key", which
+    // made it a gap, every copy checked against the store)
+    @Test
+    void with_population_a_users_expiry_and_weigher_are_asked_with_the_users_key() {
+        List<String> expiring = new CopyOnWriteArrayList<>();
+        List<String> weighing = new CopyOnWriteArrayList<>();
+        Expiry<String, String> expiry = Expiry.writing((String key, String value) -> {
+            expiring.add(key);
+            return LONG;
+        });
+        Function<DistributedCaffeine<String, String>, DistributedCaffeine<String, String>> configured = builder ->
+                builder.withDistributionMode(DistributionMode.UPDATE).withCaffeine(caffeine -> caffeine
+                        .expireAfter(expiry).maximumWeight(1_000).weigher((String key, String value) -> {
+                            weighing.add(key);
+                            return 1;
+                        }).recordStats());
+        DistributedCache<String, String> first = track(configured.apply(builder(Function.identity())).build());
+        DistributedCache<String, String> second = track(configured.apply(builder(Function.identity())).build());
+        first.put("k", "old");
+        assertThat(second.getIfPresent("k")).isEqualTo("old");
+        settle();
+        long gaps = second.distributedStats().gapCount();
+        expiring.clear();
+        weighing.clear();
+
+        first.put("k", "new");
+
+        await(() -> "new".equals(held(second, "k")));
+        settle();
+        assertThat(second.distributedStats().gapCount()).as("applied as a message, not as a gap").isEqualTo(gaps);
+        assertThat(expiring).as("the expiry asked with the user's key").isNotEmpty().containsOnly("k");
+        assertThat(weighing).as("the weigher asked with the user's key").isNotEmpty().containsOnly("k");
     }
 
     @Test
