@@ -351,10 +351,13 @@ of 113, the second on the aligned matrix before it 22 of 112; the one after it (
 the tests' own; the scheduled one of 2026-12-12 (48964856670, 2c024c4, the third review's fixes and the calm check)
 6 of 116, one test's own, every database group green; the two on 45d3997 (2026-12-12 by hand, 49008499313, and
 2026-12-13 scheduled, 49089583324) 4 of 115 each: the model checking's own store setup, two tests' own, a test pool
-HikariCP had broken for good, and one Dragonfly server gone:
+HikariCP had broken for good, and one Dragonfly server gone; the one on cae96ad (2026-12-13 by hand, 49108217583) 1 of
+115, MySQL 26.7.0, which found a product bug (population with a user's expiry) and the MySQL 26 parity watch item again:
 
 | Since 2026-11-17 | Seen | Last | Kind | Status |
 |---|---|---|---|---|
+| MySQL 26.7.0 (Connector/J), "Applying changes failed": `A lookup key holds no user key` in the user's expiry | 1 | 12-13 | product | fixed 12-14: with `UPDATE`, a message replaces a held copy under its hash alone, and Caffeine's `replace` hands the user's `Expiry` and `Weigher` that key, not the entry's; every such message became a gap (all copies checked, no wrong value). The user's key now comes from the held value (`InternalKey#userKey`); `InternalDistributionTest.with_population_a_users_expiry_and_weigher…` |
+| MySQL 26.7.0 (Connector/J), `CaffeineParity` (seeds 2, 5, 6; a key lost after `merge` and `computeIfAbsent`, an extra `REPLACED`), with Core tests timing out on a slow store | 1 | 12-13 | product? | open: the watch item below recurred; locally on JDK 17 two runs of the topology's parity failed again (seed 7 step 75, seed 1 step 13), without the lookup-key error, the machine possibly asleep in between: to be reproduced cleanly and read |
 | Model checking, invalidateAll shards 2 and 3: a NullPointerException in Lincheck's `SnapshotTracker.restoreValues` | 4 | 12-13 | test model | fixed 12-13: the store of the model checking had become one with a clock allowance, so `invalidateAll` scheduled a task on the JVM's shared scheduler, whose thread Lincheck does not control and whose changes it then failed to restore; a monotonic clock again, which needs no allowance (`AbstractLinearizabilityTest.STORE_PROFILE`) |
 | PostgreSQL 15 latest with a synchronous standby, every later test of the topology (22): no connection from the shared pool | 1 | 12-13 | test isolation | fixed 12-13: an outage test cut the server off while the rebuilt pool opened its first connection, the one HikariCP (7.1.0) asks for the isolation level; it swallowed the connection error and set every later connection to level -1, which pgjdbc refuses. Only a pool started without connecting (`initializationFailTimeout` below zero, as the tests' shared ones) is left so; by default such a failure fails the pool's start, and the next start is a new pool. The tests' pools set the level (`TestPools`). Nothing for users: it breaks the application's own pool, every query on it, with or without the cache, so it is HikariCP's to fix, not documented here |
 | MongoDB 4.4.0 with a small oplog, `an_oplog_rolled_over_found_by_one_caches_resume…` | 1 | 12-13 | test model | fixed 12-13: right after the truncation the server refused the reopen also without the token (error 286, the next open 24 ms later fine), so the resume failed retryably and told no one; the test now resumes again as the core does |
@@ -398,7 +401,8 @@ young/old checks do. A row leaves the table once fixed and not seen for a month;
   the calling thread in the test's Caffeine, and the test's settling did not wait for it. It does since 2026-12-08
   (no refresh in flight in L1, `CaffeineParityTest#settle`), and the original variants then passed 100 seeds on MySQL
   26 locally (12 variants, JDK 25, the seeds 7 and 8 among them): most likely the test's race, not the cache's. If it
-  recurs: reproduce on JDK 17, the nightly's.
+  recurs: reproduce on JDK 17, the nightly's. It recurred 2026-12-13 (run 49108217583, MySQL 26.7.0) and failed in
+  two local runs on JDK 17: see the ledger above.
 - **Redis 6.2 Cluster, `JedisFailover.a_write_lost_with_a_clock_ahead_never_shadows_the_later_ones_below_it`**
   (nightly 2026-12-02, run 46925637289): "converges on kept, last lost", a cache keeping the write the failover lost.
   First seen. Not the Sentinel outage test's misreading (see History, 2026-12-07): this test describes the row under
