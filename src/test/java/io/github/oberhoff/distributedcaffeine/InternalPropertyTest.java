@@ -31,6 +31,7 @@ import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
 import io.github.oberhoff.distributedcaffeine.spi.VersionsResult;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
+import io.github.oberhoff.distributedcaffeine.spec.AtRest;
 import io.github.oberhoff.distributedcaffeine.spec.InstanceHistory;
 import io.github.oberhoff.distributedcaffeine.spec.Truth;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
@@ -1027,6 +1028,32 @@ public class InternalPropertyTest {
         }
     }
 
+    // an instance as the specification's checks at rest see it; its reservations awaited briefly on threads (a release
+    // runs on the store executor right after the last future completed), exact on the simulation
+    private AtRest.Instance atRest(DistributedLoadingCache<String, String> cache) {
+        InternalCore<String, String> core = ((InternalDistributedLoadingCache<String, String>) cache).core;
+        return new AtRest.Instance() {
+            @Override
+            public int reservedKeys() {
+                if (simulation == null) {
+                    awaitUpTo(() -> core.reservedKeys() == 0, Duration.ofSeconds(5), Duration.ofMillis(10));
+                }
+                return core.reservedKeys();
+            }
+
+            @Override
+            public @Nullable String answer(String key) {
+                return cache.getIfPresent(key);
+            }
+
+            @Override
+            public String held(String key) {
+                return "held: " + core.l1().asMap().get(core.wrap(key)) + ", absence remembered: "
+                        + core.remembersAbsence(key);
+            }
+        };
+    }
+
     // a split begins or ends: while it lasts any order of what the instances see is allowed, and what an instance wrote
     // on the other primary is lost at its end without a gap, which the specification allows that fault only (part 6)
     private void relaxHistories(boolean on) {
@@ -1183,15 +1210,9 @@ public class InternalPropertyTest {
                     .map(found -> "a lifetime from creation extended for " + keysByHash.getOrDefault(
                             found.substring(0, found.indexOf(':')), "?") + " " + found).toList());
         }
-        // with nothing running, the reservation registries are empty (a release runs on the store executor right
-        // after the last future completed, so waited for briefly): a leak would grow without bound
-        for (DistributedLoadingCache<String, String> instance : instances) {
-            InternalCore<?, ?> core = ((InternalDistributedCache<?, ?>) instance).core;
-            if (!(simulation == null ? awaitUpTo(() -> core.reservedKeys() == 0, Duration.ofSeconds(5),
-                    Duration.ofMillis(10)) : core.reservedKeys() == 0)) {
-                violations.add("leak: " + core.reservedKeys() + " keys still reserved with nothing running");
-            }
-        }
+        // at rest (the specification's part 4): no reservation left
+        List<AtRest.Instance> atRest = instances.stream().map(this::atRest).toList();
+        violations.addAll(AtRest.leaks(atRest));
         // the scan of the store (entries) at rest: exactly what a read of each key finds, once each, the rows an
         // invalidateAll hid, expired and invalidated ones left out alike
         Map<String, String> read = readEach(instances.get(0));
@@ -1213,10 +1234,12 @@ public class InternalPropertyTest {
         if (!expiring && counted != read.size()) {
             violations.add("count: the store counts " + counted + ", a read of each key finds " + read.size());
         }
+        Map<String, @Nullable String> inStores = new java.util.HashMap<>();
         for (int key = 0; key < KEYS; key++) {
             String k = key(key);
             StoredValue<String> stored = instances.get(0).distributedPolicy().store().get(k);
             String inStore = stored == null ? null : stored.value();
+            inStores.put(k, inStore);
             String inSource = source.get(k);
             if (inStore != null && !inStore.equals(inSource)
                     && !beforeInvalidateAll.getOrDefault(k, Set.of()).contains(inStore)) {
@@ -1230,21 +1253,14 @@ public class InternalPropertyTest {
                 violations.add("presence: the store holds " + inStore + " for " + k + ", the last confirmed write "
                         + written);
             }
-            for (int instance = 0; instance < instances.size(); instance++) {
-                String answer = instances.get(instance).getIfPresent(k);
-                // pruned silently, a held copy stays: it is still the last value written, the source's, or one a load
-                // racing an invalidateAll left behind (allowed by freshness as well)
-                boolean prunedButHeld = pruning && inStore == null && answer != null && (answer.equals(inSource)
-                        || beforeInvalidateAll.getOrDefault(k, Set.of()).contains(answer));
-                if (!Objects.equals(answer, inStore) && !prunedButHeld) {
-                    InternalCore<String, String> core =
-                            ((InternalDistributedLoadingCache<String, String>) instances.get(instance)).core;
-                    violations.add("convergence: instance " + instance + " answers " + answer + " for " + k
-                            + ", the store holds " + inStore + " (held: " + core.l1().asMap().get(core.wrap(k))
-                            + ", absence remembered: " + core.remembersAbsence(k) + ")");
-                }
-            }
         }
+        // at rest (the specification's part 4): every instance answers what the store holds; the fault allowed here,
+        // size pruning, deletes rows silently, and a held copy stays: still the last value written, the source's, or
+        // one a load racing an invalidateAll left behind (allowed by freshness as well)
+        List<String> keys = java.util.stream.IntStream.range(0, KEYS).mapToObj(InternalPropertyTest::key).toList();
+        violations.addAll(AtRest.divergences(atRest, inStores, keys, (k, answer, inStore) -> pruning
+                && inStore == null && answer != null && (answer.equals(source.get(k))
+                || beforeInvalidateAll.getOrDefault(k, Set.of()).contains(answer))));
         if (!violations.isEmpty()) {
             Matcher found = Pattern.compile(" for (k[0-9]+)").matcher(violations.get(0));
             String key = found.find() ? found.group(1) : "";
