@@ -24,12 +24,15 @@ import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeScan;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
+import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
 import io.github.oberhoff.distributedcaffeine.spi.VersionsResult;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
+import io.github.oberhoff.distributedcaffeine.spec.InstanceHistory;
+import io.github.oberhoff.distributedcaffeine.spec.Truth;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.ScanOnlyStore;
 import io.github.oberhoff.distributedcaffeine.testing.StorageOnlyStore;
@@ -190,6 +193,12 @@ public class InternalPropertyTest {
     // phase's check
     private @Nullable InMemoryDatabase servingDatabase;
     private final List<String> lateAnswers = java.util.Collections.synchronizedList(new ArrayList<>());
+    // the specification's checks of every answer (VISION.md, "Specification"): the store's commits, and per instance
+    // what it wrote and answered; in the deterministic mode only, where an answer and the copy it came from are one
+    // instant
+    private @Nullable Truth truth;
+    private final java.util.IdentityHashMap<InternalCore<?, ?>, InstanceHistory> histories =
+            new java.util.IdentityHashMap<>();
     // how far past its row's own end an answer may come: the store's clock moves a microsecond per reading and counts
     // in milliseconds under some profiles, so that a row's end and a copy's, both right, differ by up to that
     private static final long LATE_TOLERANCE_MICROS = 2_000;
@@ -445,6 +454,9 @@ public class InternalPropertyTest {
         }
         InMemoryBackend backend = new InMemoryBackend(seed, profile, simulated);
         servingDatabase = backend.database;
+        Truth recorded = new Truth();
+        backend.database.observeCommits(recorded);
+        truth = recorded;
         return run(seed, backend, PHASES);
     }
 
@@ -514,6 +526,7 @@ public class InternalPropertyTest {
                         simulated.advance(SPLIT_HELD);
                         split = false;
                         trace("FAULT split ends, no gap");
+                        relaxHistories(false);
                     }
                     awaitQuiescence(backend, instances, simulated);
                     if (expiring) {
@@ -820,6 +833,7 @@ public class InternalPropertyTest {
                 setSource(k, token);
                 retry(() -> cache.put(k, token));
                 confirmed(k, token);
+                wroteOwn(cache, k);
             } else if (choice < 0.70) {
                 // the source changes or loses the record, the cache is told by an invalidation
                 if (random.nextBoolean()) {
@@ -829,6 +843,7 @@ public class InternalPropertyTest {
                 }
                 retry(() -> cache.invalidate(k));
                 confirmed.remove(k);
+                wroteOwn(cache, k);
             } else if (choice < 0.90) {
                 // the atomic methods decide in the store; the source changes within the decision, before the
                 // store is written: changed after it, a load reading the source in between would put the old
@@ -838,15 +853,30 @@ public class InternalPropertyTest {
                 // pruned or hidden in the next, leaving the source as the earlier run set it; those are covered
                 // by the race and parity tests
                 String token = token(key);
-                retry(() -> cache.asMap().compute(k, (ignored, current) -> {
-                    setSource(k, token);
-                    return token;
-                }));
+                AtomicReference<@Nullable String> decided = new AtomicReference<>();
+                java.util.concurrent.atomic.AtomicInteger attempts = new java.util.concurrent.atomic.AtomicInteger();
+                retry(() -> {
+                    attempts.incrementAndGet();
+                    cache.asMap().compute(k, (ignored, current) -> {
+                        decided.set(current);
+                        setSource(k, token);
+                        return token;
+                    });
+                });
                 confirmed(k, token);
+                decidedOn(cache, k, "compute", decided.get(), attempts.get() == 1);
+                wroteOwn(cache, k);
             } else {
                 setSource(k, null);
-                retry(() -> cache.asMap().remove(k));
+                AtomicReference<@Nullable String> removed = new AtomicReference<>();
+                java.util.concurrent.atomic.AtomicInteger attempts = new java.util.concurrent.atomic.AtomicInteger();
+                retry(() -> {
+                    attempts.incrementAndGet();
+                    removed.set(cache.asMap().remove(k));
+                });
                 confirmed.remove(k);
+                decidedOn(cache, k, "remove", removed.get(), attempts.get() == 1);
+                wroteOwn(cache, k);
             }
         });
     }
@@ -933,6 +963,18 @@ public class InternalPropertyTest {
         if (held == null || held.version() == InternalVersion.UNCONFIRMED || !held.value().equals(answer)) {
             return;
         }
+        Truth recorded = truth;
+        if (recorded != null) {
+            long commit = recorded.sequenceOf("cache", core.hashOf(k), held.version(), core.serialized(answer));
+            if (commit >= 0) {
+                InstanceHistory history = historyOf(core);
+                history.gaps(core.gapsTold());
+                String violation = history.answered(k, commit);
+                if (violation != null) {
+                    lateAnswers.add(violation);
+                }
+            }
+        }
         Long past = database.pastOwnEndMicros("cache", core.hashOf(k), core.serialized(answer));
         if (past != null && past > LATE_TOLERANCE_MICROS) {
             // the copy served as this instance counts it, so that a failure shows why it outlived its row
@@ -943,6 +985,63 @@ public class InternalPropertyTest {
                     + (now - held.installedAt()) / 1_000 + " us ago, row end in "
                     + (InternalExpiry.rowEnd(held) - now) / 1_000 + " us, extended until "
                     + (held.extendedUntil() == 0 ? "-" : (held.extendedUntil() - now) / 1_000 + " us") + ")");
+        }
+    }
+
+    // an instance's own write of the key returned: the store's last commit of the row now is its own, or later (the
+    // specification's read your writes; the deterministic mode only, where nothing else commits meanwhile)
+    private void wroteOwn(DistributedLoadingCache<String, String> cache, String k) {
+        Truth recorded = truth;
+        if (recorded != null) {
+            InternalCore<String, String> core = ((InternalDistributedLoadingCache<String, String>) cache).core;
+            InstanceHistory history = historyOf(core);
+            history.gaps(core.gapsTold());
+            history.wrote(k, recorded.latest("cache", core.hashOf(k)));
+        }
+    }
+
+    // an atomic method returned, deciding on the value given (the remapping's argument, the value removed): it took
+    // effect at its own commit, so the row right before held that value (the specification's atomic part: linearizable
+    // against the store's commits). Only where the first attempt went through: one of unknown outcome may have landed,
+    // and either result is allowed then (part 6). A decision on no value is the store's to judge, which it did by
+    // accepting the write; a removal of nothing wrote nothing
+    private void decidedOn(DistributedLoadingCache<String, String> cache, String k, String method,
+                           @Nullable String decided, boolean firstAttempt) {
+        Truth recorded = truth;
+        if (recorded == null || !firstAttempt || decided == null || split) {
+            return;
+        }
+        InternalCore<String, String> core = ((InternalDistributedLoadingCache<String, String>) cache).core;
+        String hash = core.hashOf(k);
+        Truth.Commit own = recorded.lastChange("cache", hash);
+        Truth.Commit before = own == null ? null : recorded.before("cache", hash, own);
+        if (before != null && recorded.versionReused("cache", hash, before)) {
+            return; // decided on a copy at a version the store gave other content since (part 6)
+        }
+        if (before == null || before.state() != State.VALUE
+                || !java.util.Arrays.equals(before.value(), core.serialized(decided))) {
+            lateAnswers.add("atomic: " + historyOf(core) + " " + method + " decided on " + decided + " for " + k
+                    + ", the store held " + (before == null ? "nothing" : before.state() + " "
+                    + (before.value() == null ? "" : new String(before.value(), StandardCharsets.UTF_8)))
+                    + " right before its commit");
+        }
+    }
+
+    // a split begins or ends: while it lasts any order of what the instances see is allowed, and what an instance wrote
+    // on the other primary is lost at its end without a gap, which the specification allows that fault only (part 6)
+    private void relaxHistories(boolean on) {
+        synchronized (histories) {
+            histories.values().forEach(history -> history.relax(on));
+        }
+    }
+
+    private InstanceHistory historyOf(InternalCore<?, ?> core) {
+        synchronized (histories) {
+            return histories.computeIfAbsent(core, ignored -> {
+                InstanceHistory history = new InstanceHistory("instance " + histories.size());
+                history.relax(split);
+                return history;
+            });
         }
     }
 
@@ -984,6 +1083,7 @@ public class InternalPropertyTest {
             if (step == splitAt) {
                 trace("FAULT split: plain's commands and reader on two primaries");
                 split = true;
+                relaxHistories(true);
             }
             // the fault after the step, before the time moves: what the step wrote is still undelivered, so a gap or an
             // interruption loses it (found: injected before a step, after the last advance had delivered everything,

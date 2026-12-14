@@ -15,6 +15,7 @@
  */
 package io.github.oberhoff.distributedcaffeine.testing;
 
+import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import org.jspecify.annotations.Nullable;
@@ -67,6 +68,7 @@ public final class InMemoryDatabase {
     // the time and the delivery of a simulation (simulate), null for the real ones: System.nanoTime, a thread per
     // subscription
     private volatile @Nullable Simulation simulation;
+    private volatile @Nullable CommitObserver commitObserver;
     // the write time a delayed write took before it waited (see setCommitDelay), for the thread running it
     private final ThreadLocal<@Nullable Long> commitTime = new ThreadLocal<>();
     // the last write time handed out by a monotonic clock (StoreProfile.Clock.MONOTONIC): write times increase
@@ -164,7 +166,7 @@ public final class InMemoryDatabase {
      * @return a new store, as one instance would hold it
      */
     public InMemoryStore openFeed(String table) {
-        return new InMemoryStore(tables.computeIfAbsent(table, name -> new InMemoryTable(this)));
+        return new InMemoryStore(tables.computeIfAbsent(table, name -> new InMemoryTable(this, name)));
     }
 
     // faults
@@ -304,6 +306,40 @@ public final class InMemoryDatabase {
      */
     public void setDropProbability(double probability) {
         faults.dropProbability = probability;
+    }
+
+    /**
+     * Something told of every change of a row, as it is committed (the specification's truth, {@code spec.Truth}).
+     */
+    public interface CommitObserver {
+
+        /**
+         * A row changed: written, renewed, removed, or put back by a failover.
+         *
+         * @param table   the table
+         * @param hash    the row's hash
+         * @param state   its state now, {@code null} where the row is gone
+         * @param version its version now (0 where it is gone)
+         * @param value   its value now, {@code null} where it holds none
+         */
+        void committed(String table, String hash, @Nullable State state, long version, byte @Nullable [] value);
+    }
+
+    /**
+     * Tells the observer of every change of a row from now on, under the table's monitor, in the order of the changes.
+     *
+     * @param observer the observer, {@code null} for none
+     */
+    public void observeCommits(@Nullable CommitObserver observer) {
+        commitObserver = observer;
+    }
+
+    // a row changed (InMemoryTable): the observer told, if any
+    void committed(String table, String hash, @Nullable State state, long version, byte @Nullable [] value) {
+        CommitObserver observer = commitObserver;
+        if (observer != null) {
+            observer.committed(table, hash, state, version, value);
+        }
     }
 
     /**

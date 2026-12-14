@@ -35,6 +35,7 @@ import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
+import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
 import io.github.oberhoff.distributedcaffeine.testing.LogCapture;
 import io.github.oberhoff.distributedcaffeine.testing.ScanOnlyStore;
 import io.github.oberhoff.distributedcaffeine.testing.StorageOnlyStore;
@@ -2181,6 +2182,74 @@ public class InternalCoreTest {
 
         assertThat(refresh.get(5, TimeUnit.SECONDS)).isEqualTo("newer");
         assertThat(requireNonNull(first.distributedPolicy().store().get("k")).value()).isEqualTo("newer");
+    }
+
+    // read your writes (VISION.md, "Specification"): after its own write returned, an instance answers no older value.
+    // A copy held at a version from a clock more than the store's lead ahead (another instance's batch, which MongoDB
+    // applies at the proposal) outlived its row (pruned, expired, evicted: no tombstone keeps the version); this
+    // instance's own single write then applied below that version (bounded to the lead ahead of the store's time),
+    // and the core, keeping the higher version, went on answering the old value after its own put or invalidate
+    // (found 2026-12-14 by the specification's checks in the deterministic simulation, MongoDB profile, size pruning)
+    @ParameterizedTest
+    @ValueSource(strings = {"put", "invalidate", "compute"})
+    void an_own_write_below_a_copy_from_a_clock_ahead_still_replaces_it(String write) {
+        Assumptions.assumeTrue(backend.inMemory() != null, "loses a row of the in-memory store");
+        InMemoryDatabase database = new InMemoryDatabase(StoreProfile.MONGODB);
+        CacheBackend mixed = CacheBackend.of(database);
+        DistributedCache<String, String> ahead = builder(mixed, LONG).withDistributionMode(DistributionMode.NONE)
+                .withEnvironment(new AheadEnvironment(Duration.ofSeconds(90))).build();
+        DistributedCache<String, String> here = builder(mixed, LONG).withDistributionMode(DistributionMode.NONE)
+                .build();
+        closeables.add(ahead);
+        closeables.add(here);
+        ahead.putAll(Map.of("k", "from a clock ahead", "other", "in the same batch"));
+        assertThat(here.getIfPresent("k")).isEqualTo("from a clock ahead");
+        database.evict(((InternalDistributedCache<String, String>) here).core.hashOf("k"));
+
+        switch (write) {
+            case "invalidate" -> {
+                here.invalidate("k");
+                assertThat(here.getIfPresent("k")).as("after its own invalidate").isNull();
+            }
+            case "compute" -> {
+                // decided on the copy, refused (no row at its version), decided again on the row missing, written
+                here.asMap().compute("k", (key, current) -> "computed");
+                assertThat(here.getIfPresent("k")).as("after its own compute").isEqualTo("computed");
+            }
+            default -> {
+                here.put("k", "own");
+                assertThat(here.getIfPresent("k")).as("after its own put").isEqualTo("own");
+            }
+        }
+    }
+
+    // the real environment with a wall clock ahead by the given time, as another machine's
+    private record AheadEnvironment(Duration ahead) implements InternalEnvironment {
+
+        @Override
+        public long nanoTime() {
+            return InternalEnvironment.REAL.nanoTime();
+        }
+
+        @Override
+        public long currentTimeMillis() {
+            return InternalEnvironment.REAL.currentTimeMillis() + ahead.toMillis();
+        }
+
+        @Override
+        public void sleep(Duration duration) throws InterruptedException {
+            InternalEnvironment.REAL.sleep(duration);
+        }
+
+        @Override
+        public java.util.concurrent.ScheduledFuture<?> schedule(Runnable task, Duration delay) {
+            return InternalEnvironment.REAL.schedule(task, delay);
+        }
+
+        @Override
+        public long random(long bound) {
+            return InternalEnvironment.REAL.random(bound);
+        }
     }
 
     // the core's own lookups of L1 (before a put's install, for a message, at a release) are no reads of the user's:

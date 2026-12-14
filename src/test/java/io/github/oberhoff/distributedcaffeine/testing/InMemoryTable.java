@@ -70,6 +70,7 @@ final class InMemoryTable {
     private static final long PROPOSAL_AHEAD_MILLIS = 60_000;
 
     private final InMemoryDatabase database;
+    private final String name;
     private final Map<String, StoredRow> rows = new HashMap<>();
     // the rows' locks, as a database's row locks (InMemoryDatabase#setCommitDelay); taken outside the monitor only
     private final Map<String, ReentrantLock> rowLocks = new ConcurrentHashMap<>();
@@ -88,8 +89,9 @@ final class InMemoryTable {
     private static final long JOURNAL_NANOS = 30_000_000_000L;
     private final List<InMemoryDelivery> deliveries = new CopyOnWriteArrayList<>();
 
-    InMemoryTable(InMemoryDatabase database) {
+    InMemoryTable(InMemoryDatabase database, String name) {
         this.database = database;
+        this.name = name;
     }
 
     InMemoryDatabase database() {
@@ -568,6 +570,7 @@ final class InMemoryTable {
                 rows.put(undo.hash, undo.previous);
             }
             StoredRow now = undo.previous;
+            committed(undo.hash);
             undone.put(undo.hash, now != null && now.state == State.VALUE ? now.value : null);
         }
         deliveries.forEach(InMemoryDelivery::dropUndelivered);
@@ -667,12 +670,20 @@ final class InMemoryTable {
     }
 
     private void journal(String hash, @Nullable StoredRow previous) {
+        committed(hash);
         remember(hash, previous);
         long now = database.nanoTime();
         journal.addLast(new Undo(now, hash, previous));
         while (!journal.isEmpty() && now - journal.peekFirst().nanoTime > JOURNAL_NANOS) {
             journal.pollFirst();
         }
+    }
+
+    // the row as it is now, told to the database's observer of commits (the specification's truth)
+    private void committed(String hash) {
+        StoredRow now = rows.get(hash);
+        database.committed(name, hash, now == null ? null : now.state, now == null ? 0 : now.version,
+                now == null ? null : now.value);
     }
 
     // an ordinary row: maintenance leaves reserved rows ('#') alone

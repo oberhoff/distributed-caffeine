@@ -31,7 +31,8 @@ cd "$root" || exit 1
 found=0
 
 echo "== Error Prone"
-if mvn -B -q -Djacoco.skip=true test-compile > "$work/errorprone.log" 2>&1; then
+# not quiet: Maven's -q drops the compiler's warnings, the very lines listed below when the compile fails
+if mvn -B -Djacoco.skip=true test-compile > "$work/errorprone.log" 2>&1; then
   echo "clean"
 else
   grep -E "(WARNING|ERROR).*\.java" "$work/errorprone.log" | sed 's#.*/src/#src/#' | head -40
