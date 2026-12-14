@@ -19,6 +19,7 @@ import io.github.oberhoff.distributedcaffeine.spi.Change;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.RecordingListener;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
+import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
@@ -269,6 +270,34 @@ class InMemoryDatabaseFaultsTest {
             // the looks at the clock: the write time before the delay, the read
             Row row = store.read(List.of("h1"), LONG).get("h1");
             assertThat(row.age()).as("the write time is the time before the delay").isEqualTo(Duration.ofSeconds(1));
+        }
+    }
+
+    // a delayed write holds its row, as a statement holds its row lock until it commits: a later write of the row waits
+    // for it, one of another row does not. On a store assigning versions when it applies them, a removal applied before
+    // the delayed write would otherwise have it land above the tombstone and bring the key back (found 2026-12-13)
+    @Test
+    void a_delayed_write_holds_its_row_until_it_applies() throws Exception {
+        InMemoryDatabase database = new InMemoryDatabase(StoreProfile.JDBC);
+        try (InMemoryStore store = database.openFeed("cache")) {
+            long base = VERSIONS.addAndGet(10);
+            database.setCommitDelay(Duration.ofMillis(500), 1);
+            Thread delayed = new Thread(() -> store.write(List.of(Write.value("h1", new byte[]{1},
+                    "v".getBytes(StandardCharsets.UTF_8), base))));
+            delayed.start();
+            Awaiting.pause(100); // the delayed write took its row and waits
+            database.setCommitDelay(Duration.ZERO, 0);
+
+            long other = System.nanoTime();
+            store.write(List.of(entry("h2", "other")));
+            assertThat(Duration.ofNanos(System.nanoTime() - other)).as("another row does not wait")
+                    .isLessThan(Duration.ofMillis(200));
+
+            store.write(List.of(Write.tombstone("h1", base + 5)));
+            assertThat(delayed.isAlive()).as("the removal waited for the delayed write").isFalse();
+            delayed.join();
+            Row row = store.read(List.of("h1"), LONG).get("h1");
+            assertThat(row.state()).as("the removal applied last").isEqualTo(State.TOMBSTONE);
         }
     }
 

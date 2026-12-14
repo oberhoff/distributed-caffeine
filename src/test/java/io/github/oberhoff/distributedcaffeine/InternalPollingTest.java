@@ -210,6 +210,32 @@ class InternalPollingTest {
         await(() -> version() != written);
     }
 
+    // the store slow for a while: a write committing later than the overlap after its write time, and the rewrite that
+    // makes it visible to the polls late too. Rewritten again while the rewrite was late, so that a poll finds the row
+    // once the store is fast again; else no instance would hear of the write, and every other copy of the key stayed
+    // (found 2026-12-13, an experiment after a nightly whose MySQL was slow)
+    @Test
+    void a_write_and_its_rewrite_both_committing_late_reach_the_polls() {
+        AtomicInteger late = new AtomicInteger(2);
+        Store slow = new io.github.oberhoff.distributedcaffeine.testing.StorageOnlyStore(track(database.openStore(
+                "cache"))) {
+            @Override
+            public WriteResult write(Collection<Write> writes) {
+                // the first two writes, the put and its rewrite, committing 100 ms after their write time
+                database.setCommitDelay(late.getAndDecrement() > 0 ? Duration.ofMillis(100) : Duration.ZERO, 1);
+                return super.write(writes);
+            }
+        };
+        InternalPollingStore store = polling(slow, LONG);
+        RecordingListener observer = new RecordingListener();
+        track(store.subscribe(observer));
+
+        put(store);
+
+        assertThat(observer.await(messages -> messages.stream().anyMatch(message -> "h1".equals(message.hash())),
+                Duration.ofSeconds(5))).as("a poll delivered the row").anyMatch(message -> "h1".equals(message.hash()));
+    }
+
     @Test
     void a_write_with_its_outcome_unknown_is_touched_again_after_twice_the_timeout() {
         InternalPollingStore store = polling(track(database.openStore("cache")), LONG);

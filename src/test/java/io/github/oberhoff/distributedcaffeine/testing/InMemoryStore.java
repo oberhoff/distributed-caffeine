@@ -93,7 +93,7 @@ public final class InMemoryStore implements Store, ChangeFeed, ChangeScan {
         if (writes.stream().anyMatch(write -> Store.CONTROL_HASH.equals(write.hash()))) {
             return table.database().invalidating(() -> table.write(writes));
         }
-        return table.database().write(() -> table.write(writes));
+        return table.database().write(table, writes.stream().map(Write::hash).toList(), () -> table.write(writes));
     }
 
     @Override

@@ -23,6 +23,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayDeque;
+import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
@@ -500,12 +501,20 @@ public final class InMemoryDatabase {
     /**
      * Delays writes between taking their time and becoming visible, as a real store takes a write's time when the
      * statement runs and makes it visible at commit: a delayed write gets the write time of its start, waits a random
-     * duration up to the given one outside the table's monitor, and is applied then.
+     * duration up to the given one outside the table's monitor, and is applied then. It holds its rows meanwhile, as a
+     * real statement holds its row locks until it commits: another write of one of them waits for it (from now on,
+     * also once the delay is set back to none), so that writes of a row apply in the order they took its locks.
+     * Without, a later write of the row could apply first, and on a store assigning versions when it applies them
+     * ({@link StoreProfile.Versioning#ASSIGNING_ADVANCES}) a delayed write would land above it, which no database lets
+     * happen (found 2026-12-13: removed keys came back in a parity run with commits delayed).
      *
      * @param maxDelay    the maximum delay, zero for none
      * @param probability the share of writes delayed, between 0 and 1
      */
     public void setCommitDelay(Duration maxDelay, double probability) {
+        if (!maxDelay.isZero() && !maxDelay.isNegative() && probability > 0) {
+            faults.rowLocking = true;
+        }
         faults.commitDelayNanos = maxDelay.toNanos();
         faults.commitDelayProbability = probability;
     }
@@ -558,6 +567,22 @@ public final class InMemoryDatabase {
             return write.get();
         } finally {
             commitTime.remove();
+        }
+    }
+
+    // a write of the given rows of the table, holding their locks throughout once commits may be delayed
+    // (setCommitDelay): a delayed write from before it takes its time until it applies, any other write while it
+    // applies, so that a write of a row waits for a delayed one of it. None before, so that tests never delaying
+    // commits (the model checking, the simulation) run as they always did
+    <T> T write(InMemoryTable table, Collection<String> hashes, Supplier<T> write) {
+        if (!faults.rowLocking) {
+            return write(write);
+        }
+        Runnable unlock = table.lockRows(hashes);
+        try {
+            return write(write);
+        } finally {
+            unlock.run();
         }
     }
 
@@ -640,6 +665,8 @@ public final class InMemoryDatabase {
         volatile boolean reorderAcrossKeys;
         volatile long maxDelayNanos;
         volatile long commitDelayNanos;
+        // set once commits were ever delayed: writes hold their rows' locks from then on (setCommitDelay)
+        volatile boolean rowLocking;
         volatile double commitDelayProbability;
         volatile @Nullable Runnable beforeConditionalWrite;
         volatile @Nullable Runnable beforeInvalidateAllApplies;

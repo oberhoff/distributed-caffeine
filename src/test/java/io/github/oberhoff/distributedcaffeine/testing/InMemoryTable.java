@@ -44,7 +44,10 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
@@ -68,6 +71,8 @@ final class InMemoryTable {
 
     private final InMemoryDatabase database;
     private final Map<String, StoredRow> rows = new HashMap<>();
+    // the rows' locks, as a database's row locks (InMemoryDatabase#setCommitDelay); taken outside the monitor only
+    private final Map<String, ReentrantLock> rowLocks = new ConcurrentHashMap<>();
     // the latest own expiry time of a row that held a value, by hash and value, kept past the row (pastOwnEndMicros)
     private final Map<String, Long> ownEnds = new HashMap<>();
     // writes that replaced a value still live by its own time and moved its own end later (takeLaterEnds): an update
@@ -289,6 +294,19 @@ final class InMemoryTable {
 
     // values and tombstones, each under its condition, at the version proposed or, where the profile assigns, at one
     // the store chooses (StoreProfile.Versioning)
+    // locks the rows, in the order of their hashes, so that two writes of the same rows never wait for each other;
+    // never while holding the monitor, which a write takes inside them. Returns the unlocking, in the same thread
+    Runnable lockRows(Collection<String> hashes) {
+        List<ReentrantLock> locks = new TreeSet<>(hashes).stream()
+                .map(hash -> rowLocks.computeIfAbsent(hash, any -> new ReentrantLock())).toList();
+        locks.forEach(ReentrantLock::lock);
+        return () -> {
+            for (int i = locks.size() - 1; i >= 0; i--) {
+                locks.get(i).unlock();
+            }
+        };
+    }
+
     synchronized WriteResult write(Collection<Write> writes) {
         return write(writes, null);
     }
