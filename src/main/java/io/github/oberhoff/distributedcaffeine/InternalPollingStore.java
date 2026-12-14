@@ -77,6 +77,10 @@ final class InternalPollingStore implements Store, ChangeFeed {
     private static final System.Logger LOGGER = System.getLogger(DistributedCaffeine.class.getPackageName());
 
     static final Duration POLL_OVERLAP = Duration.ofSeconds(2);
+    // how often a rewrite that was late itself is repeated (rewrite): enough for a store slow for a moment; a store
+    // slower than the overlap for longer than that loses the writes of that time to the polls, as no rewrite lands in
+    // time then
+    private static final int LATE_REWRITES = 3;
 
     // the cache's, for its log messages (Adapter#toString)
     private final String name;
@@ -230,11 +234,15 @@ final class InternalPollingStore implements Store, ChangeFeed {
     // would come back); best effort, a failure only leaves what the overlap left. Never the control row: every scan
     // reports it, whatever its write time (ChangeScan), so a poll finds it however late it commits. Rewriting it would
     // give it a new write time and hide every row written since (found 2026-11-12 with the rewrite this replaced)
-    @SuppressWarnings("FutureReturnValueIgnored") // the delayed rewrite is scheduled for its effect, never cancelled
     private void rewriteLater(Duration delay, Supplier<Set<String>> hashes) {
+        rewriteLater(delay, hashes, LATE_REWRITES);
+    }
+
+    @SuppressWarnings("FutureReturnValueIgnored") // the delayed rewrite is scheduled for its effect, never cancelled
+    private void rewriteLater(Duration delay, Supplier<Set<String>> hashes, int lateRewrites) {
         Runnable rewrite = () -> {
             try {
-                rewrite(hashes.get());
+                rewrite(hashes.get(), lateRewrites);
             } catch (RuntimeException e) {
                 // the store does not answer: the late write stays unannounced, as it would without the rewrite
             }
@@ -250,17 +258,21 @@ final class InternalPollingStore implements Store, ChangeFeed {
     // rewrite
     private void rewriteNow(Set<String> hashes) {
         try {
-            rewrite(hashes);
+            rewrite(hashes, LATE_REWRITES);
         } catch (RuntimeException e) {
             // the store does not answer: the late write stays unannounced, as it would without the rewrite
         }
     }
 
-    private void rewrite(Set<String> hashes) {
+    // a rewrite slower than the overlap may have committed too late for every poll, as the write it repeats: then
+    // repeated, in the background, up to lateRewrites times (a store slow for a while; found 2026-12-13, an experiment
+    // after a nightly whose MySQL was slow: the write and its one rewrite both missed, the other instances kept their
+    // copies). Never in normal operation, where a rewrite is as fast as any write
+    private void rewrite(Set<String> hashes, int lateRewrites) {
         Set<String> values = new LinkedHashSet<>(hashes);
         values.remove(Store.CONTROL_HASH);
-        if (!values.isEmpty()) {
-            rewriteValues(values);
+        if (!values.isEmpty() && rewriteValues(values) && lateRewrites > 0) {
+            rewriteLater(Duration.ZERO, () -> values, lateRewrites - 1);
         }
     }
 
@@ -272,7 +284,8 @@ final class InternalPollingStore implements Store, ChangeFeed {
     // invalidated, conditionally on the version it applied, so that a newer write meanwhile stays. Where the new
     // cut-off is a backdated one, which may not have hidden the row, that costs a load of it, never a value that should
     // be gone
-    private void rewriteValues(Set<String> hashes) {
+    // whether its write was late (slower than the overlap)
+    private boolean rewriteValues(Set<String> hashes) {
         List<String> toRead = new ArrayList<>(hashes);
         toRead.add(Store.CONTROL_HASH);
         Map<String, Row> read = store.read(toRead, Duration.ofNanos(Long.MAX_VALUE));
@@ -285,13 +298,15 @@ final class InternalPollingStore implements Store, ChangeFeed {
             }
         });
         if (writes.isEmpty()) {
-            return;
+            return false;
         }
+        long start = environment.nanoTime();
         WriteResult result = store.write(writes);
+        boolean late = environment.nanoTime() - start > overlap.toNanos();
         Row after = store.read(List.of(Store.CONTROL_HASH), Duration.ofNanos(Long.MAX_VALUE))
                 .get(Store.CONTROL_HASH);
         if (after == null || (control != null && after.version() == control.version())) {
-            return;
+            return late;
         }
         List<Write> undo = new ArrayList<>();
         for (Write write : writes) {
@@ -303,6 +318,8 @@ final class InternalPollingStore implements Store, ChangeFeed {
         if (!undo.isEmpty()) {
             store.write(undo);
         }
+        // undone: the rows invalidated, nothing left to repeat
+        return false;
     }
 
     // a row written again as it is, at a version above its own and only if it still has that version: a newer write
