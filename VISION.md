@@ -109,9 +109,15 @@ users' version of it. Where the two differ, this section is right and the README
    its cut-off hides a write stamped meanwhile, a miss, but its writer may not go on serving it; an outcome unknown
    allows either result, and the instance assumes neither.
 7. **Internal invariants,** checked at every scheduling point: the reservations balanced, no trusted copy below a
-   version announced to the instance, no store call inside one of Caffeine's calls into the core, epochs only rising.
+   version announced to the instance, no store call inside one of Caffeine's calls into the core, epochs only rising
+   (the last by construction: the epoch is only ever incremented; the store calls asserted in every test since
+   2026-12-14; the other two need to know which message reached which instance, which the scheduler of phase 3 knows).
 
-Today's suites are views of it: the parity tests parts 2 and 3 for one instance without faults; the property test part
+Executable so far (package `spec`, checked in the deterministic property test): part 1 (`Truth`, every commit of
+the in-memory store in order), the answers from L1 of part 2 (`InstanceHistory`: read your writes, monotonic reads),
+its atomic methods (each against the commit right before its own), part 4 (`AtRest`: no reservation left, every
+answer the store's), and of part 6 the relaxations of a split and of a version reused. Today's suites are views of it:
+the parity tests parts 2 and 3 for one instance without faults; the property test part
 4 after each phase, and never late; the linearizability tests the atomic part of 2 for few operations. Read your
 writes and monotonic reads are new as promises: they go into the README once the explorer has shown them.
 
