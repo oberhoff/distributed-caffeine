@@ -33,6 +33,8 @@ import io.github.oberhoff.distributedcaffeine.testing.ScanOnlyStore;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -234,6 +236,52 @@ class InternalPollingTest {
 
         assertThat(observer.await(messages -> messages.stream().anyMatch(message -> "h1".equals(message.hash())),
                 Duration.ofSeconds(5))).as("a poll delivered the row").anyMatch(message -> "h1".equals(message.hash()));
+    }
+
+    // the writer's own write rewritten (slower than the overlap): its copy is held at the rewrite's version, so that
+    // the rewrite's message is its own echo. Held at the write's, the message was above it and taken for another
+    // writer's: the copy dropped (INVALIDATE) or read again (UPDATE, an extra REPLACED). Found 2026-12-14 by the parity
+    // test on MySQL (nightlies), a key missing right after its write
+    @ParameterizedTest
+    @EnumSource(value = DistributionMode.class, names = {"INVALIDATE", "UPDATE"})
+    void a_writer_keeps_its_own_copy_after_a_write_slower_than_the_overlap(DistributionMode mode) {
+        AtomicBoolean slow = new AtomicBoolean();
+        List<String> removals = new java.util.concurrent.CopyOnWriteArrayList<>();
+        Adapter<String, String> adapter = settings -> new ScanOnlyStore(database.openFeed("cache")) {
+            @Override
+            public WriteResult write(Collection<Write> writes) {
+                // the put of the key answered later than the overlap, once (not a background write, a beat, in
+                // between): rewritten, as a poll may have missed it
+                WriteResult result = super.write(writes);
+                if (writes.stream().anyMatch(write -> write.key() != null
+                        && "k".equals(new String(write.key(), StandardCharsets.UTF_8))) && slow.getAndSet(false)) {
+                    pause(InternalPollingStore.POLL_OVERLAP.plusMillis(200).toMillis());
+                }
+                return result;
+            }
+        };
+        DistributedCache<String, String> writer = track(DistributedCaffeine.newBuilder(adapter)
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(1_000)
+                        .withPollInterval(POLL))
+                .withDistributionMode(mode)
+                .withCaffeine(configurer -> configurer.recordStats().executor(Runnable::run)
+                        .removalListener((key, value, cause) -> removals.add(cause + " " + key + "=" + value)))
+                .build());
+        DistributedCache<String, String> holder = polled();
+        writer.put("k", "old");
+        assertThat(holder.getIfPresent("k")).isEqualTo("old");
+
+        slow.set(true);
+        writer.put("k", "new");
+
+        await(() -> "new".equals(holder.getIfPresent("k")));
+        pause(POLL.multipliedBy(10).toMillis()); // the polls of the writer over the rewrite
+        assertThat(writer.policy().getIfPresentQuietly("k")).isEqualTo("new");
+        assertThat(writer.distributedStats().invalidatedCount() + writer.distributedStats().replacedCount())
+                .as("the writer's copy taken for another writer's change").isZero();
+        assertThat(removals).as("as Caffeine's").containsExactly("REPLACED k=old");
     }
 
     @Test
