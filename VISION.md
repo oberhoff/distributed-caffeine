@@ -35,7 +35,7 @@ Two levels, as in JetCache:
 
 Operations:
 
-| Operation                              | Behaviour                                                                                                                                                        |
+| Operation                              | Behavior                                                                                                                                                        |
 |----------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | read                                   | L1 → L2 (only if younger than the maximum age) → loader / mapping function, then write L2 (conditionally) and L1; without a loader (`getIfPresent`) L1 → L2 only |
 | refresh                                | source via `CacheLoader.reload`, then write L2 (conditionally) and distribute; never from L2                                                                     |
@@ -104,7 +104,7 @@ users' version of it. Where the two differ, this section is right and the README
 4. **At rest** (nothing in flight, everything delivered, no fault pending): every instance's L1 a subset of the
    visible truth, no reservation left, nothing leaked, the background work quiet.
 5. **Liveness:** every operation ends within its timeouts; no background loop without a pause or an end.
-6. **Faults relax, nothing else does.** Each fault of the catalogue names the guarantee it weakens and how far, and
+6. **Faults relax, nothing else does.** Each fault of the catalog names the guarantee it weakens and how far, and
    only that fault may: a failover that loses acknowledged writes loses them, told as a gap; a store's clock behind
    its cut-off hides a write stamped meanwhile, a miss, but its writer may not go on serving it; an outcome unknown
    allows either result, and the instance assumes neither.
@@ -183,7 +183,7 @@ The rules every change follows, beside the frame of "Positioning and the complex
 2. **The complexity is checked early.** Before a core mechanism is built, it is stated whether it gives a full
    guarantee or a partial one; for a partial one, "accept and document" is an option from the start. A core change
    counts as working only once the property test passes on every in-memory store profile. **Fault first:** what a
-   mechanism assumes of the stores is a row of the fault catalogue (Testing) with a fault the tests inject before the
+   mechanism assumes of the stores is a row of the fault catalog (Testing) with a fault the tests inject before the
    mechanism is built, and a gap found gets its row and its fault before its fix (decided 2026-12-09).
 3. **SPI changes are welcome while on 0.x.** Where changing the SPI makes a design cleaner or more usable (a default
    method that lets the core do the work for every adapter), it is proposed instead of worked around.
@@ -265,11 +265,11 @@ acted on if it recurs. Done items move to History ("Built from the list of later
 means all five hold:
 1. no open product bug: the *Watch* items explained and fixed, or shown to be the test's (green loops do not close
    them);
-2. every assumption the mechanisms make of the stores is a row of the fault catalogue (Testing), with a fault the
+2. every assumption the mechanisms make of the stores is a row of the fault catalog (Testing), with a fault the
    tests inject or a stated, documented limit, over all five areas of the hunt;
 3. real failovers against the stores in Docker (partitions and failovers with writes in flight) wherever the
    in-memory model is a guess;
-4. an independent review: an agent without this document's context, the code against the catalogue, each finding
+4. an independent review: an agent without this document's context, the code against the catalog, each finding
    fixed or rejected with its reason (no outside reviewer, the user's decision 2026-12-09);
 5. three full nightlies in a row on one unchanged commit, green in their first attempt, on the aligned matrix
    (Testing, "Which suite where"); then a release.
@@ -279,19 +279,19 @@ The steps, in order, each ending with a commit:
 | # | Step | Status |
 |---|---|---|
 | 1 | The test suites aligned over every adapter (Testing, "Which suite where"); the two failures it found on first releases (Valkey 7.2.5 `Feed`, Dragonfly 1.4.0 parity) fixed | built 2026-12-10, verifying |
-| 2 | The first nightly on the aligned matrix: each new failure into the ledger and fixed | run 2026-12-10 (the ledger): MongoDB batches, the sharded pauses and the parity deadlock fixed; Valkey 7.2.5 `Feed` fixed (a race in the Redis reader's resume); the PostgreSQL reconnect (seed 4 of the *Watch* list) explained and fixed. Second run 48571785358 on 16f23b8: 22 of 112 jobs failed, all explained and fixed (the ledger). A threaded property failure in CI (2026-12-10, size pruning, seed 3, phase 10: `k1#203` served while the store held `k1#206`) was the test's: scans made under the injected scan lag counted towards the in-memory store being idle, so the check ran 4 ms before that instance polled the write; now two scans after the lag are asked for. A second one found locally with the maximum age changing was the test's for seed 3: rows written under a short age expired while the check read; the check now waits them out, 4 rounds green. Seed 2 (`k2#192` held while its row had expired) fits the same cause, not shown |
+| 2 | The first nightly on the aligned matrix: each new failure into the ledger and fixed | run 2026-12-10 (the ledger): MongoDB batches, the sharded pauses and the parity deadlock fixed; Valkey 7.2.5 `Feed` fixed (a race in the Redis reader's resume); the PostgreSQL reconnect (seed 4 of the *Watch* list) explained and fixed. Second run 48571785358 on 16f23b8: 22 of 112 jobs failed, all explained and fixed (the ledger). A threaded property failure in CI (2026-12-10, size pruning, seed 3, phase 10: `k1#203` served while the store held `k1#206`) was the test's: scans made under the injected scan lag counted toward the in-memory store being idle, so the check ran 4 ms before that instance polled the write; now two scans after the lag are asked for. A second one found locally with the maximum age changing was the test's for seed 3: rows written under a short age expired while the check read; the check now waits them out, 4 rounds green. Seed 2 (`k2#192` held while its row had expired) fits the same cause, not shown |
 | 2a | **Backfill of *Weighed and deferred*** (about 2 hours): every earlier accepted gap, limit or postponed fix from this document and the READMEs (residuals, caveats, parked, on demand, untested), deduplicated, each weighed again by kind and by when it happens (the triage above) | |
 | 2b | The two items of normal operation in *Weighed and deferred*: Redisson reading the stream from a replica, MariaDB/MySQL behind a read/write-splitting proxy; weighed by measurement | MariaDB/MySQL fixed 2026-12-10 (polls on a read-only server fail); long transactions weighed again, covered; Redisson weighed (delay only, documented); the PostgreSQL routing poolers documented, their test deferred; the `invalidateAll` race weighed again (A kept, B and C for Redis on demand) |
 | 3 | Hunt area 1, expiry and the store's time (below); the PostgreSQL seed-4 *Watch* item belongs here | faults built 2026-12-10; the failover onto a clock behind fixed (no divergence, the miss accepted) |
 | 4 | Hunt area 2, JDBC isolation and replication lag on reads | done 2026-12-10 (below): one gap fixed (MariaDB/MySQL polls on a replica), the rest holding, documented or weighed |
 | 5 | Hunt area 3, serialization and format changes (a rolling upgrade, instances of two versions) | started 2026-12-10: keys hash from the key, never the bytes (holds); text that UTF-8 cannot carry fixed; a rolling upgrade from 0.10.0 holds (`PreviousReleaseInteropTest`, 2026-12-10: the released jar and the current state on one cache, on PostgreSQL, MariaDB, MySQL, MongoDB and Redis: each reads, replaces and removes what the other wrote, atomic updates lose none, instances of both converge, no false silence, the shared size survives the old maintenance; in the nightly). On MariaDB and MySQL its heartbeat check is weaker, as any later beat counts there |
-| 6 | Hunt area 4, the store guard and timeouts | two candidates from reading the guard, both shown by a test 2026-12-10 and fixed 2026-12-11 ("Store guard"; `InternalStoreGuardTest`, and on every adapter `AdapterConformanceTest`). The timeouts, read through 2026-12-11, two faults shown by a test and fixed: (c) PostgreSQL behind a pool with auto-commit off (HikariCP's `auto-commit=false`), used for listening too: the listener's check that its messages arrive never committed its notification, so no cache could be built, the message blaming a pooler (availability, normal operation; `PostgresAdapterTest#a_pool_without_auto_commit…`); (d) MariaDB and MySQL: a pool's vain wait for a connection counted as retryable, so a call waited three times the pool's timeout (90 s with HikariCP's default), as PostgreSQL's adapter already avoided (availability, outages and exhausted pools; `JdbcRetryTest#a_pool_that_waited…`). Jedis's pool waits without a limit by default: documented (*Weighed and deferred*). The first two: (a) every failure counts towards opening it, also one the store answered for good (a value too large): three in a row on one bad value refuse every call of the cache for a second, again and again (availability, normal operation); (b) a probe ending in an `Error` leaves the guard probing, so it refuses every call until the maintenance reaches the store (availability, rare) |
+| 6 | Hunt area 4, the store guard and timeouts | two candidates from reading the guard, both shown by a test 2026-12-10 and fixed 2026-12-11 ("Store guard"; `InternalStoreGuardTest`, and on every adapter `AdapterConformanceTest`). The timeouts, read through 2026-12-11, two faults shown by a test and fixed: (c) PostgreSQL behind a pool with auto-commit off (HikariCP's `auto-commit=false`), used for listening too: the listener's check that its messages arrive never committed its notification, so no cache could be built, the message blaming a pooler (availability, normal operation; `PostgresAdapterTest#a_pool_without_auto_commit…`); (d) MariaDB and MySQL: a pool's vain wait for a connection counted as retryable, so a call waited three times the pool's timeout (90 s with HikariCP's default), as PostgreSQL's adapter already avoided (availability, outages and exhausted pools; `JdbcRetryTest#a_pool_that_waited…`). Jedis's pool waits without a limit by default: documented (*Weighed and deferred*). The first two: (a) every failure counts toward opening it, also one the store answered for good (a value too large): three in a row on one bad value refuse every call of the cache for a second, again and again (availability, normal operation); (b) a probe ending in an `Error` leaves the guard probing, so it refuses every call until the maintenance reaches the store (availability, rare) |
 | 7 | Hunt area 5, limited to the Spring integration (decided with the user 2026-12-11): the Hibernate and JCache integrations are designs only, so nothing released can break there; their semantics are checked when one is built | done 2026-12-11, from reading the manager: one race, plain `@Cacheable` putting a result read before an eviction (*Weighed and deferred*), documented with Spring's own remedy, `sync = true`, which holds (`DistributedCaffeineCacheManagerTest#an_eviction_during_a_cached_method…`) |
-| 8 | Real-failover tests: Redis Sentinel and Cluster splitting with the heartbeat checked (Fault catalogue), MongoDB and PostgreSQL failovers with writes in flight; the Redis clock-ahead *Watch* item belongs here | built 2026-12-11: a failover under load on every store (`FailoverLoad`: three instances reading, loading, writing and removing 40 keys while the primary goes, some keys only read from then on, as a later write would cover up one the failover lost; afterwards every cache agrees with the store on every key; checked to fail with the gap or the changed server ignored) and two writable primaries behind Sentinel (`RedisSplitTests`). It found one product bug, fixed: with Redisson, whose reader reads from a replica, that replica taking over breaks no connection, and a write the old primary confirmed and never replicated stayed held by the instance that made it, with no gap and no silence ("Heartbeat", "Which server the writes go to") |
-| 9 | The independent review, then its fixes | done 2026-12-11: an agent without this document's context read the core, the delivery, the polling and the four feeds against the fault catalogue. Seven findings, each shown by a test failing before its fix (`InternalBackgroundFailureTest`, and two on a server): (1) a store executor refusing a task left its key hanging and ended the heartbeat and the polls, an old value served as `SYNCHRONIZED`: refused tasks now run on a thread of their own; (2) an `Error` while a batch of changes was applied lost the rest of it: now a gap; (3) a polled cache started without its store kept the exact heartbeat rule of a feed (30 false silences in 30 simulated minutes); (4) a loss during a resume was covered up by that resume's gap ("Supervision"); (5) PostgreSQL: a session let go of and not replaced was told to the resuming cache only (`PostgresAdapterTest#a_session_let_go_of_and_not_replaced…`); (6) MongoDB: a history rolled over, found by one cache's resume, was told to that one only (`MongoOplogTest#an_oplog_rolled_over_found_by_one_caches_resume…`); (7) an `Error` (the heap full for a moment) ended maintenance, polls, resumes, connects and the readers for good. What it named beyond them is in *Weighed and deferred*. **A second review the same day** read what the first had not: the MongoDB store's write logic, pruning and expiry, the policy and map views, the integrations, the READMEs against the code. Eight findings, each shown by a failing test and fixed: (1) MariaDB/MySQL: a read of more than 1,000 rows measured each statement's ages at its own time, so a value removed by `invalidateAll` could come back (`JdbcRetryTest#the_ages_of_a_read_in_several_statements…`); (2) Spring's `putIfAbsent` told every instance missing the key at once that it stored its value, and said so in an outage too; (3) `asMap().keySet().removeAll(keys)` (and `entrySet()`'s) left keys not held here in the store where this instance held fewer than the collection; (4) PostgreSQL: size pruning deleted a value written while its statement ran (`PostgresAdapterTest#a_value_written_while_it_is_being_pruned_stays`); (5) MongoDB: a batch the server gave up on in a step-down counted as not applied, though a part of it may be (`MongoFailoverTest#a_put_interrupted_by_a_step_down…`); for a single write, as the review had it, this does not happen: its step-down comes as a write concern's error, unknown already; (6) MariaDB/MySQL: a batch took another instance's row at the same version for its own (`JdbcRetryTest#a_batch_at_the_versions_of_another…`); (7) the asynchronous `asMap()`: `replaceAll` called the function again and again while a load ran, and the views of values and entries found no future they had handed out; (8) `policy().expireVariably()` checked its arguments after the write. And six statements in the READMEs and the Javadoc put right. **The third and last review** (agreed beforehand with the user: only what is wrong in normal operation, hangs or stays broken is fixed before the release) followed six paths from end to end through the core and every adapter, and read the day's fixes. (1) PostgreSQL: the beat sent with a reconnect is lost where it commits before the new session listens; another instance's beat ended the silence meanwhile, so the lost one counted as a new silence, and the healthy session was replaced at every beat, for minutes to hours (`PostgresConnectionTest#a_listening_session_that_went_silent_is_replaced_once…`: 8 to 9 silences instead of one; since the exact versions of 2026-12-09); (2) a feed silent again before anything arrived on it was never resumed again (`InternalBackgroundFailureTest#a_feed_silent_again…`); (3) `asMap().replaceAll` never ended for values without an `equals` where the store is read for the decision (`InternalMapTest#replaceAll_ends…`); (4) a regression of the day, which the store contract found at the same time: the checksum of finding (6) above took every tombstone of a batch for refused. All fixed; two more, rare and free to fix, were fixed too on the user's word the next day, each shown by a test first: a `putAll` applied for some keys and failing at its next attempt reported "not applied", so this instance kept its old copies of the keys applied (without distribution until they expired; now applied in part, the keys dropped: `InternalRetryTest#a_putAll_failing_after_a_part…`); and a copy capped to its row's end after a lost renewal counted that end from the read's answer instead of its sending, outliving the row by the read's time (`InternalBackgroundFailureTest#a_copy_capped_to_its_row…`). Instead of a fourth review (decided with the user), what the third one found became a check on every store: `Calm`, three instances running through an outage (paused, stopped, without a primary: `AdapterOutageTest`) or one of them cut off silently (`AdapterConformanceTest`), then several heartbeats in which nothing may happen any more. The tests before it checked that the caches are right again, not that they stay at rest, and the silent-session tests had one distributing instance only. In the README since the same day: no local copies by Caffeine's `expireAfterWrite(Duration.ZERO)` with `maximumSize(0)` (`InternalDistributionModeTest`); for synchronous caches only exactly so, as an asynchronous cache sets a value's expiry in the callback of its future, so a read right after a read may still get its result (plain Caffeine in 3,591 of 20,000 reads, ours in 65; the test failed so on GitHub on 2c024c4) |
+| 8 | Real-failover tests: Redis Sentinel and Cluster splitting with the heartbeat checked (Fault catalog), MongoDB and PostgreSQL failovers with writes in flight; the Redis clock-ahead *Watch* item belongs here | built 2026-12-11: a failover under load on every store (`FailoverLoad`: three instances reading, loading, writing and removing 40 keys while the primary goes, some keys only read from then on, as a later write would cover up one the failover lost; afterwards every cache agrees with the store on every key; checked to fail with the gap or the changed server ignored) and two writable primaries behind Sentinel (`RedisSplitTests`). It found one product bug, fixed: with Redisson, whose reader reads from a replica, that replica taking over breaks no connection, and a write the old primary confirmed and never replicated stayed held by the instance that made it, with no gap and no silence ("Heartbeat", "Which server the writes go to") |
+| 9 | The independent review, then its fixes | done 2026-12-11: an agent without this document's context read the core, the delivery, the polling and the four feeds against the fault catalog. Seven findings, each shown by a test failing before its fix (`InternalBackgroundFailureTest`, and two on a server): (1) a store executor refusing a task left its key hanging and ended the heartbeat and the polls, an old value served as `SYNCHRONIZED`: refused tasks now run on a thread of their own; (2) an `Error` while a batch of changes was applied lost the rest of it: now a gap; (3) a polled cache started without its store kept the exact heartbeat rule of a feed (30 false silences in 30 simulated minutes); (4) a loss during a resume was covered up by that resume's gap ("Supervision"); (5) PostgreSQL: a session let go of and not replaced was told to the resuming cache only (`PostgresAdapterTest#a_session_let_go_of_and_not_replaced…`); (6) MongoDB: a history rolled over, found by one cache's resume, was told to that one only (`MongoOplogTest#an_oplog_rolled_over_found_by_one_caches_resume…`); (7) an `Error` (the heap full for a moment) ended maintenance, polls, resumes, connects and the readers for good. What it named beyond them is in *Weighed and deferred*. **A second review the same day** read what the first had not: the MongoDB store's write logic, pruning and expiry, the policy and map views, the integrations, the READMEs against the code. Eight findings, each shown by a failing test and fixed: (1) MariaDB/MySQL: a read of more than 1,000 rows measured each statement's ages at its own time, so a value removed by `invalidateAll` could come back (`JdbcRetryTest#the_ages_of_a_read_in_several_statements…`); (2) Spring's `putIfAbsent` told every instance missing the key at once that it stored its value, and said so in an outage too; (3) `asMap().keySet().removeAll(keys)` (and `entrySet()`'s) left keys not held here in the store where this instance held fewer than the collection; (4) PostgreSQL: size pruning deleted a value written while its statement ran (`PostgresAdapterTest#a_value_written_while_it_is_being_pruned_stays`); (5) MongoDB: a batch the server gave up on in a step-down counted as not applied, though a part of it may be (`MongoFailoverTest#a_put_interrupted_by_a_step_down…`); for a single write, as the review had it, this does not happen: its step-down comes as a write concern's error, unknown already; (6) MariaDB/MySQL: a batch took another instance's row at the same version for its own (`JdbcRetryTest#a_batch_at_the_versions_of_another…`); (7) the asynchronous `asMap()`: `replaceAll` called the function again and again while a load ran, and the views of values and entries found no future they had handed out; (8) `policy().expireVariably()` checked its arguments after the write. And six statements in the READMEs and the Javadoc put right. **The third and last review** (agreed beforehand with the user: only what is wrong in normal operation, hangs or stays broken is fixed before the release) followed six paths from end to end through the core and every adapter, and read the day's fixes. (1) PostgreSQL: the beat sent with a reconnect is lost where it commits before the new session listens; another instance's beat ended the silence meanwhile, so the lost one counted as a new silence, and the healthy session was replaced at every beat, for minutes to hours (`PostgresConnectionTest#a_listening_session_that_went_silent_is_replaced_once…`: 8 to 9 silences instead of one; since the exact versions of 2026-12-09); (2) a feed silent again before anything arrived on it was never resumed again (`InternalBackgroundFailureTest#a_feed_silent_again…`); (3) `asMap().replaceAll` never ended for values without an `equals` where the store is read for the decision (`InternalMapTest#replaceAll_ends…`); (4) a regression of the day, which the store contract found at the same time: the checksum of finding (6) above took every tombstone of a batch for refused. All fixed; two more, rare and free to fix, were fixed too on the user's word the next day, each shown by a test first: a `putAll` applied for some keys and failing at its next attempt reported "not applied", so this instance kept its old copies of the keys applied (without distribution until they expired; now applied in part, the keys dropped: `InternalRetryTest#a_putAll_failing_after_a_part…`); and a copy capped to its row's end after a lost renewal counted that end from the read's answer instead of its sending, outliving the row by the read's time (`InternalBackgroundFailureTest#a_copy_capped_to_its_row…`). Instead of a fourth review (decided with the user), what the third one found became a check on every store: `Calm`, three instances running through an outage (paused, stopped, without a primary: `AdapterOutageTest`) or one of them cut off silently (`AdapterConformanceTest`), then several heartbeats in which nothing may happen any more. The tests before it checked that the caches are right again, not that they stay at rest, and the silent-session tests had one distributing instance only. In the README since the same day: no local copies by Caffeine's `expireAfterWrite(Duration.ZERO)` with `maximumSize(0)` (`InternalDistributionModeTest`); for synchronous caches only exactly so, as an asynchronous cache sets a value's expiry in the callback of its future, so a read right after a read may still get its result (plain Caffeine in 3,591 of 20,000 reads, ours in 65; the test failed so on GitHub on 2c024c4) |
 | 9a | The sibling hunt after the nightly of 2026-12-14 (rule 7): a review per class of its three product bugs | done 2026-12-14. *State changed before a call that fails* and *an instance's own action taken for another's* and *work run in the caller or under Caffeine's lock*: each finding shown by a test failing before its fix, then fixed: (1) a polled store's rewrite of a late write whose check of the cut-off failed, or whose own outcome was unknown, skipped its undo, so a row from before an `invalidateAll` came back (`InternalPollingTest#a_rewrite_overtaken_by_an_invalidate_all…`); (2) the rewrite re-announced rows the write had not applied (refused by a newer row, or written again since), whose writers dropped their own copies (`#a_late_write_refused_by_a_newer_row…`); (3) after a loss and resume the poller delivered the control row's unchanged version again, which the core took for a new `invalidateAll` and cleared L1 (`#the_control_row_is_not_delivered_again…`); (4) the core's own lookups of L1 started Caffeine's refresh past `refreshAfterWrite`, the source asked for every write and message, the reloader under the core's locks (`InternalCoreTest#the_cores_own_lookups_start_no_refresh`); (5) a store executor shut down by its owner during a load threw its refused hop into the thread completing the source's future, and the load never completed (`InternalAsyncTest#a_load_whose_store_executor…`); (6) a refresh's store steps after an asynchronous loader ran on the loader's thread, Caffeine's common pool by default (`#a_refresh_writes_on_the_store_executor…`); (7) Redis: a stream entry the reader could not read (a later version's kind of change) was read again and again, a gap each round and nothing after it delivered (`RedisFeedTests#an_entry_the_reader_cannot_read…`). Not shown by a test, so not fixed, in *Weighed and deferred*: the remaining window of the refresh's insertion, a rewritten expiry announced as an invalidation, and four of lower weight. **The deterministic simulation reaches the class** of the refresh: its store executor ran every task at once, so no message could arrive between two steps of the core's work; now it runs each at once or after up to 2 ms, from the seed. With the refresh's old code put back, all 350 runs of one variant fail in seconds, on the invariant every test now checks (no store call inside one of Caffeine's calls into the core). The new mode found one more at once: (8) a gap's pass over the copies took the gap's epoch, so a copy installed between the gap and the pass counted as confirmed; after a failover onto a store's clock behind its cut-off, the writer of a value stamped behind it served its own copy while every other instance found nothing (seed 46 of the MongoDB profile; the divergence the fix of 2026-12-10 had closed only where a read came while the clock still stood behind). The pass now moves the epoch when it starts |
 | 9b | **The audit by bug class** (decided with the user 2026-12-14, before the freeze): every mechanism read against the whole list of bug classes below by a reviewer without its author's assumptions; each candidate shown by a test failing before its fix, or weighed and deferred; for each one shown, the simulation or an invariant extended so that its class fails locally (rule 7) | started 2026-12-14 |
-| 9c | **Systematic verification** (decided with the user 2026-12-14, see below): the specification as an executable model, the catalogue of seams, faults and operations in code, the core simplified against both, a deterministic explorer over the core and the adapters' concurrent code, the model held to the real servers, a gate of coverage, exhaustiveness, mutation score and a fresh audit | started 2026-12-14, about 6 to 8 weeks; replaces "three nightlies, then freeze" as the way to the release, which follows once its gate holds. Phase 0 begun the same day: the text ("Specification"), the package `spec` (`Truth`, the store's commits in order; `InstanceHistory`), checking every answer of the deterministic property test for read your writes and monotonic reads, and the atomic methods against the commit before their own; the faults' relaxations it needed were the two documented ones (a split, a version reused). Its first finding, a product bug: an instance's own write applied below a copy held from a clock ahead by more than the store's lead, once the copy's row was lost, left the old value served after its own `put`, `invalidate` or `compute` (`InternalCoreTest#an_own_write_below_a_copy_from_a_clock_ahead…`, fixed: the copy held before the write is dropped where the write applied below it). The second, found 2026-12-15 by the convergence check once the quiet window changed a run's timing: a message below the held version, whose check decides, left the copy trusted for good where that check was not answered (a read failing, the guard open), served until its expiry while the store held the newer value (`InternalCoreTest#a_copy_a_message_below_it_announced_as_changed…`, fixed: the copy goes) |
+| 9c | **Systematic verification** (decided with the user 2026-12-14, see below): the specification as an executable model, the catalog of seams, faults and operations in code, the core simplified against both, a deterministic explorer over the core and the adapters' concurrent code, the model held to the real servers, a gate of coverage, exhaustiveness, mutation score and a fresh audit | started 2026-12-14, about 6 to 8 weeks; replaces "three nightlies, then freeze" as the way to the release, which follows once its gate holds. Phase 0 begun the same day: the text ("Specification"), the package `spec` (`Truth`, the store's commits in order; `InstanceHistory`), checking every answer of the deterministic property test for read your writes and monotonic reads, and the atomic methods against the commit before their own; the faults' relaxations it needed were the two documented ones (a split, a version reused). Its first finding, a product bug: an instance's own write applied below a copy held from a clock ahead by more than the store's lead, once the copy's row was lost, left the old value served after its own `put`, `invalidate` or `compute` (`InternalCoreTest#an_own_write_below_a_copy_from_a_clock_ahead…`, fixed: the copy held before the write is dropped where the write applied below it). The second, found 2026-12-15 by the convergence check once the quiet window changed a run's timing: a message below the held version, whose check decides, left the copy trusted for good where that check was not answered (a read failing, the guard open), served until its expiry while the store held the newer value (`InternalCoreTest#a_copy_a_message_below_it_announced_as_changed…`, fixed: the copy goes) |
 | 10 | Freeze: fixes only until three green nightlies in a row, then the release. They count only on one unchanged commit, each green in its first attempt (a rerun of failed jobs does not count), and are started by hand: a scheduled nightly skips a commit tested or passed before, one started by hand never does. Nothing is pushed to `develop` meanwhile, not even this document, as the release checks the passed marker of exactly the commit it releases; their ledger rows follow after the release | |
 
 **Systematic verification** (step 9c, decided with the user 2026-12-14). Reviews by reading find bugs but cannot say
@@ -305,16 +305,30 @@ down, so that what lies outside is a known gap with a reason, not an unknown. Th
 | Phase | What | Estimate |
 |---|---|---|
 | 0 | **The specification:** what the cache guarantees, as one executable reference model (what each operation may answer, the events and statistics plain Caffeine would give, the bounds on staleness, never late), and as text. Today's oracles (the parity test, the property test's, the linearizability tests, the README) become views of it | 3 to 5 days |
-| 1 | **The catalogue in code:** the seams where control crosses a boundary (a store call starting and returning, a hop to an executor, a message delivered, a call of Caffeine's into the core, a clock read, a gap or a loss; inside the adapters: a driver's call, a reader's or watcher's step, a listener's callback), the faults per seam (fails, outcome unknown, slower than a window, lost, duplicated, reordered, visible late, a clock stepped behind or ahead, an `Error`) and the operations (the API's, and the background work), each an enum. Every test names the cells it covers; a test of the catalogue fails while a cell is neither covered nor excluded with a reason, as `DocumentationTest` fails while two texts differ | 2 to 3 days |
-| 2 | **Simplification against the specification**, on paper, decided with the user: every mechanism justified by a guarantee and a fault of the catalogue, or removed (the candidates: the patches around a store's clock behind its cut-off, the polled store's rewrite and undo chain, the peek flags). Verifying first and simplifying after would do the work twice | about 2 days |
+| 1 | **The catalog in code:** the seams where control crosses a boundary (a store call starting and returning, a hop to an executor, a message delivered, a call of Caffeine's into the core, a clock read, a gap or a loss; inside the adapters: a driver's call, a reader's or watcher's step, a listener's callback), the faults per seam (fails, outcome unknown, slower than a window, lost, duplicated, reordered, visible late, a clock stepped behind or ahead, an `Error`) and the operations (the API's, and the background work), each an enum. Every test names the cells it covers; a test of the catalog fails while a cell is neither covered nor excluded with a reason, as `DocumentationTest` fails while two texts differ | 2 to 3 days |
+| 2 | **Simplification against the specification**, on paper, decided with the user: every mechanism justified by a guarantee and a fault of the catalog, or removed (the candidates: the patches around a store's clock behind its cut-off, the polled store's rewrite and undo chain, the peek flags). Verifying first and simplifying after would do the work twice | about 2 days |
 | 3 | **A deterministic scheduler and explorer:** every seam a scheduling point of one scheduler, every order of every scenario within small bounds explored (two instances, one or two keys, up to about four operations, up to one fault: every bug found on 2026-12-14 needed no more), the specification checked after every step and the invariants at every scheduling point (the reservations balanced, no trusted copy below a version announced, never late, no store call inside Caffeine's calls): bounded model checking on the real code, as CHESS or Coyote do. First the core on the in-memory store, then each adapter's concurrent code (Redis's feed, MongoDB's watcher, PostgreSQL's listener, the polling) through a deterministic fake of its driver | 2 to 3 weeks |
-| 4 | **The model held to reality:** every fault the explorer assumes of a store and every behaviour seen of a real one (a reopen refused right after a truncation, a message delivered before its write is visible) a conformance test per adapter on the real servers, driven by the same catalogue, so that the explorer's model is no guess | about 1 week |
-| 5 | **The gate:** every cell covered or excluded with a reason; the explorer exhaustive within its bounds without a violation; every candidate of the audit below found by the explorer by itself; the mutation score (PIT) of the core and of the adapters' concurrent code at its target, every surviving mutant explained; then a fresh audit by reviewers without the context, as a test of the method (what they find and the explorer did not shows a gap of the catalogue: it is extended, and the round repeats); only then nightlies, as a confirmation, not as discovery, and the release | about 1 week |
+| 4 | **The model held to reality:** every fault the explorer assumes of a store and every behavior seen of a real one (a reopen refused right after a truncation, a message delivered before its write is visible) a conformance test per adapter on the real servers, driven by the same catalog, so that the explorer's model is no guess | about 1 week |
+| 5 | **The gate:** every cell covered or excluded with a reason; the explorer exhaustive within its bounds without a violation; every candidate of the audit below found by the explorer by itself; the mutation score (PIT) of the core and of the adapters' concurrent code at its target, every surviving mutant explained; then a fresh audit by reviewers without the context, as a test of the method (what they find and the explorer did not shows a gap of the catalog: it is extended, and the round repeats); only then nightlies, as a confirmation, not as discovery, and the release | about 1 week |
+
+**Phase 1, the catalog** (begun 2026-12-15; decided with the user: coverage declared on the test by annotation;
+operations grouped, about twenty, the methods left to the parity test and the explorer; the store not an axis of
+the cells, its dimension kept by "Which suite where" and phase 4; the core's suites mapped first, the adapters' with
+phase 4). The package `catalog` (tests) holds the three axes as enums, `Seam`, `Fault` (each with the seams it
+happens at and the guarantees it may relax, so that the specification's checks name their relaxations by it) and
+`Operation` (each with the seams it reaches), the cells they span where a fault happens at a seam the operation
+reaches (301), and the annotation `@Covers`, repeatable, on a test or its class: the cells of its operations, seams
+and faults, marked sampled where random operations and faults reach them (the simulation) rather than every
+combination. `CatalogTest` fails while a cell is neither covered, excluded with a reason (`Exclusions`) nor a known
+gap, and while a known gap is covered meanwhile: the list of known gaps (`src/test/resources/catalog/known-gaps.txt`)
+is the work list, and only shrinks. It writes the coverage as `target/catalog/coverage.md`. First state: 165 cells
+covered (most of them sampled), 136 known gaps; mapped so far the deterministic simulation, the parity test, the
+linearizability tests and the tests of 2026-12-14/15.
 
 **Nothing of the base is lost** on the way: the suites of today (the parity tests, the property test, the
 linearizability tests, the adapters' contracts, failover and outage suites, every test a bug of the ledger left) keep
 running unchanged while the new structure grows beside them, so that a change breaking something old fails as before.
-Phase 1 maps every existing test onto the cells of the catalogue it covers. A test is moved, merged or retired only with
+Phase 1 maps every existing test onto the cells of the catalog it covers. A test is moved, merged or retired only with
 its replacement named and the mutation score held without it, so that the whole suite is at every point at least as
 strong as before; what the tests' stories taught stays here (the ledger, *Weighed and deferred*, History).
 
@@ -367,7 +381,7 @@ that escapes again is added):
 11. *State shared by the caches on one connection*: one cache's loss, gap or resume told to the others, or not
     (2026-12-11).
 
-**The hunt:** area by area, each assumption the mechanisms make of the stores becomes a row of the fault catalogue
+**The hunt:** area by area, each assumption the mechanisms make of the stores becomes a row of the fault catalog
 with a fault the tests inject before anything is fixed (fault first). **What a fault breaks is triaged before any work
 on it** (decided with the user 2026-12-10), by its kind and by when it happens:
 
@@ -381,7 +395,7 @@ A rare case other systems share whose fix would cost normal-path performance or 
 is time-boxed to about half a day: its assumptions listed with a triage per row, fixes only for consistency. **Nothing
 weighed is dropped silently:** whatever is accepted, documented or put off goes into *Weighed and deferred* below,
 with its class, why, and what fixing it would cost, so that it can be taken up again. A gap found on the
-way enters the catalogue before its fix. Nothing else enters until the freeze ends: no features, no performance work,
+way enters the catalog before its fix. Nothing else enters until the freeze ends: no features, no performance work,
 no refactoring that is not a fix.
 
 *Area 1, expiry and the store's time* (first pass 2026-12-09, from reading the code):
@@ -464,7 +478,7 @@ fixing it; taken up again when its reason changes):
 | Redis: the first check of which server the writes go to answers nothing, and a failover comes before the next one (review, 2026-12-11) | very rare (two faults within one beat) | consistency, until the value expires | accepted: the check only compares with an ID it has; every other sign of a failover (a broken connection, a skipped number, a silent feed) still counts | a gap whenever an ID is learned late: a needless revalidation after every such answer |
 | A message below the held version is passed over without a check while the store guard is open (review, 2026-12-11) | rare (an outage) | none known | accepted: versions only grow; where a failover set them back, the gap it causes checks what is held | a read per such message |
 | PostgreSQL hands out notifications in the order the notifying transactions committed, and a notifying transaction waits for those before it (review, 2026-12-11) | normal operation | assumption | relied on by `PostgresListener#awaitCommitting`; a lock in PostgreSQL's code, not a promise of its documentation; shown on 9.6 to 18 by a test, so a version that changes it fails there | n/a |
-| Redis: the feed's loop goes on only once a cancelled read completes, whatever the library (review, 2026-12-11) | rare (a reader closed while it waits) | a silent feed | accepted: all three libraries complete it (the outage tests); one that did not would miss its beats, `DEGRADED`, and the resume replaces the reader | a timeout of our own per read |
+| Redis: the feed's loop goes on only once a canceled read completes, whatever the library (review, 2026-12-11) | rare (a reader closed while it waits) | a silent feed | accepted: all three libraries complete it (the outage tests); one that did not would miss its beats, `DEGRADED`, and the resume replaces the reader | a timeout of our own per read |
 | Redis: a cache closed while its route's reader is split in two (review, 2026-12-11) | very rare | none shown | suspected by the review from reading, not confirmed by it or by a test | a test holding up the split |
 | While the store does not answer, writes throw; Spring's `@Cacheable` fails its call unless an error handler logs (Spring README) | rare (an outage) | availability | documented (`LoggingCacheErrorHandler`, `sync = true`) | n/a |
 | Untested setups named in the READMEs: driver wrappers, a single writer behind a proxy (MariaDB, MySQL), PG Proxy, managed services (Atlas, RDS, Cloud SQL, Azure and others, by their documentation) | normal operation, for their users | untested | documented as untested | a test setup per service (accounts) |
@@ -722,7 +736,7 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
 - **The Linux baseline:** `EndToEndBenchmark`, `MissBenchmark` and the per-store experiments on Linux, against plain
   Caffeine as the floor. Runs on GitHub's runners (decided 2026-12-07; the one Linux host at hand, 1 core and 2 GB, is
   too small): `linux-baseline.yml`, by hand, one runner per group (in-memory with plain Caffeine, PostgreSQL, MongoDB,
-  MariaDB and MySQL, the Redis servers), each running its classes several times, as neighbours on shared hardware
+  MariaDB and MySQL, the Redis servers), each running its classes several times, as neighbors on shared hardware
   vary: compare medians. Docker runs on Linux there, without Docker Desktop's VM; the store and the JVM share the
   runner's 4 cores, so not a real network yet. First run 2026-12-07 (see "Performance: the baseline on Linux"):
   quiet enough to decide on (most medians within 1–7 %), so no host of its own for the store for now. It decided the
@@ -830,7 +844,7 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   gain only where the server has idle cores, which 4 shared cores cannot show; revisit with a user's load.
 - **Kvrocks and Dragonfly on its defaults stall on one thread in single runs:** 18 and 117 reads/s against 1,938
   (Kvrocks), 6 against 2,979 (Dragonfly), the other thread counts of the same runs normal. In the fourth run Kvrocks
-  did not stall, Dragonfly on its defaults did again (49 and 14 against 2,494): Dragonfly's own behaviour without
+  did not stall, Dragonfly on its defaults did again (49 and 14 against 2,494): Dragonfly's own behavior without
   `--lock_on_hashtags`, which its README section already advises (nothing to do in the library).
 
 *Next* (decided with the user 2026-12-08; held back by the user on 2026-12-09, "no benchmarks yet"):
@@ -849,7 +863,7 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   sees a write (as the benchmark's propagation), whether a value is ever served after a newer write elsewhere, what
   a reconnect loses, and whether a late write can overwrite a newer one (no versions). Each product on its documented
   defaults or its recommended setup, said which; setup and operation (a grid to run besides the database) named too.
-  An experiment like the baselines until the results are understood; then, the licences checked before anything is
+  An experiment like the baselines until the results are understood; then, the licenses checked before anything is
   published (Apache 2.0 for these, as far as known), the numbers go into the adapters' READMEs, each with the
   alternatives on its store, as relative numbers from one runner, never as absolutes.
 
@@ -978,7 +992,7 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   "Catching up after a gap"). A store offering both could answer `changedWithin(gap)` after a gap, so only the keys
   changed meanwhile are dropped (or, in `UPDATE` mode, read and replaced), instead of revalidating all held keys.
   Only within what the store still remembers: a gap longer than the tombstone retention, a start without the store or
-  a failover that lost writes still needs the full revalidation, so an optimisation with a fallback; candidates
+  a failover that lost writes still needs the full revalidation, so an optimization with a fallback; candidates
   PostgreSQL and MongoDB (write times, no repeated versions), not Redis. What it would save, the full check, measured
   as background work of 2.4 to 3.7 s at 100,000 held keys of 1 KB (100 store calls, 1 s of it pacing; about 100 MB,
   a second at 1 Gbit/s over a real network), on every gap only: not worth a new mechanism. It would even cost more
@@ -1008,7 +1022,7 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
     times longer (the connection idle meanwhile), the write 0.9 to 1.7 ms. Its share of a miss: over half at a
     loader of 0 ms (two thirds on MongoDB), 21 to 36 % at 1 ms, 13 to 23 % at 5 ms; the size of the value changes
     nothing. In memory 4 to 12 µs, 0.5 % at 1 ms. Docker Desktop's forwarding adds about what a network in one data
-    centre would, so the shares should hold there; with a source slower than about 10 ms they fall below 10 %.
+    center would, so the shares should hold there; with a source slower than about 10 ms they fall below 10 %.
     Design points found before building (from `InternalCore#attempt` and `#writeLoaded`): the value must be held
     untrusted (`UNCONFIRMED`, dropped by any message) until the write returns, since later reads no longer wait on
     the load's future; the load's own echo may then drop it before the write's answer is processed; a refused write
@@ -1050,7 +1064,7 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   (PostgreSQL, +1.3 s), 3.9 s (Redis, +0.6 s), 3.0 s (MongoDB, +0.1 s), the refill itself 3.1 to 5.0 s, the call
   still at most 10 ms; in memory unchanged (1.4 s). A pass reading versions only would save at most that difference,
   background work, at about the refill's own cost: not needed either. Local containers: over a real network 100,000
-  values of 1 KB are about 100 MB per instance, a second at 1 Gbit/s, still in the background. Both optimisations
+  values of 1 KB are about 100 MB per instance, a second at 1 Gbit/s, still in the background. Both optimizations
   stay recorded, to revisit only with measurements from a real deployment.
 
 - **The write telling what it replaced** (noted 2026-11-20, from the JCache draft; for every user; checked
@@ -1204,7 +1218,7 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
     stores), and every marker a message to every instance. Any coordination across instances costs on the misses.
   - *Without coordination,* most of a stampede is avoided already or cheaply: `refreshAfterWrite` (built) reloads
     popular keys in the background before they expire; an early reload by chance (XFetch, probabilistic early
-    expiration: each instance reloads a key shortly before its end with a probability growing towards it, so mostly
+    expiration: each instance reloads a key shortly before its end with a probability growing toward it, so mostly
     one does); expiry times spread a little, so that keys written together do not end at once. These come first if
     users ask.
   - *If built:* as FusionCache, an optional locker the user plugs in (a Redis lock, whatever store holds the values),
@@ -1365,7 +1379,7 @@ database focus).
 - **Kept as it is:** writes return their version. PostgreSQL returns it for free with `RETURNING`; MongoDB keeps its
   16 concurrent calls per batch.
 - **Out:**
-  - op ids only for recognising echoes;
+  - op ids only for recognizing echoes;
   - writes without versions as the rule;
   - parking until the echo;
   - starting fresh rows at 1, with revalidation by age;
@@ -2205,7 +2219,7 @@ change. Only a heartbeat notices that, and it sits in the core, so that no adapt
 - **The beat is an ordinary write:** every interval (`withHeartbeatInterval`, 10 s by default, ±20 % jitter) each
   instance with distribution invalidates a reserved key (hash `#heartbeat`, which no built-in hash can be; a custom
   hash equal to it is refused) and expects the announcement before its next beat. No SPI method: any `ChangeFeed`
-  that fulfils its contract carries it. One tombstone row per cache, pruned and recreated like any other.
+  that fulfills its contract carries it. One tombstone row per cache, pruned and recreated like any other.
 - **The own beat's exact version:** only the announcement at the very version this instance's beat was applied at
   (the store's, where it assigns one) proves that its own beat arrived; a key's versions only grow and an equal one is
   refused, so no other beat has it. Not "it or a larger one": with two writable primaries (a split brain, a failover
@@ -2307,7 +2321,7 @@ moment later (the window found for `invalidateAll`). A poll advancing its cursor
 just after with an earlier write time. So each poll reads from `cursor - overlap`, and duplicates are no-ops by the
 version rule. **The overlap stays small (default 2 s), and the writers cover what it does not:** a write whose call
 took longer than the overlap, or failed with its outcome unknown, may have committed too late for every poll; the
-writer recognises that (it timed its own call) and touches the key again once the write must be over (after twice
+writer recognizes that (it timed its own call) and touches the key again once the write must be over (after twice
 the store timeout for an unknown outcome): an invalidation, announced through the next poll. A rare case, one extra
 write, a miss for holders. The writer keeps its own copy: the write reports, for each row its rewrite found at the
 write's own version, the rewrite's, so that the rewrite's message is the writer's own echo. Reported at the write's,
@@ -2333,7 +2347,7 @@ from subscribing until closing, reads through the same store, the own cache only
 only the latest state of a key, not every write since the last poll. The core needs no more than that: the version
 rule, the minimum versions of loads and writes in flight, the heartbeat and negative caching all compare with the
 highest version, and population reads the row anyway. So point 3 can be relaxed to "per key, at least the latest
-write since the last delivery arrives, and none older after a newer one", which the native feeds fulfil as well.
+write since the last delivery arrives, and none older after a newer one", which the native feeds fulfill as well.
 **This weakens the contract; it adds no condition.**
 
 **Cost, core side: depends on the write rate, and can be high.** Every instance runs one indexed range query per
@@ -2429,7 +2443,7 @@ keep their native feeds and implement no scan yet (a plain JDBC adapter would).
   (Continuous Query Notification), Redis (keyspace notifications: fire and forget, no replay), DynamoDB Streams,
   Couchbase (DCP), etcd (watch).
 
-**SPI refactoring (2026-10-24, after step 5), names only, no behaviour changed:**
+**SPI refactoring (2026-10-24, after step 5), names only, no behavior changed:**
 
 - **Feed vocabulary:** `Message` → `Change`, `Kind` → `ChangeKind`, `Listener` → `ChangeListener` (`onMessages` →
   `onChanges`), `Subscription` → `ChangeSubscription`, next to `ChangeFeed` and `ChangeScan`.
@@ -2672,7 +2686,7 @@ maximum age is the actual bound of staleness.
   - The store configured in Caffeine's vocabulary as it is (`store.expireAfterWrite`, `store.maximumSize`, the policy as
     Caffeine's `FixedExpiration`/`Eviction`; the names taken since 2026-12-02 with the scope in them,
     `expireEverywhereAfterWrite`, and views of their own, see "Built from the list of later work"): only two methods
-    map, `Expiry` has a read hook the store cannot honour, Caffeine's policy interfaces bring methods that would throw,
+    map, `Expiry` has a read hook the store cannot honor, Caffeine's policy interfaces bring methods that would throw,
     and `expireAfterWrite` capping every copy would mean more than in Caffeine, the 0.7.0 mistake again.
   - `withCaffeine` renamed `withLocalCache`, and three scopes each with a place of its own (the validity and
     `distributedPolicy().maximumAge()` at the top, `withLocalCache` for the copies, `withStore` for the store's own
@@ -2934,7 +2948,7 @@ value stays until the maximum age. Accepted, documented; the folded check has no
 
 **Built 2026-10-24** with the check after the write on every store (`InternalCore.writeConditionally`, and for bulk
 loads `checked`): one read of no keys per conditional write of a value. Folding it into PostgreSQL's statement (with
-the share lock) is left as an optimisation. Tested by `InternalInvalidateAllRaceTest` (one test per row of the table,
+the share lock) is left as an optimization. Tested by `InternalInvalidateAllRaceTest` (one test per row of the table,
 plus the commit window of the two-write `invalidateAll`, deterministic) and the property test; mutation-checked: a
 single control write, no check, a check without the undo each make tests fail.
 
@@ -3542,7 +3556,7 @@ the attempt calls the source again). A new L1 state and its rules, for no gain t
   documented. The store counters count as now (the write is still a `CONDITIONAL_WRITE`).
 
 **No setting.** Nothing held or written changes and the owner's answer is one of the answers it may get today, so it
-is the behaviour, not an option (the complexity budget: a toggle would double the paths to test).
+is the behavior, not an option (the complexity budget: a toggle would double the paths to test).
 
 **Tests:**
 - `InternalLoadTest` (or the distribution suite): the owner returns before the write (a store whose write blocks until
@@ -3574,7 +3588,7 @@ about the whole local map (views, sizes, iteration) show this instance's L1.
 
 **Reading through L2:**
 
-| Method                                                         | Behaviour                                                                                                                                                                                                                                                                                                   |
+| Method                                                         | Behavior                                                                                                                                                                                                                                                                                                   |
 |----------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `getIfPresent`, `getAllPresent`, `asMap().get`, `getOrDefault` | L1, then L2 (a hit is held in L1), never the loader                                                                                                                                                                                                                                                         |
 | `asMap().containsKey`                                          | L1 if held and trusted; otherwise an existence check (`readVersions`: a `VALUE` row younger than the maximum age, version only, no value transferred); nothing is held; an unconfirmed copy is confirmed or dropped by the same query; a store that does not answer counts as a miss, as for `getIfPresent` |
@@ -3631,7 +3645,7 @@ two concurrent `put`s: the store's order decides and L1 follows it through the v
 
 **`policy()`:**
 
-| Method                                                                                                 | Behaviour                                                                                            |
+| Method                                                                                                 | Behavior                                                                                            |
 |--------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------|
 | `VarExpiration.put` / `putIfAbsent` / `compute` with a duration                                        | written like `put` / `putIfAbsent` / `compute`; the duration applies to this instance's L1 copy only |
 | `eviction().setMaximum`, `setExpiresAfter`, `setRefreshesAfter`, `VarExpiration.setExpiresAfter(k, d)` | local, as in Caffeine (L1 configuration)                                                             |
@@ -3641,7 +3655,7 @@ two concurrent `put`s: the store's order decides and L1 follows it through the v
 | `coldest`, `hottest`, `oldest`, `youngest`, `getEntryIfPresentQuietly`                                 | L1 snapshots, unwrapped and immutable                                                                |
 
 `VarExpiration.setExpiresAfter(k, d)` leaves entries resident but invisible (memory note
-`caffeine-setexpiresafter-stuck-entries`); it is Caffeine's behaviour, passed through unchanged and never used
+`caffeine-setexpiresafter-stuck-entries`); it is Caffeine's behavior, passed through unchanged and never used
 internally.
 
 **SPI additions:** `readVersions(hashes, maxAge)` (shared with revalidation) and `invalidateIfUnchanged` (any
@@ -3977,10 +3991,10 @@ maximum age, not past their own expiry, written after the control row, no reserv
     the call. Calls at the same time on an instance share one count, also with a refresh (`countShared`), and the result
     is known here at once and written to the shared row. Weighed and declined: one call returning a future
     (`CompletableFuture<Long>`, completed while known, otherwise with the next count), as it needed two states and an
-    idiom (`thenApply(Long::doubleValue).getNow(Double.NaN)`) just to read it, and the user found its behaviour hard to
+    idiom (`thenApply(Long::doubleValue).getNow(Double.NaN)`) just to read it, and the user found its behavior hard to
     follow from the docs; a second method waiting up to a duration (`estimatedSize(Duration)`, which waits only while
     nothing is known, not for a fresh count as its name suggests); a flag selecting the cached or the counted number
-    (two behaviours, blocking or not, and two return types behind one signature, Sonar's S2301); and a read of the row
+    (two behaviors, blocking or not, and two return types behind one signature, Sonar's S2301); and a read of the row
     at build (a store call for every cache, and still unknown where nobody counted).
   - **Nothing counted unasked:** a cache whose size nobody asks for is never counted. A count costs, per cache and
     interval for the whole cluster, 56 to 300 ms at 900,000 values on the SQL stores and MongoDB (an index entry per
@@ -4226,7 +4240,7 @@ be expensive to change later.
 - **L1 holds futures** (as Caffeine's `AsyncCache` does; for every variant, see "Shared loads"). An incomplete future
   counts as a load in flight: messages for its key set the minimum version the load must reach (ordering rule 4); a
   load result below it is discarded. Messages for a key whose future has completed apply as for any held value.
-- **Failed futures are not cached** (Caffeine's behaviour) and write nothing to L2.
+- **Failed futures are not cached** (Caffeine's behavior) and write nothing to L2.
 - **Loaders and mapping functions in their async forms** (`AsyncCacheLoader`, `BiFunction<K, Executor,
   CompletableFuture<V>>`) feed the same read-through and conditional-write path.
 - **`invalidateAll`'s epoch increment** also covers incomplete futures: a future started before it completes with
@@ -4287,7 +4301,7 @@ exists once; only the retry skeleton is written as a chain.
 
 Measured again with it (same experiment, two runs):
 
-| N      | before: all done / peak threads | non-blocking load, as built | modelled non-blocking load |
+| N      | before: all done / peak threads | non-blocking load, as built | modeled non-blocking load |
 |--------|---------------------------------|-----------------------------|----------------------------|
 | 1,000  | 167–172 ms / 1,002–1,003        | 117–131 ms / 146–238        | 129–130 ms / 178–236       |
 | 5,000  | 777–781 ms / 1,651–1,652        | 157–160 ms / 365–451        | 155–158 ms / 215–232       |
@@ -4494,7 +4508,7 @@ field), so it would need a wrapper switching from a fallback to the real cache.
    cache's own health causes, not the others.
 2. **Starting without the store becomes the default; `withFailFast()` opts out** (decided 2026-11-12). The cascade
    hits exactly the users who do not know of an option, and starting lazily and healing on their own is what the
-   database clients do (Spring's convention). `withFailFast()` keeps today's behaviour, for users who want a
+   database clients do (Spring's convention). `withFailFast()` keeps today's behavior, for users who want a
    misconfiguration to stop the rollout.
 
 **Scope: every adapter** (MongoDB, PostgreSQL, Redis, MariaDB, MySQL). Polled adapters need nothing more in the
@@ -4502,7 +4516,7 @@ core than fed ones: `InternalPollingStore` only delegates to the store and its `
 already copes with failing polls (`Poller#isFailing`: degraded meanwhile; failed past the grace period, a loss and
 then a gap). What the polled adapters add is tests.
 
-**Behaviour:**
+**Behavior:**
 
 - `build()` throws whatever is told without the store or by a store that answered (configuration, a missing driver,
   credentials, a schema that does not match, missing rights). Only "the store was not reached" returns a cache in
@@ -4620,7 +4634,7 @@ then a gap). What the polled adapters add is tests.
    good as a table without the marker. PostgreSQL creates table and marker in one transaction, so `PostgresSchema`
    reads the marker again once it sees the table. MongoDB's marker upsert creates the collection a step before the
    marker, so `MongoSchema#markerArrives` gives an empty collection without a marker up to a second for it (one with
-   documents answers at once). MariaDB and MySQL create table, index and marker in one statement and recognised a
+   documents answers at once). MariaDB and MySQL create table, index and marker in one statement and recognized a
    concurrent creation already.
 9. **`close()` during a connect** closes a store created after it and releases the claim; a failed connect leaves
    nothing behind, as a failed `build()` does.
@@ -4659,7 +4673,7 @@ then a gap). What the polled adapters add is tests.
 - **A misconfiguration looks like an outage.** A firewall or `NetworkPolicy` blocking the store, or a wrong host
   name, no longer stops the rollout: the pod runs `DEGRADED`, logged and visible in its state, its copies bounded by
   L1's lifetime (see design step 5). The price of the default; `withFailFast()` restores the stop.
-- **A change of behaviour on upgrade:** `build()` no longer throws when the store is not reached. An application
+- **A change of behavior on upgrade:** `build()` no longer throws when the store is not reached. An application
   retrying `build()` itself, or relying on its exception to stop the start, gets a `DEGRADED` cache instead: in the
   release notes, with `withFailFast()` as the way back. The README's "Building connects to the store and checks it,
   so a misconfiguration fails at once" changes with it.
@@ -5148,7 +5162,7 @@ What it costs:
     the store. The store-side bulk sweep (optional capability) keeps round trips down. An O(1) generation is kept
     as plan B, a nice-to-have for later ("Open work").
 - The two-instance Lincheck test assumes an atomic `invalidateAll`. Its model changes to Caffeine's semantics: for
-  example, `invalidateAll` checked only together with operations on one key, or modelled as a series of removals.
+  example, `invalidateAll` checked only together with operations on one key, or modeled as a series of removals.
 
 The SPI after this decision:
 
@@ -5158,7 +5172,7 @@ The SPI after this decision:
   - a native feed;
   - a scan by time, for the polling feed and gap repair;
   - server time;
-  - a global counter, only as an optimisation of the scan's order;
+  - a global counter, only as an optimization of the scan's order;
   - a bulk sweep done in the store (SQL `UPDATE … WHERE` in batches, MongoDB's `updateMany`), instead of the core
     enumerating and writing.
 
@@ -5218,7 +5232,7 @@ Optional capabilities, each an upgrade:
   cut-off its decision was made under, a field of the row) is not older.
   - The control row is read with every batch from the store, so that a read from the store never returns a value
     just invalidated by another instance whose `INVALIDATED_ALL` has not arrived yet.
-  - The SQL adapters can join it into the statement, as today. Filtering in the store is only an optimisation.
+  - The SQL adapters can join it into the statement, as today. Filtering in the store is only an optimization.
 - **Reservations, the epoch, the store guard:** as decided.
 
 **What it solves.**
@@ -6066,7 +6080,7 @@ Sketch, to be settled against the thin SPI ("The thin SPI, versions in the core"
    own Spring Data connector, so a Spring application passes the client underneath (`LettuceConnectionFactory`'s
    native client, Jedis's client, or its `RedissonClient` bean). **Built 2026-11-01:** Redisson 4.8 (optional),
    `RedissonRedis.of(RedissonClient)`, a single server or one behind Sentinel (a cluster configuration refused).
-   Commands through Redisson's async API, bounded by the cache's timeout and cancelled after it; scripts on the
+   Commands through Redisson's async API, bounded by the cache's timeout and canceled after it; scripts on the
    primary, their replies decoded by the type each script now declares (`RedisScript.Reply`: array, integer, bulk),
    which Lettuce and Jedis ignore; Redisson's typed exceptions classified directly. The contracts passed at once, so
    it decodes the nested script replies as the others do. **Found:** Redisson replaces a connection the network
@@ -6093,7 +6107,7 @@ Sketch, to be settled against the thin SPI ("The thin SPI, versions in the core"
    across instances; one more round trip per maintenance batch, on every server alike, which also prepares the
    cluster. Rejected: requiring the flag (C), and flagging only the maintenance scripts (`#!lua flags=…`, Redis 7
    syntax that 6.2 rejects: two versions of each script, B). **Built:** the eviction policy from `INFO memory`
-   (above); Dragonfly recognised (`dragonfly_version`, supported by the Redis version it implements, 7.4). Matrix:
+   (above); Dragonfly recognized (`dragonfly_version`, supported by the Redis version it implements, 7.4). Matrix:
    Dragonfly 2.0.0 (the compatibility suites) and 2.0.2 (every suite), on its defaults, single server only (no
    `redis.set_repl` for the lost-write failover test, its Sentinel support young). Green: Redis, Valkey and Dragonfly
    groups, about 10 minutes each in parallel.
@@ -6170,7 +6184,7 @@ Sketch, to be settled against the thin SPI ("The thin SPI, versions in the core"
     1.7 Dragonfly reports `dfly_version` (not `dragonfly_version`) beside Redis 6.2.11, and in `--cache_mode` only
     `cache_mode:cache` (no `maxmemory_policy`). **Built:** a probe at store creation (`RedisScripts.PROBE`: `XREAD`,
     `XREVRANGE`, `XADD … MINID` in a script on a scratch stream, deleted again) refuses a server lacking one, whatever
-    version it reports; both Dragonfly fields recognised. Matrix: Dragonfly 1.4.0 (compatibility suites; the lost
+    version it reports; both Dragonfly fields recognized. Matrix: Dragonfly 1.4.0 (compatibility suites; the lost
     script test skipped, no `SCRIPT FLUSH` before 1.7), 1.40.2 (every suite, both cluster modes), 1.3.0 (refused,
     through each library). Found on the way: Jedis's Sentinel client failed to build right after Sentinel logged its
     monitor ("All sentinels down"); the test topology builds it again until it does. Green: every Dragonfly 1.x entry,
@@ -6234,7 +6248,7 @@ Sketch, to be settled against the thin SPI ("The thin SPI, versions in the core"
     keys deleted after it (test cache names now carry a run id), skipped without the URI; tried against a local
     Redis with a password (196 tests, no keys left). Open: running it against the services themselves (needs accounts).
 17. Kvrocks (2026-11-02, a trial on 2.17.0, Apache's server on RocksDB, on disk). It reports Redis 7.0.0 and its own
-    `kvrocks_version` (recognised as "Kvrocks"), passes the probe, runs every command the scripts use and blocking
+    `kvrocks_version` (recognized as "Kvrocks"), passes the probe, runs every command the scripts use and blocking
     `XREAD`, reports no eviction policy (nothing to evict), keeps a failing script's earlier writes as Redis does.
     **Found and fixed:** Kvrocks caches no script `EVAL` runs (only `SCRIPT LOAD`), so every call would have missed
     by digest and sent the script in full, two round trips per write: on `NOSCRIPT` every binding now loads the
@@ -6357,7 +6371,7 @@ the complexity budget (a mechanism only for a guarantee or a measured gap), no s
    (`Connection#isValid`, asked only then, before the connection goes back); both branches mutation-checked.
    **Drivers: strict plus one (the user's decision, 2026-11-03).** MariaDB through MariaDB Connector/J only (MySQL
    Connector/J refused by its driver name: neither Oracle nor MariaDB supports that pairing); MySQL through MySQL
-   Connector/J or MariaDB Connector/J (MariaDB supports it, and its LGPL licence is why users pick it over the GPL
+   Connector/J or MariaDB Connector/J (MariaDB supports it, and its LGPL license is why users pick it over the GPL
    Connector/J). A driver of another name (a wrapper such as AWS's) is taken, untested. Failures are classified by
    the server's error, not the driver's mapping of it: SQLState classes 08 (connection lost), 40 (rolled back),
    23 (duplicate) and the shared codes 1213 (deadlock), 1205 (lock wait timeout, SQLState HY000, which a driver may
@@ -6397,7 +6411,7 @@ the complexity budget (a mechanism only for a guarantee or a measured gap), no s
      newer (SERVER-121912, a tcmalloc fix), so 9.0.4 is the first MongoDB 9 tested (locally the arm64 image started).
      Found by the nightly of 2026-11-12, with the timing failures of the contracts (windows of 60 to 300 ms that a
      slow runner overruns: every "still younger than" window in the store, feed and scan contracts widened to 1 s
-     after a pause of 1.5 s) and model checking cancelled at the 120-minute limit (now two groups of its own).
+     after a pause of 1.5 s) and model checking canceled at the 120-minute limit (now two groups of its own).
    - **MySQL Connector/J on MariaDB 11.0 does not connect** (it asks for `transaction_isolation`, MariaDB's from 11.1):
      the refusal test accepts a failed connection too.
    - **Writing one row per transaction is slow:** 25,000 rows took about 2 minutes alone on MariaDB 13 (a few round
@@ -7290,7 +7304,7 @@ asked for JCache and the frameworks need little of it. So the design stops here,
 for every user stays in "Open work": Caffeine's `Expiry` for the store's age (under creation, update and keep), and the
 findings on the write telling what it replaced. **Open when it is taken up**, besides what the spike finds: keep on
 update for `CreatedExpiryPolicy` (the core's `expireEverywhereAfter(DistributedExpiry)`, not built), and the suspected
-gaps not yet analysed: `Duration.ZERO` on update or access (a removal, by a write or by a read), the `CacheWriter` and
+gaps not yet analyzed: `Duration.ZERO` on update or access (a removal, by a write or by a read), the `CacheWriter` and
 entry processors run again when a conflict decides once more (decided 2026-12-01, see the spike's findings), expired
 events timed by the copies' lazy expiry (and none for a row expiring with no copy held), `loadAll` with
 `replaceExisting` false (existence per key, a read), `destroyCache` and the store's data while other instances use the
@@ -7319,7 +7333,7 @@ an exclude list), two statistics of entry processors (the spike's counting), and
   `CreatedExpiryPolicy` arrives as an unknown class; taken for one extending on access, its cache used the maximum age
   for the store only with a fixed bound (the policy's duration being unknown without a call), its rows outlived the
   entries, and `removeAll()` over the scan removed 100 entries already expired (`testCacheStatisticsRemoveAll`, the one
-  real failure). The mode decided per cache at build needed a policy's behaviour before its first call. Settled the same
+  real failure). The mode decided per cache at build needed a policy's behavior before its first call. Settled the same
   day without a mode: the access carried to the row in the background, renewed at its deadline since 2026-12-02 ("Keep
   on update", 1), weighed against the rows aged per entry with the copies not capped by them (the maximum age for the
   store only allows that for one age for all only, its trust rules resting on rows living at least five heartbeat
@@ -7422,7 +7436,7 @@ with events for its own operations only is possible, as in-process implementatio
 expect every instance's events, which this design cannot deliver cleanly.
 
 *Reachable, in parts (noted 2026-11-28):* the provider is on demand by decision, not blocked; what cannot be reached is
-JSR-107's full behaviour across instances, and only in parts:
+JSR-107's full behavior across instances, and only in parts:
 - across instances already: `get`, `put`, `remove`, `clear`, `removeAll()` (both `invalidateAll`, every entry on every
   instance) and the atomic operations (`putIfAbsent`, `replace`, ...); expiry on creation and update through the
   store's maximum age per entry, and keep on update by a read and a conditional write in the provider ("Keep on
@@ -7745,7 +7759,7 @@ deletes.
   the Lua script), no read of the control row. A key held here keeps its copy's time; a key not held installs no copy,
   so the next read fetches the row's time. One round trip. Its races err early, never late: a newer `invalidateAll` not
   yet known keeps an earlier time (a miss and a load); a held copy older than a rewrite elsewhere keeps its time until
-  that write's message or the row's expiry drops it, a new race to analyse. An SPI change for every adapter.
+  that write's message or the row's expiry drops it, a new race to analyze. An SPI change for every adapter.
   `currentDuration` (level 3's third problem) does not arise: JSR-107's policy never gets the current duration.
 - **Pruning changes neither.** Rows hidden by the cut-off are deleted in the background already (see "Rows hidden by the
   cut-off: deleted silently"), so they exist until maintenance reaches them, and the guard stays needed; pruning only
@@ -7863,7 +7877,7 @@ JUnit `LauncherSessionListener` calling `register(...)` (test-only machinery whe
 runs: locally and in CI's in-memory job in memory; in each CI job per store family (MongoDB, PostgreSQL, Redis, Valkey,
 Dragonfly, Kvrocks, MariaDB, MySQL) against its latest image, through a small suite class each, as the stores' own paths
 meet the TCK's surface (value formats, the touch per store, `invalidateAll` for `clear()` and `destroyCache`, the scan
-for `iterator()` and `removeAll()`) and CI gates the release; not on the older images, as JSR-107's behaviour does not
+for `iterator()` and `removeAll()`) and CI gates the release; not on the older images, as JSR-107's behavior does not
 depend on a store's version and the store contract covers each image. Its time, from the spike: 43 s for 479 tests, 41
 of them `CacheMBStatisticsBeanTest`, whose assertions poll up to the statistics timeout and whose two failures there
 waited it out (with them fixed, about 30 to 35 s; against a store about a minute, estimated). The spike's leftovers, the
@@ -8057,7 +8071,7 @@ known or unknown outcome, a failed read), plus duplicates, reordering and delive
 the threads are joined, the faults healed, and the test waits until neither the store nor any instance has anything
 left to deliver or revalidate (test-only idle checks), then checks two oracles:
 
-- **Freshness (L2):** the source is modelled; writers change it and then the cache under a lock per key (an
+- **Freshness (L2):** the source is modeled; writers change it and then the cache under a lock per key (an
   application serializes the writes to one record; `invalidateAll` takes every lock, since the conditional methods
   update the source after the cache), loaders read it. Values are unique tokens. For every key the store holds no
   value or the source's current one.
@@ -8077,7 +8091,7 @@ write registry also covers a commit ignoring versions; the epoch also covers an 
 future). The property test is a net with a low rate per run for rare interleavings (the absence defect showed up
 in about one run in eight before it was fixed), not a substitute for the targeted tests: a finding becomes one.
 
-### Fault catalogue: the environment's assumptions and the faults that break them
+### Fault catalog: the environment's assumptions and the faults that break them
 
 *Recorded 2026-12-09*, after two writable primaries broke the heartbeat's "it or a larger version" and a sequence set
 back by a failover made instances skip a later `invalidateAll` (History). Both mechanisms were right under an
@@ -8117,7 +8131,7 @@ Mutation testing checks the tests against the model, never the model against the
 
 *Decided 2026-10-29.*
 
-**Decided 2026-10-29:** the in-memory store can act as every kind of store met so far, each behaviour found in a real
+**Decided 2026-10-29:** the in-memory store can act as every kind of store met so far, each behavior found in a real
 store a parameter, so that the core is built and tested against all of them in seconds, before PostgreSQL and MongoDB
 are changed. One table with parameters (a `StoreProfile` that `InMemoryDatabase` takes), not a class per store, so
 that the variants do not drift apart.
@@ -8150,7 +8164,7 @@ and with a scan only (polled).
    hostile profiles.
 3. The contract tests of the real stores check that each behaves as its profile, as far as it can be checked: the
    profile is the documented, tested description of the store.
-4. A behaviour newly found in a real store enters as a dimension or a value of the profile first, so that the core is
+4. A behavior newly found in a real store enters as a dimension or a value of the profile first, so that the core is
    fixed against it in seconds, then on the store.
 
 **Not covered:** performance. The in-memory store is more ideal (atomic batches, no lock waiting, no network);
@@ -8160,7 +8174,7 @@ correctness carries over through the contract tests, the cost of a hot key only 
 to add: a refusal that reports what is stored, as Cassandra's lightweight transactions return the current row when
 they do not apply, and PostgreSQL could with `RETURNING`, so that a conditional store saves the read after a
 refusal; added 2026-10-29). Each is a field of
-`StoreProfile` with the value the named profiles take, a fault the tests can trigger where the behaviour is an event
+`StoreProfile` with the value the named profiles take, a fault the tests can trigger where the behavior is an event
 rather than a property, what the core must do, and the tests that should hit it. In the order to build them, by the
 risk they carry for the core:
 
@@ -8175,7 +8189,7 @@ risk they carry for the core:
      stepping back by more than the overlap puts writes before the window (dimension 1). Expected: less than the
      overlap costs nothing; more, a write of another instance is missed until its maximum age (one of this instance,
      late, is touched again). **Corrected 2026-10-29, when it was built:** the window is a duration back from the
-     store's now (the instance's time since its last poll, plus the overlap), open towards the future, so a step
+     store's now (the instance's time since its last poll, plus the overlap), open toward the future, so a step
      *back* costs nothing at all (a write after it is young, one before it has a negative age: both inside;
      `InternalStoreProfileTest`). The edge is a step *forward* by more than the overlap: the writes between the last
      poll and the step look older than the window and are missed, by another instance until something else about
@@ -8495,7 +8509,7 @@ of proportion; the threads stay real, and what they depend on becomes controllab
 
 **A and B built (2026-11-03).** `InternalEnvironment` (`REAL`: `System`, the shared scheduler, `ThreadLocalRandom`)
 threaded through `DistributedCaffeine` into `InternalCore`, `InternalStoreGuard` (its retries now an instance method),
-`InternalVersion`, `InternalPollingStore` and `InternalMaintenance`'s scheduling; no API, no behaviour changed (the
+`InternalVersion`, `InternalPollingStore` and `InternalMaintenance`'s scheduling; no API, no behavior changed (the
 in-memory suites: 422 tests green). `SimulatedEnvironment` (tests): time moves when a test advances it or the core
 sleeps; scheduled tasks run in order on the advancing thread; the wall clock from a fixed date, randomness from the
 seed. With the store executor direct (`withExecutor(Runnable::run)`), one test thread drives polls, heartbeats,
@@ -8584,7 +8598,7 @@ maintenance on a thread of the scenario).
 strength is small scenarios; the property test's breadth (25 to 40 phases, every operation, faults) would explode
 under it, and most of this library's bugs were of the protocol (messages late, lost, twice; gaps; failovers; clocks),
 not within an operation. So `InternalPropertyTest` has two modes: the threaded one as before (real threads, the net
-for what nobody modelled), and a deterministic one: the same operations, faults and oracles on one thread, each
+for what nobody modeled), and a deterministic one: the same operations, faults and oracles on one thread, each
 instance's writer and loader taking a step at a time in an order drawn from the seed, simulated time moving 0 to 4
 ms between steps (deliveries, polls, maintenance, resumes there), the fault after a step; every store profile in
 every run (50 seeds each by default, `-Dproperty.seeds`): 601 runs in 37 s, a run replayed event by event from its
@@ -8819,7 +8833,7 @@ stores' numbers compare within the run, not with the third.
   thread, about 40 are hashing the key (`byHasher` 94 ns against a wrapper compared by key, 32 ns), as decided for
   the compact hash ("The hash string costs too much on the hit path" above).
 - **Kvrocks no longer stalls** (one thread 8,500 reads/s); **Dragonfly on its defaults still does** (2,494, 49 and 14
-  reads/s on one thread in the three runs, the other thread counts normal): its own behaviour without
+  reads/s on one thread in the three runs, the other thread counts normal): its own behavior without
   `--lock_on_hashtags` rather than the benchmark's, as the other servers of the same JVM do not stall.
 
 ### Catching up after a gap
@@ -8884,7 +8898,7 @@ New ones go here as they come up while building; decided ones move to their sect
   copy loaded meanwhile dropped once connected, an L2 read per key again); two configuration checks come late; a build
   waits the client's own connect attempts (Redisson with lazy initialization: about 16 s). Caches sharing a client whose
   store went silent connect up to one operation timeout later than they could (one creation per client asks the store
-  per operation timeout). `withFailFast()` restores the old behaviour.
+  per operation timeout). `withFailFast()` restores the old behavior.
 - Hashing on every user call: 2–4 times a plain Caffeine hit (30–65 ns), 32 bytes per call.
 - After a gap, a row read per held key, its value transferred (lazily and in a rate-limited background pass).
 - With negative caching, each instance learns its own absences.
@@ -8926,7 +8940,7 @@ against it. Names refer to the working notes where the lesson was learned.
 | Postgres: stream reads in a transaction; heartbeat for half-open listeners; poolers need a listener data source; one session delays above ~750 notifications/s; listener sharing    | postgres-streaming-and-ordered-reads, postgres-listener-half-open-heartbeat, postgres-listener-sharing, pgjdbc-single-session-notification-cliff | adapter design (listener taking over pgjdbc's stream, so the ~750/s limit no longer applies; heartbeat in the core; sharing: see Connection sharing) |
 | Multiple caches per collection/table via discriminator                                                                                                                              | discriminator-and-watcher-sharing-design                                                                                                         | adapter design                                                                                                                                       |
 | Stats counting rules                                                                                                                                                                | distributed-stats-design                                                                                                                         | design rule                                                                                                                                          |
-| Entries expired via `setExpiresAfter` stay resident and invisible                                                                                                                   | caffeine-setexpiresafter-stuck-entries                                                                                                           | design rule: never used internally; passed through to users as Caffeine's behaviour                                                                  |
+| Entries expired via `setExpiresAfter` stay resident and invisible                                                                                                                   | caffeine-setexpiresafter-stuck-entries                                                                                                           | design rule: never used internally; passed through to users as Caffeine's behavior                                                                  |
 | `weightedSize()` needs `cleanUp()` first                                                                                                                                            | caffeine-weightedsize-needs-cleanup                                                                                                              | test harness                                                                                                                                         |
 | Log-counting tests break on any new log line                                                                                                                                        | logging-breaks-log-counting-tests                                                                                                                | avoid that test style                                                                                                                                |
 | 3-member replica set; javadoc verification                                                                                                                                          | mongo-three-member-test-replica-set, javadoc-verification-gotcha                                                                                 | test harness, build                                                                                                                                  |
@@ -8937,8 +8951,8 @@ against it. Names refer to the working notes where the lesson was learned.
 | Silent entry loss (parked)                                                                                                                                                          | silent-entry-loss-open-lead                                                                                                                      | does not apply: any subset is valid (invariant 1)                                                                                                    |
 | Store owns values, the mode owns residency; `pruningStatus()`                                                                                                                       | extended-persistence-no-eviction-mode                                                                                                            | does not apply: no statuses                                                                                                                          |
 | `PartialCacheEntry` / `CacheEntry` projections                                                                                                                                      | cache-entry-projection-design                                                                                                                    | does not apply: the SPI has plain rows, no projections                                                                                               |
-| A version mark that only grows says what resets it when the history changes (a gap)                                                                                                 | fault-catalogue                                                                                                                                  | design rule: "Fault catalogue" (Testing)                                                                                                             |
-| An inference from an observation names the assumptions it needs, checked against the fault catalogue                                                                                | fault-catalogue                                                                                                                                  | design rule: "Fault catalogue" (Testing)                                                                                                             |
+| A version mark that only grows says what resets it when the history changes (a gap)                                                                                                 | fault-catalog                                                                                                                                  | design rule: "Fault catalog" (Testing)                                                                                                             |
+| An inference from an observation names the assumptions it needs, checked against the fault catalog                                                                                | fault-catalog                                                                                                                                  | design rule: "Fault catalog" (Testing)                                                                                                             |
 | A new check is shown to fail without the fix it guards, on a setup like production's: the calm check passed without its fix until its instances used a connection pool, as applications do| calm-check (2026-12-12)                                                                                                                          | design rule: "Fault first" (How we work on it, rule 2)                                                                                               |
 
 ## History
@@ -9034,7 +9048,7 @@ just as fast (see "PostgreSQL listening: pgjdbc's stream taken over"). What was 
 document stores). Distribution is an **optional** feature of an adapter, never a must: a native feed where the store
 has one (MongoDB change streams, PostgreSQL `LISTEN/NOTIFY`), a generic polling feed otherwise, or none
 (`DistributionMode.NONE`). Races are solved by versions and by the instances themselves; a rare edge case only has
-to be recognised, and repairing it may cost something. Adapters with smarter means (PostgreSQL, MongoDB) implement
+to be recognized, and repairing it may cost something. Adapters with smarter means (PostgreSQL, MongoDB) implement
 the same operations natively, so they lose nothing (see "Two levels"). Its parts still in force are under "Stores"
 ("What a store must deliver", "Deletes", "Clocks: what is left", "Distribution: optional", "Two levels"), under
 "Distribution" ("The polling feed") and under "Expiry and `invalidateAll`"; the superseded ones follow here.
@@ -9062,7 +9076,7 @@ store ("Monotonic versions"); the cut-off's dependence on the store's clock is b
 - Instances use no clock for versions or cut-offs; only the store's clock, and only for write times and the start
   value of recreated keys.
 - **A store clock going backwards** (failover to a member with a slower clock, a clock step) can: hide a put right
-  after an `invalidateAll` (its write time at or before T; the writer recognises it when it knows T, otherwise a
+  after an `invalidateAll` (its write time at or before T; the writer recognizes it when it knows T, otherwise a
   loading cache reloads it from the source, a cache without a loader loses that write); and start a recreated key
   below a holder's copy (served until the maximum age). Both need a regression within the skew window at that moment.
   An adapter with a monotonic counter uses it for the start value and the cut-off, and both residuals are gone.
@@ -9072,7 +9086,7 @@ store ("Monotonic versions"); the cut-off's dependence on the store's clock is b
 **Superseded, condensed 2026-11-18.** The first cut-off: `invalidateAll` upserted a reserved control key whose write
 time T hid every row written at or before it (`write_time > max(now - maximumAge, T)`), no row touched, maintenance
 deleting hidden rows later; every read included the control key, so instances learned T without a message. A load
-racing it was recognised by the loader (a re-read of the control key after its write, or a condition folded into an SQL
+racing it was recognized by the loader (a re-read of the control key after its write, or a condition folded into an SQL
 write) and undone by a conditional delete; residual: a loader dying in between. Replaced the same day by the cut-off
 on every row (option A, below), and later by "`invalidateAll` by the store's time, hidden on read",
 which keeps the control row and the hiding.
@@ -9165,7 +9179,7 @@ write, a generation in the key alone, one acknowledged by every instance (needs 
   sequences not globally ordered under Galera.
 - **MySQL:** no sequences (a ticket table on `AUTO_INCREMENT`); no native feed.
 - **SQL Server:** `rowversion` as a global counter; the feed is Change Tracking or CDC, seconds behind.
-- **Oracle:** a sequence keeps its order under RAC only with `ORDER`; the feed depends on edition and licence (to
+- **Oracle:** a sequence keeps its order under RAC only with `ORDER`; the feed depends on edition and license (to
   check).
 - **CockroachDB:** `cluster_logical_timestamp()` pins the transaction (more restarts, `SERIALIZABLE` only); a sequence
   is a hotspot of one range; changefeeds need `kv.rangefeed.enabled`. See "CockroachDB adapter".
@@ -9233,9 +9247,9 @@ versions stayed ordered (`InternalCore#reservations`).
 
 **Only its reservation registry built, condensed 2026-11-18.** After the complexity budget the same day, only the one
 reservation registry and versions read from the store were kept; writes kept returning their version. The target had
-four parts: reservations in L1, versions from reads and feeds, op ids to recognise one's own unconditional writes and
+four parts: reservations in L1, versions from reads and feeds, op ids to recognize one's own unconditional writes and
 resolve unknown outcomes, and writes returning only applied or conflict. Why not op ids alone: without order a reload
-under a reservation is cancelled by every message during it, so a key written by others faster than one round trip
+under a reservation is canceled by every message during it, so a key written by others faster than one round trip
 would never be cached; parking a result until its echo needs commit order, which the polling feed's re-scan breaks.
 Settled then and still true:
 - **One registry, a reservation per key** (operations in flight and the highest version announced meanwhile), replacing
@@ -9255,7 +9269,7 @@ Settled then and still true:
 Left out on purpose then: op ids, writes without versions, 128-bit op ids replacing versions in rows (16 bytes per row
 and message, a rebuild of contract, adapters and tests), for later only if MongoDB's bulk writes were measured worth it.
 
-### Costs of the cut-off, and optimisation candidates (recorded 2026-10-24, after step 2)
+### Costs of the cut-off, and optimization candidates (recorded 2026-10-24, after step 2)
 
 **Superseded 2026-10-25, condensed 2026-11-18:** the cut-off as built then cost a read of no keys after every
 conditional write, a read before a compute on a held key and before a refresh, two control writes, messages and L1
@@ -9453,7 +9467,7 @@ at the end.
       row by row with a hook between rows (`mongodb`), batches applied in part (`failNextWritesPartly`), a failover
       undoing the last window's writes with a gap (`failover`), the tombstone on a purged row (`mongodb`), silent
       eviction (`evict`) and messages lost silently (`setDropProbability`); named hostile profiles `redis-hostile`
-      and `postgresql-stepping`. `InternalStoreProfileTest` pins each behaviour; the property test adds the faults
+      and `postgresql-stepping`. `InternalStoreProfileTest` pins each behavior; the property test adds the faults
       its oracles hold under (clock steps within the allowance, pauses between rows, partial batches). Found with
       it: the allowance below a millisecond was not waited, three stores raised negative ages to zero (a put hidden
       and replaced by a load), the direction of the polling edge (a step forward, not back), no age bound on L1
@@ -9543,7 +9557,7 @@ at the end.
      one just reopened, which was then lost and every cache on it told. Now a failure counts only for the cursor read.
      `MongoAdapterTest.the_read_of_a_cursor_replaced_by_a_resume_failing_later_loses_nothing` (a silencing proxy)
      fails without either fix, each on its own; the contract test
-     `contract5_resuming_a_delivery_that_seems_alive_tells_no_one_of_a_loss` pins the behaviour on every feed.
+     `contract5_resuming_a_delivery_that_seems_alive_tells_no_one_of_a_loss` pins the behavior on every feed.
    - MongoDB's expiry assigns as its single writes do (`max(stored + 1, floor, bounded proposal)`), so a document
      written above the maintaining instance's clock (the server's floor) is expired anyway; the in-memory assigning
      profiles follow, and the contract accepts an assigned expiry.
@@ -9667,7 +9681,7 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
   it now goes on from the stream's position with a gap (`RedisFeedTests#a_stream_gone_back…`). MongoDB (a change
   stream announces only majority-committed writes, resumes by majority time), PostgreSQL (no position: every reconnect
   is a gap) and the polled stores (delivered changes remembered by exact version, for the overlap only) were audited
-  and keep nothing of the kind. From it: the fault catalogue (Testing) and two review rules (Lessons checklist);
+  and keep nothing of the kind. From it: the fault catalog (Testing) and two review rules (Lessons checklist);
 - **built 2026-12-09** (found with the user 2026-12-09, from Robustness, *Open*): **the heartbeat's exact versions.**
   With two writable primaries, an instance's commands on one and its reader on the other, the heartbeat counted the
   other side's larger beat versions as its own echo and stayed quiet while the instance served copies missing its own
@@ -10071,7 +10085,7 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
   did not answer, carries a row's bytes without being its copy; now only a confirmed copy is judged, the one served),
   and 21 seeds of the renewing variant real ones: a copy counting on its read's extension past its row's end while the
   renewal could not land in time (durations of 30 ms, checks once a second; the same with a stall longer than the lead,
-  or a pause of the renewing instance). Labelled "early" before, they were late. Now a copy is served until its row's
+  or a pause of the renewing instance). Labeled "early" before, they were late. Now a copy is served until its row's
   confirmed end only (`InternalExpiry#servingEnd`: as read, written or renewed, cut by a shorter read, never an
   extension still pending), and a renewal applied raises L1's expiry of it (`InternalCore.RenewalHost#renewed`, the
   counterpart of the lowering on failure; not where the user's own `Expiry` gives the copy its time, which it cannot ask
@@ -10333,7 +10347,7 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
   an `invalidateAll`, each for its store call, through `wait`), `LettuceConnection` (a connect under the lock, up to the
   connect timeout, every command waiting to enter) and `InternalPollingStore`'s poller (a poll's query under the
   monitor, on the store executor, which may run on virtual threads): each on a `ReentrantLock` now, the same scope and
-  behaviour, waits uninterrupted as before. Lincheck models it correctly (the `invalidateAll` linearizability's model
+  behavior, waits uninterrupted as before. Lincheck models it correctly (the `invalidateAll` linearizability's model
   checking in full, the interleavings with `invalidateAll`), unlike `ReentrantReadWriteLock`, which it took for hung
   once Caffeine locked inside it. The other monitors change state only, or run on the adapters' own platform threads.
   `InternalVirtualThreadsTest` (Java 21 and later): atomic methods racing `invalidateAll` on virtual threads with a slow
