@@ -386,9 +386,22 @@ an `invalidateAll` and a write elsewhere 8,377,462 (two minutes, with `-Dmodelch
 planted bug (every message ignored) is reported at once, with its sequence. The same day the specification's checks
 replaced its own two: every answer against the store's commits and the instance's history (read your writes,
 monotonic reads), an absence after the instance's own removal, and at rest no key reserved and every instance
-answering what the store holds; a planted lost own write is reported as read your writes, with its sequence. Next:
-faults as choices; the invariants at every point; the parity; the liveness per task source; the scenarios from the
-catalog's known gaps. Decided the same day too: every move
+answering what the store holds; a planted lost own write is reported as read your writes, with its sequence. Then
+faults as choices: at every point of a run one fault may start (one per run), and it ends before the rest, which
+settles in one order with no choices (`SimulatedEnvironment#settle`: the races are the operations' and the fault's;
+without it the resumes' back-offs ran on as choices). The faults of a single operation (a write failing, a write of
+unknown outcome, a read failing) on an invalidation of a value written elsewhere, every order: 92,464 runs, 172,420 and
+172,420, two to three seconds each, no violation. The faults with recovery work of their own (a gap, an interruption, the
+store down) are beyond every order: each retry, resume and pass is a choice again, a gap took more than two million runs
+even with a step less, the store down 1.2 million in six minutes. So these are explored by delay bounding, as CHESS
+does it (`ExhaustiveChoices.deviatingAtMost`): the default order runs the pending work first, every other choice is a
+deviation (an operation overtaking work in flight, the fault), and every run with at most k deviations runs once; the
+runs grow with the depth to the power of k. Measured on the same scenario: k = 2 about 400 runs each, 3 about 4,000,
+4 between 17,645 and 47,966 (15 seconds for the three, in every build), 5 between 69,124 and 321,151 (70 seconds, with
+`-Dmodelchecking=true`); no violation. A planted gap distrusting nothing is reported for all three within 168 runs. What
+is beyond the bound is not explored: a bug needing more deviations than k (none found so far needed more than one or two
+reorderings and one fault). Next: the invariants at every point; the parity; the liveness per task source; the
+scenarios from the catalog's known gaps. Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
 behind the cut-off, a gap) goes one path, `distrust(settle)`: the epoch moves at once, and once `settle` has passed a
 pass moves it again at its start, reads the control row and checks every copy. It replaces the allowance's own move,
