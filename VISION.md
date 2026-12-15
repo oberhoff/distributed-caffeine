@@ -115,8 +115,10 @@ users' version of it. Where the two differ, this section is right and the README
 
 Executable so far (package `spec`, checked in the deterministic property test): part 1 (`Truth`, every commit of
 the in-memory store in order), the answers from L1 of part 2 (`InstanceHistory`: read your writes, monotonic reads),
-its atomic methods (each against the commit right before its own), part 4 (`AtRest`: no reservation left, every
-answer the store's), and of part 6 the relaxations of a split and of a version reused. Today's suites are views of it:
+its atomic methods (each against the commit right before its own), part 3 (`Parity`, in the parity test: result,
+map, `stats()`, removal events and policy against plain Caffeine; its first run found a fix of the same day looking up
+the held copy through the map, which moved the entry in Caffeine's order of access), part 4 (`AtRest`: no reservation
+left, every answer the store's), and of part 6 the relaxations of a split and of a version reused. Today's suites are views of it:
 the parity tests parts 2 and 3 for one instance without faults; the property test part
 4 after each phase, and never late; the linearizability tests the atomic part of 2 for few operations. Read your
 writes and monotonic reads are new as promises: they go into the README once the explorer has shown them.
