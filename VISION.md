@@ -383,9 +383,12 @@ their operations, hops and deliveries once, read your writes after each write an
 read elsewhere 15,736 orders, an invalidation 15,736, an invalidation of a value written elsewhere 13,908, two
 writers 32,140 (about 60 µs an order, together under two seconds, in every build),
 an `invalidateAll` and a write elsewhere 8,377,462 (two minutes, with `-Dmodelchecking=true`); no violation. A
-planted bug (every message ignored) is reported at once, with its sequence. Next: the specification's checks (the
-histories, at rest, the parity) and the invariants at every point in place of the two checks of its own; faults as
-choices; the liveness per task source; the scenarios from the catalog's known gaps. Decided the same day too: every move
+planted bug (every message ignored) is reported at once, with its sequence. The same day the specification's checks
+replaced its own two: every answer against the store's commits and the instance's history (read your writes,
+monotonic reads), an absence after the instance's own removal, and at rest no key reserved and every instance
+answering what the store holds; a planted lost own write is reported as read your writes, with its sequence. Next:
+faults as choices; the invariants at every point; the parity; the liveness per task source; the scenarios from the
+catalog's known gaps. Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
 behind the cut-off, a gap) goes one path, `distrust(settle)`: the epoch moves at once, and once `settle` has passed a
 pass moves it again at its start, reads the control row and checks every copy. It replaces the allowance's own move,
