@@ -15,14 +15,20 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.PriorityQueue;
+import java.util.Random;
 import java.util.concurrent.Delayed;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+
+import static java.util.Objects.requireNonNull;
 
 /**
  * A simulated environment of the core (VISION.md, "Deterministic simulation", B): its time moves only when a test
@@ -32,6 +38,12 @@ import java.util.concurrent.TimeUnit;
  * time; randomness comes from its choices (Choices: a seed, or every sequence in turn), the wall clock from a fixed
  * date. With the cache's executor direct ({@code Runnable::run}), what a task starts (a poll, a heartbeat,
  * maintenance, a resume) runs on that thread too, so one test thread drives virtual minutes in milliseconds.
+ * <p>
+ * Exploring ({@link #exploring}, VISION.md, step 9c, phase 3): the work that may run at any later moment, the hops to
+ * the store executor ({@link #hop}) and the deliveries, waits as pending tasks, and at every point where more than one
+ * task could run, the choices decide which one runs next: a pending one, at the time as it is, or the next scheduled
+ * one due, the time moved on to it. The other randomness (jitter, an instance's node) comes from a fixed seed then,
+ * as it decides no order.
  *
  * @author Andreas Oberhoff
  */
@@ -45,6 +57,11 @@ final class SimulatedEnvironment implements InternalEnvironment {
 
     // every choice of the simulation (Choices): seeded, or exhaustive
     private final Choices choices;
+    // exploring: the order of the pending tasks and the ones due chosen; the other randomness from a fixed seed
+    private final boolean exploring;
+    private final Random fixed = new Random(0);
+    // guarded by this, exploring only: the tasks that may run at any point from now, in the order handed over
+    private final List<Runnable> pending = new ArrayList<>();
     // guarded by this: the tasks due, the time (nanoseconds since the start), the order of tasks due at once
     private final PriorityQueue<Task> due = new PriorityQueue<>();
     private long now;
@@ -55,7 +72,37 @@ final class SimulatedEnvironment implements InternalEnvironment {
     }
 
     SimulatedEnvironment(Choices choices) {
+        this(choices, false);
+    }
+
+    private SimulatedEnvironment(Choices choices, boolean exploring) {
         this.choices = choices;
+        this.exploring = exploring;
+    }
+
+    /**
+     * Returns an environment whose order of work the choices decide (see the class).
+     *
+     * @param choices the choices, exhaustive ones to go through every order
+     * @return the environment
+     */
+    static SimulatedEnvironment exploring(Choices choices) {
+        return new SimulatedEnvironment(choices, true);
+    }
+
+    /**
+     * Hands over a task that may run at any later point: exploring, pending until the choices run it; otherwise right
+     * after the tasks due now.
+     *
+     * @param task the task
+     */
+    @SuppressWarnings("FutureReturnValueIgnored") // a hop is never canceled
+    synchronized void hop(Runnable task) {
+        if (exploring) {
+            pending.add(task);
+        } else {
+            schedule(task, Duration.ofNanos(1));
+        }
     }
 
     @Override
@@ -87,7 +134,7 @@ final class SimulatedEnvironment implements InternalEnvironment {
 
     @Override
     public synchronized long random(long bound) {
-        return choices.next(bound);
+        return exploring ? fixed.nextLong(bound) : choices.next(bound);
     }
 
     /**
@@ -106,7 +153,11 @@ final class SimulatedEnvironment implements InternalEnvironment {
 
             @Override
             public void runAfter(Runnable task, Duration delay) {
-                schedule(task, delay);
+                if (exploring) {
+                    hop(task);
+                } else {
+                    schedule(task, delay);
+                }
             }
         };
     }
@@ -121,6 +172,10 @@ final class SimulatedEnvironment implements InternalEnvironment {
         long target;
         synchronized (this) {
             target = now + duration.toNanos();
+        }
+        if (exploring) {
+            explore(target);
+            return;
         }
         long instant = -1;
         int atInstant = 0;
@@ -146,6 +201,71 @@ final class SimulatedEnvironment implements InternalEnvironment {
             }
             next.run();
         }
+    }
+
+    /**
+     * Runs one task chosen among those that can run now, the pending ones and the scheduled ones due, without moving the
+     * time on (exploring); none where none can run.
+     */
+    void step() {
+        Runnable next;
+        synchronized (this) {
+            next = chosen(now);
+        }
+        if (next != null) {
+            next.run();
+        }
+    }
+
+    /**
+     * Returns whether a pending task waits (exploring).
+     *
+     * @return whether one does
+     */
+    synchronized boolean hasPending() {
+        return !pending.isEmpty();
+    }
+
+    // exploring: up to the target, every point a choice among the pending tasks and the next one due
+    private void explore(long target) {
+        int atInstant = 0;
+        long instant = -1;
+        while (true) {
+            Runnable next;
+            synchronized (this) {
+                next = chosen(Math.max(target, now));
+                if (next == null) {
+                    now = Math.max(now, target);
+                    return;
+                }
+                atInstant = now == instant ? atInstant + 1 : 0;
+                instant = now;
+            }
+            if (atInstant > TASKS_AT_ONE_INSTANT) {
+                throw new AssertionError("liveness: more than " + TASKS_AT_ONE_INSTANT + " tasks at one instant of "
+                        + "simulated time: a loop without a pause");
+            }
+            next.run();
+        }
+    }
+
+    // the task the choices take among the pending ones and the next scheduled one due by the given time (the time moved
+    // on to it), taken out; null where none can run
+    @GuardedBy("this")
+    private @Nullable Runnable chosen(long by) {
+        Task first = due.peek();
+        boolean timer = first != null && first.at <= by;
+        int options = pending.size() + (timer ? 1 : 0);
+        if (options == 0) {
+            return null;
+        }
+        int choice = options == 1 ? 0 : (int) choices.next(options);
+        if (choice < pending.size()) {
+            return pending.remove(choice);
+        }
+        Task next = requireNonNull(due.poll());
+        now = Math.max(now, next.at);
+        return next::run;
     }
 
     // a task due at a time; canceled, it does not run
