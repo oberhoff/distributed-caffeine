@@ -3276,9 +3276,16 @@ final class InternalCore<K, V> {
         if (!toRead.isEmpty()) {
             populate(new ArrayList<>(toRead));
         }
-        // while the store does not answer, a check would fail: the value stays, as any held one does then
-        if (!toCheck.isEmpty() && !guard.isOpen()) {
-            check(toCheck, epoch.get(), KEEP_ALL, distributionMode == DistributionMode.UPDATE);
+        // a message below the held version said the row changed under a version the store no longer holds: decided by a
+        // check, and where it cannot be made (the store not answering), the copies go, so that the next read asks the
+        // store. Kept, as they were before 2026-12-15, they stayed trusted with nothing left to check them, served until
+        // their expiry while the store held the newer value (found by the specification's convergence check, the
+        // deterministic simulation's MongoDB profile with size pruning: the row lost, written again below a copy from a
+        // clock ahead, and the check's read failing)
+        if (!toCheck.isEmpty() && (guard.isOpen()
+                || check(toCheck, epoch.get(), KEEP_ALL, distributionMode == DistributionMode.UPDATE)
+                == Checked.UNREAD)) {
+            toCheck.forEach(this::removeHeld);
         }
     }
 
