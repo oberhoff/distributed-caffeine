@@ -339,8 +339,37 @@ polling only (the `write_time` index stays, for expiry, pruning and the count); 
 migration: no cache uses the JDBC adapter yet. It replaces the rewrite and everything its new version and write time needed:
 the control row read again and the undo with its retries, the writer's result rewired to the rewrite's version, rows
 of unknown outcome matched by content, and the value's remaining time carried over. Only the repeat of a touch late
-itself stays. Its cost, polled stores only: one more index kept per write (to measure on MySQL; indexing
-`announce_time` alone, with `write_time` as a filter, is the fallback if it shows). Decided the same day too: every move
+itself stays. Its cost, polled stores only: one more index kept per write, measured the same day on MySQL 26
+(`JdbcAnnounceIndexExperimentTest`, a local container, 50,000 rows held, the median of 7 alternating rounds, per row):
+a single-row update 625 µs against 622 without it, an insert 602 against 604, both within the noise of a round trip;
+a row of a batch of 100 54.2 µs against 50.7, 7 % (3.5 µs). Kept: indexing `announce_time` alone, with `write_time` as
+a filter, would make expiry and pruning late by an announcement's delay, for a cost seen in batches only.
+
+**Phase 3, the explorer: the plan** (2026-12-15). Today's deterministic simulation draws its nondeterminism from
+several seeded sources (the property test's operations, splits, failovers and skews, the simulated environment's
+delays, the store executor's "at once or later", the in-memory database's faults), and its delays are continuous (a
+task deferred by up to 2 ms): a seed reaches one order of many, and no set of seeds covers them all. Exploring every
+order needs discrete choices, all from one place. In steps, each proven on its own:
+
+1. **One source of choices** (`Choices`, tests): every choice of the simulation drawn from it, by kind (which
+   operation, which key, which fault, which task next); its seeded form gives today's runs (other values per seed, the
+   same distribution), so the property test keeps working while the rest is built.
+2. **Choices instead of delays:** the work handed to the store executor, the deliveries and the scheduled tasks due
+   wait as pending tasks; at each scheduling point the choice is which one runs next (or whether the time moves on),
+   not a random delay. The seams of the catalog are exactly these points: a store call starting and returning, a hop,
+   a message delivered, Caffeine calling in, a clock read.
+3. **The exhaustive driver:** a scenario (two instances, one or two keys, up to four operations, up to one fault) run
+   again and again, each run a sequence of choices, the next one found by depth-first search over the choices left
+   (stateless model checking, replaying the prefix: the core keeps no state between runs). After every step the
+   specification's checks, at every point the invariants (the reservations balanced, no trusted copy below a version
+   announced, never late, no store call inside Caffeine's calls). Reductions only where measured necessary: runs
+   whose choices commute (two instances' steps on different keys) explored once.
+4. **Scenarios from the catalog:** each known gap a scenario, or a reason why it is excluded; a cell the explorer has
+   gone through exhaustively counts as covered (`@Covers` on the scenario).
+5. **The adapters' concurrent code** through deterministic fakes of their drivers: Redis's feed, MongoDB's watcher,
+   PostgreSQL's listener, the polling.
+
+A violation is replayed by its sequence of choices, as a seed replays a run today. Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
 behind the cut-off, a gap) goes one path, `distrust(settle)`: the epoch moves at once, and once `settle` has passed a
 pass moves it again at its start, reads the control row and checks every copy. It replaces the allowance's own move,
