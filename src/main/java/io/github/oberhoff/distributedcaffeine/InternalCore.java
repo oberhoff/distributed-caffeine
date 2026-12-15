@@ -1215,7 +1215,7 @@ final class InternalCore<K, V> {
         int writeEpoch = epoch.get();
         reserve(internalKey);
         try {
-            CompletableFuture<InternalValue<V>> before = peek(internalKey);
+            InternalValue<V> before = heldQuietly(internalKey);
             long sentAt = currentTime();
             Write written = requireNonNull(putValues(Map.of(internalKey, value), duration).get(internalKey.hash()));
             dropOutlived(internalKey, before, written.version());
@@ -1253,8 +1253,8 @@ final class InternalCore<K, V> {
         int writeEpoch = epoch.get();
         values.keySet().forEach(this::reserve);
         try {
-            Map<InternalKey<K>, @Nullable CompletableFuture<InternalValue<V>>> before = new HashMap<>();
-            values.keySet().forEach(internalKey -> before.put(internalKey, peek(internalKey)));
+            Map<InternalKey<K>, @Nullable InternalValue<V>> before = new HashMap<>();
+            values.keySet().forEach(internalKey -> before.put(internalKey, heldQuietly(internalKey)));
             long sentAt = currentTime();
             Map<String, Write> written = putValues(values);
             values.forEach((internalKey, value) -> {
@@ -1332,7 +1332,7 @@ final class InternalCore<K, V> {
         reserve(internalKey);
         try {
             // the copy held before the operation: one its write applies below has outlived its row (dropOutlived)
-            CompletableFuture<InternalValue<V>> before = peek(internalKey);
+            InternalValue<V> before = heldQuietly(internalKey);
             // while the store does not answer, a held copy is decided on as a read serves it, unconfirmed: a decision
             // to write nothing (putIfAbsent on a present key, a replace or remove whose value does not match) is
             // answered from it, as computeIfAbsent and get answer; a decision to write throws, as every write then.
@@ -1712,7 +1712,7 @@ final class InternalCore<K, V> {
         InternalKey<K> internalKey = wrap(key);
         Map<String, Write> tombstone = new LinkedHashMap<>(Map.of(internalKey.hash(),
                 Write.tombstone(internalKey.hash(), clock.fresh())));
-        CompletableFuture<InternalValue<V>> before = peek(internalKey);
+        InternalValue<V> before = heldQuietly(internalKey);
         try {
             advance(tombstone, false);
         } catch (RuntimeException | Error e) {
@@ -1738,16 +1738,13 @@ final class InternalCore<K, V> {
     // keeping the higher version, answered the old value after its own put or invalidate (found 2026-12-14 by the
     // specification's read your writes, VISION.md "Specification"). Only that very copy: one installed while the
     // write ran is newer and stays (removing it left a gap a write in between could fill with its older value, found
-    // by Lincheck for invalidate)
-    private void dropOutlived(InternalKey<K> internalKey, @Nullable CompletableFuture<InternalValue<V>> before,
-                              long applied) {
-        if (before == null || !before.isDone() || before.isCompletedExceptionally()) {
-            return;
-        }
-        InternalValue<V> value = completedValue(before);
-        if (value != null && InternalVersion.newer(value.version(), applied)
-                && value.version() != InternalVersion.ANYTHING) {
-            l1.asMap().remove(internalKey, before);
+    // by Lincheck for invalidate). Noted quietly (heldQuietly): a lookup through the map moves the entry in Caffeine's
+    // order of access, which the parity test's policy variants showed after every put (found the same day); looked up
+    // only to remove it, on that rare path
+    private void dropOutlived(InternalKey<K> internalKey, @Nullable InternalValue<V> before, long applied) {
+        if (before != null && InternalVersion.newer(before.version(), applied)
+                && before.version() != InternalVersion.ANYTHING) {
+            removeHeld(internalKey, before);
         }
     }
 
@@ -1761,8 +1758,8 @@ final class InternalCore<K, V> {
         Map<String, Write> tombstones = new LinkedHashMap<>();
         internalKeys.forEach(internalKey -> tombstones.put(internalKey.hash(),
                 Write.tombstone(internalKey.hash(), clock.fresh())));
-        Map<InternalKey<K>, @Nullable CompletableFuture<InternalValue<V>>> before = new HashMap<>();
-        internalKeys.forEach(internalKey -> before.put(internalKey, peek(internalKey)));
+        Map<InternalKey<K>, @Nullable InternalValue<V>> before = new HashMap<>();
+        internalKeys.forEach(internalKey -> before.put(internalKey, heldQuietly(internalKey)));
         try {
             advance(tombstones, false);
         } catch (RuntimeException | Error e) {
