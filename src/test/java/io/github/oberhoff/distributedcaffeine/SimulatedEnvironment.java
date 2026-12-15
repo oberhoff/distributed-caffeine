@@ -20,7 +20,6 @@ import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
 import java.util.PriorityQueue;
-import java.util.Random;
 import java.util.concurrent.Delayed;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -30,9 +29,9 @@ import java.util.concurrent.TimeUnit;
  * advances it, or when the core sleeps (a back-off, a pause: the clock moves on by the sleep, and what fell due
  * meanwhile runs at the next advance, not on the sleeping thread, which may be inside an operation, where a delivery
  * could not run with real threads); scheduled tasks run in the order they are due, on the thread that advances the
- * time; randomness comes from the seed, the wall clock from a fixed date. With the cache's executor direct ({@code
- * Runnable::run}), what a task starts (a poll, a heartbeat, maintenance, a resume) runs on that thread too, so one test
- * thread drives virtual minutes in milliseconds.
+ * time; randomness comes from its choices (Choices: a seed, or every sequence in turn), the wall clock from a fixed
+ * date. With the cache's executor direct ({@code Runnable::run}), what a task starts (a poll, a heartbeat,
+ * maintenance, a resume) runs on that thread too, so one test thread drives virtual minutes in milliseconds.
  *
  * @author Andreas Oberhoff
  */
@@ -44,14 +43,19 @@ final class SimulatedEnvironment implements InternalEnvironment {
     // 2026-11-03T00:00:00Z: a fixed wall clock, so that versions repeat with the seed
     private static final long EPOCH_MILLIS = 1_793_664_000_000L;
 
-    private final Random random;
+    // every choice of the simulation (Choices): seeded, or exhaustive
+    private final Choices choices;
     // guarded by this: the tasks due, the time (nanoseconds since the start), the order of tasks due at once
     private final PriorityQueue<Task> due = new PriorityQueue<>();
     private long now;
     private long sequence;
 
     SimulatedEnvironment(long seed) {
-        this.random = new Random(seed);
+        this(Choices.seeded(seed));
+    }
+
+    SimulatedEnvironment(Choices choices) {
+        this.choices = choices;
     }
 
     @Override
@@ -83,7 +87,7 @@ final class SimulatedEnvironment implements InternalEnvironment {
 
     @Override
     public synchronized long random(long bound) {
-        return random.nextLong(bound);
+        return choices.next(bound);
     }
 
     /**
