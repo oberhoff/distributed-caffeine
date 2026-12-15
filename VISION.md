@@ -321,9 +321,13 @@ reaches (301), and the annotation `@Covers`, repeatable, on a test or its class:
 and faults, marked sampled where random operations and faults reach them (the simulation) rather than every
 combination. `CatalogTest` fails while a cell is neither covered, excluded with a reason (`Exclusions`) nor a known
 gap, and while a known gap is covered meanwhile: the list of known gaps (`src/test/resources/catalog/known-gaps.txt`)
-is the work list, and only shrinks. It writes the coverage as `target/catalog/coverage.md`. First state: 165 cells
-covered (most of them sampled), 136 known gaps; mapped so far the deterministic simulation, the parity test, the
-linearizability tests and the tests of 2026-12-14/15.
+is the work list, and only shrinks. It writes the coverage as `target/catalog/coverage.md`. The core's suites mapped
+the same day (about 400 tests, a targeted test per method, the suites of every API path by class; tests of the harness
+itself, as the same seed replaying the same run, cover no cell): 318 cells, 196 covered, 122 known gaps, the work list
+of phase 3. By fault: an `Error` where an exception is expected (41 cells), a call or hop slower than its window (20),
+a message before its write is visible (13), a feed's history lost (12, tested on MongoDB's oplog only), a message lost
+silently (10), and 26 more; by seam, the messages (35), the hops to an executor (28) and the store's calls (26); by
+operation, refresh, renewal, bulk load and the start without the store the most.
 
 **Nothing of the base is lost** on the way: the suites of today (the parity tests, the property test, the
 linearizability tests, the adapters' contracts, failover and outage suites, every test a bug of the ledger left) keep
