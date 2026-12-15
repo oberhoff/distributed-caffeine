@@ -39,7 +39,7 @@ import java.util.function.Supplier;
 import static java.util.Objects.requireNonNull;
 
 /**
- * The reference store: an in-memory database that fulfils the SPI contract exactly, shared by several
+ * The reference store: an in-memory database that fulfills the SPI contract exactly, shared by several
  * {@link InMemoryStore}s the way several instances share one MongoDB or PostgreSQL database. It exists to test the
  * core quickly and deterministically, without Docker, and to inject the faults the real stores produce only by
  * luck: write failures before or after commit, the store being down, gaps, delivery delays, duplicates and

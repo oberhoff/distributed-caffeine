@@ -173,7 +173,7 @@ abstract class RedisFeedTests {
                 == SynchronizationState.SYNCHRONIZED, Duration.ofSeconds(30), Duration.ofMillis(50))).isTrue();
     }
 
-    // the stream gone back behind a cache's position with no read failing (VISION.md, "Fault catalogue"): its last
+    // the stream gone back behind a cache's position with no read failing (VISION.md, "Fault catalog"): its last
     // entries, written by a primary whose clock was ahead, lost in a failover onto one whose clock is behind, behind a
     // proxy. Every later entry comes at an ID at or below the position, so the read after it returns none of them, and
     // only the heartbeat notices; its resume goes on from the stream's position, with a gap, and the cache hears the

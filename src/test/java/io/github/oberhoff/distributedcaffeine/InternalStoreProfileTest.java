@@ -51,8 +51,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * The core against the behaviours of real stores that the in-memory store's profiles describe (VISION.md, "In-memory
- * store profiles", dimensions 1 to 7), one behaviour per test, each at the value that challenges the core. The whole
+ * The core against the behaviors of real stores that the in-memory store's profiles describe (VISION.md, "In-memory
+ * store profiles", dimensions 1 to 7), one behavior per test, each at the value that challenges the core. The whole
  * suite runs under every profile as well ({@code inmemory.profile}); these tests pin the cases a randomized run hits
  * only by luck, and the events the property test's oracles cannot hold under (a failover, an eviction, a message lost
  * silently).
@@ -176,7 +176,7 @@ class InternalStoreProfileTest {
     }
 
     // dimension 0 with dimension 1: a store polled by the core. The poll window is a duration back from the store's
-    // now, open towards the future, so a clock stepping back costs nothing: a write after the step is young, one before
+    // now, open toward the future, so a clock stepping back costs nothing: a write after the step is young, one before
     // it has a negative age, both inside the window. (A step forward by more than the overlap would miss the writes
     // between the last poll and the step; not provoked here, it depends on when the poll runs)
     @Test

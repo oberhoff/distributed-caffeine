@@ -177,7 +177,7 @@ jobs:
         # and every group runs the whole test class
         run: mvn -B ${{ matrix.goal }} ${{ matrix.flags }} -DrunsOnGitHub '-Dtest=${{ matrix.tests }}'
       - name: Report failed tests
-        # a job that reaches its timeout counts as cancelled, not failed
+        # a job that reaches its timeout counts as canceled, not failed
         if: failure() || cancelled()
         uses: ./.github/workflows/common/report-failed-tests
         with:

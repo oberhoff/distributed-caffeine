@@ -65,7 +65,7 @@ import static java.util.Objects.requireNonNull;
  *     store-executor
  *     thread waits in {@code future.get()} while the loader runs;</li>
  *     <li>{@code current+virtual}: the same with a virtual-thread store executor;</li>
- *     <li>{@code non-blocking}: the proposed variant, modelled with a plain Caffeine {@code AsyncLoadingCache}: the
+ *     <li>{@code non-blocking}: the proposed variant, modeled with a plain Caffeine {@code AsyncLoadingCache}: the
  *     store read on a cached platform pool, then the loader's future, then the conditional write on the pool; no
  *     thread is held while the loader runs.</li>
  * </ul>

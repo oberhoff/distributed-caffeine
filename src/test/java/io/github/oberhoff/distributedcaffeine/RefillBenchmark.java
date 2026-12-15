@@ -37,7 +37,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * key, a refill rewriting most of them, then {@code invalidateAllBeforeMark}. Per distribution mode and size: how long
  * the call takes, how long until every instance's revalidation pass is done, the store reads and rows the passes cost,
  * and how much of L1 is still held afterwards (hot). Run by an experiment per store; it decides whether the
- * optimisations recorded for the pass (trusting the caller's own writes, a pass reading versions only) are needed.
+ * optimizations recorded for the pass (trusting the caller's own writes, a pass reading versions only) are needed.
  *
  * @author Andreas Oberhoff
  */

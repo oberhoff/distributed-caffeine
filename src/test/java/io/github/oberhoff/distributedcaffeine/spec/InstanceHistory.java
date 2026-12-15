@@ -15,6 +15,8 @@
  */
 package io.github.oberhoff.distributedcaffeine.spec;
 
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Guarantee;
 import org.jspecify.annotations.Nullable;
 
 import java.util.HashMap;
@@ -36,7 +38,7 @@ public final class InstanceHistory {
     private final Map<String, Long> written = new HashMap<>();
     private final Map<String, Long> answered = new HashMap<>();
     private long gaps;
-    private boolean relaxed;
+    private @Nullable Fault lasting;
 
     /**
      * Creates the history of one instance.
@@ -58,7 +60,7 @@ public final class InstanceHistory {
      * @param told the count
      */
     public void gaps(long told) {
-        if (told != gaps) {
+        if (told != gaps && Fault.GAP.relaxes(Guarantee.READ_YOUR_WRITES)) {
             gaps = told;
             written.clear();
             answered.clear();
@@ -66,16 +68,22 @@ public final class InstanceHistory {
     }
 
     /**
-     * Suspends the checks while a fault lasts that allows any order of what the instances see (two writable primaries:
-     * "consistency, until the split ends", VISION.md, "Weighed and deferred"), the only fault allowed to (part 6); at
-     * its end the history starts anew, as what the instance wrote on the old primary is lost then.
+     * Notes a fault lasting from now on ({@code null}: none any more): the checks of the guarantees it relaxes are
+     * suspended while it lasts (part 6; a split, two writable primaries, relaxes both: "consistency, until the split
+     * ends", VISION.md, "Weighed and deferred"), and the history starts anew at either end, as what the instance wrote
+     * on the old primary is lost when a split ends.
      *
-     * @param on whether the fault lasts
+     * @param fault the fault, {@code null} where it ended
      */
-    public void relax(boolean on) {
-        relaxed = on;
+    public void lasting(@Nullable Fault fault) {
+        lasting = fault;
         written.clear();
         answered.clear();
+    }
+
+    private boolean relaxed(Guarantee guarantee) {
+        Fault fault = lasting;
+        return fault != null && fault.relaxes(guarantee);
     }
 
     /**
@@ -85,7 +93,7 @@ public final class InstanceHistory {
      * @param commit the commit's number
      */
     public void wrote(String key, long commit) {
-        if (relaxed) {
+        if (relaxed(Guarantee.READ_YOUR_WRITES)) {
             return;
         }
         written.merge(key, commit, Math::max);
@@ -99,17 +107,14 @@ public final class InstanceHistory {
      * @return the violation, {@code null} where there is none
      */
     public @Nullable String answered(String key, long commit) {
-        if (relaxed) {
-            return null;
-        }
         Long ownWrite = written.get(key);
         Long before = answered.get(key);
         answered.merge(key, commit, Math::max);
-        if (ownWrite != null && commit < ownWrite) {
+        if (ownWrite != null && commit < ownWrite && !relaxed(Guarantee.READ_YOUR_WRITES)) {
             return "read your writes: " + name + " answers for " + key + " a value of commit " + commit
                     + ", committed before its own write (commit " + ownWrite + ")";
         }
-        if (before != null && commit < before) {
+        if (before != null && commit < before && !relaxed(Guarantee.MONOTONIC_READS)) {
             return "monotonic reads: " + name + " answers for " + key + " a value of commit " + commit
                     + ", older than one it answered before (commit " + before + ")";
         }

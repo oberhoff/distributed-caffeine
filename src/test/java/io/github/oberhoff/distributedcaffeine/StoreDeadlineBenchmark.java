@@ -73,7 +73,7 @@ public final class StoreDeadlineBenchmark {
      * @throws Exception if an operation fails
      */
     public static void run(String label, Backends backends) throws Exception {
-        // -Ddeadline.reversed=true: the hops first, the direct run last, so that the JIT's warm-up favours neither
+        // -Ddeadline.reversed=true: the hops first, the direct run last, so that the JIT's warm-up favors neither
         if (Boolean.getBoolean("deadline.reversed")) {
             virtual(label, backends);
             platform(label, backends);

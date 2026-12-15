@@ -15,11 +15,17 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+
 /**
  * Linearizability of one instance on several keys, with every operation but {@code invalidateAll}: like Caffeine's,
  * it is not atomic across keys (a reader may see it on one key and not yet on another).
  *
  * @author Andreas Oberhoff
  */
+@Covers(operations = {io.github.oberhoff.distributedcaffeine.catalog.Operation.READ,
+        io.github.oberhoff.distributedcaffeine.catalog.Operation.WRITE,
+        io.github.oberhoff.distributedcaffeine.catalog.Operation.ATOMIC,
+        io.github.oberhoff.distributedcaffeine.catalog.Operation.INVALIDATE})
 public class InternalLinearizabilityTest extends AbstractLinearizabilityTest {
 }

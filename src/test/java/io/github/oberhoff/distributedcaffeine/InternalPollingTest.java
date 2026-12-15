@@ -15,6 +15,10 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Change;
@@ -246,6 +250,7 @@ class InternalPollingTest {
     // test on MySQL (nightlies), a key missing right after its write
     @ParameterizedTest
     @EnumSource(value = DistributionMode.class, names = {"INVALIDATE", "UPDATE"})
+    @Covers(operations = {Operation.POLL, Operation.WRITE}, seams = Seam.STORE_CALL, faults = Fault.SLOWER_THAN_WINDOW)
     void a_writer_keeps_its_own_copy_after_a_write_slower_than_the_overlap(DistributionMode mode) {
         AtomicBoolean slow = new AtomicBoolean();
         List<String> removals = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -307,6 +312,8 @@ class InternalPollingTest {
     // changed before a call that fails: the failure was taken for "nothing happened" and the undo skipped)
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    @Covers(operations = Operation.POLL, seams = Seam.STORE_CALL, faults = {Fault.FAILS, Fault.OUTCOME_UNKNOWN,
+            Fault.SLOWER_THAN_WINDOW})
     void a_rewrite_overtaken_by_an_invalidate_all_brings_nothing_back_when_its_check_fails(boolean writeUnknown) {
         InMemoryStore other = track(database.openFeed("cache"));
         java.util.concurrent.atomic.AtomicInteger writes = new java.util.concurrent.atomic.AtomicInteger();
@@ -361,6 +368,7 @@ class InternalPollingTest {
     }
 
     @Test
+    @Covers(operations = {Operation.POLL, Operation.WRITE}, seams = Seam.STORE_CALL, faults = Fault.SLOWER_THAN_WINDOW)
     void a_late_write_refused_by_a_newer_row_leaves_that_row_alone() {
         InMemoryStore other = track(database.openFeed("cache"));
         Store slow = new io.github.oberhoff.distributedcaffeine.testing.StorageOnlyStore(track(database.openStore(
@@ -474,6 +482,7 @@ class InternalPollingTest {
     // control row cleared by the resume's gap, took for a new invalidateAll and dropped every copy confirmed by that gap
     // (found 2026-12-14 by the review of an instance's own action taken for another's)
     @Test
+    @Covers(operations = Operation.POLL, seams = Seam.FEED, faults = Fault.LOSS)
     void the_control_row_is_not_delivered_again_after_a_loss() {
         InternalPollingStore store = polling(track(database.openStore("cache")), Duration.ofMillis(300));
         RecordingListener observer = new RecordingListener();

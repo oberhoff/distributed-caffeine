@@ -8,7 +8,7 @@
 #
 # Usage: quality-checks.sh [-s] [-i]
 #   -s  without SonarQube        -i  without IntelliJ
-# SonarQube: a local server (e.g. the sonarqube:community image on port 9000) and a token of a user allowed to analyse
+# SonarQube: a local server (e.g. the sonarqube:community image on port 9000) and a token of a user allowed to analyze
 #   SONAR_TOKEN (required), SONAR_HOST_URL (default http://localhost:9000), SONAR_PROJECT (default distributed-caffeine)
 # IntelliJ: an installed IDE, run headless next to an open one, in configuration directories of its own (its "qodana"
 #   command, which imports the Maven project itself; the plain inspect.sh does not)

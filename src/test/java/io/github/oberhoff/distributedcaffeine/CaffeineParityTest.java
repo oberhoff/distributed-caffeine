@@ -22,6 +22,10 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.github.benmanes.caffeine.cache.Policy;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spec.Parity;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
@@ -80,6 +84,8 @@ import static org.assertj.core.api.Assertions.fail;
  * @author Andreas Oberhoff
  */
 @Timeout(300)
+@Covers(operations = {Operation.READ, Operation.LOAD, Operation.BULK_LOAD, Operation.REFRESH, Operation.WRITE,
+        Operation.ATOMIC, Operation.INVALIDATE, Operation.INVALIDATE_ALL, Operation.ASYNC})
 public class CaffeineParityTest {
 
     // the description of the step inducing a gap (background), which never runs with its delivery held
@@ -143,7 +149,7 @@ public class CaffeineParityTest {
     void an_async_loading_cache_behaves_as_caffeine(boolean bulkLoader) {
         for (int seed = 0; seed < SEEDS; seed++) {
             try (Pair pair = new Pair(backend(), bulkLoader, 1, DistributionMode.INVALIDATE, true)) {
-                List<Operation> operations = new ArrayList<>(asyncOperations(true));
+                List<Step> operations = new ArrayList<>(asyncOperations(true));
                 operations.addAll(syncOperations(true)); // through synchronous()
                 pair.run(seed, operations, true);
             }
@@ -165,7 +171,7 @@ public class CaffeineParityTest {
     void two_async_instances_behave_as_one_caffeine_cache(String mode) {
         for (int seed = 0; seed < SEEDS; seed++) {
             try (Pair pair = new Pair(backend(), true, 2, DistributionMode.valueOf(mode), true)) {
-                List<Operation> operations = new ArrayList<>(asyncOperations(false));
+                List<Step> operations = new ArrayList<>(asyncOperations(false));
                 operations.addAll(syncOperations(false));
                 pair.run(seed, operations, false);
             }
@@ -178,7 +184,7 @@ public class CaffeineParityTest {
     void a_cache_with_a_deciding_store_expiry_behaves_as_caffeine(boolean async) {
         for (int seed = 0; seed < SEEDS; seed++) {
             try (Pair pair = new Pair(backend(), true, 1, DistributionMode.INVALIDATE, async, true)) {
-                List<Operation> operations = new ArrayList<>(async ? asyncOperations(true) : List.of());
+                List<Step> operations = new ArrayList<>(async ? asyncOperations(true) : List.of());
                 operations.addAll(syncOperations(true));
                 pair.run(seed, operations, true);
             }
@@ -201,6 +207,10 @@ public class CaffeineParityTest {
     @ValueSource(strings = {"sync INVALIDATE FIXED", "sync UPDATE FIXED", "async INVALIDATE FIXED",
             "async UPDATE FIXED", "sync INVALIDATE VARIABLE", "sync UPDATE VARIABLE", "async INVALIDATE VARIABLE",
             "async UPDATE VARIABLE"})
+    @Covers(operations = {Operation.REVALIDATION, Operation.APPLY_MESSAGE})
+    @Covers(operations = {Operation.READ, Operation.WRITE, Operation.ATOMIC, Operation.INVALIDATE,
+            Operation.APPLY_MESSAGE}, seams = Seam.MESSAGE, faults = Fault.REORDERED)
+    @Covers(operations = Operation.REVALIDATION, seams = Seam.FEED, faults = Fault.GAP)
     void the_policy_behaves_as_caffeines_with_the_background_work_in_between(String variant) {
         String[] parts = variant.split(" ", -1);
         boolean async = parts[0].equals("async");
@@ -208,7 +218,7 @@ public class CaffeineParityTest {
         Timing timing = Timing.valueOf(parts[2]);
         for (int seed = 0; seed < SEEDS; seed++) {
             try (Pair pair = new Pair(backend(), true, 1, mode, async, false, timing)) {
-                List<Operation> operations = new ArrayList<>(async ? asyncOperations(true) : List.of());
+                List<Step> operations = new ArrayList<>(async ? asyncOperations(true) : List.of());
                 operations.addAll(syncOperations(true));
                 pair.run(seed, operations, true);
             }
@@ -223,18 +233,18 @@ public class CaffeineParityTest {
     }
 
     // local: views, sizes, quiet reads; compared for a single instance only
-    private record Operation(String name, boolean local, Function<Random, Named> draw) {
+    private record Step(String name, boolean local, Function<Random, Named> draw) {
     }
 
     private record Named(String description, Call call) {
     }
 
-    private static Operation global(String name, Function<Random, Named> draw) {
-        return new Operation(name, false, draw);
+    private static Step global(String name, Function<Random, Named> draw) {
+        return new Step(name, false, draw);
     }
 
-    private static Operation local(String name, Function<Random, Named> draw) {
-        return new Operation(name, true, draw);
+    private static Step local(String name, Function<Random, Named> draw) {
+        return new Step(name, true, draw);
     }
 
     private static String key(Random random) {
@@ -271,8 +281,8 @@ public class CaffeineParityTest {
     // the null arguments and results are the point (both sides reject or skip them), and so are the views
     // (keySet().remove)
     @SuppressWarnings({"NullArgumentForNonNullParameter", "DataFlowIssue", "RedundantCollectionOperation"})
-    private static List<Operation> syncOperations(boolean withLocal) {
-        List<Operation> operations = new ArrayList<>(List.of(
+    private static List<Step> syncOperations(boolean withLocal) {
+        List<Step> operations = new ArrayList<>(List.of(
                 // Cache / LoadingCache
                 global("getIfPresent", random -> {
                     String key = key(random);
@@ -546,8 +556,8 @@ public class CaffeineParityTest {
 
     // the futures are returned to outcome(), which waits for them; the null results are the point, as above
     @SuppressWarnings("FutureReturnValueIgnored")
-    private static List<Operation> asyncOperations(boolean withLocal) {
-        List<Operation> operations = new ArrayList<>(List.of(
+    private static List<Step> asyncOperations(boolean withLocal) {
+        List<Step> operations = new ArrayList<>(List.of(
                 global("async.getIfPresent", random -> {
                     String key = key(random);
                     return new Named("async getIfPresent(" + key + ")", side -> side.async().getIfPresent(key));
@@ -797,9 +807,9 @@ public class CaffeineParityTest {
             }
         }
 
-        void run(int seed, List<Operation> operations, boolean compareLocal) {
+        void run(int seed, List<Step> operations, boolean compareLocal) {
             Random random = new Random(seed);
-            List<Operation> drawn = new ArrayList<>(operations);
+            List<Step> drawn = new ArrayList<>(operations);
             if (ticker != null) {
                 drawn.addAll(background());
             }
@@ -817,7 +827,7 @@ public class CaffeineParityTest {
                     // in-memory store: applied after a later call, as messages may be
                     hold = !held && backend.inMemory() != null && random.nextInt(5) == 0;
                 }
-                Operation operation = drawn.get(random.nextInt(drawn.size()));
+                Step operation = drawn.get(random.nextInt(drawn.size()));
                 Named named = operation.draw.apply(random);
                 if (named.description.equals(GAP)) {
                     // a gap waits until the instance has counted it, which a held delivery would never let happen
@@ -882,7 +892,7 @@ public class CaffeineParityTest {
 
         // the background work of the cache (the policy variants), nothing on Caffeine's side: a revalidation of every
         // copy (an invalidateAll that keeps every value, as no row is an hour old), and a gap where the store has a feed
-        private List<Operation> background() {
+        private List<Step> background() {
             return List.of(
                     global("background.revalidation", random -> new Named("[a revalidation of every copy]",
                             side -> {

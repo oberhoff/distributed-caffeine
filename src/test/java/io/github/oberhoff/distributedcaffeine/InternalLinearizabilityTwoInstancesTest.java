@@ -15,11 +15,17 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+
 /**
  * Linearizability across two instances; the hot path (a write decided on a held value, one store operation) is taken
  * where a value is held and trusted.
  *
  * @author Andreas Oberhoff
  */
+@Covers(operations = {io.github.oberhoff.distributedcaffeine.catalog.Operation.READ,
+        io.github.oberhoff.distributedcaffeine.catalog.Operation.WRITE,
+        io.github.oberhoff.distributedcaffeine.catalog.Operation.ATOMIC,
+        io.github.oberhoff.distributedcaffeine.catalog.Operation.INVALIDATE})
 public class InternalLinearizabilityTwoInstancesTest extends AbstractTwoInstanceLinearizabilityTest {
 }

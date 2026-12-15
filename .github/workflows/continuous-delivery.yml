@@ -29,7 +29,7 @@ permissions:
   contents: read
   actions: read
 
-# one release at a time, never cancelled halfway
+# one release at a time, never canceled halfway
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false

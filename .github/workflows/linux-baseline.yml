@@ -4,7 +4,7 @@ name: Linux Baseline
 # "Performance: the baseline on Linux"): the benchmarks and per-store experiments (-Dexperiments) on GitHub's runners,
 # where Docker runs on Linux itself, without the VM and port forwarding of Docker Desktop that every earlier number went
 # through. One runner per group, so that the groups do not share cores; each group runs its classes several times on
-# that runner, as neighbours on shared hardware make single runs vary: compare the medians. The runs of a group stay on
+# that runner, as neighbors on shared hardware make single runs vary: compare the medians. The runs of a group stay on
 # one runner on purpose: run on runners of their own (tried 2026-12-07), they landed on three CPU generations (AMD EPYC
 # 7763, 9V74, 9V45) and differed by up to 2x, against 1-7 % on one runner. The database and the JVM share the runner's
 # cores (4 on a public repository). Without ManyCachesExperiment (JUnit tag many-caches): it counts calls, which Linux

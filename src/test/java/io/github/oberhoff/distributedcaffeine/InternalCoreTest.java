@@ -21,6 +21,10 @@ import com.github.benmanes.caffeine.cache.CacheLoader;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Expiry;
 import com.github.benmanes.caffeine.cache.Policy;
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Change;
@@ -2192,6 +2196,10 @@ public class InternalCoreTest {
     // (found 2026-12-14 by the specification's checks in the deterministic simulation, MongoDB profile, size pruning)
     @ParameterizedTest
     @ValueSource(strings = {"put", "invalidate", "compute"})
+    @Covers(operations = {Operation.WRITE, Operation.INVALIDATE, Operation.ATOMIC}, seams = Seam.STORE_STATE,
+            faults = Fault.ROW_LOST)
+    @Covers(operations = {Operation.WRITE, Operation.INVALIDATE, Operation.ATOMIC}, seams = Seam.CLOCK,
+            faults = Fault.INSTANCE_CLOCK_AHEAD)
     void an_own_write_below_a_copy_from_a_clock_ahead_still_replaces_it(String write) {
         Assumptions.assumeTrue(backend.inMemory() != null, "loses a row of the in-memory store");
         InMemoryDatabase database = new InMemoryDatabase(StoreProfile.MONGODB);
@@ -2229,6 +2237,8 @@ public class InternalCoreTest {
     // (found 2026-12-15 by the specification's convergence check in the deterministic simulation, MongoDB profile with
     // size pruning, seed 13)
     @Test
+    @Covers(operations = Operation.APPLY_MESSAGE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
+    @Covers(operations = Operation.APPLY_MESSAGE, seams = Seam.STORE_STATE, faults = Fault.ROW_LOST)
     void a_copy_a_message_below_it_announced_as_changed_is_not_kept_when_its_check_fails() {
         Assumptions.assumeTrue(backend.inMemory() != null, "loses a row of the in-memory store");
         InMemoryDatabase database = new InMemoryDatabase(StoreProfile.MONGODB);
@@ -2304,6 +2314,7 @@ public class InternalCoreTest {
     // message, which plain Caffeine refreshes only on a read (found 2026-12-14 by the review of the paths running
     // under Caffeine's lock: Caffeine's map lookup refreshes, and the reloader then ran under the core's own locks)
     @Test
+    @Covers(operations = {Operation.REFRESH, Operation.APPLY_MESSAGE, Operation.WRITE})
     void the_cores_own_lookups_start_no_refresh() {
         AtomicInteger loads = new AtomicInteger();
         AtomicInteger reloads = new AtomicInteger();
@@ -2345,6 +2356,7 @@ public class InternalCoreTest {
     // a value whose removal had arrived during the refresh's second read)
     @ParameterizedTest
     @CsvSource({"false, INVALIDATE", "true, INVALIDATE", "false, UPDATE", "true, UPDATE"})
+    @Covers(operations = Operation.REFRESH)
     void a_refresh_reading_again_after_a_conflict_keeps_nothing_invalidated_during_that_read(boolean held,
                                                                                          DistributionMode mode)
             throws Exception {

@@ -22,12 +22,12 @@ import java.util.Locale;
 import static java.util.Objects.requireNonNull;
 
 /**
- * How the in-memory store behaves, one parameter per behaviour found in a real store (VISION.md, "In-memory store
+ * How the in-memory store behaves, one parameter per behavior found in a real store (VISION.md, "In-memory store
  * profiles"), so that the core is tested against every kind of store in seconds. The whole in-memory suite runs under
  * the profile named by the system property {@code inmemory.profile} ({@link #ofProperty}); a test needing a particular
- * behaviour passes its profile to the database ({@link #with}).
+ * behavior passes its profile to the database ({@link #with}).
  * <p>
- * A behaviour that is a property (how versions are chosen, how reads see the rows) is applied always; one that is an
+ * A behavior that is a property (how versions are chosen, how reads see the rows) is applied always; one that is an
  * event (a failover, an eviction, a lost message) is a fault the tests trigger on the database, and the profile says
  * only whether the store can produce it, so that the randomized tests inject it where it belongs.
  *

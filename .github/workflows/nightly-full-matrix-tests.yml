@@ -454,7 +454,7 @@ jobs:
         # class names ($Mongo_4_*) as variables and every group runs the whole test class
         run: mvn -B -DskipErrorProne test '-Dtest=${{ matrix.tests }}' ${{ matrix.flags }}
       - name: Report failed tests
-        # a job that reaches its timeout counts as cancelled, not failed
+        # a job that reaches its timeout counts as canceled, not failed
         if: failure() || cancelled()
         uses: ./.github/workflows/common/report-failed-tests
         with:

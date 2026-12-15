@@ -17,6 +17,10 @@ package io.github.oberhoff.distributedcaffeine;
 
 import com.github.benmanes.caffeine.cache.AsyncCacheLoader;
 import io.github.oberhoff.distributedcaffeine.InternalCoreTest.DelegatingStore;
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
@@ -192,6 +196,7 @@ class InternalAsyncTest {
     // the core: they ran in the thread completing the loader's future, Caffeine's common pool by default, blocking it
     // on the store (found 2026-12-14 by the review of the paths running in the caller or under Caffeine's lock)
     @Test
+    @Covers(operations = {Operation.ASYNC, Operation.REFRESH})
     void a_refresh_writes_on_the_store_executor_not_on_the_loaders_thread() throws Exception {
         List<String> writers = new java.util.concurrent.CopyOnWriteArrayList<>();
         ExecutorService loaderThread = Executors.newSingleThreadExecutor(task -> new Thread(task, "the loader's"));
@@ -222,6 +227,7 @@ class InternalAsyncTest {
     // L1 never completed: every reader of the key waited for good (found 2026-12-14 by the review of the paths running
     // in the caller or under Caffeine's lock). They hop as every task of the core goes there, on a thread of its own
     @Test
+    @Covers(operations = Operation.ASYNC, seams = Seam.EXECUTOR_HOP, faults = Fault.REFUSED)
     void a_load_whose_store_executor_was_shut_down_meanwhile_still_completes() throws Exception {
         ExecutorService storeExecutor = Executors.newSingleThreadExecutor();
         CompletableFuture<String> source = new CompletableFuture<>();

@@ -92,7 +92,7 @@ final class SimulatedEnvironment implements InternalEnvironment {
      *
      * @return the simulation
      */
-    @SuppressWarnings("FutureReturnValueIgnored") // a delivery is never cancelled
+    @SuppressWarnings("FutureReturnValueIgnored") // a delivery is never canceled
     InMemoryDatabase.Simulation forDatabase() {
         return new InMemoryDatabase.Simulation() {
             @Override
@@ -144,13 +144,13 @@ final class SimulatedEnvironment implements InternalEnvironment {
         }
     }
 
-    // a task due at a time; cancelled, it does not run
+    // a task due at a time; canceled, it does not run
     private final class Task implements ScheduledFuture<Void> {
 
         private final Runnable task;
         private final long at;
         private final long order;
-        private volatile boolean cancelled;
+        private volatile boolean canceled;
         private volatile boolean done;
 
         Task(Runnable task, long at, long order) {
@@ -160,7 +160,7 @@ final class SimulatedEnvironment implements InternalEnvironment {
         }
 
         void run() {
-            if (!cancelled) {
+            if (!canceled) {
                 try {
                     task.run();
                 } finally {
@@ -182,7 +182,7 @@ final class SimulatedEnvironment implements InternalEnvironment {
 
         @Override
         public boolean cancel(boolean mayInterruptIfRunning) {
-            cancelled = true;
+            canceled = true;
             synchronized (SimulatedEnvironment.this) {
                 due.remove(this);
             }
@@ -191,12 +191,12 @@ final class SimulatedEnvironment implements InternalEnvironment {
 
         @Override
         public boolean isCancelled() {
-            return cancelled;
+            return canceled;
         }
 
         @Override
         public boolean isDone() {
-            return done || cancelled;
+            return done || canceled;
         }
 
         @Override

@@ -46,7 +46,7 @@ class GitHub:
             return data if raw else json.loads(data)
         args = ["gh", "api", path.replace("{repo}", self.repo)]
         if path.endswith("/logs"):
-            args.append("--allow-escape-sequences")  # logs carry colour codes, stripped below
+            args.append("--allow-escape-sequences")  # logs carry color codes, stripped below
         for attempt in range(6):
             p = subprocess.run(args, capture_output=True, text=True, errors="replace")
             if p.returncode == 0:

@@ -40,7 +40,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 /**
- * Two writable primaries (VISION.md, "Fault catalogue"): a network split cuts the primary off from its replica and
+ * Two writable primaries (VISION.md, "Fault catalog"): a network split cuts the primary off from its replica and
  * Sentinel, which make the replica the primary, while clients still reach both. On a topology of its own per test, as a
  * split leaves Sentinel with stale entries. Not for a cluster: a primary without the majority of the others stops
  * taking calls after the node timeout, so no two last there.

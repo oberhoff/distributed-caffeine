@@ -243,7 +243,7 @@ class InternalSimulationTest {
     }
 
     // two writable primaries (VISION.md, "Open work", Robustness, the heartbeat's exact versions): the holder's
-    // commands reach the one the writer shares, its reader the other, modelled by what reaches it there: none of this
+    // commands reach the one the writer shares, its reader the other, modeled by what reaches it there: none of this
     // side's writes, only the beats of the instances there, at larger versions than this side's. And a peer's beat
     // stored ahead before each of the holder's, so that every first beat is refused: it is sent once more above the
     // stored one, which it must not count on (it may be the other side's). Within the heartbeat's two intervals the holder

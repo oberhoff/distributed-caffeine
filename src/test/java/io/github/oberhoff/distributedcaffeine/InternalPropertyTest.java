@@ -16,6 +16,11 @@
 package io.github.oberhoff.distributedcaffeine;
 
 import com.github.benmanes.caffeine.cache.CacheLoader;
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Guarantee;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Change;
@@ -89,7 +94,7 @@ import static org.assertj.core.api.Assertions.fail;
  * The central property test (see the lessons checklist in VISION.md): several instances, writers and loaders running
  * concurrently, latency in every store call, delivery faults, checked phase by phase against three oracles.
  * <p>
- * The <b>source</b> is modelled: a map of the current value per key. Writers change the source and then the cache,
+ * The <b>source</b> is modeled: a map of the current value per key. Writers change the source and then the cache,
  * one writer per key at a time (a lock per key, as an application serializes its writes to one record); loaders read
  * the source. Values are unique tokens, so a stale one is recognizable.
  * <ul>
@@ -219,13 +224,13 @@ public class InternalPropertyTest {
     private final Map<String, Long> skews = new ConcurrentHashMap<>();
     // the deterministic mode's split (VISION.md, "Open work", Robustness, the heartbeat's exact versions): two writable
     // primaries, the plain instance's commands on the one all instances share, its reader on another. The other one is
-    // modelled by what reaches the reader: no write of the own side, only the beats of the instances there, at larger
+    // modeled by what reaches the reader: no write of the own side, only the beats of the instances there, at larger
     // versions than this side's (each beat here seen one version later). Held for three heartbeat intervals, with
     // jitter longer than two, after the phase's operations, then ended without a gap, as when the old primary steps
     // down and the reader is moved: the instance must have noticed the silence by then, or what it missed stays
     private volatile boolean split;
     private Random splits = new Random(0);
-    // the deterministic mode's failover (VISION.md, "Fault catalogue"): the writes of the last milliseconds lost, on a
+    // the deterministic mode's failover (VISION.md, "Fault catalog"): the writes of the last milliseconds lost, on a
     // store assigning versions of its own also its sequence set back, so that later writes, an invalidateAll among
     // them, draw versions at or below the lost ones, which the instances heard. What the store lost is taken as lost:
     // the source follows the store (as for reuseVersion), and the oracles ask the instances to agree with it
@@ -368,6 +373,19 @@ public class InternalPropertyTest {
     // default, no injected gap had a feed to interrupt, and a gap not revalidating went unnoticed)
     @ParameterizedTest(name = "{0}, seed {1}")
     @MethodSource("profilesAndSeeds")
+    // what the simulation injects (InMemoryBackend#fault, failover, reuseVersion, split, the instances' skewed clocks)
+    // while every operation runs; a cell exists only where its fault happens at its seam, so one declaration serves
+    @Covers(sampled = true, operations = {Operation.READ, Operation.LOAD, Operation.BULK_LOAD, Operation.REFRESH,
+            Operation.WRITE, Operation.ATOMIC, Operation.INVALIDATE, Operation.INVALIDATE_ALL, Operation.REFILL,
+            Operation.ASYNC, Operation.APPLY_MESSAGE, Operation.REVALIDATION, Operation.HEARTBEAT, Operation.RESUME,
+            Operation.POLL})
+    @Covers(sampled = true, operations = {Operation.READ, Operation.LOAD, Operation.BULK_LOAD, Operation.REFRESH,
+            Operation.WRITE, Operation.ATOMIC, Operation.INVALIDATE, Operation.INVALIDATE_ALL, Operation.REFILL,
+            Operation.ASYNC, Operation.APPLY_MESSAGE, Operation.REVALIDATION, Operation.HEARTBEAT, Operation.RESUME,
+            Operation.POLL}, seams = {Seam.MESSAGE, Seam.FEED, Seam.STORE_CALL, Seam.STORE_STATE, Seam.CLOCK},
+            faults = {Fault.DUPLICATED, Fault.REORDERED, Fault.GAP, Fault.LOSS, Fault.FAILS, Fault.OUTCOME_UNKNOWN,
+            Fault.FAILOVER_LOSING_WRITES, Fault.VERSION_REUSED, Fault.SPLIT, Fault.STORE_CLOCK_BEHIND,
+            Fault.INSTANCE_CLOCK_AHEAD})
     void deterministically_the_store_stays_fresh_and_every_instance_converges_on_it(String profile, long seed)
             throws Exception {
         assertThat(runDeterministically(seed, StoreProfile.of(profile))).as("phases checked").isEqualTo(PHASES);
@@ -375,6 +393,10 @@ public class InternalPropertyTest {
 
     @ParameterizedTest(name = "{0}, seed {1}")
     @MethodSource("profilesAndSeeds")
+    @Covers(sampled = true, operations = {Operation.READ, Operation.LOAD, Operation.WRITE, Operation.ATOMIC,
+            Operation.INVALIDATE, Operation.APPLY_MESSAGE, Operation.MAINTENANCE}, seams = Seam.STORE_STATE,
+            faults = Fault.ROW_LOST)
+    @Covers(sampled = true, operations = Operation.MAINTENANCE)
     void deterministically_with_size_pruning_while_the_instances_work_too(String profile, long seed) throws Exception {
         pruning = true;
         assertThat(runDeterministically(seed, StoreProfile.of(profile))).as("phases checked").isEqualTo(PHASES);
@@ -391,6 +413,10 @@ public class InternalPropertyTest {
 
     @ParameterizedTest(name = "{0}, seed {1}")
     @MethodSource("profilesAndSeeds")
+    @Covers(sampled = true, operations = {Operation.READ, Operation.LOAD, Operation.WRITE, Operation.ATOMIC,
+            Operation.INVALIDATE, Operation.APPLY_MESSAGE, Operation.MAINTENANCE}, seams = Seam.STORE_STATE,
+            faults = Fault.ROW_LOST)
+    @Covers(sampled = true, operations = Operation.MAINTENANCE)
     void deterministically_with_a_maximum_age_per_entry_while_the_instances_work_too(String profile, long seed)
             throws Exception {
         expiring = true;
@@ -410,6 +436,11 @@ public class InternalPropertyTest {
 
     @ParameterizedTest(name = "{0}, seed {1}")
     @MethodSource("profilesAndSeeds")
+    @Covers(sampled = true, operations = {Operation.READ, Operation.LOAD, Operation.WRITE, Operation.ATOMIC,
+            Operation.INVALIDATE, Operation.APPLY_MESSAGE, Operation.MAINTENANCE}, seams = Seam.STORE_STATE,
+            faults = Fault.ROW_LOST)
+    @Covers(sampled = true, operations = Operation.MAINTENANCE)
+    @Covers(sampled = true, operations = Operation.RENEWAL)
     void deterministically_with_an_expiry_renewed_by_reads_while_the_instances_work_too(String profile, long seed)
             throws Exception {
         expiring = true;
@@ -421,6 +452,8 @@ public class InternalPropertyTest {
 
     @ParameterizedTest(name = "{0}, seed {1}")
     @MethodSource("profilesAndSeeds")
+    @Covers(sampled = true, operations = Operation.START_WITHOUT_STORE)
+    @Covers(sampled = true, operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void deterministically_with_an_instance_restarted_while_it_cannot_reach_the_store(String profile, long seed)
             throws Exception {
         restarting = true;
@@ -901,7 +934,7 @@ public class InternalPropertyTest {
     }
 
     // the simulation's store executor: the task run at once or deferred by up to 2 ms, from the seed (see build)
-    @SuppressWarnings("FutureReturnValueIgnored") // a deferred task is never cancelled
+    @SuppressWarnings("FutureReturnValueIgnored") // a deferred task is never canceled
     private static void atOnceOrLater(SimulatedEnvironment simulated, Runnable task) {
         if (simulated.random(10) < 3) {
             task.run();
@@ -1018,14 +1051,16 @@ public class InternalPropertyTest {
     private void decidedOn(DistributedLoadingCache<String, String> cache, String k, String method,
                            @Nullable String decided, boolean firstAttempt) {
         Truth recorded = truth;
-        if (recorded == null || !firstAttempt || decided == null || split) {
+        if (recorded == null || decided == null || (!firstAttempt && Fault.OUTCOME_UNKNOWN.relaxes(
+                Guarantee.ATOMIC_DECISION)) || (split && Fault.SPLIT.relaxes(Guarantee.ATOMIC_DECISION))) {
             return;
         }
         InternalCore<String, String> core = ((InternalDistributedLoadingCache<String, String>) cache).core;
         String hash = core.hashOf(k);
         Truth.Commit own = recorded.lastChange("cache", hash);
         Truth.Commit before = own == null ? null : recorded.before("cache", hash, own);
-        if (before != null && recorded.versionReused("cache", hash, before)) {
+        if (before != null && recorded.versionReused("cache", hash, before)
+                && Fault.VERSION_REUSED.relaxes(Guarantee.ATOMIC_DECISION)) {
             return; // decided on a copy at a version the store gave other content since (part 6)
         }
         if (before == null || before.state() != State.VALUE
@@ -1095,7 +1130,7 @@ public class InternalPropertyTest {
     // on the other primary is lost at its end without a gap, which the specification allows that fault only (part 6)
     private void relaxHistories(boolean on) {
         synchronized (histories) {
-            histories.values().forEach(history -> history.relax(on));
+            histories.values().forEach(history -> history.lasting(on ? Fault.SPLIT : null));
         }
     }
 
@@ -1103,7 +1138,7 @@ public class InternalPropertyTest {
         synchronized (histories) {
             return histories.computeIfAbsent(core, ignored -> {
                 InstanceHistory history = new InstanceHistory("instance " + histories.size());
-                history.relax(split);
+                history.lasting(split ? Fault.SPLIT : null);
                 return history;
             });
         }
@@ -1302,7 +1337,8 @@ public class InternalPropertyTest {
         // one a load racing an invalidateAll left behind (allowed by freshness as well)
         List<String> keys = java.util.stream.IntStream.range(0, KEYS).mapToObj(InternalPropertyTest::key).toList();
         violations.addAll(AtRest.divergences(atRest, inStores, keys, (k, answer, inStore) -> pruning
-                && inStore == null && answer != null && (answer.equals(source.get(k))
+                && Fault.ROW_LOST.relaxes(Guarantee.CONVERGENCE) && inStore == null && answer != null
+                && (answer.equals(source.get(k))
                 || beforeInvalidateAll.getOrDefault(k, Set.of()).contains(answer))));
         if (!violations.isEmpty()) {
             Matcher found = Pattern.compile(" for (k[0-9]+)").matcher(violations.get(0));

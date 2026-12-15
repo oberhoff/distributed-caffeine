@@ -15,6 +15,7 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
 import org.jetbrains.lincheck.datastructures.Operation;
 
 /**
@@ -22,6 +23,9 @@ import org.jetbrains.lincheck.datastructures.Operation;
  *
  * @author Andreas Oberhoff
  */
+@Covers(operations = {io.github.oberhoff.distributedcaffeine.catalog.Operation.INVALIDATE_ALL,
+        io.github.oberhoff.distributedcaffeine.catalog.Operation.ATOMIC,
+        io.github.oberhoff.distributedcaffeine.catalog.Operation.LOAD})
 public class InternalLinearizabilityInvalidateAllTest extends AbstractLinearizabilityTest {
 
     @Override
