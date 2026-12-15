@@ -15,6 +15,10 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
@@ -93,6 +97,7 @@ class InternalReachabilityTest {
     }
 
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.SLOWER_THAN_WINDOW)
     void a_creation_that_waited_for_no_answer_makes_the_next_ones_through_the_client_fail_at_once() {
         failsAsNotReached(silent(), "not answered");
         environment.advance(Duration.ofSeconds(9));
@@ -103,6 +108,7 @@ class InternalReachabilityTest {
     }
 
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.SLOWER_THAN_WINDOW)
     void the_store_is_asked_again_after_one_operation_timeout() {
         failsAsNotReached(silent(), "not answered");
         environment.advance(TIMEOUT);
@@ -114,6 +120,7 @@ class InternalReachabilityTest {
 
     // a refused connection or an unknown host costs nothing to ask again, and a restarting store may be back
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_creation_failing_fast_is_not_remembered() {
         failsAsNotReached(adapter(client, Duration.ofMillis(999), Outcome.NOT_REACHED), "not answered");
 
@@ -123,6 +130,7 @@ class InternalReachabilityTest {
 
     // the store answered, so it is reached: the next creation asks it
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_failure_the_store_answered_is_not_remembered() {
         assertThatThrownBy(() -> create(adapter(client, TIMEOUT, Outcome.REFUSED))).hasMessage("refused");
 
@@ -131,6 +139,7 @@ class InternalReachabilityTest {
     }
 
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE)
     void other_clients_and_adapters_without_one_are_not_affected() {
         failsAsNotReached(silent(), "not answered");
 

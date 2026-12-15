@@ -15,7 +15,10 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
-import io.github.oberhoff.distributedcaffeine.InternalStoreGuard.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
@@ -67,13 +70,13 @@ class InternalRetryTest {
     private final InMemoryDatabase database = new InMemoryDatabase();
     private final List<AutoCloseable> closeables = new ArrayList<>();
     // what the next write calls do: fail before applying, or apply and fail afterwards
-    private final Deque<Fault> faults = new ArrayDeque<>();
+    private final Deque<InjectedFault> faults = new ArrayDeque<>();
     private final AtomicInteger puts = new AtomicInteger();
     private final AtomicInteger conditionalWrites = new AtomicInteger();
 
-    private record Fault(RuntimeException failure, boolean applied, Runnable meanwhile) {
+    private record InjectedFault(RuntimeException failure, boolean applied, Runnable meanwhile) {
 
-        Fault(RuntimeException failure, boolean applied) {
+        InjectedFault(RuntimeException failure, boolean applied) {
             this(failure, applied, () -> {
             });
         }
@@ -88,7 +91,7 @@ class InternalRetryTest {
 
     @SuppressWarnings("ReturnValueIgnored") // an applied write's result is dropped: the failure is reported anyway
     private <T> T faulty(Supplier<T> write) {
-        Fault fault = faults.poll();
+        InjectedFault fault = faults.poll();
         if (fault == null) {
             return write.get();
         }
@@ -144,58 +147,67 @@ class InternalRetryTest {
     }
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.WRITE}, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_retryable_failure_is_tried_again_up_to_three_times() {
         AtomicInteger calls = new AtomicInteger();
-        assertThat(GUARD.retrying(failing(calls, rejected, rejected), Operation.PUT)).isEqualTo("done");
+        assertThat(GUARD.retrying(failing(calls, rejected, rejected), InternalStoreGuard.Operation.PUT))
+                .isEqualTo("done");
         assertThat(calls).hasValue(3);
 
         AtomicInteger exhausted = new AtomicInteger();
         assertThatThrownBy(() -> GUARD.retrying(failing(exhausted, rejected, rejected, rejected),
-                Operation.WRITE)).isInstanceOfSatisfying(StoreException.class,
+                InternalStoreGuard.Operation.WRITE)).isInstanceOfSatisfying(StoreException.class,
                         e -> assertThat(e.isOutcomeUnknown()).isFalse())
                 .hasMessageContaining("after 3 attempts");
         assertThat(exhausted).hasValue(3);
     }
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.WRITE}, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_failure_that_is_not_retryable_is_not_tried_again() {
         AtomicInteger calls = new AtomicInteger();
-        assertThatThrownBy(() -> GUARD.retrying(failing(calls, failed), Operation.READ)).isSameAs(failed);
+        assertThatThrownBy(() -> GUARD.retrying(failing(calls, failed), InternalStoreGuard.Operation.READ))
+                .isSameAs(failed);
         assertThat(calls).hasValue(1);
     }
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.WRITE, Operation.ATOMIC}, seams = Seam.STORE_CALL,
+            faults = Fault.OUTCOME_UNKNOWN)
     void an_unknown_outcome_ends_a_put_but_not_a_write_that_may_be_repeated_or_a_read() {
         AtomicInteger put = new AtomicInteger();
-        assertThatThrownBy(() -> GUARD.retrying(failing(put, broken), Operation.PUT)).isSameAs(broken);
+        assertThatThrownBy(() -> GUARD.retrying(failing(put, broken), InternalStoreGuard.Operation.PUT))
+                .isSameAs(broken);
         assertThat(put).hasValue(1);
 
         AtomicInteger write = new AtomicInteger();
-        assertThat(GUARD.retrying(failing(write, broken), Operation.WRITE)).isEqualTo("done");
+        assertThat(GUARD.retrying(failing(write, broken), InternalStoreGuard.Operation.WRITE)).isEqualTo("done");
         assertThat(write).hasValue(2);
 
         AtomicInteger read = new AtomicInteger();
-        assertThat(GUARD.retrying(failing(read, broken), Operation.READ)).isEqualTo("done");
+        assertThat(GUARD.retrying(failing(read, broken), InternalStoreGuard.Operation.READ)).isEqualTo("done");
         assertThat(read).hasValue(2);
     }
 
     @Test
+    @Covers(operations = Operation.WRITE, seams = Seam.STORE_CALL, faults = Fault.OUTCOME_UNKNOWN)
     void a_write_whose_outcome_was_unknown_in_one_attempt_stays_unknown() {
         AtomicInteger calls = new AtomicInteger();
-        assertThatThrownBy(() -> GUARD.retrying(failing(calls, broken, failed), Operation.WRITE))
+        assertThatThrownBy(() -> GUARD.retrying(failing(calls, broken, failed), InternalStoreGuard.Operation.WRITE))
                 .isInstanceOfSatisfying(StoreException.class, e -> assertThat(e.isOutcomeUnknown()).isTrue())
                 .hasMessageContaining("after 2 attempts");
 
         AtomicInteger read = new AtomicInteger();
-        assertThatThrownBy(() -> GUARD.retrying(failing(read, broken, failed), Operation.READ))
+        assertThatThrownBy(() -> GUARD.retrying(failing(read, broken, failed), InternalStoreGuard.Operation.READ))
                 .isInstanceOfSatisfying(StoreException.class, e -> assertThat(e.isOutcomeUnknown()).isFalse());
     }
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.WRITE}, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void anything_else_a_store_throws_is_a_store_failure_that_is_not_retried() {
         IllegalStateException bug = new IllegalStateException("a driver failing unexpectedly");
         AtomicInteger write = new AtomicInteger();
-        assertThatThrownBy(() -> GUARD.retrying(failing(write, bug), Operation.WRITE))
+        assertThatThrownBy(() -> GUARD.retrying(failing(write, bug), InternalStoreGuard.Operation.WRITE))
                 .isInstanceOfSatisfying(StoreException.class, e -> {
                     assertThat(e.isOutcomeUnknown()).as("a write may have been applied").isTrue();
                     assertThat(e.isRetryable()).isFalse();
@@ -204,7 +216,7 @@ class InternalRetryTest {
         assertThat(write).hasValue(1);
 
         AtomicInteger read = new AtomicInteger();
-        assertThatThrownBy(() -> GUARD.retrying(failing(read, bug), Operation.READ))
+        assertThatThrownBy(() -> GUARD.retrying(failing(read, bug), InternalStoreGuard.Operation.READ))
                 .isInstanceOfSatisfying(StoreException.class, e -> assertThat(e.isOutcomeUnknown()).isFalse());
     }
 
@@ -212,6 +224,7 @@ class InternalRetryTest {
     // applied in part, so the keys are dropped here. Taken as not applied, this instance kept serving its old copy of
     // the key applied, without distribution until that copy expired
     @Test
+    @Covers(operations = Operation.WRITE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_putAll_failing_after_a_part_of_it_was_applied_drops_its_keys() {
         AtomicInteger step = new AtomicInteger();
         Adapter<String, String> adapter = settings -> new InternalCoreTest.DelegatingStore(
@@ -257,10 +270,11 @@ class InternalRetryTest {
     // through a cache
 
     @Test
+    @Covers(operations = Operation.WRITE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_put_rejected_twice_is_written_by_the_third_attempt_and_counted_once() {
         DistributedCache<String, String> cache = cache();
-        faults.add(new Fault(rejected, false));
-        faults.add(new Fault(rejected, false));
+        faults.add(new InjectedFault(rejected, false));
+        faults.add(new InjectedFault(rejected, false));
 
         cache.put("k", "v");
 
@@ -270,9 +284,10 @@ class InternalRetryTest {
     }
 
     @Test
+    @Covers(operations = Operation.WRITE, seams = Seam.STORE_CALL, faults = Fault.OUTCOME_UNKNOWN)
     void a_put_whose_outcome_is_unknown_is_not_repeated_and_the_caller_is_told() {
         DistributedCache<String, String> cache = cache();
-        faults.add(new Fault(broken, true));
+        faults.add(new InjectedFault(broken, true));
 
         assertThatThrownBy(() -> cache.put("k", "v"))
                 .isInstanceOfSatisfying(StoreException.class, e -> assertThat(e.isOutcomeUnknown()).isTrue());
@@ -284,9 +299,11 @@ class InternalRetryTest {
     }
 
     @Test
+    @Covers(operations = Operation.LOAD, seams = Seam.STORE_CALL, faults = Fault.OUTCOME_UNKNOWN)
     void a_conditional_write_of_a_load_whose_outcome_is_unknown_is_repeated_and_returns_its_value() {
         DistributedCache<String, String> cache = cache();
-        faults.add(new Fault(broken, true)); // applied, then broken: the repetition conflicts with its own write
+        // applied, then broken: the repetition conflicts with its own write
+        faults.add(new InjectedFault(broken, true));
 
         // deciding again on its own row returns the value it wrote
         assertThat(cache.get("k", k -> "v")).isEqualTo("v");
@@ -302,9 +319,10 @@ class InternalRetryTest {
     // deciding again on its own result would apply the remapping twice
 
     @Test
+    @Covers(operations = Operation.ATOMIC, seams = Seam.STORE_CALL, faults = Fault.OUTCOME_UNKNOWN)
     void a_put_if_absent_whose_answer_was_lost_finds_its_own_row_and_reports_it_absent() {
         DistributedCache<String, String> cache = cache(proposing());
-        faults.add(new Fault(broken, true)); // applied, then broken
+        faults.add(new InjectedFault(broken, true)); // applied, then broken
 
         assertThat(cache.asMap().putIfAbsent("k", "v")).isNull();
 
@@ -314,10 +332,11 @@ class InternalRetryTest {
     }
 
     @Test
+    @Covers(operations = Operation.ATOMIC, seams = Seam.STORE_CALL, faults = Fault.OUTCOME_UNKNOWN)
     void a_merge_whose_answer_was_lost_finds_its_own_row_and_is_applied_once() {
         DistributedCache<String, String> cache = cache(proposing());
         cache.put("k", "1");
-        faults.add(new Fault(broken, true)); // applied, then broken
+        faults.add(new InjectedFault(broken, true)); // applied, then broken
 
         assertThat(cache.asMap().merge("k", "1", InternalRetryTest::sum)).isEqualTo("2");
 
@@ -327,10 +346,11 @@ class InternalRetryTest {
     }
 
     @Test
+    @Covers(operations = Operation.ATOMIC, seams = Seam.STORE_CALL, faults = Fault.OUTCOME_UNKNOWN)
     void a_remove_whose_answer_was_lost_finds_its_own_tombstone() {
         DistributedCache<String, String> cache = cache(proposing());
         cache.put("k", "v");
-        faults.add(new Fault(broken, true)); // applied, then broken
+        faults.add(new InjectedFault(broken, true)); // applied, then broken
 
         assertThat(cache.asMap().remove("k", "v")).isTrue();
 
@@ -339,10 +359,11 @@ class InternalRetryTest {
     }
 
     @Test
+    @Covers(operations = Operation.ATOMIC, seams = Seam.STORE_CALL, faults = Fault.OUTCOME_UNKNOWN)
     void a_merge_whose_lost_write_did_not_land_is_applied_by_the_repetition() {
         DistributedCache<String, String> cache = cache();
         cache.put("k", "1");
-        faults.add(new Fault(broken, false)); // broken before applying
+        faults.add(new InjectedFault(broken, false)); // broken before applying
 
         assertThat(cache.asMap().merge("k", "1", InternalRetryTest::sum)).isEqualTo("2");
 
@@ -351,10 +372,12 @@ class InternalRetryTest {
     }
 
     @Test
+    @Covers(operations = Operation.ATOMIC, seams = Seam.STORE_CALL, faults = Fault.OUTCOME_UNKNOWN)
     void a_merge_whose_answer_was_lost_on_a_store_assigning_its_own_versions_is_not_applied_twice() {
         DistributedCache<String, String> cache = cache(new InMemoryDatabase(StoreProfile.POSTGRESQL));
         cache.put("k", "1");
-        faults.add(new Fault(broken, true)); // applied at the store's version, then broken: the row cannot be told
+        // applied at the store's version, then broken: the row cannot be told
+        faults.add(new InjectedFault(broken, true));
 
         assertThatThrownBy(() -> cache.asMap().merge("k", "1", InternalRetryTest::sum))
                 .isInstanceOfSatisfying(StoreException.class, e -> assertThat(e.isOutcomeUnknown()).isTrue());
@@ -367,12 +390,13 @@ class InternalRetryTest {
     }
 
     @Test
+    @Covers(operations = Operation.ATOMIC, seams = Seam.STORE_CALL, faults = Fault.OUTCOME_UNKNOWN)
     void a_compute_whose_lost_write_did_not_land_but_raced_another_write_is_not_decided_again() {
         DistributedCache<String, String> cache = cache();
         DistributedCache<String, String> other = cache();
         cache.put("k", "a");
         // broken before applying, another instance writing meanwhile: the repetition is refused by a row not its own
-        faults.add(new Fault(broken, false, () -> other.put("k", "x")));
+        faults.add(new InjectedFault(broken, false, () -> other.put("k", "x")));
 
         assertThatThrownBy(() -> cache.asMap().compute("k", (k, v) -> v + "b"))
                 .isInstanceOfSatisfying(StoreException.class, e -> assertThat(e.isOutcomeUnknown()).isTrue());
@@ -382,10 +406,11 @@ class InternalRetryTest {
     }
 
     @Test
+    @Covers(operations = Operation.ATOMIC, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_compute_rejected_before_applying_is_repeated() {
         DistributedCache<String, String> cache = cache();
         cache.put("k", "a");
-        faults.add(new Fault(rejected, false));
+        faults.add(new InjectedFault(rejected, false));
 
         assertThat(cache.asMap().compute("k", (k, v) -> v + "b")).isEqualTo("ab");
 

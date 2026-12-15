@@ -15,6 +15,7 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
 import java.time.Duration;
 
 /**
@@ -25,6 +26,11 @@ import java.time.Duration;
  *
  * @author Andreas Oberhoff
  */
+@Covers(operations = {io.github.oberhoff.distributedcaffeine.catalog.Operation.READ,
+        io.github.oberhoff.distributedcaffeine.catalog.Operation.WRITE,
+        io.github.oberhoff.distributedcaffeine.catalog.Operation.ATOMIC,
+        io.github.oberhoff.distributedcaffeine.catalog.Operation.INVALIDATE,
+        io.github.oberhoff.distributedcaffeine.catalog.Operation.RENEWAL})
 public class InternalLinearizabilityDistributedExpiryTest extends AbstractTwoInstanceLinearizabilityTest {
 
     public InternalLinearizabilityDistributedExpiryTest() {

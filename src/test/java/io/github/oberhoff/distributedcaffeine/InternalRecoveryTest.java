@@ -15,6 +15,10 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.JacksonSerializer;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
@@ -160,6 +164,7 @@ public class InternalRecoveryTest {
     // kept by the check against the store (its version and value, InternalCore#stillStored) and trusted again: no
     // further store call for it
     @Test
+    @Covers(operations = {Operation.READ, Operation.REVALIDATION}, seams = Seam.FEED, faults = Fault.GAP)
     void after_a_gap_an_unchanged_held_value_is_kept_and_trusted_again() {
         backend.requireFeed();
         DistributedCache<String, String> cache = holder();
@@ -182,6 +187,7 @@ public class InternalRecoveryTest {
     // spacing, key order), here a space ahead of every value read besides: the check compares in the serializer's form
     // too, so that an unchanged copy is kept rather than dropped and loaded again after every gap
     @Test
+    @Covers(operations = Operation.REVALIDATION, seams = Seam.FEED, faults = Fault.GAP)
     void after_a_gap_an_unchanged_json_value_the_store_returns_in_another_form_is_kept() {
         backend.requireFeed();
         Adapter<String, Item> adapter = settings -> new InternalCoreTest.DelegatingStore(backend.open(settings)) {
@@ -231,6 +237,7 @@ public class InternalRecoveryTest {
     }
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.HEARTBEAT}, seams = Seam.FEED, faults = Fault.LOSS)
     void a_silent_feed_is_noticed_by_the_heartbeat_and_nothing_held_is_trusted_until_it_delivers_again() {
         backend.requireFeed();
         // the in-memory store's faults: skipped on a real database before anything is set up
@@ -268,6 +275,7 @@ public class InternalRecoveryTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ, seams = Seam.FEED, faults = Fault.GAP)
     void after_a_gap_a_change_whose_message_was_lost_is_found_on_read() {
         // the in-memory store's faults: skipped on a real database before anything is set up
         InMemoryDatabase faults = backend.faults();
@@ -285,6 +293,7 @@ public class InternalRecoveryTest {
     }
 
     @Test
+    @Covers(operations = Operation.REVALIDATION, seams = Seam.FEED, faults = Fault.GAP)
     void after_a_gap_the_background_pass_drops_what_changed_without_any_read() {
         // the in-memory store's faults: skipped on a real database before anything is set up
         InMemoryDatabase faults = backend.faults();
@@ -313,6 +322,7 @@ public class InternalRecoveryTest {
     }
 
     @Test
+    @Covers(operations = Operation.REVALIDATION, seams = Seam.FEED, faults = Fault.GAP)
     void after_a_gap_the_background_pass_in_update_mode_replaces_what_changed_by_what_it_read() {
         InMemoryDatabase faults = backend.faults();
         DistributedCache<String, String> cache = track(counted(LONG, 1_000, LONG)
@@ -348,6 +358,7 @@ public class InternalRecoveryTest {
     }
 
     @Test
+    @Covers(operations = Operation.BULK_LOAD, seams = Seam.FEED, faults = Fault.LOSS)
     void while_the_subscription_is_down_a_batched_check_replaces_changed_copies_in_one_store_read() {
         backend.requireFeed();
         InMemoryDatabase faults = backend.faults();
@@ -369,6 +380,7 @@ public class InternalRecoveryTest {
     // the subscription interrupted, the store answering
 
     @Test
+    @Covers(operations = Operation.READ, seams = Seam.FEED, faults = Fault.LOSS)
     void while_the_subscription_is_down_every_access_checks_the_store() {
         backend.requireFeed();
         // the in-memory store's faults: skipped on a real database before anything is set up
@@ -398,6 +410,7 @@ public class InternalRecoveryTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ, seams = Seam.FEED, faults = Fault.LOSS)
     void while_the_subscription_is_down_a_changed_copy_is_replaced_by_its_check_in_one_store_read() {
         backend.requireFeed();
         InMemoryDatabase faults = backend.faults();
@@ -421,6 +434,7 @@ public class InternalRecoveryTest {
     }
 
     @Test
+    @Covers(operations = Operation.RESUME, seams = Seam.FEED, faults = Fault.LOSS)
     void a_resume_is_a_gap_also_when_what_was_missed_is_never_delivered() {
         // the in-memory store's faults: skipped on a real database before anything is set up
         InMemoryDatabase faults = backend.faults();
@@ -441,6 +455,8 @@ public class InternalRecoveryTest {
     // the store down
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.LOAD, Operation.WRITE}, seams = Seam.STORE_CALL,
+            faults = Fault.FAILS)
     void while_the_store_is_down_hits_are_served_misses_load_from_the_source_and_writes_are_refused() {
         // the in-memory store's faults: skipped on a real database before anything is set up
         InMemoryDatabase faults = backend.faults();
@@ -461,6 +477,7 @@ public class InternalRecoveryTest {
     }
 
     @Test
+    @Covers(operations = Operation.LOAD, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_value_loaded_while_the_store_was_down_is_never_confirmed_by_a_stored_version() {
         Assumptions.assumeTrue(backend.inMemory() != null, "needs a store numbering its own versions");
         // a store with versions of its own (a sequence): its first row is at version 1, which the version of a value
@@ -488,6 +505,7 @@ public class InternalRecoveryTest {
     }
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.WRITE}, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void the_open_guard_refuses_store_calls_without_waiting_for_the_store() {
         // the in-memory store's faults: skipped on a real database before anything is set up
         InMemoryDatabase faults = backend.faults();
@@ -506,6 +524,7 @@ public class InternalRecoveryTest {
     }
 
     @Test
+    @Covers(operations = {Operation.MAINTENANCE, Operation.LOAD}, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void when_the_store_is_back_maintenance_closes_the_guard_and_source_only_values_are_replaced() {
         // the in-memory store's faults: skipped on a real database before anything is set up
         InMemoryDatabase faults = backend.faults();
@@ -534,6 +553,7 @@ public class InternalRecoveryTest {
     private static final String MAINTENANCE_AGAIN = "Maintenance of the store succeeded again";
 
     @Test
+    @Covers(operations = Operation.READ, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_store_not_answering_is_logged_once_and_once_more_when_it_answers_again() {
         // the in-memory store's faults: skipped on a real database before anything is set up
         InMemoryDatabase faults = backend.faults();
@@ -557,6 +577,7 @@ public class InternalRecoveryTest {
     }
 
     @Test
+    @Covers(operations = Operation.MAINTENANCE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void maintenance_failing_while_the_store_answers_is_logged_once_and_once_more_when_it_succeeds_again() {
         // the in-memory store's faults: skipped on a real database before anything is set up
         InMemoryDatabase faults = backend.faults();
@@ -585,6 +606,7 @@ public class InternalRecoveryTest {
     // maintenance
 
     @Test
+    @Covers(operations = Operation.MAINTENANCE)
     void maintenance_expires_values_everywhere() {
         DistributedCache<String, String> writer =
                 track(counted(Duration.ofMillis(300), 1_000, Duration.ofMillis(100)).build());
@@ -603,6 +625,8 @@ public class InternalRecoveryTest {
     }
 
     @Test
+    @Covers(operations = Operation.MAINTENANCE)
+    @Covers(operations = Operation.MAINTENANCE, seams = Seam.STORE_STATE, faults = Fault.ROW_LOST)
     void maintenance_prunes_the_store_to_its_maximum_size() {
         DistributedCache<String, String> cache = track(counted(LONG, 5, Duration.ofMillis(100)).build());
         for (int i = 0; i < 12; i++) {

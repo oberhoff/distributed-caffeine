@@ -15,6 +15,10 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
@@ -47,6 +51,7 @@ class InternalStoreGuardTest {
     // a store that answers, refusing one value for good (PostgreSQL text holding a NUL, a value too large), is not one
     // that does not answer: the other keys go on
     @Test
+    @Covers(operations = Operation.WRITE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_value_the_store_refuses_does_not_shut_the_store_for_the_other_keys() {
         try (DistributedCache<String, String> cache = cache(write -> {
             if (valueOf(write).equals("refused")) {
@@ -65,6 +70,7 @@ class InternalStoreGuardTest {
 
     // the probe of an open guard ending in an Error (the heap full for a moment) must not keep it probing for good
     @Test
+    @Covers(operations = Operation.READ, seams = Seam.STORE_CALL, faults = Fault.ERROR)
     void a_probe_ending_in_an_error_does_not_keep_the_guard_open() {
         AtomicBoolean down = new AtomicBoolean(true);
         AtomicBoolean exhausted = new AtomicBoolean();

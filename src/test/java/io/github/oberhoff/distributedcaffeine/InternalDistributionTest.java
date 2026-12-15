@@ -18,6 +18,10 @@ package io.github.oberhoff.distributedcaffeine;
 import com.github.benmanes.caffeine.cache.CacheLoader;
 import com.github.benmanes.caffeine.cache.Expiry;
 import io.github.oberhoff.distributedcaffeine.InternalCoreTest.DelegatingStore;
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
@@ -119,6 +123,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = {Operation.APPLY_MESSAGE, Operation.WRITE})
     void a_write_elsewhere_drops_the_held_older_value() {
         DistributedCache<String, String> first = plain();
         DistributedCache<String, String> second = plain();
@@ -132,6 +137,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = Operation.APPLY_MESSAGE)
     void with_population_a_write_elsewhere_replaces_the_held_value_without_access() {
         DistributedCache<String, String> first = populated();
         DistributedCache<String, String> second = populated();
@@ -148,6 +154,7 @@ public class InternalDistributionTest {
     // nightly 2026-12-13, MySQL 26 parity: applying the message failed with "A lookup key holds no user key", which
     // made it a gap, every copy checked against the store)
     @Test
+    @Covers(operations = Operation.APPLY_MESSAGE)
     void with_population_a_users_expiry_and_weigher_are_asked_with_the_users_key() {
         List<String> expiring = new CopyOnWriteArrayList<>();
         List<String> weighing = new CopyOnWriteArrayList<>();
@@ -180,6 +187,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = Operation.APPLY_MESSAGE, seams = Seam.MESSAGE, faults = Fault.REORDERED)
     void a_population_read_never_replaces_a_newer_value_that_landed_meanwhile() throws Exception {
         // the in-memory store's faults: skipped on a real database before anything is set up
         InMemoryDatabase faults = backend.faults();
@@ -238,6 +246,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = {Operation.LOAD, Operation.INVALIDATE_ALL})
     void no_absence_is_recorded_by_a_load_whose_future_was_dropped_by_invalidateAll() throws Exception {
         BlockedLoad blocked = new BlockedLoad();
         DistributedLoadingCache<String, String> loader = track(builder(Function.identity())
@@ -257,6 +266,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = {Operation.LOAD, Operation.INVALIDATE})
     void no_absence_is_recorded_by_a_load_whose_future_was_dropped_by_an_invalidation() throws Exception {
         BlockedLoad blocked = new BlockedLoad();
         DistributedLoadingCache<String, String> loader = track(builder(Function.identity())
@@ -278,6 +288,7 @@ public class InternalDistributionTest {
     @Test
     @Disabled("a load overtaken by invalidateAll is accepted until its repair (VISION.md, \"invalidateAll "
             + "by the store's time, hidden on read\", and \"Open work\")")
+    @Covers(operations = {Operation.LOAD, Operation.INVALIDATE_ALL})
     void a_load_of_a_missing_key_overtaken_by_invalidateAll_is_invalidated_everywhere() throws Exception {
         BlockedLoad blocked = new BlockedLoad();
         blocked.source.set("old");
@@ -309,6 +320,7 @@ public class InternalDistributionTest {
     @Test
     @Disabled("a load overtaken by invalidateAll is accepted until its repair (VISION.md, \"invalidateAll "
             + "by the store's time, hidden on read\", and \"Open work\")")
+    @Covers(operations = {Operation.LOAD, Operation.INVALIDATE_ALL})
     void a_load_that_read_a_tombstone_overtaken_by_invalidateAll_is_hidden() throws Exception {
         BlockedLoad blocked = new BlockedLoad();
         blocked.source.set("old");
@@ -331,6 +343,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = Operation.LOAD, seams = Seam.FEED, faults = Fault.GAP)
     void no_absence_is_recorded_by_a_load_overlapping_a_gap() throws Exception {
         // the in-memory store's faults: skipped on a real database before anything is set up
         InMemoryDatabase faults = backend.faults();
@@ -355,6 +368,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = Operation.BULK_LOAD)
     void extra_keys_are_written_only_where_no_row_exists_and_never_over_a_newer_value() throws Exception {
         java.util.Map<String, String> source =
                 new java.util.concurrent.ConcurrentHashMap<>(Map.of("a", "a1", "x", "x1"));
@@ -390,6 +404,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = {Operation.BULK_LOAD, Operation.APPLY_MESSAGE}, seams = Seam.MESSAGE, faults = Fault.REORDERED)
     void an_extra_key_held_after_a_newer_write_was_announced_is_dropped_again() {
         DistributedCache<String, String> writer = plain();
         DistributedLoadingCache<String, String> loader = track(builder(store -> new DelegatingStore(store) {
@@ -424,6 +439,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = Operation.APPLY_MESSAGE)
     void population_never_adds_a_key_an_instance_does_not_hold() {
         DistributedCache<String, String> first = populated();
         DistributedCache<String, String> second = populated();
@@ -436,6 +452,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = {Operation.APPLY_MESSAGE, Operation.INVALIDATE})
     void an_invalidation_elsewhere_drops_the_held_value() {
         DistributedCache<String, String> first = populated();
         DistributedCache<String, String> second = populated();
@@ -449,6 +466,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = {Operation.APPLY_MESSAGE, Operation.WRITE})
     void the_writers_own_message_leaves_its_value_alone() {
         AtomicInteger reads = new AtomicInteger();
         DistributedCache<String, String> writer = track(builder(store -> new DelegatingStore(store) {
@@ -472,6 +490,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = Operation.APPLY_MESSAGE, seams = Seam.MESSAGE, faults = {Fault.DUPLICATED, Fault.REORDERED})
     void duplicates_and_reordering_across_keys_still_converge() {
         // the in-memory store's faults: skipped on a real database before anything is set up
         InMemoryDatabase faults = backend.faults();
@@ -503,6 +522,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = {Operation.INVALIDATE_ALL, Operation.APPLY_MESSAGE})
     void invalidateAll_elsewhere_clears_the_held_values() {
         DistributedCache<String, String> first = plain();
         DistributedCache<String, String> second = plain();
@@ -515,6 +535,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = {Operation.LOAD, Operation.APPLY_MESSAGE})
     void a_load_overtaken_by_a_message_is_not_kept() throws Exception {
         CountDownLatch readDone = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
@@ -545,6 +566,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.LOAD})
     void negative_caching_answers_repeated_misses_without_store_or_source() {
         AtomicInteger loads = new AtomicInteger();
         AtomicInteger reads = new AtomicInteger();
@@ -568,6 +590,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = {Operation.WRITE, Operation.APPLY_MESSAGE})
     void a_write_anywhere_ends_an_absence_at_once() {
         AtomicInteger loads = new AtomicInteger();
         CacheLoader<String, String> loader = key -> loads.incrementAndGet() == 1 ? null : "found";
@@ -582,6 +605,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = Operation.LOAD)
     void an_absence_ends_after_its_expiry() {
         AtomicInteger loads = new AtomicInteger();
         DistributedLoadingCache<String, String> cache = track(builder(Function.identity())
@@ -594,6 +618,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = {Operation.LOAD, Operation.WRITE})
     void a_write_during_a_load_that_finds_nothing_leaves_no_absence() throws Exception {
         CountDownLatch loading = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
@@ -620,6 +645,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = Operation.BULK_LOAD)
     void getAll_answers_and_remembers_absences_as_get_does() {
         AtomicInteger loads = new AtomicInteger();
         AtomicInteger bulkLoads = new AtomicInteger();
@@ -649,6 +675,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = Operation.LOAD, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void with_the_store_down_a_miss_is_remembered_as_with_the_store_up() {
         // the in-memory store's faults: skipped on a real database before anything is set up
         InMemoryDatabase faults = backend.faults();
@@ -683,6 +710,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = Operation.LOAD, seams = Seam.FEED, faults = Fault.LOSS)
     void while_the_feed_is_down_an_absence_is_checked_against_the_store_as_a_held_value() {
         // the in-memory store's faults (skipped on a real database before anything is set up), on a store with a feed
         backend.faults();
@@ -717,6 +745,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = Operation.REFRESH)
     void a_refresh_asks_the_source_also_for_a_key_remembered_absent() throws Exception {
         AtomicInteger loads = new AtomicInteger();
         DistributedLoadingCache<String, String> cache = track(builder(Function.identity())
@@ -730,6 +759,7 @@ public class InternalDistributionTest {
     }
 
     @Test
+    @Covers(operations = {Operation.APPLY_MESSAGE, Operation.MAINTENANCE})
     void an_expiry_elsewhere_drops_the_held_value() {
         DistributedCache<String, String> first = plain();
         first.put("k", "v");

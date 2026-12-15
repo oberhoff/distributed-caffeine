@@ -15,6 +15,10 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
@@ -100,6 +104,7 @@ public abstract class AdapterConformanceTest {
     // retryable is what starts a cache without its store (VISION.md, "Starting without the store"), so an adapter
     // must classify a server it cannot reach so
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_store_that_cannot_be_reached_fails_the_build_as_retryable_with_fail_fast() {
         AdapterConformance store = track(conformance());
         assertThatThrownBy(() -> build(store.unreachable(), true))
@@ -110,6 +115,7 @@ public abstract class AdapterConformanceTest {
     }
 
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_store_that_cannot_be_reached_starts_the_cache_without_it() {
         AdapterConformance store = track(conformance());
         DistributedCache<String, String> cache = build(store.unreachable());
@@ -238,6 +244,7 @@ public abstract class AdapterConformanceTest {
     // a server paused, or a network dropping everything, at the build: not reached within the operation timeout,
     // retryable, so the cache starts without it (VISION.md, "Starting without the store") and connects once it answers
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.SLOWER_THAN_WINDOW)
     void a_paused_store_starts_the_cache_without_it_which_connects_once_it_answers() throws IOException {
         AdapterConformance store = track(conformance());
         SilencingProxy proxy = proxy(store);
@@ -256,6 +263,7 @@ public abstract class AdapterConformanceTest {
     // without a timeout of its own would hold the connect for good, as MongoDB's deployment check did), misses go on
     // loading from the source at once, and the cache connects once the store answers
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.SLOWER_THAN_WINDOW)
     void a_store_silent_for_several_attempts_starts_the_cache_without_it_which_connects_once_it_answers()
             throws IOException {
         AdapterConformance store = track(conformance());
@@ -280,6 +288,7 @@ public abstract class AdapterConformanceTest {
     }
 
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.SLOWER_THAN_WINDOW)
     void a_paused_store_fails_the_build_as_retryable_with_fail_fast() throws IOException {
         AdapterConformance store = track(conformance());
         SilencingProxy proxy = proxy(store);
@@ -294,6 +303,7 @@ public abstract class AdapterConformanceTest {
 
     // a server stopped behind its address, then started again
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_stopped_store_starts_the_cache_without_it_which_connects_once_it_is_back() throws IOException {
         AdapterConformance store = track(conformance());
         SilencingProxy proxy = proxy(store);
@@ -310,6 +320,7 @@ public abstract class AdapterConformanceTest {
     // caches sharing a client, built one after another while the store does not answer: the first waits for it, the
     // others start without it at once rather than each waiting (Adapter#client), and all connect once it answers
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.SLOWER_THAN_WINDOW)
     void caches_sharing_a_client_built_while_the_store_is_silent_wait_for_it_once() throws IOException {
         AdapterConformance store = track(conformance());
         SilencingProxy proxy = proxy(store);
@@ -335,6 +346,7 @@ public abstract class AdapterConformanceTest {
 
     // a name that does not resolve: a DNS entry not there yet (a service starting) or gone, retryable as well
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_host_that_does_not_resolve_fails_the_build_as_retryable_with_fail_fast() throws IOException {
         AdapterConformance store = track(conformance());
         proxy(store); // only where the store is reached through one address
@@ -346,6 +358,7 @@ public abstract class AdapterConformanceTest {
 
     // a server that answers and refuses the credentials: a configuration error, never a start without the store
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void wrong_credentials_fail_the_build_for_good() {
         AdapterConformance store = track(conformance());
         Adapter<String, String> wrong = store.wrongCredentials();
@@ -389,6 +402,7 @@ public abstract class AdapterConformanceTest {
     // a store that answers, refusing what one call carries, is not a store that does not answer: the cache goes on
     // calling it for the other keys (VISION.md, the plan's hunt area 4)
     @Test
+    @Covers(operations = Operation.WRITE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_value_the_store_refuses_does_not_shut_the_store_for_the_other_keys() {
         AdapterConformance store = track(conformance());
         DistributedCache<String, String> cache = build(store.refusing());
@@ -415,6 +429,7 @@ public abstract class AdapterConformanceTest {
     // find its feed silent, again and again, while it delivers. Three instances beating meanwhile, so that each also
     // receives the others' beats around its own
     @Test
+    @Covers(operations = Operation.HEARTBEAT)
     void every_instance_receives_its_own_beats_at_the_versions_its_writes_reported() {
         AdapterConformance store = track(conformance());
         List<DistributedCache<String, String>> caches = new ArrayList<>();
@@ -442,6 +457,8 @@ public abstract class AdapterConformanceTest {
     // feed is silent, found by the heartbeat and re-established, once (Calm): the others' beats must not make it start
     // over at every beat
     @Test
+    @Covers(operations = {Operation.HEARTBEAT, Operation.RESUME}, seams = Seam.FEED, faults = Fault.LOSS)
+    @Covers(operations = Operation.HEARTBEAT, seams = Seam.MESSAGE, faults = Fault.LOST)
     void an_instance_whose_connections_went_silent_is_calm_once_it_is_back() throws IOException {
         AdapterConformance store = track(conformance());
         SilencingProxy silenced = proxy(store);

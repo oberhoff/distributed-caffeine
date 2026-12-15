@@ -16,6 +16,10 @@
 package io.github.oberhoff.distributedcaffeine;
 
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
@@ -112,6 +116,7 @@ class InternalStatsTest {
     }
 
     @Test
+    @Covers(operations = Operation.ATOMIC)
     void a_compute_writing_on_a_held_value_is_one_store_operation() {
         DistributedCache<String, String> cache = cache();
         cache.asMap().compute("k", (key, current) -> "1"); // read and write: held
@@ -133,6 +138,7 @@ class InternalStatsTest {
     }
 
     @Test
+    @Covers(operations = Operation.WRITE, seams = Seam.CLOCK, faults = Fault.INSTANCE_CLOCK_AHEAD)
     void a_put_refused_by_a_version_from_a_clock_ahead_is_counted_and_then_applied_above_it() {
         // a row written by an instance whose clock runs an hour ahead: its version is above any this instance proposes
         long ahead = new InternalVersion().fresh() + (TimeUnit.HOURS.toMillis(1) << 20);
@@ -157,6 +163,7 @@ class InternalStatsTest {
     }
 
     @Test
+    @Covers(operations = Operation.WRITE, seams = Seam.CLOCK, faults = Fault.INSTANCE_CLOCK_AHEAD)
     void a_put_over_a_row_ahead_reports_it_by_itself_without_a_feed() {
         assumeTrue(keepsProposals(), "a store assigning every write keeps no proposal ahead");
         writeAhead(new InternalVersion().fresh() + (TimeUnit.HOURS.toMillis(1) << 20));
@@ -170,6 +177,7 @@ class InternalStatsTest {
     }
 
     @Test
+    @Covers(operations = Operation.WRITE, seams = Seam.CLOCK, faults = Fault.INSTANCE_CLOCK_AHEAD)
     void a_row_a_year_ahead_is_written_over_without_carrying_the_clock_along() {
         Assumptions.assumeTrue(keepsProposals(), "a store assigning every write keeps no proposal far ahead: see "
                 + "the test below");
@@ -189,6 +197,7 @@ class InternalStatsTest {
     }
 
     @Test
+    @Covers(operations = Operation.WRITE, seams = Seam.CLOCK, faults = Fault.INSTANCE_CLOCK_AHEAD)
     void an_assigning_store_takes_a_proposal_at_most_a_minute_ahead_of_its_time() {
         // MariaDB and MySQL (ASSIGNING_ADVANCES) assign above the proposal without a bound by their time, as they did
         // when they applied it as proposed
@@ -218,6 +227,7 @@ class InternalStatsTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ)
     void caffeines_stats_count_getIfPresent_as_a_hit_or_a_miss_and_never_as_a_load() {
         DistributedCache<String, String> writer = cache();
         DistributedCache<String, String> reader = cache();
@@ -237,6 +247,7 @@ class InternalStatsTest {
     }
 
     @Test
+    @Covers(operations = Operation.LOAD)
     void caffeines_stats_count_a_value_found_in_the_store_by_a_load_as_a_successful_load() {
         DistributedCache<String, String> writer = cache();
         DistributedCache<String, String> reader = cache();
@@ -256,6 +267,7 @@ class InternalStatsTest {
     }
 
     @Test
+    @Covers(operations = Operation.REFRESH)
     void a_refresh_counts_as_a_reload_from_the_source() throws Exception {
         DistributedLoadingCache<String, String> cache = loading(key -> "v-" + key);
         assertThat(cache.get("k")).isEqualTo("v-k");
@@ -266,6 +278,7 @@ class InternalStatsTest {
     }
 
     @Test
+    @Covers(operations = Operation.BULK_LOAD)
     void loads_in_bulk_count_per_key() {
         DistributedLoadingCache<String, String> writer = loading(key -> "v-" + key);
         DistributedLoadingCache<String, String> reader = loading(key -> "v-" + key);
@@ -280,6 +293,7 @@ class InternalStatsTest {
     }
 
     @Test
+    @Covers(operations = Operation.WRITE)
     void writes_count_per_key_and_calls_are_timed() {
         DistributedCache<String, String> first = cache();
         DistributedCache<String, String> second = cache();
@@ -309,6 +323,7 @@ class InternalStatsTest {
     }
 
     @Test
+    @Covers(operations = Operation.APPLY_MESSAGE)
     void messages_count_by_kind_and_by_what_they_did_to_held_values() {
         assumeTrue(database.profile().changes() == StoreProfile.Changes.FEED, "counts the store's feed messages");
         DistributedCache<String, String> writer = cache();
@@ -332,6 +347,7 @@ class InternalStatsTest {
     }
 
     @Test
+    @Covers(operations = Operation.APPLY_MESSAGE, seams = Seam.MESSAGE, faults = Fault.REORDERED)
     void a_delayed_message_for_a_value_already_read_from_the_store_is_ignored() {
         DistributedCache<String, String> writer = cache();
         DistributedCache<String, String> holder = cache();
@@ -348,6 +364,7 @@ class InternalStatsTest {
     }
 
     @Test
+    @Covers(operations = {Operation.APPLY_MESSAGE, Operation.MAINTENANCE})
     void population_reads_and_expiry_are_counted() {
         assumeTrue(database.profile().changes() == StoreProfile.Changes.FEED, "duplicates the store's feed messages");
         DistributedCache<String, String> writer = cache();
@@ -372,6 +389,7 @@ class InternalStatsTest {
     }
 
     @Test
+    @Covers(operations = Operation.MAINTENANCE)
     void maintenance_counts_what_it_prunes_and_expires() {
         Adapter<String, String> adapter = settings -> database.openStore("cache");
         DistributedCache<String, String> cache = track(DistributedCaffeine.newBuilder(adapter)
@@ -394,6 +412,8 @@ class InternalStatsTest {
     }
 
     @Test
+    @Covers(operations = {Operation.REVALIDATION, Operation.RESUME}, seams = Seam.FEED, faults = {Fault.GAP,
+            Fault.LOSS})
     void recovery_counts_gaps_interruptions_and_revalidations() {
         assumeTrue(database.profile().changes() == StoreProfile.Changes.FEED, "counts the store's feed messages");
         DistributedCache<String, String> writer = cache();
@@ -422,6 +442,7 @@ class InternalStatsTest {
     }
 
     @Test
+    @Covers(operations = Operation.WRITE, seams = Seam.STORE_CALL, faults = {Fault.FAILS, Fault.OUTCOME_UNKNOWN})
     void failures_unknown_outcomes_guard_openings_and_refusals_are_counted() {
         DistributedCache<String, String> cache = cache();
         database.failNextWrites(1, true);

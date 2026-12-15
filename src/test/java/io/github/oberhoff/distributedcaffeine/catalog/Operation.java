@@ -114,12 +114,13 @@ public enum Operation {
      */
     public Set<Seam> seams() {
         return switch (this) {
-            case READ, APPLY_MESSAGE, POLL -> EnumSet.of(STORE_CALL, MESSAGE, CLOCK, FEED, STORE_STATE);
+            case READ, INVALIDATE_ALL -> EnumSet.of(STORE_CALL, MESSAGE, CLOCK, FEED, STORE_STATE);
+            case APPLY_MESSAGE, POLL, BULK_LOAD, HEARTBEAT -> EnumSet.of(STORE_CALL, EXECUTOR_HOP, MESSAGE, CLOCK, FEED,
+                    STORE_STATE);
             case LOAD, REFRESH -> EnumSet.of(STORE_CALL, EXECUTOR_HOP, CAFFEINE_CALLBACK, MESSAGE, CLOCK, FEED,
                     STORE_STATE);
-            case BULK_LOAD -> EnumSet.of(STORE_CALL, EXECUTOR_HOP, MESSAGE, CLOCK, FEED, STORE_STATE);
             case WRITE, ATOMIC, INVALIDATE -> EnumSet.of(STORE_CALL, MESSAGE, CLOCK, STORE_STATE);
-            case INVALIDATE_ALL, REFILL, HEARTBEAT -> EnumSet.of(STORE_CALL, MESSAGE, CLOCK, FEED);
+            case REFILL -> EnumSet.of(STORE_CALL, MESSAGE, CLOCK, FEED);
             case ASYNC -> EnumSet.of(STORE_CALL, EXECUTOR_HOP, CAFFEINE_CALLBACK, MESSAGE, CLOCK, STORE_STATE);
             case REVALIDATION -> EnumSet.of(STORE_CALL, EXECUTOR_HOP, CLOCK, FEED);
             case MAINTENANCE, RENEWAL -> EnumSet.of(STORE_CALL, EXECUTOR_HOP, CLOCK, STORE_STATE);

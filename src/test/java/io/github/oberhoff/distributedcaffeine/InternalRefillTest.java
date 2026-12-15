@@ -15,6 +15,10 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
@@ -94,6 +98,7 @@ class InternalRefillTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"jdbc", "postgresql", "mongodb", "redis", "redis-hostile", "postgresql-stepping"})
+    @Covers(operations = Operation.REFILL)
     void a_refill_hides_what_it_did_not_write_and_keeps_what_it_did_on_every_instance(String profile) {
         database = new InMemoryDatabase(StoreProfile.of(profile));
         DistributedCache<String, String> refiller =
@@ -117,6 +122,7 @@ class InternalRefillTest {
     }
 
     @Test
+    @Covers(operations = {Operation.REFILL, Operation.REVALIDATION})
     void the_calling_instance_stays_hot_its_copies_revalidated_in_the_background_not_dropped() {
         DistributedCache<String, String> refiller =
                 cache(builder -> builder.withCaffeine(CaffeineConfigurer::recordStats));
@@ -140,6 +146,7 @@ class InternalRefillTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"INVALIDATE", "UPDATE"})
+    @Covers(operations = {Operation.REFILL, Operation.APPLY_MESSAGE})
     void another_instance_keeps_its_rewritten_copies_hot_and_drops_the_hidden_ones(String mode) {
         DistributedCache<String, String> refiller = cache();
         DistributedCache<String, String> holder = cache(builder -> builder
@@ -161,6 +168,7 @@ class InternalRefillTest {
     }
 
     @Test
+    @Covers(operations = Operation.REFILL, seams = Seam.CLOCK, faults = Fault.STORE_CLOCK_BEHIND)
     void a_write_after_the_mark_is_kept_also_when_the_store_clock_steps_back_within_its_allowance() {
         database = new InMemoryDatabase(StoreProfile.POSTGRESQL_STEPPING);
         DistributedCache<String, String> refiller = cache();
@@ -179,6 +187,7 @@ class InternalRefillTest {
     }
 
     @Test
+    @Covers(operations = {Operation.REFILL, Operation.WRITE})
     void a_value_written_after_the_mark_by_another_instance_is_kept() {
         DistributedCache<String, String> refiller = cache();
         DistributedCache<String, String> other = cache();
@@ -196,6 +205,7 @@ class InternalRefillTest {
     }
 
     @Test
+    @Covers(operations = {Operation.REFILL, Operation.INVALIDATE_ALL})
     void an_earlier_mark_never_undoes_a_later_full_invalidateAll() {
         DistributedCache<String, String> cache = cache();
         DistributedPolicy.Mark early = cache.distributedPolicy().store().mark();
@@ -213,6 +223,7 @@ class InternalRefillTest {
     }
 
     @Test
+    @Covers(operations = {Operation.INVALIDATE_ALL, Operation.REFILL})
     void a_full_invalidateAll_elsewhere_still_drops_every_copy_from_before_it() {
         DistributedCache<String, String> writer = cache();
         DistributedCache<String, String> holder = cache();
@@ -227,6 +238,7 @@ class InternalRefillTest {
     }
 
     @Test
+    @Covers(operations = Operation.REFILL)
     void a_mark_of_another_instance_is_refused() {
         DistributedCache<String, String> one = cache();
         DistributedCache<String, String> other = cache();
@@ -238,6 +250,7 @@ class InternalRefillTest {
     }
 
     @Test
+    @Covers(operations = Operation.REFILL)
     void invalidateAllOlderThan_hides_what_was_written_longer_ago_than_the_duration() {
         DistributedCache<String, String> cache = cache();
         DistributedCache<String, String> holder = cache();
@@ -259,6 +272,7 @@ class InternalRefillTest {
     }
 
     @Test
+    @Covers(operations = {Operation.REFILL, Operation.REVALIDATION})
     void none_hides_in_the_store_and_revalidates_the_calling_instance_only() {
         DistributedCache<String, String> refiller = cache(builder -> builder
                 .withDistributionMode(DistributionMode.NONE));
@@ -278,6 +292,7 @@ class InternalRefillTest {
     }
 
     @Test
+    @Covers(operations = Operation.REFILL)
     void with_the_maximum_age_for_the_store_only_the_hidden_copies_go_too() {
         UnaryOperator<StoreConfigurer<String, String>> storeOnly =
                 store -> store.expireStoreOnlyAfterWrite(Duration.ofHours(1));

@@ -15,6 +15,10 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
@@ -113,6 +117,7 @@ class InternalMaintenanceTest {
     }
 
     @Test
+    @Covers(operations = Operation.MAINTENANCE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void an_unexpected_failure_of_maintenance_is_logged_at_once_with_its_stack_trace_and_once_only() {
         try (LogCapture log = new LogCapture()) {
             failExpiry = true;
@@ -129,6 +134,7 @@ class InternalMaintenanceTest {
     }
 
     @Test
+    @Covers(operations = Operation.MAINTENANCE)
     void a_backlog_larger_than_a_batch_is_expired_in_batches_in_one_run() {
         int rows = 2 * InternalMaintenance.EXPIRY_BATCH + 5_000;
         cache(rows);
@@ -144,6 +150,7 @@ class InternalMaintenanceTest {
     }
 
     @Test
+    @Covers(operations = {Operation.MAINTENANCE, Operation.INVALIDATE_ALL})
     void the_rows_an_invalidateAll_hides_are_pruned_in_batches_in_one_run() {
         int rows = 2 * InternalMaintenance.PRUNE_BATCH + 50_000;
         DistributedCache<String, String> cache = cache(rows);

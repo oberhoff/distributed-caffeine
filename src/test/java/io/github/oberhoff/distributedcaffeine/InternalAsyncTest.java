@@ -70,6 +70,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  *
  * @author Andreas Oberhoff
  */
+@Covers(operations = {Operation.ASYNC, Operation.LOAD, Operation.BULK_LOAD, Operation.REFRESH})
 @Timeout(30)
 @SuppressWarnings("resource") // every cache and store a test opens is closed after it (@AfterEach)
 class InternalAsyncTest {

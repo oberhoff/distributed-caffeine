@@ -199,6 +199,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.MAINTENANCE)
     void a_store_without_bounds_keeps_every_value_through_maintenance() {
         DistributedCache<String, String> writer = unbounded(null, null);
         DistributedCache<String, String> reader = unbounded(null, null);
@@ -215,6 +216,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.WRITE})
     void a_maximum_age_beyond_the_cap_works_with_every_store_and_a_local_expiry() {
         DistributedCache<String, String> writer = unbounded(ChronoUnit.FOREVER.getDuration(), null);
         DistributedCache<String, String> reader = unbounded(ChronoUnit.FOREVER.getDuration(),
@@ -235,6 +237,7 @@ public class InternalCoreTest {
     // the scan of the store (entries): every instance's values, read a page at a time, the copies left as they are
 
     @Test
+    @Covers(operations = Operation.READ)
     void entries_stream_every_instances_values_from_the_store_across_pages_without_keeping_them() {
         DistributedCache<String, String> writer = builder(backend, LONG, 50_000).build();
         DistributedCache<String, String> reader = builder(backend, LONG, 50_000).build();
@@ -261,6 +264,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.INVALIDATE_ALL})
     void entries_leave_out_the_values_an_invalidateAll_hid() {
         DistributedCache<String, String> cache = plain();
         cache.putAll(Map.of("a", "1", "b", "2"));
@@ -271,6 +275,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ)
     void entries_read_one_page_per_store_read_and_only_as_far_as_consumed() {
         DistributedCache<String, String> cache = builder(backend, LONG, 50_000)
                 .withCaffeine(CaffeineConfigurer::recordStats).build();
@@ -291,6 +296,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ)
     void entries_skip_and_count_the_values_this_instance_cannot_read() {
         // the row written raw beside the cache's: on a real database its formats would have to match the table's
         Assumptions.assumeTrue(backend.inMemory() != null, "the raw row needs the in-memory store");
@@ -317,6 +323,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.INVALIDATE_ALL})
     void the_stores_count_counts_every_instances_values_but_the_hidden_ones() {
         DistributedCache<String, String> writer = builder(backend, LONG, 50_000).build();
         DistributedCache<String, String> reader = builder(backend, LONG, 50_000).build();
@@ -350,6 +357,7 @@ public class InternalCoreTest {
     private static final Duration SIZE_TIMEOUT = Duration.ofSeconds(1);
 
     @Test
+    @Covers(operations = Operation.READ)
     void the_estimated_size_is_counted_at_the_first_call_and_shared_by_every_instance() {
         DistributedCache<String, String> first = builder(backend, LONG, 1_000).build();
         DistributedCache<String, String> second = builder(backend, LONG, 1_000).build();
@@ -374,6 +382,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ)
     void the_estimated_size_now_counts_at_once_and_is_shared() {
         DistributedCache<String, String> first = builder(backend, LONG, 1_000).build();
         DistributedCache<String, String> second = builder(backend, LONG, 1_000).build();
@@ -391,6 +400,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ)
     void calls_at_the_same_time_share_one_count() throws Exception {
         AtomicInteger counts = new AtomicInteger();
         CountDownLatch gate = new CountDownLatch(1);
@@ -415,6 +425,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void the_estimated_size_now_throws_where_the_store_cannot_count() {
         DistributedCache<String, String> cache = counted(new AtomicInteger(), new AtomicBoolean(true));
         cache.put("a", "1");
@@ -473,6 +484,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ)
     void nothing_is_counted_where_nobody_asks_for_the_size() {
         AtomicInteger counts = new AtomicInteger();
         DistributedCache<String, String> cache = counted(counts, new AtomicBoolean());
@@ -483,6 +495,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ)
     void nothing_is_counted_between_calls_and_a_call_after_the_interval_gets_the_count_its_previous_call_started() {
         AtomicInteger counts = new AtomicInteger();
         DistributedCache<String, String> cache = counted(counts, new AtomicBoolean());
@@ -502,6 +515,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ)
     void callers_faster_than_the_interval_cause_one_count_per_interval() {
         AtomicInteger counts = new AtomicInteger();
         DistributedCache<String, String> cache = counted(counts, new AtomicBoolean());
@@ -522,6 +536,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_refresh_that_fails_is_logged_and_answers_none_until_one_succeeds() {
         AtomicInteger counts = new AtomicInteger();
         AtomicBoolean failing = new AtomicBoolean();
@@ -544,6 +559,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_first_count_that_fails_answers_empty_and_is_logged() {
         AtomicInteger counts = new AtomicInteger();
         AtomicBoolean failing = new AtomicBoolean(true);
@@ -561,6 +577,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void the_estimated_size_is_none_while_the_store_does_not_answer_and_comes_back_by_itself() {
         AtomicBoolean failingReads = new AtomicBoolean();
         DistributedCache<String, String> cache = counted(new AtomicInteger(), new AtomicBoolean(), failingReads);
@@ -577,6 +594,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.INVALIDATE_ALL})
     void an_invalidateAll_answers_zero_at_once_counts_nothing_itself_and_is_counted_at_the_next_refresh() {
         AtomicInteger counts = new AtomicInteger();
         DistributedCache<String, String> cache = counted(counts, new AtomicBoolean());
@@ -592,6 +610,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.REFILL})
     void a_backdated_invalidateAll_answers_the_last_count_not_zero_and_counts_again() {
         AtomicInteger counts = new AtomicInteger();
         DistributedCache<String, String> cache = counted(counts, new AtomicBoolean());
@@ -609,6 +628,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void the_estimated_size_is_unknown_until_counted_where_the_shared_count_cannot_be_read() {
         Assumptions.assumeTrue(backend.inMemory() != null, "the raw row needs the in-memory store");
         DistributedCache<String, String> cache = plain();
@@ -621,6 +641,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ)
     void a_shared_count_younger_than_the_interval_by_its_own_age_is_taken() {
         Assumptions.assumeTrue(backend.inMemory() != null, "the raw row needs the in-memory store");
         AtomicInteger counts = new AtomicInteger();
@@ -636,6 +657,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ, seams = Seam.CLOCK, faults = Fault.STORE_CLOCK_BEHIND)
     void a_shared_count_written_back_fresh_but_old_by_its_own_age_is_a_claim_not_a_count() {
         Assumptions.assumeTrue(backend.inMemory() != null, "the raw row needs the in-memory store");
         AtomicInteger counts = new AtomicInteger();
@@ -656,6 +678,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ)
     void a_count_under_way_elsewhere_with_none_known_answers_empty_until_it_is_in() {
         Assumptions.assumeTrue(backend.inMemory() != null, "the raw row needs the in-memory store");
         AtomicInteger counts = new AtomicInteger();
@@ -674,6 +697,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ)
     void entries_and_the_estimated_size_of_a_closed_cache_throw() {
         DistributedCache<String, String> cache = plain();
         cache.put("k", "v");
@@ -735,6 +759,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.MAINTENANCE})
     void the_maximum_age_for_the_store_only_shares_a_value_within_it_and_keeps_the_copies_after_it() {
         DistributedCache<String, String> writer = storeOnlyCache();
         DistributedCache<String, String> reader = storeOnlyCache();
@@ -766,6 +791,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.ATOMIC)
     void the_maximum_age_for_the_store_only_lets_the_atomic_methods_decide_on_a_held_copy_after_it() {
         DistributedCache<String, String> first = storeOnlyCache();
         DistributedCache<String, String> second = storeOnlyCache();
@@ -790,6 +816,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.ATOMIC, seams = Seam.STORE_STATE, faults = Fault.ROW_LOST)
     void the_maximum_age_for_the_store_only_lets_the_atomic_methods_decide_on_a_held_copy_pruned_to_size() {
         DistributedCache<String, String> cache = storeOnly(LONG, 1).build();
         closeables.add(cache);
@@ -806,6 +833,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ)
     void the_maximum_age_for_the_store_only_can_be_set_to_five_heartbeat_intervals_at_least() {
         DistributedPolicy.FixedExpiry age = storeOnlyCache().distributedPolicy().store().expireStoreOnlyAfterWrite()
                 .orElseThrow();
@@ -821,6 +849,7 @@ public class InternalCoreTest {
     // the maximum age set on one instance only, as while a change reaches the instances one after another: its reads
     // and its maintenance follow it at once, and the values its maintenance expires are gone for every instance
     @Test
+    @Covers(operations = {Operation.MAINTENANCE, Operation.READ})
     void a_shorter_maximum_age_set_on_one_instance_expires_the_values_for_every_instance() {
         AtomicInteger loads = new AtomicInteger();
         DistributedLoadingCache<String, String> other = loading(key -> "v" + loads.incrementAndGet());
@@ -843,6 +872,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.LOAD)
     void a_load_writes_the_store_and_another_instance_reads_it_instead_of_the_source() {
         AtomicInteger loads = new AtomicInteger();
         DistributedLoadingCache<String, String> first = builder(LONG).withCaffeine(CaffeineConfigurer::recordStats)
@@ -861,6 +891,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ)
     void getIfPresent_reads_through_the_store_but_never_loads() {
         DistributedCache<String, String> first = plain();
         DistributedCache<String, String> second = plain();
@@ -872,6 +903,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.LOAD)
     void get_with_a_mapping_function_loads_once_and_writes_through() {
         DistributedCache<String, String> first = plain();
         DistributedCache<String, String> second = plain();
@@ -883,6 +915,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.LOAD)
     void the_loader_runs_in_the_callers_thread() {
         Thread caller = Thread.currentThread();
         Thread[] loading = new Thread[1];
@@ -897,6 +930,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.LOAD)
     void a_null_load_is_neither_cached_nor_written() {
         DistributedLoadingCache<String, String> cache = loading(key -> null);
 
@@ -907,6 +941,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.LOAD)
     void a_failing_load_propagates_and_caches_nothing() {
         DistributedLoadingCache<String, String> cache = loading(key -> {
             throw new IllegalStateException("source down");
@@ -938,6 +973,8 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.MAINTENANCE}, seams = Seam.STORE_CALL,
+            faults = Fault.SLOWER_THAN_WINDOW)
     void a_value_with_its_own_maximum_age_expires_at_it_on_every_instance_also_a_copy_read_late() {
         DistributedCache<String, String> writer = perEntry((key, value) -> byKey(key));
         DistributedCache<String, String> reader = perEntry((key, value) -> byKey(key));
@@ -960,6 +997,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.WRITE)
     void a_rewrite_renews_the_maximum_age_and_a_creation_time_in_the_value_keeps_it() {
         DistributedCache<String, String> renewed = perEntry((key, value) -> SHORT);
         renewed.put("w", "1");
@@ -1021,6 +1059,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.WRITE, Operation.ATOMIC})
     void a_lifetime_from_creation_is_kept_by_updates_through_a_copy_and_through_a_read() {
         DistributedCache<String, String> holder = deciding(DistributedExpiry.creating((key, value) -> SHORT));
         DistributedCache<String, String> other = deciding(DistributedExpiry.creating((key, value) -> SHORT));
@@ -1039,6 +1078,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.WRITE)
     void an_update_is_told_what_is_left_of_the_value_from_a_trusted_copy_or_from_a_read() {
         List<String> calls = new CopyOnWriteArrayList<>();
         DistributedCache<String, String> holder = deciding(recording(calls, LONG));
@@ -1061,6 +1101,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.WRITE)
     void a_put_reads_first_only_without_a_trusted_copy_and_never_with_an_expiry_by_writing() {
         DistributedCache<String, String> deciding = deciding(DistributedExpiry.creating((key, value) -> LONG));
         // the keys read first, as counted for the expiry: a store may read on its own besides (a cluster's topology)
@@ -1095,6 +1136,7 @@ public class InternalCoreTest {
     // again, conditional on the version the miss found; a write elsewhere in between has it refused, read and decided
     // again, an update then
     @Test
+    @Covers(operations = Operation.WRITE)
     void a_put_after_a_miss_decides_on_the_miss_and_a_write_elsewhere_in_between_is_caught() {
         List<String> calls = new CopyOnWriteArrayList<>();
         DistributedCache<String, String> cache = deciding(recording(calls, LONG));
@@ -1123,6 +1165,7 @@ public class InternalCoreTest {
     // an expiry of the user's may renew a row on reads elsewhere, silently: the time a copy held here counts down falls
     // short of the row's, so an update decides on the row read, also where a trusted copy is held
     @Test
+    @Covers(operations = Operation.WRITE)
     void under_an_expiry_of_the_users_a_put_reads_the_rows_time_first_also_with_a_copy_held() {
         List<String> calls = new CopyOnWriteArrayList<>();
         DistributedCache<String, String> cache = deciding(recording(calls, LONG));
@@ -1137,6 +1180,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.WRITE)
     void a_put_meeting_a_write_elsewhere_is_decided_again_asking_the_expiry_again() {
         List<String> calls = new CopyOnWriteArrayList<>();
         DistributedCache<String, String> other = deciding(DistributedExpiry.creating((key, value) -> LONG));
@@ -1174,6 +1218,7 @@ public class InternalCoreTest {
     // on it, is refused, and decides again on a read, not on the copy again (found by
     // InternalLinearizabilityDistributedExpiryTest: refused a hundred times, each time on the same copy)
     @Test
+    @Covers(operations = Operation.WRITE)
     void a_put_refused_on_a_stale_copy_decides_again_on_a_read() {
         DistributedExpiry<String, String> expiry = DistributedExpiry.creating((key, value) -> LONG);
         DistributedCache<String, String> stale = DistributedCaffeine.newBuilder(adapter())
@@ -1198,6 +1243,7 @@ public class InternalCoreTest {
     // a refresh writes an update of the copy it started from: the expiry asked with what is left of the copy's time,
     // so that a lifetime from creation is not extended by refreshes either
     @Test
+    @Covers(operations = Operation.REFRESH)
     void a_refresh_updates_with_what_is_left_of_its_copy() {
         List<String> calls = new CopyOnWriteArrayList<>();
         AtomicInteger loads = new AtomicInteger();
@@ -1229,6 +1275,7 @@ public class InternalCoreTest {
     // is left of the row's time, so that a lifetime from creation is not restarted (found by the property test's
     // lifetime from creation, which a refresh written as a creation restarted)
     @Test
+    @Covers(operations = Operation.REFRESH)
     void an_explicit_refresh_updates_a_value_the_store_holds() {
         List<String> created = new CopyOnWriteArrayList<>();
         List<String> refreshed = new CopyOnWriteArrayList<>();
@@ -1268,6 +1315,7 @@ public class InternalCoreTest {
     // the asynchronous cache's put decides as the synchronous one does: a creation, then an update keeping the
     // lifetime from creation
     @Test
+    @Covers(operations = Operation.ASYNC)
     void an_asynchronous_put_decides_on_creation_and_update_too() {
         List<String> calls = new CopyOnWriteArrayList<>();
         DistributedAsyncCache<String, String> cache = DistributedCaffeine.newBuilder(adapter())
@@ -1296,6 +1344,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.LOAD, Operation.ATOMIC})
     void loads_create_and_the_atomic_methods_update_with_what_is_left() {
         List<String> calls = new CopyOnWriteArrayList<>();
         DistributedCache<String, String> cache = deciding(recording(calls, LONG));
@@ -1312,6 +1361,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.WRITE, Operation.APPLY_MESSAGE})
     void a_time_of_zero_writes_and_announces_the_value_expired_at_once() {
         // "new" expires at once, as an update here, and as a creation where the row is gone
         DistributedExpiry<String, String> expiry = DistributedExpiry.accessing((key, value) -> value.equals("new")
@@ -1333,6 +1383,7 @@ public class InternalCoreTest {
     // a sliding expiration across the cluster (DistributedExpiry#expireAfterRead): reads on one instance keep the value
     // alive for every instance, renewed in the store before its time runs out; without reads it runs out everywhere
     @Test
+    @Covers(operations = {Operation.RENEWAL, Operation.READ})
     void reads_on_one_instance_keep_the_value_valid_everywhere_and_it_runs_out_without_them() {
         Duration idle = Duration.ofSeconds(3);
         DistributedCache<String, String> reader = deciding(DistributedExpiry.accessing((key, value) -> idle));
@@ -1354,6 +1405,7 @@ public class InternalCoreTest {
     // the user's expiry failing on a read (DistributedExpiry#expireAfterRead): the read answers, the value keeps its
     // time, and a warning names the cache; nothing is renewed
     @Test
+    @Covers(operations = Operation.READ)
     void an_expiry_failing_on_a_read_keeps_the_values_time() {
         DistributedCache<String, String> reader = deciding(new DistributedExpiry<>() {
             @Override
@@ -1386,6 +1438,7 @@ public class InternalCoreTest {
     // reaches the caller, as Caffeine's does, before anything is sent; the store and the copy keep what they had, no
     // key stays reserved, and the next write goes through
     @Test
+    @Covers(operations = Operation.WRITE)
     void an_expiry_failing_on_a_write_fails_the_write_and_changes_nothing() {
         DistributedExpiry<String, String> breaking = new DistributedExpiry<>() {
             @Override
@@ -1443,6 +1496,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ)
     void a_shorter_time_on_read_cuts_this_copy_alone() {
         DistributedCache<String, String> reader = deciding(new DistributedExpiry<>() {
             @Override
@@ -1475,6 +1529,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.WRITE)
     void a_write_through_the_policy_has_its_own_duration() {
         DistributedCache<String, String> cache = perEntry((key, value) -> LONG);
         assertThat(cache.distributedPolicy().store().expireEverywhereAfterWrite()).as("no fixed expiry").isEmpty();
@@ -1491,6 +1546,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.MAINTENANCE, Operation.APPLY_MESSAGE})
     void maintenance_expires_the_rows_past_their_own_time_and_announces_it() {
         DistributedCache<String, String> writer = DistributedCaffeine.newBuilder(adapter())
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
@@ -1511,6 +1567,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.LOAD})
     void a_value_older_than_the_maximum_age_is_not_served_but_loaded_again() {
         AtomicInteger loads = new AtomicInteger();
         DistributedLoadingCache<String, String> first =
@@ -1532,6 +1589,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.LOAD)
     void an_unreadable_row_is_a_miss_and_the_load_replaces_it() {
         Assumptions.assumeTrue(backend.inMemory() != null, "a real database refuses to store the unreadable bytes");
         store().write(List.of(Write.value(hash("k"), "k".getBytes(StandardCharsets.UTF_8), new byte[]{(byte) 0xff},
@@ -1551,6 +1609,7 @@ public class InternalCoreTest {
     // one load per key and JVM
 
     @Test
+    @Covers(operations = Operation.LOAD)
     void concurrent_gets_of_one_key_share_one_load() throws Exception {
         AtomicInteger loads = new AtomicInteger();
         CountDownLatch release = new CountDownLatch(1);
@@ -1577,6 +1636,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.LOAD)
     void a_slow_load_does_not_block_other_keys() throws Exception {
         CountDownLatch release = new CountDownLatch(1);
         DistributedLoadingCache<String, String> cache = loading(key -> {
@@ -1601,6 +1661,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.LOAD})
     void getIfPresent_answers_null_at_once_while_a_load_is_in_flight() throws Exception {
         CountDownLatch loading = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
@@ -1621,6 +1682,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.LOAD, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_value_loaded_from_the_source_alone_on_a_failed_read_is_checked_on_the_next_read() {
         // the in-memory store's faults: skipped on a real database before anything is set up
         InMemoryDatabase faults = backend.faults();
@@ -1637,6 +1699,7 @@ public class InternalCoreTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    @Covers(operations = Operation.LOAD, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_value_loaded_whose_write_fails_is_returned_held_unconfirmed_and_checked_on_the_next_read(
             boolean outcomeUnknown) {
         // the in-memory store's faults: skipped on a real database before anything is set up
@@ -1659,6 +1722,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.LOAD)
     void a_loader_requesting_its_own_key_fails_at_once() {
         AtomicReference<@Nullable DistributedLoadingCache<String, String>> self = new AtomicReference<>();
         DistributedLoadingCache<String, String> cache = loading(key -> requireNonNull(self.get()).get(key));
@@ -1669,6 +1733,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.LOAD)
     void loads_waiting_for_each_other_across_threads_finish_instead_of_hanging() throws Exception {
         // each load asks for the other key once both loads are under way: whichever waits second would close the
         // cycle, so it loads the other key by itself instead of waiting (as 0.7.x does)
@@ -1736,6 +1801,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.LOAD)
     void a_slow_mapping_function_blocks_no_other_key() throws Exception {
         CountDownLatch loading = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
@@ -1757,6 +1823,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.ASYNC)
     void a_slow_asynchronous_load_blocks_no_other_key() throws Exception {
         CountDownLatch loading = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
@@ -1774,6 +1841,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.BULK_LOAD)
     void a_slow_bulk_load_blocks_no_other_key() throws Exception {
         CountDownLatch loading = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
@@ -1787,6 +1855,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.REFRESH)
     void a_slow_refresh_blocks_no_other_key() throws Exception {
         // Caffeine calls asyncReload inside a computeIfAbsent of its own map of refreshes
         AtomicBoolean armed = new AtomicBoolean();
@@ -1805,6 +1874,7 @@ public class InternalCoreTest {
     // races between a load and a change elsewhere (ordering rule 6)
 
     @Test
+    @Covers(operations = {Operation.LOAD, Operation.WRITE})
     void a_put_elsewhere_during_a_load_wins_over_the_loaded_value() throws Exception {
         CountDownLatch loading = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
@@ -1826,6 +1896,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.LOAD, Operation.INVALIDATE})
     void an_invalidation_elsewhere_during_a_load_makes_it_load_again() throws Exception {
         AtomicInteger loads = new AtomicInteger();
         CountDownLatch loading = new CountDownLatch(1);
@@ -1851,6 +1922,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.LOAD, Operation.INVALIDATE})
     void invalidations_on_every_attempt_return_the_last_value_uncached() {
         Store other = store();
         InternalVersion otherClock = new InternalVersion();
@@ -1875,6 +1947,7 @@ public class InternalCoreTest {
     // writes
 
     @Test
+    @Covers(operations = Operation.WRITE, seams = Seam.MESSAGE, faults = Fault.REORDERED)
     void put_writes_through_and_a_newer_held_value_is_never_replaced_by_an_older_one() {
         DistributedCache<String, String> first = plain();
         DistributedCache<String, String> second = plain();
@@ -1888,6 +1961,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.WRITE, seams = Seam.STORE_CALL, faults = Fault.SLOWER_THAN_WINDOW)
     void a_slower_put_of_an_older_write_never_replaces_a_newer_held_value() throws Exception {
         CountDownLatch slowWritten = new CountDownLatch(1);
         CountDownLatch fastCommitted = new CountDownLatch(1);
@@ -1923,6 +1997,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.INVALIDATE, Operation.WRITE})
     void an_invalidate_never_removes_a_value_written_after_its_tombstone() throws Exception {
         // found by Lincheck (stress): the invalidate removed whatever L1 held at its end, a newer value too, and a
         // slower put written between the tombstone and that newer value installed its older value in the gap
@@ -1977,6 +2052,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.WRITE, Operation.BULK_LOAD})
     void putAll_and_getAllPresent() {
         DistributedCache<String, String> first = plain();
         DistributedCache<String, String> second = plain();
@@ -1987,6 +2063,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.INVALIDATE, Operation.APPLY_MESSAGE})
     void invalidate_removes_everywhere_through_the_store() {
         AtomicInteger loads = new AtomicInteger();
         DistributedLoadingCache<String, String> first = loading(key -> "v" + loads.incrementAndGet());
@@ -1999,6 +2076,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.INVALIDATE)
     void invalidateAll_tombstones_every_value() {
         DistributedCache<String, String> first = plain();
         first.putAll(Map.of("a", "1", "b", "2"));
@@ -2010,6 +2088,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.WRITE, seams = Seam.STORE_CALL, faults = Fault.OUTCOME_UNKNOWN)
     void a_put_with_an_unknown_outcome_drops_the_key_and_throws() {
         // the in-memory store's faults: skipped on a real database before anything is set up
         InMemoryDatabase faults = backend.faults();
@@ -2023,6 +2102,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.WRITE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_put_certainly_not_committed_keeps_the_held_value() {
         // the in-memory store's faults: skipped on a real database before anything is set up
         InMemoryDatabase faults = backend.faults();
@@ -2038,6 +2118,7 @@ public class InternalCoreTest {
     // several keys
 
     @Test
+    @Covers(operations = Operation.BULK_LOAD)
     void getAll_reads_the_store_once_and_loads_the_rest_in_bulk() {
         DistributedCache<String, String> first = plain();
         first.put("stored", "s");
@@ -2071,6 +2152,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.BULK_LOAD)
     void an_extra_key_never_overwrites_a_value_the_store_holds() {
         DistributedCache<String, String> first = plain();
         first.put("extra", "newer");
@@ -2096,6 +2178,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.BULK_LOAD)
     void getAll_without_a_bulk_loader_loads_key_by_key() {
         AtomicInteger loads = new AtomicInteger();
         DistributedLoadingCache<String, String> cache = loading(key -> {
@@ -2108,6 +2191,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.BULK_LOAD)
     void getAll_with_a_mapping_function() {
         DistributedCache<String, String> cache = plain();
         Function<Set<? extends String>, Map<String, String>> mapping = keys -> {
@@ -2123,6 +2207,7 @@ public class InternalCoreTest {
 
     @Test
     @Timeout(300) // MongoDB writes one document per round trip, MariaDB and MySQL one row per transaction
+    @Covers(operations = {Operation.WRITE, Operation.BULK_LOAD, Operation.INVALIDATE})
     void batches_far_larger_than_one_statement_are_written_read_and_removed_whole() {
         // beyond what one statement may carry (PostgreSQL binds at most 65,535 parameters) and the stores' chunks
         Map<String, String> values = new LinkedHashMap<>();
@@ -2148,6 +2233,7 @@ public class InternalCoreTest {
     // refresh
 
     @Test
+    @Covers(operations = Operation.REFRESH)
     void refresh_goes_to_the_source_and_writes_conditionally() throws Exception {
         AtomicInteger loads = new AtomicInteger();
         DistributedLoadingCache<String, String> cache = loading(key -> "v" + loads.incrementAndGet());
@@ -2161,6 +2247,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.REFRESH, Operation.WRITE})
     void a_refresh_overtaken_by_a_put_elsewhere_takes_the_newer_value() throws Exception {
         CountDownLatch reloading = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
@@ -2428,6 +2515,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.REFRESH, Operation.READ})
     void a_value_read_from_the_store_at_least_refreshAfterWrite_old_is_served_and_refreshed_in_the_background() {
         // the store's clock moves on alone, so that L1's own refreshAfterWrite never fires during the test
         Assumptions.assumeTrue(backend.inMemory() != null, "moves the in-memory store's clock");
@@ -2462,6 +2550,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.REFRESH)
     void refreshAll_removes_a_key_the_source_no_longer_has_everywhere() throws Exception {
         DistributedCache<String, String> other = plain();
         other.put("gone", "old");
@@ -2480,6 +2569,7 @@ public class InternalCoreTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    @Covers(operations = Operation.REFRESH, seams = Seam.STORE_CALL, faults = {Fault.FAILS, Fault.OUTCOME_UNKNOWN})
     void a_refresh_whose_write_fails_returns_the_source_value_held_unconfirmed(boolean outcomeUnknown)
             throws Exception {
         // the in-memory store's faults: skipped on a real database before anything is set up
@@ -2517,6 +2607,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.REFRESH, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_refresh_finding_nothing_whose_removal_fails_removes_the_key_here_only() throws Exception {
         // the in-memory store's faults: skipped on a real database before anything is set up
         InMemoryDatabase faults = backend.faults();
@@ -2533,6 +2624,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.REFRESH, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_refresh_of_a_key_not_held_finding_nothing_whose_removal_fails_answers_absent() throws Exception {
         // the in-memory store's faults: skipped on a real database before anything is set up
         InMemoryDatabase faults = backend.faults();
@@ -2548,6 +2640,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.REFRESH, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void refreshAfterWrite_with_the_store_down_holds_the_source_value_and_calls_the_source_once() {
         // the in-memory store's faults: skipped on a real database before anything is set up
         InMemoryDatabase faults = backend.faults();
@@ -2573,6 +2666,7 @@ public class InternalCoreTest {
     // guards the core's Loader, which has no bulk path (it does not override asyncLoadAll): should Caffeine ever
     // refresh in bulk, this fails, and the Loader needs a tested bulk path to follow it
     @Test
+    @Covers(operations = Operation.REFRESH)
     void caffeine_refreshes_key_by_key_and_never_through_the_bulk_loader() throws Exception {
         AtomicInteger bulkLoads = new AtomicInteger();
         List<String> reloaded = Collections.synchronizedList(new ArrayList<>());
@@ -2609,6 +2703,7 @@ public class InternalCoreTest {
     // lifecycle
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.WRITE})
     void after_close_every_operation_but_the_reads_of_metrics_throws_and_the_adapter_can_be_used_again() {
         Adapter<String, String> adapter = adapter();
         DistributedCache<String, String> cache = DistributedCaffeine.newBuilder(adapter)
@@ -2645,6 +2740,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_failing_store_fails_the_build_and_releases_the_adapter() {
         // the in-memory store's faults: skipped on a real database before anything is set up
         InMemoryDatabase faults = backend.faults();
@@ -2665,6 +2761,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ)
     void store_get_returns_value_and_age_without_filling_the_local_level() {
         plain().put("k", "v");
         DistributedCache<String, String> cache = plain();

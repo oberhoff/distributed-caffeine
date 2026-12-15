@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 package io.github.oberhoff.distributedcaffeine;
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
@@ -59,6 +61,7 @@ class InternalVirtualThreadsTest {
 
     @Test
     @SuppressWarnings("resource") // ExecutorService is AutoCloseable from Java 19 only: shut down in the finally
+    @Covers(operations = {Operation.ATOMIC, Operation.INVALIDATE_ALL})
     void atomic_operations_racing_invalidateAll_on_virtual_threads_finish_and_pin_no_carrier() throws Exception {
         ExecutorService virtual = virtualThreads();
         try {

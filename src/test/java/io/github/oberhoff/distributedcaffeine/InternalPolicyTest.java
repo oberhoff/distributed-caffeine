@@ -18,6 +18,8 @@ package io.github.oberhoff.distributedcaffeine;
 import com.github.benmanes.caffeine.cache.CacheLoader;
 import com.github.benmanes.caffeine.cache.Expiry;
 import com.github.benmanes.caffeine.cache.Policy;
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
@@ -85,6 +87,7 @@ class InternalPolicyTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ)
     void quiet_reads_are_local_and_unwrapped() {
         DistributedCache<String, String> first = track(builder().withCaffeine(CaffeineConfigurer::recordStats)
                 .build());
@@ -204,6 +207,7 @@ class InternalPolicyTest {
     // access order as the user's reads did (found 2026-12-08: a late echo ordered a copy after a later read of
     // another, failing the test above)
     @Test
+    @Covers(operations = {Operation.APPLY_MESSAGE, Operation.REVALIDATION})
     void messages_and_revalidations_are_no_access_of_a_copy() {
         AtomicLong nanos = new AtomicLong();
         DistributedCache<String, String> cache = track(builder().withCaffeine(caffeine -> caffeine
@@ -240,6 +244,7 @@ class InternalPolicyTest {
     }
 
     @Test
+    @Covers(operations = Operation.WRITE)
     void variable_expiration_writes_through_the_store_with_a_local_duration() {
         DistributedCache<String, String> first = track(builder().withCaffeine(caffeine -> caffeine
                 .expireAfter(Expiry.writing((String key, String value) -> Duration.ofMinutes(5)))).build());
@@ -281,6 +286,7 @@ class InternalPolicyTest {
     }
 
     @Test
+    @Covers(operations = Operation.REFRESH)
     void refresh_after_write_follows_a_changed_duration() {
         DistributedLoadingCache<String, String> cache = track(builder().withCaffeine(caffeine -> caffeine
                 .refreshAfterWrite(Duration.ofMinutes(5))).build(key -> "v"));
@@ -297,6 +303,7 @@ class InternalPolicyTest {
     }
 
     @Test
+    @Covers(operations = Operation.REFRESH)
     void refreshes_in_flight_are_unwrapped() throws Exception {
         CountDownLatch reloading = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);

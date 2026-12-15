@@ -18,6 +18,8 @@ package io.github.oberhoff.distributedcaffeine;
 import com.github.benmanes.caffeine.cache.Expiry;
 import com.github.benmanes.caffeine.cache.Policy;
 import com.github.benmanes.caffeine.cache.RemovalCause;
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
@@ -97,6 +99,7 @@ class InternalDistributionModeTest {
     }
 
     @Test
+    @Covers(operations = Operation.APPLY_MESSAGE)
     void invalidation_is_the_default() {
         DistributedCache<String, String> writer = track(builder().build());
         DistributedCache<String, String> holder = track(builder().build());
@@ -118,6 +121,7 @@ class InternalDistributionModeTest {
     // an asynchronous one's expiry is set once the future completed, in its callback, so a read right after may still
     // get it (plain Caffeine alike, measured 2026-12-12: 3,591 of 20,000 reads; seen on GitHub's runners)
     @Test
+    @Covers(operations = Operation.READ)
     void an_expiry_and_a_size_of_zero_read_every_value_from_the_store() {
         DistributedCache<String, String> writer = track(builder().build());
         DistributedCache<String, String> reader = none(InternalDistributionModeTest::withoutCopies);
@@ -143,6 +147,7 @@ class InternalDistributionModeTest {
     }
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.WRITE})
     void none_subscribes_to_nothing_and_a_change_elsewhere_reaches_a_copy_only_through_expiry() {
         DistributedCache<String, String> writer = track(builder().build());
         DistributedCache<String, String> holder = none(builder -> builder
@@ -162,6 +167,7 @@ class InternalDistributionModeTest {
     }
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.WRITE})
     void none_sees_its_own_writes() {
         DistributedCache<String, String> cache = none(Function.identity());
 
@@ -174,6 +180,7 @@ class InternalDistributionModeTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ)
     void every_copy_expires_at_the_maximum_age_at_the_latest() {
         DistributedCache<String, String> defaulted = none(Function.identity());
         assertThat(defaulted.policy().expireAfterWrite().orElseThrow().getExpiresAfter()).isEqualTo(MAXIMUM_AGE);
@@ -205,6 +212,7 @@ class InternalDistributionModeTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ)
     void a_copy_expires_at_the_maximum_age_after_its_write_not_after_its_install() {
         AtomicLong storeMicros = new AtomicLong(TimeUnit.DAYS.toMicros(20_000));
         InMemoryDatabase aging = new InMemoryDatabase(storeMicros::get, 1);
@@ -240,6 +248,7 @@ class InternalDistributionModeTest {
     }
 
     @Test
+    @Covers(operations = Operation.READ)
     void a_user_expiry_and_its_policy_are_bounded_by_the_age_of_the_row_too() {
         AtomicLong storeMicros = new AtomicLong(TimeUnit.DAYS.toMicros(20_000));
         InMemoryDatabase aging = new InMemoryDatabase(storeMicros::get, 1);
@@ -266,6 +275,7 @@ class InternalDistributionModeTest {
 
     @Test
     @SuppressWarnings("DataFlowIssue") // the null mode is the point: it is rejected
+    @Covers(operations = Operation.READ)
     void the_mode_is_set_once_and_a_builder_with_none_builds_again() {
         DistributedCaffeine<String, String> builder = builder().withDistributionMode(DistributionMode.NONE);
         assertThatThrownBy(() -> builder.withDistributionMode(DistributionMode.INVALIDATE))

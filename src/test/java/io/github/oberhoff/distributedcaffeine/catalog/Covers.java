@@ -24,7 +24,7 @@ import java.lang.annotation.Target;
 /**
  * The cells of the catalog a test covers: every existing cell of the operations, seams and faults given (a test
  * covering systematically, as the deterministic simulation, gives a range; a targeted test one cell). On a class, for
- * each of its tests. A declaration that names no existing cell fails the catalog's test, as a typo would.
+ * its tests together. A declaration that names no existing cell fails the catalog's test, as a typo would.
  *
  * @author Andreas Oberhoff
  */

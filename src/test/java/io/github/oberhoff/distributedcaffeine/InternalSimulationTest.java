@@ -15,6 +15,10 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Change;
@@ -107,6 +111,8 @@ class InternalSimulationTest {
     // the six minutes of the outage would take six minutes
     @Test
     @SuppressWarnings("resource") // the caches closed after the test
+    @Covers(operations = Operation.POLL, seams = Seam.STORE_CALL, faults = Fault.FAILS)
+    @Covers(operations = Operation.POLL, seams = Seam.FEED, faults = Fault.LOSS)
     void a_polled_cache_rides_out_an_outage_of_minutes_at_the_production_defaults() {
         SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
         InMemoryDatabase database = polledDatabase(environment);
@@ -142,6 +148,7 @@ class InternalSimulationTest {
     // its suspension of a second has passed; then a probe goes through and closes it. Real time: the second waited
     @Test
     @SuppressWarnings("resource") // the cache closed after the test
+    @Covers(operations = {Operation.READ, Operation.WRITE}, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void the_store_guard_refuses_calls_for_its_suspension_then_lets_a_probe_through() {
         SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
         InMemoryDatabase database = polledDatabase(environment);
@@ -171,6 +178,8 @@ class InternalSimulationTest {
     // gap. Real time: the heartbeat's 10 s, twice
     @Test
     @SuppressWarnings("resource") // the caches closed after the test
+    @Covers(operations = Operation.HEARTBEAT, seams = Seam.FEED, faults = Fault.LOSS)
+    @Covers(operations = Operation.HEARTBEAT, seams = Seam.MESSAGE, faults = Fault.LOST)
     void the_heartbeat_finds_a_silent_feed_and_nothing_stale_is_served_meanwhile() {
         SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
         InMemoryDatabase database = polledDatabase(environment);
@@ -209,6 +218,8 @@ class InternalSimulationTest {
     // Sentinel item: a started cache serving a value its store had lost for a minute)
     @Test
     @SuppressWarnings("resource") // the caches closed after the test
+    @Covers(operations = Operation.HEARTBEAT, seams = Seam.STORE_CALL, faults = Fault.FAILS)
+    @Covers(operations = Operation.HEARTBEAT, seams = Seam.FEED, faults = Fault.LOSS)
     void a_silent_feed_is_found_also_while_the_beats_fail() {
         SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
         InMemoryDatabase database = polledDatabase(environment);
@@ -250,6 +261,7 @@ class InternalSimulationTest {
     // finds its feed silent, and the write it missed is not served stale
     @Test
     @SuppressWarnings("resource") // the caches closed after the test
+    @Covers(operations = Operation.HEARTBEAT, seams = Seam.STORE_STATE, faults = Fault.SPLIT)
     void with_two_writable_primaries_the_beats_of_the_other_one_do_not_hide_a_silent_feed() {
         SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
         // a feed of its own and versions proposed by the core, applied only above the stored one: the stores with a
@@ -367,6 +379,7 @@ class InternalSimulationTest {
     // short to place a write within
     @Test
     @SuppressWarnings("resource") // the caches closed after the test
+    @Covers(operations = Operation.INVALIDATE_ALL, seams = Seam.CLOCK, faults = Fault.STORE_CLOCK_BEHIND)
     void invalidate_all_waits_out_the_clock_allowance_and_distrusts_what_was_installed_within_it() {
         SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
         InMemoryDatabase database = database(environment, StoreProfile.MONGODB, SEED);
@@ -393,6 +406,7 @@ class InternalSimulationTest {
     // expires the row in the store and announces it, and a read finds nothing. Real time: an hour
     @Test
     @SuppressWarnings("resource") // the caches closed after the test
+    @Covers(operations = {Operation.MAINTENANCE, Operation.READ})
     void a_value_expires_everywhere_at_the_maximum_age() {
         SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
         InMemoryDatabase database = database(environment, StoreProfile.REDIS, SEED);
@@ -431,6 +445,7 @@ class InternalSimulationTest {
     // to one attempt every 30 s (about 130 in the hour, not thousands), warns every 5 minutes, and connects within
     // one backoff once the store answers. Real time: an hour
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_cache_started_without_its_store_backs_off_warns_every_few_minutes_and_connects_once_it_answers() {
         SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
         InMemoryDatabase database = database(environment, StoreProfile.MONGODB, SEED);
@@ -463,6 +478,7 @@ class InternalSimulationTest {
     // a close while a connect runs (the cache closed by the application as its store came back): the store the
     // connect created is closed, not left open behind a closed cache
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE)
     void a_store_connected_after_the_cache_was_closed_is_closed_again() {
         SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
         InMemoryDatabase database = database(environment, StoreProfile.MONGODB, SEED);
@@ -496,6 +512,8 @@ class InternalSimulationTest {
     // store's touch re-stamped the control row"): the rows written after it are rewritten after it now
     @Test
     @SuppressWarnings("resource") // the caches closed after the test
+    @Covers(operations = {Operation.RENEWAL, Operation.INVALIDATE_ALL}, seams = Seam.STORE_CALL,
+            faults = Fault.SLOWER_THAN_WINDOW)
     void a_late_touch_of_an_invalidate_all_hides_no_value_written_since() {
         SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
         // a clock in microseconds, as the profile says: the rows rewritten after the control row are stamped one
@@ -541,6 +559,7 @@ class InternalSimulationTest {
     // counts from when the read was sent, so it ends with its row, not 300 ms after (never late)
     @Test
     @SuppressWarnings("resource") // the caches closed after the test
+    @Covers(operations = Operation.READ, seams = Seam.STORE_CALL, faults = Fault.SLOWER_THAN_WINDOW)
     void a_copy_read_with_a_slow_answer_ends_with_its_row() {
         SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
         InMemoryDatabase database = database(environment, StoreProfile.REDIS, SEED);
@@ -594,6 +613,7 @@ class InternalSimulationTest {
     // instance, never late (found reasoning about the "never late" invariant, InternalPropertyTest#served)
     @Test
     @SuppressWarnings("resource") // the caches closed after the test
+    @Covers(operations = Operation.RENEWAL, seams = Seam.STORE_STATE, faults = Fault.FAILOVER_LOSING_WRITES)
     void a_renewal_lost_in_a_failover_ends_the_copy_with_its_row() {
         SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
         InMemoryDatabase database = database(environment, StoreProfile.REDIS, SEED);
@@ -622,6 +642,7 @@ class InternalSimulationTest {
     // timeout at most, not per read; without reads it ends thirty minutes after the last one, everywhere
     @Test
     @SuppressWarnings("resource") // the caches closed after the test
+    @Covers(operations = Operation.RENEWAL)
     void a_session_read_on_one_instance_stays_valid_everywhere_and_ends_thirty_minutes_after_the_last_read() {
         SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
         InMemoryDatabase database = database(environment, StoreProfile.REDIS, SEED);
@@ -649,6 +670,7 @@ class InternalSimulationTest {
     // not longer, as a renewal leaves the write time
     @Test
     @SuppressWarnings("resource") // the caches closed after the test
+    @Covers(operations = Operation.RENEWAL)
     void the_outer_bound_ends_a_session_however_often_it_is_read() {
         SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
         InMemoryDatabase database = database(environment, StoreProfile.REDIS, SEED);
@@ -668,6 +690,7 @@ class InternalSimulationTest {
     // a renewal failing (the store down at its deadline): counted, and the copy ends with its row, not at its read
     @Test
     @SuppressWarnings("resource") // the caches closed after the test
+    @Covers(operations = Operation.RENEWAL, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_failed_renewal_ends_the_copy_with_its_row() {
         SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
         InMemoryDatabase database = database(environment, StoreProfile.REDIS, SEED);
@@ -693,6 +716,7 @@ class InternalSimulationTest {
     // its read's time, twenty minutes past its row
     @Test
     @SuppressWarnings("resource") // the caches closed after the test
+    @Covers(operations = {Operation.RENEWAL, Operation.WRITE})
     void a_renewal_refused_by_a_write_elsewhere_ends_the_copy_with_its_row_without_distribution() {
         SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
         InMemoryDatabase database = database(environment, StoreProfile.REDIS, SEED);

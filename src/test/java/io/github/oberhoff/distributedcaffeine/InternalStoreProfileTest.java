@@ -16,6 +16,10 @@
 package io.github.oberhoff.distributedcaffeine;
 
 import com.github.benmanes.caffeine.cache.Expiry;
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
@@ -125,6 +129,7 @@ class InternalStoreProfileTest {
     // milliseconds, repeats allowed: invalidateAll waits the store's unit (also less than a millisecond)
     @ParameterizedTest
     @EnumSource(value = StoreProfile.Clock.class, names = {"MICROS", "MILLIS"})
+    @Covers(operations = {Operation.WRITE, Operation.INVALIDATE_ALL})
     void a_put_after_invalidateAll_returns_is_never_hidden_by_it(StoreProfile.Clock clock) {
         InMemoryDatabase database = new InMemoryDatabase(StoreProfile.POSTGRESQL.with(clock, Duration.ZERO));
         DistributedCache<String, String> cache = cache(database);
@@ -138,6 +143,8 @@ class InternalStoreProfileTest {
     // a clock stepping back by less than it declares changes nothing; by more, a put after invalidateAll is stamped
     // before the control row and hidden: the edge the allowance bounds (Store#clockAllowance)
     @Test
+    @Covers(operations = {Operation.WRITE, Operation.INVALIDATE_ALL}, seams = Seam.CLOCK,
+            faults = Fault.STORE_CLOCK_BEHIND)
     void a_clock_stepping_back_within_its_allowance_hides_nothing_and_beyond_it_hides_a_later_put() {
         InMemoryDatabase database = new InMemoryDatabase(StoreProfile.POSTGRESQL_STEPPING);
         DistributedCache<String, String> cache = cache(database);
@@ -156,6 +163,7 @@ class InternalStoreProfileTest {
     // it, is stamped no later than it (here: a clock standing still) and hidden by the store; its writer holds it only
     // until the allowance has passed, then checks it and drops it
     @Test
+    @Covers(operations = {Operation.WRITE, Operation.INVALIDATE_ALL})
     void a_put_hidden_by_a_concurrent_invalidateAll_is_not_served_after_the_allowance() throws Exception {
         AtomicLong micros = new AtomicLong(ChronoUnit.MICROS.between(Instant.EPOCH, Instant.now()));
         InMemoryDatabase database = new InMemoryDatabase(micros::get, 1,
@@ -180,6 +188,7 @@ class InternalStoreProfileTest {
     // it has a negative age, both inside the window. (A step forward by more than the overlap would miss the writes
     // between the last poll and the step; not provoked here, it depends on when the poll runs)
     @Test
+    @Covers(operations = Operation.POLL, seams = Seam.CLOCK, faults = Fault.STORE_CLOCK_BEHIND)
     void a_polled_store_whose_clock_steps_back_misses_no_write() {
         InMemoryDatabase database = new InMemoryDatabase(StoreProfile.JDBC);
         DistributedCache<String, String> writer = cache(database);
@@ -201,6 +210,7 @@ class InternalStoreProfileTest {
     // still compares as younger than the control row's (an age raised to zero would tie, hide the put, and let a load
     // replace it)
     @Test
+    @Covers(operations = {Operation.READ, Operation.WRITE})
     void a_put_landing_between_the_rows_of_a_read_after_an_invalidateAll_stays_visible() {
         InMemoryDatabase database = new InMemoryDatabase(StoreProfile.MONGODB);
         DistributedCache<String, String> writer = cache(database);
@@ -235,6 +245,7 @@ class InternalStoreProfileTest {
     // instance ends where the store is
     @ParameterizedTest
     @MethodSource("perRowBatches")
+    @Covers(operations = Operation.WRITE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_batch_applied_in_part_leaves_every_instance_where_the_store_is(StoreProfile profile) {
         InMemoryDatabase database = new InMemoryDatabase(profile);
         DistributedCache<String, String> writer = cache(database);
@@ -275,6 +286,8 @@ class InternalStoreProfileTest {
     // a put acknowledged and held on two instances, then lost in a failover: the gap makes both revalidate, and the
     // value the store no longer has goes (equality, not order, decides); a later write is taken by both
     @Test
+    @Covers(operations = {Operation.READ, Operation.APPLY_MESSAGE}, seams = Seam.STORE_STATE,
+            faults = Fault.FAILOVER_LOSING_WRITES)
     void a_write_lost_in_a_failover_is_dropped_by_every_holder() {
         InMemoryDatabase database = new InMemoryDatabase(StoreProfile.MONGODB);
         DistributedCache<String, String> writer = cache(database);
@@ -299,6 +312,7 @@ class InternalStoreProfileTest {
     // one's, which every instance heard. It must still reach every holder: the gap lets go of what was heard of the
     // control row (found 2026-12-09 auditing what two writable primaries break, VISION.md, History)
     @Test
+    @Covers(operations = Operation.INVALIDATE_ALL, seams = Seam.STORE_STATE, faults = Fault.FAILOVER_LOSING_WRITES)
     void a_later_invalidate_all_at_or_below_the_version_of_one_lost_in_a_failover_reaches_every_holder() {
         InMemoryDatabase database = new InMemoryDatabase(StoreProfile.POSTGRESQL);
         DistributedCache<String, String> writer = cache(database, InternalStoreProfileTest::recordingStats);
@@ -326,6 +340,8 @@ class InternalStoreProfileTest {
     // write's version then gets that very version. Landing before the holder hears of the gap, it must still replace
     // the lost value there: after a gap a held value is confirmed by its version and its value, not its version alone
     @Test
+    @Covers(operations = Operation.WRITE, seams = Seam.STORE_STATE, faults = {Fault.FAILOVER_LOSING_WRITES,
+            Fault.VERSION_REUSED})
     void a_later_write_at_the_version_of_a_write_lost_in_a_failover_reaches_every_holder() {
         LostVersion lost = loseAndReuseVersion();
         lost.database().resumeDelivery();
@@ -340,6 +356,8 @@ class InternalStoreProfileTest {
     // the same, decided on the held copy before the gap arrives: a decision to write nothing is confirmed by a read,
     // which finds the lost write's version again, with the later value
     @Test
+    @Covers(operations = Operation.ATOMIC, seams = Seam.STORE_STATE, faults = {Fault.FAILOVER_LOSING_WRITES,
+            Fault.VERSION_REUSED})
     void a_decision_on_a_value_lost_in_a_failover_is_not_confirmed_by_a_later_write_at_its_version() {
         LostVersion lost = loseAndReuseVersion();
         DistributedCache<String, String> holder = requireNonNull(lost.caches().get("holder"));
@@ -393,6 +411,7 @@ class InternalStoreProfileTest {
     // is refused, reads again, and installs what it loads then
     @ParameterizedTest
     @EnumSource(value = Tombstone.class)
+    @Covers(operations = Operation.LOAD, seams = Seam.STORE_STATE, faults = Fault.ROW_LOST)
     void a_load_conditioned_on_a_purged_row_is_refused_and_loads_again(Tombstone tombstone) {
         InMemoryDatabase database = new InMemoryDatabase(StoreProfile.PROPOSING.with(StoreProfile.Changes.FEED)
                 .withTombstoneOnPurgedRow(tombstone == Tombstone.LEFT));
@@ -425,6 +444,7 @@ class InternalStoreProfileTest {
     // evicted write, whose proposal may lie below the held version: the holder then asks the store)
     @ParameterizedTest
     @MethodSource("evicting")
+    @Covers(operations = {Operation.WRITE, Operation.APPLY_MESSAGE}, seams = Seam.STORE_STATE, faults = Fault.ROW_LOST)
     void a_write_after_an_eviction_reaches_every_holder(StoreProfile profile) {
         InMemoryDatabase database = new InMemoryDatabase(profile);
         DistributedCache<String, String> writer = cache(database);
@@ -448,6 +468,7 @@ class InternalStoreProfileTest {
     // the same millisecond or a clock behind can. The message, below the held version, would be taken for an older
     // write; the holder asks the store and takes what it holds now
     @Test
+    @Covers(operations = Operation.APPLY_MESSAGE, seams = Seam.STORE_STATE, faults = Fault.ROW_LOST)
     void a_write_after_an_eviction_below_the_held_version_reaches_the_holder() {
         InMemoryDatabase database = new InMemoryDatabase(StoreProfile.PROPOSING.with(StoreProfile.Changes.FEED));
         DistributedCache<String, String> writer = cache(database);
@@ -471,6 +492,7 @@ class InternalStoreProfileTest {
     // nothing tells the instances: a holder serves the old value until its local copy expires, at the store's
     // maximum age at the latest (without an expiry of the application's too): the cost of such a feed, bounded
     @Test
+    @Covers(operations = {Operation.READ, Operation.APPLY_MESSAGE}, seams = Seam.MESSAGE, faults = Fault.LOST)
     void a_message_lost_silently_leaves_a_holder_stale_at_most_until_the_maximum_age() {
         InMemoryDatabase database = new InMemoryDatabase(StoreProfile.REDIS_HOSTILE);
         Duration maximumAge = Duration.ofMillis(300);
@@ -493,6 +515,7 @@ class InternalStoreProfileTest {
     // possible by a maximum age lowered at runtime, the build rejects it) is lowered to it, and an Expiry lengthening
     // a copy on every read stops at it
     @Test
+    @Covers(operations = Operation.READ)
     void no_expiry_of_the_application_keeps_a_copy_beyond_the_maximum_age() {
         InMemoryDatabase database = new InMemoryDatabase(StoreProfile.POSTGRESQL);
         Duration maximumAge = Duration.ofMillis(300);

@@ -15,6 +15,10 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.spi.Change;
 import org.junit.jupiter.api.Test;
 
@@ -64,6 +68,7 @@ class InternalDeliveryTest {
     }
 
     @Test
+    @Covers(operations = Operation.APPLY_MESSAGE)
     void messages_are_delivered_in_order_merged_into_batches_and_never_across_a_marker() {
         delivery.onChanges(List.of(written(1)));
         delivery.onChanges(List.of(written(2), written(3)));
@@ -78,6 +83,7 @@ class InternalDeliveryTest {
     }
 
     @Test
+    @Covers(operations = {Operation.APPLY_MESSAGE, Operation.REVALIDATION}, seams = Seam.FEED, faults = Fault.GAP)
     void a_cache_fallen_too_far_behind_drops_what_is_pending_and_revalidates() {
         delivery.onLost(new IllegalStateException("lost"));
         for (int index = 0; index <= InternalDelivery.MAXIMUM_PENDING; index++) {
@@ -100,6 +106,7 @@ class InternalDeliveryTest {
     // a write storm on few keys: compacted to the newest message per key and kind, nothing dropped, no gap; never
     // across a marker, and a key's kinds kept apart (an expiry may be ignored where a write is not)
     @Test
+    @Covers(operations = Operation.APPLY_MESSAGE)
     void a_cache_behind_on_few_keys_compacts_to_the_newest_message_per_key_and_kind() {
         List<List<Change>> delivered = new ArrayList<>();
         InternalDelivery compacting = new InternalDelivery("test", executor, delivered::add,
@@ -135,6 +142,7 @@ class InternalDeliveryTest {
     // version (InternalHeartbeat), which the newest beat of another would hide, and falling behind is a gap, not a
     // silent feed as well
     @Test
+    @Covers(operations = Operation.HEARTBEAT)
     void a_cache_behind_keeps_every_beat_compacted_or_dropped() {
         List<Change> delivered = new ArrayList<>();
         InternalDelivery behind = new InternalDelivery("test", executor, delivered::addAll,
@@ -164,6 +172,7 @@ class InternalDeliveryTest {
     }
 
     @Test
+    @Covers(operations = Operation.APPLY_MESSAGE, seams = Seam.EXECUTOR_HOP, faults = Fault.REFUSED)
     void an_executor_refusing_the_drain_does_not_fail_the_stores_listening_thread() {
         Executor refusing = command -> {
             throw new RejectedExecutionException("shut down");

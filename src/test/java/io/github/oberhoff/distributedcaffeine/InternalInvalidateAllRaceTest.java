@@ -16,6 +16,10 @@
 package io.github.oberhoff.distributedcaffeine;
 
 import com.github.benmanes.caffeine.cache.CacheLoader;
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
@@ -144,6 +148,7 @@ class InternalInvalidateAllRaceTest {
 
     @Test
     @Disabled(RACE_ACCEPTED)
+    @Covers(operations = {Operation.LOAD, Operation.INVALIDATE_ALL})
     void a_load_racing_an_invalidate_all_leaves_no_value_from_before_it() {
         DistributedLoadingCache<String, String> loader = loading();
         DistributedCache<String, String> other = plain();
@@ -163,6 +168,7 @@ class InternalInvalidateAllRaceTest {
     // SPI change in every adapter, which narrows the race without ending it)
     @Test
     @Disabled(RACE_ACCEPTED)
+    @Covers(operations = {Operation.LOAD, Operation.WRITE, Operation.INVALIDATE_ALL})
     void a_load_racing_a_write_and_an_invalidate_all_elsewhere_leaves_no_value_older_than_the_write() {
         DistributedLoadingCache<String, String> loader = loading();
         DistributedCache<String, String> other = plain();
@@ -188,6 +194,7 @@ class InternalInvalidateAllRaceTest {
 
     @Test
     @Disabled(RACE_ACCEPTED)
+    @Covers(operations = {Operation.REFRESH, Operation.INVALIDATE_ALL})
     void a_refresh_racing_an_invalidate_all_leaves_no_value_from_before_it() throws Exception {
         DistributedLoadingCache<String, String> loader = loading();
         DistributedCache<String, String> other = plain();
@@ -204,6 +211,7 @@ class InternalInvalidateAllRaceTest {
 
     @Test
     @Disabled(RACE_ACCEPTED)
+    @Covers(operations = {Operation.ATOMIC, Operation.INVALIDATE_ALL})
     void a_compute_if_absent_racing_an_invalidate_all_leaves_no_value_from_before_it() {
         DistributedCache<String, String> computing = plain();
         DistributedCache<String, String> other = plain();
@@ -220,6 +228,7 @@ class InternalInvalidateAllRaceTest {
 
     @Test
     @Disabled(RACE_ACCEPTED)
+    @Covers(operations = {Operation.ATOMIC, Operation.INVALIDATE_ALL})
     void a_compute_on_a_present_value_racing_an_invalidate_all_does_not_derive_from_it() {
         DistributedCache<String, String> computing = plain();
         DistributedCache<String, String> other = plain();
@@ -234,6 +243,7 @@ class InternalInvalidateAllRaceTest {
 
     @Test
     @Disabled(RACE_ACCEPTED)
+    @Covers(operations = {Operation.ATOMIC, Operation.INVALIDATE_ALL})
     void a_compute_if_present_racing_an_invalidate_all_leaves_the_key_absent() {
         DistributedCache<String, String> computing = plain();
         DistributedCache<String, String> other = plain();
@@ -248,6 +258,7 @@ class InternalInvalidateAllRaceTest {
 
     @Test
     @Disabled(RACE_ACCEPTED)
+    @Covers(operations = {Operation.ATOMIC, Operation.INVALIDATE_ALL})
     void a_merge_on_a_present_value_racing_an_invalidate_all_does_not_derive_from_it() {
         DistributedCache<String, String> computing = plain();
         DistributedCache<String, String> other = plain();
@@ -262,6 +273,7 @@ class InternalInvalidateAllRaceTest {
 
     @Test
     @Disabled(RACE_ACCEPTED)
+    @Covers(operations = {Operation.ATOMIC, Operation.INVALIDATE_ALL})
     void a_replace_racing_an_invalidate_all_leaves_the_key_absent() {
         DistributedCache<String, String> replacing = plain();
         DistributedCache<String, String> other = plain();
@@ -276,6 +288,7 @@ class InternalInvalidateAllRaceTest {
 
     @Test
     @Disabled(RACE_ACCEPTED)
+    @Covers(operations = {Operation.ATOMIC, Operation.INVALIDATE_ALL})
     void a_replace_of_a_value_racing_an_invalidate_all_leaves_the_key_absent() {
         DistributedCache<String, String> replacing = plain();
         DistributedCache<String, String> other = plain();
@@ -290,6 +303,8 @@ class InternalInvalidateAllRaceTest {
 
     @Test
     @Disabled(RACE_ACCEPTED)
+    @Covers(operations = Operation.LOAD, seams = Seam.STORE_CALL, faults = Fault.OUTCOME_UNKNOWN)
+    @Covers(operations = Operation.INVALIDATE_ALL)
     void a_load_racing_an_invalidate_all_whose_write_lands_with_its_outcome_unknown_leaves_no_value_from_before_it() {
         DistributedLoadingCache<String, String> loader = loading();
         DistributedCache<String, String> other = plain();
@@ -312,6 +327,7 @@ class InternalInvalidateAllRaceTest {
 
     @Test
     @Disabled(RACE_ACCEPTED)
+    @Covers(operations = {Operation.LOAD, Operation.INVALIDATE_ALL})
     void a_load_writing_while_an_invalidate_all_commits_is_hidden_by_its_basis() throws Exception {
         CountDownLatch called = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
@@ -348,6 +364,7 @@ class InternalInvalidateAllRaceTest {
     // (VISION.md, "Narrowing the race by the epoch")
 
     @Test
+    @Covers(operations = {Operation.LOAD, Operation.INVALIDATE_ALL})
     void a_load_racing_an_invalidate_all_heard_of_before_its_write_leaves_no_value_from_before_it() {
         AtomicBoolean raced = new AtomicBoolean();
         List<DistributedCache<String, String>> caches = new ArrayList<>();
@@ -372,6 +389,7 @@ class InternalInvalidateAllRaceTest {
     }
 
     @Test
+    @Covers(operations = {Operation.LOAD, Operation.INVALIDATE_ALL})
     void a_load_racing_an_own_invalidate_all_leaves_no_value_from_before_it() {
         AtomicBoolean raced = new AtomicBoolean();
         List<DistributedCache<String, String>> self = new ArrayList<>();
@@ -394,6 +412,7 @@ class InternalInvalidateAllRaceTest {
     }
 
     @Test
+    @Covers(operations = {Operation.REFRESH, Operation.INVALIDATE_ALL})
     void a_refresh_racing_an_invalidate_all_heard_of_before_its_write_leaves_no_value_from_before_it()
             throws Exception {
         AtomicBoolean racing = new AtomicBoolean();
@@ -422,6 +441,7 @@ class InternalInvalidateAllRaceTest {
     }
 
     @Test
+    @Covers(operations = {Operation.ATOMIC, Operation.INVALIDATE_ALL})
     void a_compute_if_absent_racing_an_invalidate_all_heard_of_before_its_write_leaves_no_value_from_before_it() {
         DistributedCache<String, String> computing = track(recording().build());
         DistributedCache<String, String> other = plain();
@@ -442,6 +462,7 @@ class InternalInvalidateAllRaceTest {
     }
 
     @Test
+    @Covers(operations = {Operation.ATOMIC, Operation.INVALIDATE_ALL})
     void a_compute_on_a_present_value_racing_an_invalidate_all_heard_of_before_its_write_does_not_derive_from_it() {
         DistributedCache<String, String> computing = track(recording().build());
         DistributedCache<String, String> other = plain();
@@ -460,6 +481,7 @@ class InternalInvalidateAllRaceTest {
     }
 
     @Test
+    @Covers(operations = {Operation.ATOMIC, Operation.INVALIDATE_ALL})
     void a_compute_if_present_racing_an_invalidate_all_heard_of_before_its_write_leaves_the_key_absent() {
         DistributedCache<String, String> computing = track(recording().build());
         DistributedCache<String, String> other = plain();
@@ -478,6 +500,7 @@ class InternalInvalidateAllRaceTest {
     }
 
     @Test
+    @Covers(operations = {Operation.ATOMIC, Operation.INVALIDATE_ALL})
     void a_merge_on_a_present_value_racing_an_invalidate_all_heard_of_before_its_write_does_not_derive_from_it() {
         DistributedCache<String, String> computing = track(recording().build());
         DistributedCache<String, String> other = plain();
@@ -496,6 +519,7 @@ class InternalInvalidateAllRaceTest {
     }
 
     @Test
+    @Covers(operations = {Operation.BULK_LOAD, Operation.INVALIDATE_ALL})
     void a_bulk_load_racing_an_invalidate_all_heard_of_before_its_write_writes_nothing_from_before_it() {
         AtomicBoolean raced = new AtomicBoolean();
         List<DistributedCache<String, String>> caches = new ArrayList<>();
@@ -533,6 +557,8 @@ class InternalInvalidateAllRaceTest {
     // not racing at all: decided on a value written after the invalidateAll, whose message has not arrived yet
 
     @Test
+    @Covers(operations = Operation.ATOMIC)
+    @Covers(operations = Operation.INVALIDATE_ALL, seams = Seam.MESSAGE, faults = Fault.REORDERED)
     void a_compute_on_an_own_value_written_after_an_unannounced_invalidate_all_is_kept() {
         DistributedCache<String, String> writer = plain();
         DistributedCache<String, String> other = plain();
@@ -547,6 +573,8 @@ class InternalInvalidateAllRaceTest {
     }
 
     @Test
+    @Covers(operations = Operation.REFRESH)
+    @Covers(operations = Operation.INVALIDATE_ALL, seams = Seam.MESSAGE, faults = Fault.REORDERED)
     void a_refresh_of_an_own_value_written_after_an_unannounced_invalidate_all_is_kept() throws Exception {
         DistributedLoadingCache<String, String> loader = loading();
         DistributedCache<String, String> other = plain();
@@ -564,6 +592,7 @@ class InternalInvalidateAllRaceTest {
     // valid in both orders
 
     @Test
+    @Covers(operations = {Operation.ATOMIC, Operation.INVALIDATE_ALL})
     void a_put_if_absent_racing_an_invalidate_all_writes_or_leaves_the_key_absent() {
         DistributedCache<String, String> putting = plain();
         DistributedCache<String, String> other = plain();

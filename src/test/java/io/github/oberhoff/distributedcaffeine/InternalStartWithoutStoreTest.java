@@ -16,6 +16,10 @@
 package io.github.oberhoff.distributedcaffeine;
 
 import com.github.benmanes.caffeine.cache.Ticker;
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
@@ -96,6 +100,8 @@ class InternalStartWithoutStoreTest {
     }
 
     @Test
+    @Covers(operations = {Operation.START_WITHOUT_STORE, Operation.LOAD, Operation.WRITE}, seams = Seam.STORE_CALL,
+            faults = Fault.FAILS)
     void a_cache_built_without_its_store_starts_degraded_loading_from_the_source_and_refusing_writes() {
         InMemoryDatabase database = new InMemoryDatabase();
         try (LogCapture log = new LogCapture()) {
@@ -112,12 +118,14 @@ class InternalStartWithoutStoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE)
     void once_connected_it_holds_what_the_store_holds_and_receives_the_others_writes() {
         connectsAndDistributes(new InMemoryDatabase());
     }
 
     // a store with a scan only: the connect polls it, as build() would have
     @Test
+    @Covers(operations = {Operation.START_WITHOUT_STORE, Operation.POLL})
     void a_polled_store_is_polled_once_connected() {
         connectsAndDistributes(new InMemoryDatabase(StoreProfile.JDBC));
     }
@@ -143,6 +151,7 @@ class InternalStartWithoutStoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void with_fail_fast_the_build_throws_and_leaves_the_adapter_free() {
         InMemoryDatabase database = new InMemoryDatabase();
         Adapter<String, String> adapter = restarted(database);
@@ -159,6 +168,7 @@ class InternalStartWithoutStoreTest {
 
     // a store that answered but cannot be used is a configuration error: never a start without it
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_failure_that_is_not_retryable_still_fails_the_build() {
         Adapter<String, String> adapter = settings -> {
             throw new StoreException("Table cache was created by another version", false);
@@ -171,6 +181,7 @@ class InternalStartWithoutStoreTest {
 
     // found only once the store answers: logged as an error, the cache stays DEGRADED, the store created is closed
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_store_unusable_as_configured_found_at_the_connect_leaves_the_cache_degraded() {
         InMemoryDatabase database = new InMemoryDatabase();
         AtomicInteger closed = new AtomicInteger();
@@ -194,6 +205,7 @@ class InternalStartWithoutStoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE)
     void a_cache_closed_before_its_store_was_reached_stops_connecting() {
         InMemoryDatabase database = new InMemoryDatabase();
         DistributedLoadingCache<String, String> cache = builder(restarted(database)).build(key -> "source");
@@ -212,6 +224,7 @@ class InternalStartWithoutStoreTest {
     }
 
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE)
     void without_a_maximum_age_or_an_expiry_the_warning_says_the_values_are_kept() {
         InMemoryDatabase database = new InMemoryDatabase();
         try (LogCapture log = new LogCapture()) {
@@ -228,6 +241,7 @@ class InternalStartWithoutStoreTest {
     // with the maximum age for the store only, a copy no store confirmed still expires at the maximum age; the others
     // do not (InternalExpiry#unconfirmedMaximumAge)
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE)
     void with_the_maximum_age_for_the_store_only_unconfirmed_copies_expire_at_the_maximum_age() {
         Duration age = Duration.ofMinutes(1);
         InternalExpiry<String, String> expiry = new InternalExpiry<>(StoreConfigurer.UNBOUNDED_AGE, age,

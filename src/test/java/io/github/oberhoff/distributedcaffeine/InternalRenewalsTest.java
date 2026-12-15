@@ -14,6 +14,10 @@
  * limitations under the License.
  */
 package io.github.oberhoff.distributedcaffeine;
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.Touch;
 import org.junit.jupiter.api.Test;
@@ -138,6 +142,7 @@ class InternalRenewalsTest {
     }
 
     @Test
+    @Covers(operations = Operation.RENEWAL)
     void the_lead_is_the_margin_from_the_operation_timeout_at_most_half_the_duration() {
         InternalRenewals<String> renewals = new InternalRenewals<>(new Host(), Duration.ofSeconds(10));
         // a check (1 s), a call in flight and its own: three attempts of 10 s and the back-offs (100 ms) each
@@ -153,6 +158,7 @@ class InternalRenewalsTest {
     // read a hundred times a second for a minute, a key of five seconds is touched about twice per duration: when its
     // row has half the duration left, not per read
     @Test
+    @Covers(operations = Operation.RENEWAL)
     void a_hot_short_key_is_touched_twice_per_duration_not_per_read() {
         Host host = new Host();
         InternalRenewals<String> renewals = new InternalRenewals<>(host, Duration.ofSeconds(10));
@@ -172,6 +178,7 @@ class InternalRenewalsTest {
     }
 
     @Test
+    @Covers(operations = Operation.RENEWAL)
     void a_key_not_due_is_not_touched_and_a_key_not_read_is_left_to_run_out() {
         Host host = new Host();
         InternalRenewals<String> renewals = new InternalRenewals<>(host, Duration.ofSeconds(10));
@@ -195,6 +202,7 @@ class InternalRenewalsTest {
     // a renewal call outlasting the checks: no second call while it runs, and the keys due meanwhile go out together in
     // the next one, so that a slow store gets larger batches, not more calls at once
     @Test
+    @Covers(operations = Operation.RENEWAL)
     void one_call_at_a_time_and_the_keys_due_meanwhile_in_the_next_batch() {
         Host host = new Host();
         InternalRenewals<String> renewals = new InternalRenewals<>(host, Duration.ofSeconds(10));
@@ -224,6 +232,7 @@ class InternalRenewalsTest {
     // the next check, the copy keeping its extension meanwhile; one failing when no call could finish any more: the
     // copy falls back at once
     @Test
+    @Covers(operations = Operation.RENEWAL, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_renewal_failing_fast_is_tried_again_while_another_call_can_still_land() {
         Host host = new Host();
         InternalRenewals<String> renewals = new InternalRenewals<>(host, Duration.ofSeconds(1));
@@ -255,6 +264,7 @@ class InternalRenewalsTest {
     // a copy superseded by a newer one here since its read (a write here or elsewhere carried the time): its renewal
     // would only be refused and confirmed by a read, so it is left out
     @Test
+    @Covers(operations = Operation.RENEWAL)
     void a_superseded_copy_is_not_renewed() {
         Host host = new Host();
         InternalRenewals<String> renewals = new InternalRenewals<>(host, Duration.ofSeconds(10));
@@ -276,6 +286,7 @@ class InternalRenewalsTest {
 
     // a backlog larger than a batch: each call touches at most a batch, those whose rows end first first
     @Test
+    @Covers(operations = Operation.RENEWAL)
     void a_backlog_goes_out_in_batches_the_most_urgent_first() {
         Host host = new Host();
         InternalRenewals<String> renewals = new InternalRenewals<>(host, Duration.ofSeconds(10));

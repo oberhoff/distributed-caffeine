@@ -15,6 +15,10 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
@@ -120,6 +124,7 @@ class InternalInterleavingTest {
 
     // a write's message during a load: the load's result, older than the write, must not stay (its reservation)
     @Test
+    @Covers(operations = {Operation.LOAD, Operation.WRITE})
     void a_load_racing_a_write_elsewhere() {
         race(fixture -> fixture.writer().put("k", "old"), fixture -> List.of(
                 () -> fixture.writer().put("k", "new"),
@@ -128,6 +133,7 @@ class InternalInterleavingTest {
 
     // an invalidation during a load: what the load read before it must not stay
     @Test
+    @Covers(operations = {Operation.LOAD, Operation.INVALIDATE})
     void a_load_racing_an_invalidation_elsewhere() {
         race(fixture -> fixture.writer().put("k", "old"), fixture -> List.of(
                 () -> fixture.writer().invalidate("k"),
@@ -138,6 +144,7 @@ class InternalInterleavingTest {
     // clock without allowance: with one, the epoch moves once more an allowance later (distrustWithinAllowance), which
     // would cover a message not moving it (found: that mutation survived on the Redis profile's microseconds)
     @Test
+    @Covers(operations = {Operation.LOAD, Operation.INVALIDATE_ALL})
     void a_load_racing_an_invalidate_all_elsewhere() {
         race(StoreProfile.REDIS.with(StoreProfile.Clock.MONOTONIC, Duration.ZERO),
                 fixture -> fixture.writer().put("k", "old"), fixture -> List.of(
@@ -149,6 +156,7 @@ class InternalInterleavingTest {
     // in L1 that the clear would remove, so only the epoch its message moves marks a value read before the cut-off as
     // untrusted (a load registers its future before it reads: the clear covers it)
     @Test
+    @Covers(operations = {Operation.READ, Operation.INVALIDATE_ALL})
     void a_read_through_racing_an_invalidate_all_elsewhere() {
         race(StoreProfile.REDIS.with(StoreProfile.Clock.MONOTONIC, Duration.ZERO),
                 fixture -> fixture.writer().put("k", "old"), fixture -> List.of(
@@ -160,6 +168,7 @@ class InternalInterleavingTest {
     // so only the epoch its message moves, and the pass checking every copy, keep a value read before the cut-off
     // from being served
     @Test
+    @Covers(operations = {Operation.READ, Operation.REFILL})
     void a_read_through_racing_a_backdated_invalidate_all_elsewhere() {
         AtomicReference<DistributedPolicy.@Nullable Mark> mark = new AtomicReference<>();
         race(StoreProfile.REDIS.with(StoreProfile.Clock.MONOTONIC, Duration.ZERO), fixture -> {
@@ -176,6 +185,7 @@ class InternalInterleavingTest {
     // a backdated invalidateAll and a full one at once: the backdated one's earlier cut-off must not undo the full
     // one's (the store keeps the later), and the holder, told of both, serves nothing older than either
     @Test
+    @Covers(operations = {Operation.REFILL, Operation.INVALIDATE_ALL})
     void a_backdated_invalidate_all_racing_a_full_one() {
         AtomicReference<DistributedPolicy.@Nullable Mark> mark = new AtomicReference<>();
         race(StoreProfile.REDIS.with(StoreProfile.Clock.MONOTONIC, Duration.ZERO), fixture -> {
@@ -193,6 +203,7 @@ class InternalInterleavingTest {
 
     // a write elsewhere whose message is lost in a gap during a load: the gap's revalidation must catch it
     @Test
+    @Covers(operations = Operation.LOAD, seams = Seam.FEED, faults = Fault.GAP)
     void a_load_racing_a_write_lost_in_a_gap() {
         race(fixture -> fixture.writer().put("k", "old"), fixture -> List.of(
                 () -> {
@@ -205,6 +216,7 @@ class InternalInterleavingTest {
     // a refresh racing a write elsewhere: the refresh's result, older than the write, must not stay (a refresh is a
     // load, written conditionally)
     @Test
+    @Covers(operations = {Operation.REFRESH, Operation.WRITE})
     void a_refresh_racing_a_write_elsewhere() {
         race(fixture -> {
             fixture.writer().put("k", "old");
@@ -218,6 +230,7 @@ class InternalInterleavingTest {
     // the version it read; refused, it reads and computes again). The invariant alone would not see a lost update: the
     // store's value is what the caches converge on either way
     @Test
+    @Covers(operations = Operation.ATOMIC)
     void two_computes_racing_lose_no_update() {
         race(StoreProfile.REDIS, fixture -> {
             fixture.writer().put("k", "0");
@@ -238,6 +251,7 @@ class InternalInterleavingTest {
     // a failover losing the latest write while the holder loads: what the holder took from before the failover must
     // not stay over what the store fell back to (the failover reports a gap, and the gap revalidates)
     @Test
+    @Covers(operations = Operation.LOAD, seams = Seam.STORE_STATE, faults = Fault.FAILOVER_LOSING_WRITES)
     void a_load_racing_a_failover_that_loses_a_write() {
         race(fixture -> fixture.writer().put("k", "old"), fixture -> List.of(
                 () -> {
@@ -256,6 +270,7 @@ class InternalInterleavingTest {
     // of two
     @Test
     @Timeout(3_600)
+    @Covers(operations = {Operation.LOAD, Operation.WRITE})
     void a_load_finding_nothing_racing_a_write_elsewhere() {
         race(3_000, StoreProfile.REDIS, fixture -> {
         }, fixture -> List.of(
@@ -271,6 +286,7 @@ class InternalInterleavingTest {
     // two instances claiming one key (putIfAbsent): exactly one wins, the store holds its value, and the other is
     // told that value
     @Test
+    @Covers(operations = Operation.ATOMIC)
     void two_put_if_absents_racing_claim_once() {
         AtomicReference<@Nullable String> first = new AtomicReference<>("unset");
         AtomicReference<@Nullable String> second = new AtomicReference<>("unset");
@@ -290,6 +306,7 @@ class InternalInterleavingTest {
 
     // both instances writing while the holder also reads its own write back
     @Test
+    @Covers(operations = Operation.WRITE)
     void two_instances_writing_the_same_key() {
         race(fixture -> fixture.writer().put("k", "old"), fixture -> List.of(
                 () -> fixture.writer().put("k", "first"),

@@ -15,6 +15,10 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Change;
@@ -131,6 +135,7 @@ class InternalBackgroundFailureTest {
 
     @Test
     @SuppressWarnings("FutureReturnValueIgnored") // whether it fails is not the point
+    @Covers(operations = Operation.BULK_LOAD, seams = Seam.EXECUTOR_HOP, faults = Fault.REFUSED)
     void a_bulk_load_the_executor_refuses_leaks_nothing_and_leaves_no_key_hanging() throws Exception {
         DistributedAsyncCache<String, String> cache = async(new InMemoryDatabase());
         refuse.set(1);
@@ -142,6 +147,7 @@ class InternalBackgroundFailureTest {
 
     @Test
     @SuppressWarnings("FutureReturnValueIgnored") // whether it fails is not the point
+    @Covers(operations = Operation.LOAD, seams = Seam.EXECUTOR_HOP, faults = Fault.REFUSED)
     void a_load_the_executor_refuses_leaves_no_key_hanging() throws Exception {
         DistributedAsyncCache<String, String> cache = async(new InMemoryDatabase());
         refuse.set(1);
@@ -163,6 +169,7 @@ class InternalBackgroundFailureTest {
     }
 
     @Test
+    @Covers(operations = Operation.HEARTBEAT, seams = Seam.EXECUTOR_HOP, faults = Fault.REFUSED)
     void a_heartbeat_the_executor_refuses_is_not_the_last() {
         AtomicInteger beats = new AtomicInteger();
         simulated(counting(database(StoreProfile.POSTGRESQL), beats));
@@ -190,6 +197,7 @@ class InternalBackgroundFailureTest {
     }
 
     @Test
+    @Covers(operations = Operation.POLL, seams = Seam.EXECUTOR_HOP, faults = Fault.REFUSED)
     void polls_the_executor_refuses_do_not_leave_the_cache_deaf() {
         InMemoryDatabase database = database(StoreProfile.JDBC);
         DistributedCache<String, String> holder = simulated(settings -> database.openStore("cache"));
@@ -210,6 +218,7 @@ class InternalBackgroundFailureTest {
     }
 
     @Test
+    @Covers(operations = Operation.APPLY_MESSAGE, seams = Seam.MESSAGE, faults = Fault.ERROR)
     void an_error_while_applying_changes_is_a_gap() {
         List<String> events = new ArrayList<>();
         InternalDelivery delivery = new InternalDelivery("test", Runnable::run, messages -> {
@@ -221,6 +230,7 @@ class InternalBackgroundFailureTest {
     }
 
     @Test
+    @Covers(operations = {Operation.START_WITHOUT_STORE, Operation.POLL})
     void a_polled_cache_started_without_its_store_does_not_take_its_feed_for_silent() {
         InMemoryDatabase database = database(StoreProfile.JDBC);
         for (int i = 0; i < 4; i++) {
@@ -242,6 +252,7 @@ class InternalBackgroundFailureTest {
     }
 
     @Test
+    @Covers(operations = Operation.RESUME, seams = Seam.FEED, faults = Fault.LOSS)
     void a_loss_while_resuming_is_not_covered_up_by_the_gap_of_the_resume() {
         InMemoryDatabase database = database(StoreProfile.POSTGRESQL);
         AtomicInteger resumes = new AtomicInteger();
@@ -275,6 +286,7 @@ class InternalBackgroundFailureTest {
 
     // the connection a silent feed was resumed on goes silent too, before anything arrived on it
     @Test
+    @Covers(operations = {Operation.RESUME, Operation.HEARTBEAT}, seams = Seam.FEED, faults = Fault.LOSS)
     void a_feed_silent_again_right_after_its_resume_is_resumed_again() {
         InMemoryDatabase database = database(StoreProfile.POSTGRESQL);
         AtomicInteger resumes = new AtomicInteger();
@@ -329,6 +341,8 @@ class InternalBackgroundFailureTest {
     // came seconds later here, or the copy outlived its row by that long. Its renewal failing meanwhile, as the store
     // does not answer it, so that none raises it again
     @Test
+    @Covers(operations = {Operation.READ, Operation.RENEWAL}, seams = Seam.STORE_CALL,
+            faults = Fault.SLOWER_THAN_WINDOW)
     void a_copy_capped_to_its_row_ends_with_the_row_however_long_the_read_took() {
         InMemoryDatabase database = database(StoreProfile.POSTGRESQL);
         AtomicBoolean slowAndShorter = new AtomicBoolean();
@@ -387,6 +401,7 @@ class InternalBackgroundFailureTest {
     }
 
     @Test
+    @Covers(operations = Operation.POLL, seams = Seam.STORE_CALL, faults = Fault.ERROR)
     void an_error_in_a_poll_is_not_the_end_of_the_polling() {
         InMemoryDatabase database = database(StoreProfile.JDBC);
         AtomicBoolean exhausted = new AtomicBoolean();
@@ -417,6 +432,7 @@ class InternalBackgroundFailureTest {
     // a value this instance cannot read, its reading ending in an Error rather than an exception, is a miss as any
     // other, and the other changes of its batch are applied
     @Test
+    @Covers(operations = Operation.READ, seams = Seam.STORE_CALL, faults = Fault.ERROR)
     void a_value_nested_too_deeply_to_be_read_is_a_miss() {
         InternalSerializer<String> serializer = InternalSerializer.of(new StringSerializer<>() {
             @Override
@@ -436,6 +452,7 @@ class InternalBackgroundFailureTest {
     // the wrapper every store executor gets (InternalExecutors#accepting)
 
     @Test
+    @Covers(operations = {Operation.ASYNC, Operation.MAINTENANCE}, seams = Seam.EXECUTOR_HOP, faults = Fault.REFUSED)
     void a_refused_task_runs_on_a_thread_of_its_own() {
         for (Throwable refusal : List.of(new RejectedExecutionException("full"),
                 new OutOfMemoryError("unable to create native thread"))) {
@@ -453,6 +470,7 @@ class InternalBackgroundFailureTest {
     }
 
     @Test
+    @Covers(operations = Operation.ASYNC, seams = Seam.EXECUTOR_HOP, faults = Fault.ERROR)
     void a_task_failing_by_itself_is_not_run_twice() {
         AtomicInteger runs = new AtomicInteger();
         Executor direct = InternalExecutors.accepting(Runnable::run);
@@ -465,6 +483,7 @@ class InternalBackgroundFailureTest {
     }
 
     @Test
+    @Covers(operations = Operation.MAINTENANCE, seams = Seam.EXECUTOR_HOP, faults = Fault.REFUSED)
     void an_executor_shut_down_by_its_owner_refuses_for_good() {
         ExecutorService service = Executors.newSingleThreadExecutor();
         Executor accepting = InternalExecutors.accepting(service);
@@ -478,6 +497,7 @@ class InternalBackgroundFailureTest {
     }
 
     @Test
+    @Covers(operations = Operation.MAINTENANCE, seams = Seam.STORE_CALL, faults = Fault.ERROR)
     void an_error_in_the_maintenance_is_not_its_end() {
         InMemoryDatabase database = database(StoreProfile.POSTGRESQL);
         AtomicInteger runs = new AtomicInteger();

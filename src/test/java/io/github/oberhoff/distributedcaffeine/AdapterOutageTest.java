@@ -15,6 +15,10 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
@@ -139,6 +143,7 @@ public abstract class AdapterOutageTest {
     }
 
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.SLOWER_THAN_WINDOW)
     void a_paused_store_starts_the_cache_without_it_which_connects_once_it_answers() {
         Outage outage = supportedOutage();
         DistributedCache<String, String> other = other(outage);
@@ -155,6 +160,7 @@ public abstract class AdapterOutageTest {
     // paused across several of the connect's attempts, each bounded by the operation timeout: none hangs (MongoDB's
     // deployment check without a timeout of its own held the build for good), and misses load from the source at once
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.SLOWER_THAN_WINDOW)
     void a_store_paused_for_several_attempts_starts_the_cache_without_it_which_connects_once_it_answers() {
         Outage outage = supportedOutage();
         DistributedCache<String, String> other = other(outage);
@@ -179,6 +185,7 @@ public abstract class AdapterOutageTest {
     }
 
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.SLOWER_THAN_WINDOW)
     void a_paused_store_fails_the_build_as_retryable_with_fail_fast() {
         Outage outage = supportedOutage();
         try (PausedContainers ignored = outage.pause()) {
@@ -192,6 +199,7 @@ public abstract class AdapterOutageTest {
     // stopped as a restart for an update does it, on its data and at its addresses, as the restart suites do it to
     // caches running
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_stopped_store_starts_the_cache_without_it_which_connects_once_it_is_back() {
         Outage outage = supportedOutage();
         assumeTrue(outage.stops(), "the topology is not restarted at its addresses here");
@@ -206,6 +214,7 @@ public abstract class AdapterOutageTest {
     }
 
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_stopped_store_fails_the_build_as_retryable_with_fail_fast() {
         Outage outage = supportedOutage();
         assumeTrue(outage.stops(), "the topology is not restarted at its addresses here");
@@ -217,6 +226,7 @@ public abstract class AdapterOutageTest {
 
     // reached, but without a primary to write to, as the failover suites leave a running cache for a while
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_store_without_a_primary_starts_the_cache_without_it_which_connects_once_one_is_back() {
         Outage outage = supportedOutage();
         assumeTrue(outage.losesPrimary(), "the topology has no primary to lose");
@@ -231,6 +241,7 @@ public abstract class AdapterOutageTest {
     }
 
     @Test
+    @Covers(operations = Operation.START_WITHOUT_STORE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_store_without_a_primary_fails_the_build_as_retryable_with_fail_fast() {
         Outage outage = supportedOutage();
         assumeTrue(outage.losesPrimary(), "the topology has no primary to lose");
@@ -244,6 +255,9 @@ public abstract class AdapterOutageTest {
     // set off the next one
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.LOAD, Operation.WRITE, Operation.RESUME, Operation.HEARTBEAT},
+            seams = Seam.STORE_CALL, faults = Fault.SLOWER_THAN_WINDOW)
+    @Covers(operations = {Operation.RESUME, Operation.HEARTBEAT}, seams = Seam.FEED, faults = Fault.LOSS)
     void instances_running_through_a_pause_are_calm_afterwards() {
         calmAfter(outage -> {
             PausedContainers paused = outage.pause();
@@ -252,6 +266,9 @@ public abstract class AdapterOutageTest {
     }
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.LOAD, Operation.WRITE, Operation.RESUME, Operation.HEARTBEAT},
+            seams = Seam.STORE_CALL, faults = Fault.FAILS)
+    @Covers(operations = {Operation.RESUME, Operation.HEARTBEAT}, seams = Seam.FEED, faults = Fault.LOSS)
     void instances_running_through_a_stop_are_calm_afterwards() {
         calmAfter(outage -> {
             assumeTrue(outage.stops(), "the topology is not restarted at its addresses here");
@@ -260,6 +277,9 @@ public abstract class AdapterOutageTest {
     }
 
     @Test
+    @Covers(operations = {Operation.READ, Operation.LOAD, Operation.WRITE, Operation.RESUME, Operation.HEARTBEAT},
+            seams = Seam.STORE_CALL, faults = Fault.FAILS)
+    @Covers(operations = {Operation.RESUME, Operation.HEARTBEAT}, seams = Seam.FEED, faults = Fault.LOSS)
     void instances_running_through_the_loss_of_the_primary_are_calm_afterwards() {
         calmAfter(outage -> {
             assumeTrue(outage.losesPrimary(), "the topology has no primary to lose");
