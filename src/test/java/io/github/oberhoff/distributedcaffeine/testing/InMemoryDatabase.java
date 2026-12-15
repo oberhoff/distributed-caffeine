@@ -69,6 +69,7 @@ public final class InMemoryDatabase {
     // subscription
     private volatile @Nullable Simulation simulation;
     private volatile @Nullable CommitObserver commitObserver;
+    private final java.util.concurrent.atomic.AtomicLong calls = new java.util.concurrent.atomic.AtomicLong();
     // the write time a delayed write took before it waited (see setCommitDelay), for the thread running it
     private final ThreadLocal<@Nullable Long> commitTime = new ThreadLocal<>();
     // the last write time handed out by a monotonic clock (StoreProfile.Clock.MONOTONIC): write times increase
@@ -332,6 +333,21 @@ public final class InMemoryDatabase {
      */
     public void observeCommits(@Nullable CommitObserver observer) {
         commitObserver = observer;
+    }
+
+    /**
+     * Returns how many calls the stores of this database answered or refused so far: every method of the store
+     * interface, the subscriptions too (the specification's liveness, VISION.md, "Specification", part 5).
+     *
+     * @return the count
+     */
+    public long calls() {
+        return calls.get();
+    }
+
+    // a call of a store of this database (InMemoryStore)
+    void called() {
+        calls.incrementAndGet();
     }
 
     // a row changed (InMemoryTable): the observer told, if any

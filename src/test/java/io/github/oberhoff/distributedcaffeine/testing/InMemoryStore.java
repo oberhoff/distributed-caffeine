@@ -164,7 +164,9 @@ public final class InMemoryStore implements Store, ChangeFeed, ChangeScan {
         subscriptions.clear();
     }
 
+    // every call of the store counted first (the specification's liveness: no loop without a pause at rest)
     private void checkOpen() {
+        table.database().called();
         if (closed) {
             throw new IllegalStateException("store is closed");
         }

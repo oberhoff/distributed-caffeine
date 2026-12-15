@@ -2223,6 +2223,53 @@ public class InternalCoreTest {
         }
     }
 
+    // a message below the held version says the row changed under a version the store no longer holds (the row lost,
+    // and written again below a copy from a clock ahead); the check that decides fails (the store not answering for a
+    // moment): the copy must not stay trusted, or it is served until its expiry while the store holds the newer value
+    // (found 2026-12-15 by the specification's convergence check in the deterministic simulation, MongoDB profile with
+    // size pruning, seed 13)
+    @Test
+    void a_copy_a_message_below_it_announced_as_changed_is_not_kept_when_its_check_fails() {
+        Assumptions.assumeTrue(backend.inMemory() != null, "loses a row of the in-memory store");
+        InMemoryDatabase database = new InMemoryDatabase(StoreProfile.MONGODB);
+        CacheBackend mixed = CacheBackend.of(database);
+        AtomicBoolean readsFail = new AtomicBoolean();
+        Adapter<String, String> failing = settings -> new DelegatingStore(mixed.open(settings)) {
+            @Override
+            public Map<String, Row> read(Collection<String> hashes, Duration maxAge) {
+                if (readsFail.get()) {
+                    throw new StoreException("the store not answering for a moment", null, true, false);
+                }
+                return super.read(hashes, maxAge);
+            }
+        };
+        DistributedCache<String, String> ahead = builder(mixed, LONG).withDistributionMode(DistributionMode.NONE)
+                .withEnvironment(new AheadEnvironment(Duration.ofSeconds(90))).build();
+        DistributedCache<String, String> holder = DistributedCaffeine.newBuilder(offered(failing))
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withCaffeine(CaffeineConfigurer::recordStats)
+                .withStore(store -> store.withPollInterval(Duration.ofMillis(10)).expireEverywhereAfterWrite(LONG))
+                .build();
+        DistributedCache<String, String> writer = builder(mixed, LONG).build();
+        closeables.add(ahead);
+        closeables.add(holder);
+        closeables.add(writer);
+        ahead.putAll(Map.of("k", "from a clock ahead", "other", "in the same batch"));
+        assertThat(holder.getIfPresent("k")).isEqualTo("from a clock ahead");
+        database.evict(((InternalDistributedCache<String, String>) holder).core.hashOf("k"));
+
+        long written = holder.distributedStats().writtenMessageCount();
+        readsFail.set(true);
+        writer.put("k", "newer"); // applied below the holder's copy, announced below it
+        await(() -> holder.distributedStats().writtenMessageCount() > written);
+        pause(100); // the check of the copy tried, and failed
+        readsFail.set(false);
+
+        await(() -> !"from a clock ahead".equals(holder.getIfPresent("k")));
+        assertThat(holder.getIfPresent("k")).isEqualTo("newer");
+    }
+
     // the real environment with a wall clock ahead by the given time, as another machine's
     private record AheadEnvironment(Duration ahead) implements InternalEnvironment {
 

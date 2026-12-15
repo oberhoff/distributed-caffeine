@@ -33,6 +33,7 @@ import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
 import io.github.oberhoff.distributedcaffeine.spec.AtRest;
 import io.github.oberhoff.distributedcaffeine.spec.InstanceHistory;
+import io.github.oberhoff.distributedcaffeine.spec.Liveness;
 import io.github.oberhoff.distributedcaffeine.spec.Truth;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.ScanOnlyStore;
@@ -120,6 +121,13 @@ public class InternalPropertyTest {
     // 40 by default, -Dproperty.phases for longer runs: a touch of the polling store comes twice the operation timeout
     // after a write of unknown outcome (20 s), later than most runs of 40 phases last in simulated time
     private static final int PHASES = Integer.getInteger("property.phases", 40);
+    // how long the quiet window after each phase lasts in simulated time: several heartbeats and maintenance runs
+    private static final Duration QUIET_WINDOW = Duration.ofSeconds(10);
+    // the longest a step of the driver may take in simulated time: each of the store calls a load may make (a read, and
+    // per attempt a write and a read again) at its longest through the guard (InternalStoreGuard#longestCall); measured
+    // 2026-12-15 at most 60 ms, so a step beyond it hung or looped
+    private static final Duration LONGEST_STEP = InternalStoreGuard.longestCall(StoreSettings.DEFAULT_OPERATION_TIMEOUT)
+            .multipliedBy(1 + 2L * InternalCore.LOAD_ATTEMPTS);
     private static final int OPERATIONS = 6;
     private static final long STORE_LATENCY_NANOS = TimeUnit.MICROSECONDS.toNanos(200);
     private static final long SOURCE_LATENCY_NANOS = TimeUnit.MICROSECONDS.toNanos(300);
@@ -538,6 +546,7 @@ public class InternalPropertyTest {
                         awaitQuiescence(backend, instances, simulated);
                     }
                     check(seed, phase, instances);
+                    quietWindow(seed, phase, backend, instances, simulated);
                     checked++;
                     continue;
                 }
@@ -1028,6 +1037,34 @@ public class InternalPropertyTest {
         }
     }
 
+    // at rest after a phase: the simulated time moves on over a quiet window, and the store's calls meanwhile are only
+    // the periodic work (heartbeats, polls, maintenance), never a loop without a pause (the specification's liveness)
+    private void quietWindow(long seed, int phase, PropertyBackend backend,
+                             List<DistributedLoadingCache<String, String>> instances, SimulatedEnvironment simulated) {
+        if (!(backend instanceof InMemoryBackend inMemory)) {
+            return;
+        }
+        long before = inMemory.database.calls();
+        simulated.advance(QUIET_WINDOW);
+        String busy = Liveness.quiet(inMemory.database.calls() - before, QUIET_WINDOW, quietBudget(instances.size()));
+        if (busy != null) {
+            fail("seed " + seed + ", phase " + phase + ": " + busy);
+        }
+    }
+
+    // the most store calls the periodic work makes in the quiet window: per instance its maintenance runs (at most
+    // eight calls each: expiry, pruning, tombstones, the size, their rewrites on a polled store), its polls (at most
+    // three: the scan, its rewrite, the control row) and its beats (at most four), twice that as the margin; measured
+    // 2026-12-15 over every deterministic variant at most about 62 % of it (624 calls per instance and second with
+    // maintenance every 5 ms). A loop with a short pause (a read repeated at once on every answer) makes orders more
+    private long quietBudget(int instances) {
+        double seconds = QUIET_WINDOW.toNanos() / 1e9;
+        double maintenance = (pruning || ageing || expiring ? 1 / 0.005 : 1 / 60.0) * 8;
+        double polls = 1 / 0.010 * 3;
+        double beats = 1 / (double) StoreConfigurer.DEFAULT_HEARTBEAT_INTERVAL.toSeconds() * 4;
+        return Math.round(instances * seconds * (maintenance + polls + beats) * 2);
+    }
+
     // an instance as the specification's checks at rest see it; its reservations awaited briefly on threads (a release
     // runs on the store executor right after the last future completed), exact on the simulation
     private AtRest.Instance atRest(DistributedLoadingCache<String, String> cache) {
@@ -1106,7 +1143,13 @@ public class InternalPropertyTest {
                 actor = order.nextInt(steps.size());
             } while (remaining.get(actor) == 0);
             remaining.set(actor, remaining.get(actor) - 1);
+            long began = simulated.nanoTime();
             steps.get(actor).run();
+            String hung = Liveness.ended("a step of the driver", Duration.ofNanos(simulated.nanoTime() - began),
+                    LONGEST_STEP);
+            if (hung != null) {
+                lateAnswers.add(hung);
+            }
             if (step == splitAt) {
                 trace("FAULT split: plain's commands and reader on two primaries");
                 split = true;

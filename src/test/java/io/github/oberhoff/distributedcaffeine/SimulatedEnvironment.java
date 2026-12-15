@@ -38,6 +38,9 @@ import java.util.concurrent.TimeUnit;
  */
 final class SimulatedEnvironment implements InternalEnvironment {
 
+    // far more than the work due at once in any run (several instances' messages, polls, maintenance and their hops)
+    private static final int TASKS_AT_ONE_INSTANT = 100_000;
+
     // 2026-11-03T00:00:00Z: a fixed wall clock, so that versions repeat with the seed
     private static final long EPOCH_MILLIS = 1_793_664_000_000L;
 
@@ -115,6 +118,8 @@ final class SimulatedEnvironment implements InternalEnvironment {
         synchronized (this) {
             target = now + duration.toNanos();
         }
+        long instant = -1;
+        int atInstant = 0;
         while (true) {
             Task next;
             synchronized (this) {
@@ -126,6 +131,14 @@ final class SimulatedEnvironment implements InternalEnvironment {
                 }
                 due.poll();
                 now = Math.max(now, next.at);
+                atInstant = now == instant ? atInstant + 1 : 0;
+                instant = now;
+            }
+            if (atInstant > TASKS_AT_ONE_INSTANT) {
+                // the specification's liveness (VISION.md, "Specification", part 5): work that schedules itself again
+                // without the time moving would run for ever, the test hanging instead of failing
+                throw new AssertionError("liveness: more than " + TASKS_AT_ONE_INSTANT + " tasks at one instant of "
+                        + "simulated time: a loop without a pause");
             }
             next.run();
         }
