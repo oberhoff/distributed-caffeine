@@ -84,6 +84,16 @@ public final class InMemoryStore implements Store, ChangeFeed, ChangeScan {
     }
 
     @Override
+    public void announce(Collection<String> hashes) {
+        checkOpen();
+        List<String> rows = List.copyOf(requireNonNull(hashes));
+        table.database().write(table, rows, () -> {
+            table.announce(rows);
+            return Boolean.TRUE;
+        });
+    }
+
+    @Override
     public WriteResult write(Collection<Write> writes) {
         checkOpen();
         if (requireNonNull(writes).stream().anyMatch(write -> !write.isAdvance())) {

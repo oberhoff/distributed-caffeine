@@ -48,6 +48,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -61,7 +62,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * The polling feed of the core (VISION.md, "The polling feed"): a store without a change feed of its own but with a
  * change scan is polled, its writes reach other instances within a poll interval, an {@code invalidateAll} through
- * the cut-off; writes that may have committed too late for every poll are touched again; polls failing longer than
+ * the cut-off; writes that may have committed too late for every poll are announced again; polls failing longer than
  * the grace period report a loss.
  *
  * @author Andreas Oberhoff
@@ -76,6 +77,11 @@ class InternalPollingTest {
     private final InMemoryDatabase database = new InMemoryDatabase();
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final List<AutoCloseable> closeables = new ArrayList<>();
+    // the rows the polling stores asked to announce (ChangeScan#announce), call by call, a failed call too
+    private final List<List<String>> announced = new CopyOnWriteArrayList<>();
+    // run after each announcement, e.g. to end a commit delay
+    private volatile Runnable afterAnnouncement = () -> {
+    };
 
     @AfterEach
     void tearDown() throws Exception {
@@ -103,8 +109,29 @@ class InternalPollingTest {
     // a polling store as the core builds it, on a given store, with a short overlap and grace period
     private InternalPollingStore polling(Store storage, Duration grace) {
         InMemoryStore scanned = track(database.openFeed("cache"));
-        return track(new InternalPollingStore("test", storage, scanned, POLL, Duration.ofMillis(20), grace,
+        ChangeScan recorded = new ChangeScan() {
+            @Override
+            public List<Change> changedWithin(Duration within) {
+                return scanned.changedWithin(within);
+            }
+
+            @Override
+            public void announce(Collection<String> hashes) {
+                announced.add(List.copyOf(hashes));
+                try {
+                    scanned.announce(hashes);
+                } finally {
+                    afterAnnouncement.run();
+                }
+            }
+        };
+        return track(new InternalPollingStore("test", storage, recorded, POLL, Duration.ofMillis(20), grace,
                 Duration.ofMillis(20), executor, InternalEnvironment.REAL));
+    }
+
+    // whether the one key the tests write was announced
+    private boolean announcedTheKey() {
+        return announced.stream().anyMatch(hashes -> hashes.contains("h1"));
     }
 
     // the writer's clock: one instance writing, each version above its last
@@ -197,11 +224,10 @@ class InternalPollingTest {
                 .hasMessageContaining("half the heartbeat interval");
     }
 
-    // writes that may have committed too late for every poll
+    // writes that may have committed too late for every poll: announced again, nothing of the row changed
 
     @Test
-    @SuppressWarnings("java:S2699") // await fails the test unless the keys are touched again
-    void a_write_slower_than_the_overlap_is_touched_again() {
+    void a_write_slower_than_the_overlap_is_announced_again_as_it_is() {
         Store slow = new io.github.oberhoff.distributedcaffeine.testing.StorageOnlyStore(track(database.openStore(
                 "cache"))) {
             @Override
@@ -215,25 +241,27 @@ class InternalPollingTest {
 
         long written = put(store);
 
-        await(() -> version() != written);
+        await(this::announcedTheKey);
+        assertThat(version()).as("its version as written").isEqualTo(written);
     }
 
-    // the store slow for a while: a write committing later than the overlap after its write time, and the rewrite that
-    // makes it visible to the polls late too. Rewritten again while the rewrite was late, so that a poll finds the row
-    // once the store is fast again; else no instance would hear of the write, and every other copy of the key stayed
-    // (found 2026-12-13, an experiment after a nightly whose MySQL was slow)
+    // the store slow for a while: a write committing later than the overlap after its write time, and the
+    // announcement that makes it visible to the polls late too. Announced again while the announcement was late, so
+    // that a poll finds the row once the store is fast again; else no instance would hear of the write, and every other
+    // copy of the key stayed (found 2026-12-13, an experiment after a nightly whose MySQL was slow, with the rewrite
+    // the announcement replaced)
     @Test
-    void a_write_and_its_rewrite_both_committing_late_reach_the_polls() {
-        AtomicInteger late = new AtomicInteger(2);
+    void a_write_and_its_announcement_both_committing_late_reach_the_polls() {
         Store slow = new io.github.oberhoff.distributedcaffeine.testing.StorageOnlyStore(track(database.openStore(
                 "cache"))) {
             @Override
             public WriteResult write(Collection<Write> writes) {
-                // the first two writes, the put and its rewrite, committing 100 ms after their write time
-                database.setCommitDelay(late.getAndDecrement() > 0 ? Duration.ofMillis(100) : Duration.ZERO, 1);
+                // the put and the first announcement committing up to 100 ms after their times
+                database.setCommitDelay(Duration.ofMillis(100), 1);
                 return super.write(writes);
             }
         };
+        afterAnnouncement = () -> database.setCommitDelay(Duration.ZERO, 0);
         InternalPollingStore store = polling(slow, LONG);
         RecordingListener observer = new RecordingListener();
         track(store.subscribe(observer));
@@ -244,21 +272,21 @@ class InternalPollingTest {
                 Duration.ofSeconds(5))).as("a poll delivered the row").anyMatch(message -> "h1".equals(message.hash()));
     }
 
-    // the writer's own write rewritten (slower than the overlap): its copy is held at the rewrite's version, so that
-    // the rewrite's message is its own echo. Held at the write's, the message was above it and taken for another
-    // writer's: the copy dropped (INVALIDATE) or read again (UPDATE, an extra REPLACED). Found 2026-12-14 by the parity
-    // test on MySQL (nightlies), a key missing right after its write
+    // the writer's own write announced again (slower than the overlap): the announcement's message is at the write's
+    // own version, so the writer's copy meets its own echo. A rewrite at a version of its own came above it and was
+    // taken for another writer's change: the copy dropped (INVALIDATE) or read again (UPDATE, an extra REPLACED), found
+    // 2026-12-14 by the parity test on MySQL (nightlies), a key missing right after its write
     @ParameterizedTest
     @EnumSource(value = DistributionMode.class, names = {"INVALIDATE", "UPDATE"})
     @Covers(operations = {Operation.POLL, Operation.WRITE}, seams = Seam.STORE_CALL, faults = Fault.SLOWER_THAN_WINDOW)
     void a_writer_keeps_its_own_copy_after_a_write_slower_than_the_overlap(DistributionMode mode) {
         AtomicBoolean slow = new AtomicBoolean();
-        List<String> removals = new java.util.concurrent.CopyOnWriteArrayList<>();
+        List<String> removals = new CopyOnWriteArrayList<>();
         Adapter<String, String> adapter = settings -> new ScanOnlyStore(database.openFeed("cache")) {
             @Override
             public WriteResult write(Collection<Write> writes) {
                 // the put of the key answered later than the overlap, once (not a background write, a beat, in
-                // between): rewritten, as a poll may have missed it
+                // between): announced again, as a poll may have missed it
                 WriteResult result = super.write(writes);
                 if (writes.stream().anyMatch(write -> write.key() != null
                         && "k".equals(new String(write.key(), StandardCharsets.UTF_8))) && slow.getAndSet(false)) {
@@ -284,7 +312,7 @@ class InternalPollingTest {
         writer.put("k", "new");
 
         await(() -> "new".equals(holder.getIfPresent("k")));
-        pause(POLL.multipliedBy(10).toMillis()); // the polls of the writer over the rewrite
+        pause(POLL.multipliedBy(10).toMillis()); // the polls of the writer over the announcement
         assertThat(writer.policy().getIfPresentQuietly("k")).isEqualTo("new");
         assertThat(writer.distributedStats().invalidatedCount() + writer.distributedStats().replacedCount())
                 .as("the writer's copy taken for another writer's change").isZero();
@@ -292,7 +320,7 @@ class InternalPollingTest {
     }
 
     @Test
-    void a_write_with_its_outcome_unknown_is_touched_again_after_twice_the_timeout() {
+    void a_write_with_its_outcome_unknown_is_announced_again_after_twice_the_timeout() {
         InternalPollingStore store = polling(track(database.openStore("cache")), LONG);
         store.write(List.of(entry("h1", "before")));
         long before = version();
@@ -303,62 +331,55 @@ class InternalPollingTest {
         long landed = version();
 
         assertThat(landed).as("it landed").isNotEqualTo(before);
-        await(() -> version() != landed);
+        await(this::announcedTheKey);
+        assertThat(version()).as("its version as it landed").isEqualTo(landed);
     }
 
-    // a rewrite that an invalidateAll overtook is undone; where the rewrite cannot tell (the control row's second read
-    // fails, or the rewrite's own write is of unknown outcome), the rows it may have rewritten are invalidated all the
-    // same: a row from before the invalidateAll would otherwise come back (found 2026-12-14 by the review of state
-    // changed before a call that fails: the failure was taken for "nothing happened" and the undo skipped)
+    // an invalidateAll landing after a late write, before its announcement: the row stays hidden, as the announcement
+    // keeps its write time, whether the write was slow, of unknown outcome, or the announcement fails. Replaces the
+    // tests of the rewrite this replaced, which gave the row a write time after the cut-off and brought it back unless
+    // a check undid it (a_rewrite_overtaken_by_an_invalidate_all_brings_nothing_back_when_its_check_fails, found
+    // 2026-12-14 by the review of state changed before a call that fails;
+    // a_row_touched_while_an_invalidate_all_lands_does_not_come_back, found on MariaDB and MySQL, a large putAll)
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    @Covers(operations = Operation.POLL, seams = Seam.STORE_CALL, faults = {Fault.FAILS, Fault.OUTCOME_UNKNOWN,
-            Fault.SLOWER_THAN_WINDOW})
-    void a_rewrite_overtaken_by_an_invalidate_all_brings_nothing_back_when_its_check_fails(boolean writeUnknown) {
+    @ValueSource(strings = {"slow", "unknown", "announcement fails"})
+    @Covers(operations = {Operation.POLL, Operation.INVALIDATE_ALL}, seams = Seam.STORE_CALL,
+            faults = {Fault.FAILS, Fault.OUTCOME_UNKNOWN, Fault.SLOWER_THAN_WINDOW})
+    void an_invalidate_all_before_the_announcement_of_a_late_write_keeps_its_row_hidden(String how) {
         InMemoryStore other = track(database.openFeed("cache"));
-        java.util.concurrent.atomic.AtomicInteger writes = new java.util.concurrent.atomic.AtomicInteger();
-        AtomicBoolean checkFails = new AtomicBoolean();
+        AtomicBoolean first = new AtomicBoolean(true);
         Store slow = new io.github.oberhoff.distributedcaffeine.testing.StorageOnlyStore(track(database.openStore(
                 "cache"))) {
             @Override
             public WriteResult write(Collection<Write> batch) {
-                int write = writes.incrementAndGet();
-                if (write == 2) {
-                    // the rewrite: the core's invalidateAll lands between its read and its write
-                    other.write(List.of(Write.value(Store.CONTROL_HASH, new byte[0], new byte[0], 1L << 41)));
-                    pause(5);
-                }
                 WriteResult result = super.write(batch);
-                if (write == 1) {
-                    pause(60); // the put, later than the overlap: rewritten
-                } else if (write == 2) {
-                    if (writeUnknown) {
-                        throw new StoreException("the rewrite's answer lost", null, true, true);
+                if (first.getAndSet(false)) {
+                    // the core's invalidateAll, after the write and before its announcement
+                    other.write(List.of(Write.value(Store.CONTROL_HASH, new byte[0], new byte[0], 1L << 41)));
+                    if ("unknown".equals(how)) {
+                        throw new StoreException("the write's answer lost", null, true, true);
                     }
-                    checkFails.set(true);
+                    pause(60); // later than the overlap
+                    if ("announcement fails".equals(how)) {
+                        database.failNextWrites(1, false);
+                    }
                 }
                 return result;
-            }
-
-            @Override
-            public Map<String, Row> read(Collection<String> hashes, Duration maxAge) {
-                if (checkFails.getAndSet(false)) {
-                    throw new StoreException("the control row's second read failed", null, true, false);
-                }
-                return super.read(hashes, maxAge);
             }
         };
         InternalPollingStore store = polling(slow, LONG);
 
-        put(store);
-        await(() -> hiddenOrGone(other));
+        try {
+            put(store);
+        } catch (StoreException e) {
+            assertThat(how).isEqualTo("unknown");
+        }
+        await(() -> !announced.isEmpty());
+        pause(50);
+
         assertThat(hiddenOrGone(other)).as("the row from before the invalidateAll hidden or gone").isTrue();
     }
 
-    // a late write is rewritten so that a poll finds it, but only the rows it applied, at the version it applied them:
-    // a conditional write refused by another instance's newer row, or a row written again since, announced itself, and
-    // its rewrite came above the version that instance holds, which took it for a third writer's change and dropped
-    // or read again its own copy (found 2026-12-14 by the review of an instance's own action taken for another's)
     // whether the one key's row is gone, no value, or hidden by the control row (at least as old)
     private static boolean hiddenOrGone(InMemoryStore store) {
         Map<String, Row> read = store.read(List.of("h1", Store.CONTROL_HASH), LONG);
@@ -389,10 +410,13 @@ class InternalPollingTest {
         assertThat(result.refused()).as("refused by the newer row").isNotEmpty();
         pause(100);
         assertThat(version()).as("the newer row as its writer wrote it").isEqualTo(newer);
+        assertThat(announcedTheKey()).as("announced as it is, at the version its writer holds").isTrue();
     }
 
     @Test
-    void a_row_hidden_by_the_cut_off_is_not_touched_back() {
+    @Covers(operations = {Operation.POLL, Operation.INVALIDATE_ALL}, seams = Seam.STORE_CALL,
+            faults = Fault.SLOWER_THAN_WINDOW)
+    void a_row_hidden_by_the_cut_off_stays_hidden_when_announced() {
         InMemoryStore other = track(database.openFeed("cache"));
         Store slow = new io.github.oberhoff.distributedcaffeine.testing.StorageOnlyStore(track(database.openStore(
                 "cache"))) {
@@ -408,46 +432,12 @@ class InternalPollingTest {
         InternalPollingStore store = polling(slow, LONG);
 
         long written = put(store);
-        pause(200);
+        await(this::announcedTheKey);
 
         Map<String, Row> read = other.read(List.of("h1", Store.CONTROL_HASH), LONG);
-        assertThat(read.get("h1").version()).as("not rewritten").isEqualTo(written);
+        assertThat(read.get("h1").version()).as("its version as written").isEqualTo(written);
         assertThat(read.get("h1").age()).as("hidden by the control row")
                 .isGreaterThanOrEqualTo(read.get(Store.CONTROL_HASH).age());
-    }
-
-    @Test
-    void a_row_touched_while_an_invalidate_all_lands_does_not_come_back() {
-        InMemoryStore other = track(database.openFeed("cache"));
-        AtomicBoolean invalidated = new AtomicBoolean();
-        Store slow = new io.github.oberhoff.distributedcaffeine.testing.StorageOnlyStore(track(database.openStore(
-                "cache"))) {
-            @Override
-            public WriteResult write(Collection<Write> writes) {
-                // the touch's write, conditional on what it read: the core's invalidateAll lands between its read,
-                // which found nothing hidden, and this write
-                if (writes.stream().noneMatch(Write::isAdvance) && invalidated.compareAndSet(false, true)) {
-                    other.write(List.of(Write.value(Store.CONTROL_HASH, new byte[0], new byte[0], 1L << 41)));
-                    pause(5);
-                }
-                WriteResult conflicts = super.write(writes);
-                if (writes.stream().allMatch(Write::isAdvance)) {
-                    pause(60); // the put, slower than the overlap, so that it is touched
-                }
-                return conflicts;
-            }
-        };
-        InternalPollingStore store = polling(slow, LONG);
-
-        put(store);
-        await(invalidated::get);
-        pause(200);
-
-        Map<String, Row> read = other.read(List.of("h1", Store.CONTROL_HASH), LONG);
-        Row row = read.get("h1");
-        assertThat(row.state() != State.VALUE || row.age().compareTo(read.get(Store.CONTROL_HASH).age()) >= 0)
-                .as("written before the invalidateAll, so missing after it: hidden or invalidated, not " + row)
-                .isTrue();
     }
 
     // polls failing
@@ -528,6 +518,12 @@ class InternalPollingTest {
             refuseIfReleased();
             scans.incrementAndGet();
             return delegate.changedWithin(within);
+        }
+
+        @Override
+        public void announce(Collection<String> hashes) {
+            refuseIfReleased();
+            delegate.announce(hashes);
         }
 
         void release() {

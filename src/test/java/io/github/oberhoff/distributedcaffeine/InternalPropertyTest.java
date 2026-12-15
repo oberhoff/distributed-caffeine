@@ -1797,6 +1797,11 @@ public class InternalPropertyTest {
                     + change.version()));
             return changes;
         }
+
+        @Override
+        public void announce(Collection<String> hashes) {
+            scan.announce(hashes);
+        }
     }
 
     private final class LatencyStore extends InternalCoreTest.DelegatingStore {

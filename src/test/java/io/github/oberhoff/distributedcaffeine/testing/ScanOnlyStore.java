@@ -22,6 +22,7 @@ import io.github.oberhoff.distributedcaffeine.spi.Store;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -51,6 +52,11 @@ public class ScanOnlyStore extends StorageOnlyStore implements ChangeScan {
     public List<Change> changedWithin(Duration within) {
         beforeScan();
         return scanned(scan.changedWithin(within));
+    }
+
+    @Override
+    public void announce(Collection<String> hashes) {
+        scan.announce(hashes);
     }
 
     /**

@@ -2795,6 +2795,11 @@ public class InternalCoreTest {
         public List<Change> changedWithin(Duration within) {
             return ((ChangeScan) delegate).changedWithin(within);
         }
+
+        @Override
+        public void announce(Collection<String> hashes) {
+            ((ChangeScan) delegate).announce(hashes);
+        }
     }
 
     // the adapter offering its stores as the store they wrap can serve: a DelegatingStore over a store without a feed

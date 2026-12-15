@@ -95,11 +95,15 @@ final class JdbcStore extends PrimitiveStore {
     private static final int CHUNK = 1_000;
     private static final String VERSION_COLUMN = "version";
     private static final String WRITE_TIME_COLUMN = "write_time";
+    // the time a row last counts as changed for the polls (ChangeScan#announce): set to the write time by every write,
+    // and alone by an announcement, so that a late write is reported again without a new write time, which the control
+    // row's cut-off and the maximum age read. For polling only, with its own index (ddl)
+    private static final String ANNOUNCE_TIME_COLUMN = "announce_time";
     // an insert of rows (advanceRow, insertRow, write): the table formatted into it, then the rows, each the values
-    // of ROW with the write time and the expiry time formatted in
+    // of ROW with the write time, the expiry time and the announce time formatted in
     private static final String INSERT = "INSERT INTO %s (discriminator, id, k, v, state, version, write_time, "
-            + "expire_time) VALUES ";
-    private static final String ROW = "(?, ?, ?, ?, ?, ?, %s, %s)";
+            + "expire_time, announce_time) VALUES ";
+    private static final String ROW = "(?, ?, ?, ?, ?, ?, %s, %s, %s)";
     // the keys' and values' bytes of one batch statement at most (write)
     private static final int BATCH_BYTES = 1 << 20;
     // the error of a packet larger than max_allowed_packet, where the server still sends it (ER_NET_PACKET_TOO_LARGE)
@@ -357,8 +361,10 @@ final class JdbcStore extends PrimitiveStore {
                     version BIGINT NOT NULL,
                     write_time %3$s NOT NULL,
                     expire_time %3$s NULL,
+                    announce_time %3$s NOT NULL,
                     PRIMARY KEY (discriminator, id),
-                    INDEX %1$s_written (discriminator, write_time)) COMMENT='%4$s'"""
+                    INDEX %1$s_written (discriminator, write_time),
+                    INDEX %1$s_announced (discriminator, announce_time)) COMMENT='%4$s'"""
                 .formatted(table, dialect.bytes, dialect.timestamp, MARKER);
     }
 
@@ -407,12 +413,19 @@ final class JdbcStore extends PrimitiveStore {
                 }
             }
         }
+        warnWithoutIndex(indexes, WRITE_TIME_COLUMN, "written", "expiry, pruning and counting", table, name);
+        warnWithoutIndex(indexes, ANNOUNCE_TIME_COLUMN, "announced", "polling", table, name);
+    }
+
+    // a warning unless an index starts with the discriminator and the column
+    private static void warnWithoutIndex(Map<String, Map<Integer, String>> indexes, String column, String suffix,
+                                         String what, String table, String name) {
         boolean found = indexes.values().stream().anyMatch(columns -> "discriminator".equalsIgnoreCase(columns.get(1))
-                && WRITE_TIME_COLUMN.equalsIgnoreCase(columns.get(2)));
+                && column.equalsIgnoreCase(columns.get(2)));
         if (!found) {
-            LOGGER.log(System.Logger.Level.WARNING, "{0}: Table {1} has no index on (discriminator, write_time); "
-                    + "expiry, pruning and polling will be slow. Create it with: CREATE INDEX {1}_written ON {1} "
-                    + "(discriminator, write_time)", name, table);
+            LOGGER.log(System.Logger.Level.WARNING, "{0}: Table {1} has no index on (discriminator, {2}); {3} will be "
+                    + "slow. Create it with: CREATE INDEX {1}_{4} ON {1} (discriminator, {2})", name, table, column,
+                    what, suffix);
         }
     }
 
@@ -639,15 +652,17 @@ final class JdbcStore extends PrimitiveStore {
     // own, so that a scan finding no change still reports it. That row is told by its NULL id (no row has one), not
     // by its position, which UNION ALL does not promise
     @Override
-    protected List<PrimitiveStore.Head> scanRowsWrittenWithin(Duration within) {
+    protected List<PrimitiveStore.Head> scanRowsChangedWithin(Duration within) {
         return run(Kind.READ, connection -> {
-            // the control row whatever its write time (ChangeScan: a backdated one is stamped before every window),
+            // by the announce time, set by every write and by an announcement (ANNOUNCE_TIME_COLUMN); the control row
+            // whatever its times (ChangeScan: a backdated one is stamped before every window),
             // by its primary key in a second part rather than an OR, which would leave both indexes unused
             String select = "SELECT id, state, version, write_time, %s, expire_time, NULL FROM %s "
                     .formatted(dialect.now, table) + "WHERE discriminator = ? AND ";
             String from = "DATE_SUB(%s, INTERVAL ? MICROSECOND)".formatted(dialect.now);
-            String sql = select + "write_time > " + from + " UNION ALL " + select + "id = ? AND write_time <= " + from
-                    + " UNION ALL SELECT NULL, " + dialect.readOnly + ", NULL, NULL, NULL, NULL, " + dialect.server;
+            String sql = select + "announce_time > " + from + " UNION ALL " + select + "id = ? AND announce_time <= "
+                    + from + " UNION ALL SELECT NULL, " + dialect.readOnly + ", NULL, NULL, NULL, NULL, "
+                    + dialect.server;
             long micros = within.toNanos() / 1_000;
             List<PrimitiveStore.Head> heads = new ArrayList<>();
             String answering = null;
@@ -712,9 +727,9 @@ final class JdbcStore extends PrimitiveStore {
         }
     }
 
-    // the scans of a group in one statement: scanRowsWrittenWithin's with the group's discriminators in an IN list (the
-    // (discriminator, write_time) index serves one range per discriminator) and the widest window, each store's rows
-    // then taken by its own window (and its control row whatever its write time) and handed to every store of a
+    // the scans of a group in one statement: scanRowsChangedWithin's with the group's discriminators in an IN list (the
+    // (discriminator, announce_time) index serves one range per discriminator) and the widest window, each store's rows
+    // then taken by its own window (and its control row whatever its times) and handed to every store of a
     // discriminator (several in one JVM: tests run instances of one cache in one). The server's identity once, checked
     // against every store's: another server answering fails the scan as a whole, a gap for every member, as for a
     // shared feed connection. A scan of another kind (a store wrapping one of these, its group passed on) is scanned on
@@ -742,26 +757,32 @@ final class JdbcStore extends PrimitiveStore {
         members.forEach((member, micros) -> {
             Duration within = Duration.ofNanos(micros * 1_000);
             List<PrimitiveStore.Head> own = scanned.heads().getOrDefault(member.discriminator, List.of()).stream()
-                    .filter(head -> Store.CONTROL_HASH.equals(head.hash()) || head.age().compareTo(within) < 0)
-                    .toList();
+                    .filter(found -> Store.CONTROL_HASH.equals(found.head().hash())
+                            || found.announced().compareTo(within) < 0)
+                    .map(Scanned::head).toList();
             changes.put(member, changes(own));
         });
         return changes;
     }
 
     // what a group's statement found: the rows by discriminator, and the server that answered
-    private record GroupScan(Map<String, List<PrimitiveStore.Head>> heads, String server) {
+    private record GroupScan(Map<String, List<Scanned>> heads, String server) {
+    }
+
+    // a row a group's statement found, and how long ago it was announced (written, or announced since)
+    private record Scanned(PrimitiveStore.Head head, Duration announced) {
     }
 
     // the group's one statement, from the widest window (microseconds)
     private GroupScan groupScan(Connection connection, Set<String> discriminators, long widest) throws SQLException {
         String in = String.join(", ", Collections.nCopies(discriminators.size(), "?"));
-        String select = "SELECT discriminator, id, state, version, write_time, %s, expire_time, NULL FROM %s "
-                .formatted(dialect.now, table) + "WHERE discriminator IN (" + in + ") AND ";
+        String select = "SELECT discriminator, id, state, version, write_time, %s, expire_time, announce_time, NULL "
+                .formatted(dialect.now) + "FROM " + table + " WHERE discriminator IN (" + in + ") AND ";
         String from = "DATE_SUB(%s, INTERVAL ? MICROSECOND)".formatted(dialect.now);
-        String sql = select + "write_time > " + from + " UNION ALL " + select + "id = ? AND write_time <= " + from
-                + " UNION ALL SELECT NULL, NULL, " + dialect.readOnly + ", NULL, NULL, NULL, NULL, " + dialect.server;
-        Map<String, List<PrimitiveStore.Head>> byDiscriminator = new HashMap<>();
+        String sql = select + "announce_time > " + from + " UNION ALL " + select + "id = ? AND announce_time <= "
+                + from + " UNION ALL SELECT NULL, NULL, " + dialect.readOnly + ", NULL, NULL, NULL, NULL, NULL, "
+                + dialect.server;
+        Map<String, List<Scanned>> byDiscriminator = new HashMap<>();
         String answering = null;
         String readOnly = null;
         try (PreparedStatement statement = prepare(connection, sql)) {
@@ -774,12 +795,13 @@ final class JdbcStore extends PrimitiveStore {
                 while (resultSet.next()) {
                     String id = resultSet.getString(2);
                     if (id == null) {
-                        answering = resultSet.getString(8);
+                        answering = resultSet.getString(9);
                         readOnly = resultSet.getString(3);
                     } else {
                         byDiscriminator.computeIfAbsent(resultSet.getString(1), ignored -> new ArrayList<>())
-                                .add(new PrimitiveStore.Head(id, state(resultSet.getString(3)),
-                                        resultSet.getLong(4), age(resultSet, 5, 6), expiresAfter(resultSet, 5, 7)));
+                                .add(new Scanned(new PrimitiveStore.Head(id, state(resultSet.getString(3)),
+                                        resultSet.getLong(4), age(resultSet, 5, 6), expiresAfter(resultSet, 5, 7)),
+                                        age(resultSet, 8, 6)));
                     }
                 }
             }
@@ -801,7 +823,7 @@ final class JdbcStore extends PrimitiveStore {
     }
 
     // the server that answered a group's statement, now every member's: another than a member's last fails the call
-    // as a whole, a gap for every member (scanRowsWrittenWithin's rule, once for all)
+    // as a whole, a gap for every member (scanRowsChangedWithin's rule, once for all)
     private void answeredBy(String answering, Collection<JdbcStore> members) {
         String before = null;
         for (JdbcStore member : members) {
@@ -1002,7 +1024,7 @@ final class JdbcStore extends PrimitiveStore {
 
     // the rows as assignRow writes them, the write time the statement's one reading of the clock
     private void upsert(Connection connection, List<Write> writes) throws SQLException {
-        String row = ROW.formatted(dialect.now, expiryTime());
+        String row = ROW.formatted(dialect.now, expiryTime(), dialect.now);
         String sql = INSERT.formatted(table) + String.join(", ", Collections.nCopies(writes.size(), row))
                 + onDuplicateKeyUpdate(proposed(WRITE_TIME_COLUMN),
                 "GREATEST(%s.%s + 1, %s)".formatted(table, VERSION_COLUMN, proposed(VERSION_COLUMN)));
@@ -1044,8 +1066,8 @@ final class JdbcStore extends PrimitiveStore {
     // the write time the server's clock, or the given one (and the row's if later)
     private long assign(String hash, byte @Nullable [] key, byte @Nullable [] value, State state, long version,
                         @Nullable Instant writeTime, @Nullable Duration expiresAfter) {
-        String row = "(?, ?, ?, ?, ?, LAST_INSERT_ID(?), %s, %s)".formatted(writeTime == null ? dialect.now : "?",
-                expiryTime());
+        String row = "(?, ?, ?, ?, ?, LAST_INSERT_ID(?), %s, %s, %s)".formatted(writeTime == null ? dialect.now : "?",
+                expiryTime(), dialect.now);
         String sql = INSERT.formatted(table) + row + onDuplicateKeyUpdate(writeTime == null
                         ? proposed(WRITE_TIME_COLUMN)
                         : "GREATEST(%s.%s, %s)".formatted(table, WRITE_TIME_COLUMN, proposed(WRITE_TIME_COLUMN)),
@@ -1077,9 +1099,9 @@ final class JdbcStore extends PrimitiveStore {
     // that it compares with the stored version. A null key keeps the row's key (a tombstone)
     private String onDuplicateKeyUpdate(String writeTime, String version) {
         return (rowAlias ? " AS " + rowAliasName() : "") + (" ON DUPLICATE KEY UPDATE k = COALESCE(%1$s, %2$s.k), "
-                + "v = %3$s, state = %4$s, write_time = %5$s, expire_time = %6$s, version = %7$s")
+                + "v = %3$s, state = %4$s, write_time = %5$s, expire_time = %6$s, announce_time = %7$s, version = %8$s")
                 .formatted(proposed("k"), table, proposed("v"), proposed("state"), writeTime, proposed("expire_time"),
-                        version);
+                        proposed(ANNOUNCE_TIME_COLUMN), version);
     }
 
     // a column of the row an upsert proposes: by the row alias where the server takes one, else by VALUES(column)
@@ -1099,8 +1121,8 @@ final class JdbcStore extends PrimitiveStore {
     @Override
     protected boolean replaceRow(String hash, long expected, long version, byte @Nullable [] key,
                                  byte @Nullable [] value, State state, @Nullable Duration expiresAfter) {
-        String sql = ("UPDATE %s SET k = COALESCE(?, k), v = ?, state = ?, version = ?, write_time = %s, "
-                + "expire_time = %s WHERE discriminator = ? AND id = ? AND version = ?")
+        String sql = ("UPDATE %1$s SET k = COALESCE(?, k), v = ?, state = ?, version = ?, write_time = %2$s, "
+                + "expire_time = %3$s, announce_time = %2$s WHERE discriminator = ? AND id = ? AND version = ?")
                 .formatted(table, dialect.now, expiryTime());
         return run(Kind.WRITE, connection -> {
             try (PreparedStatement statement = prepare(connection, sql)) {
@@ -1119,7 +1141,7 @@ final class JdbcStore extends PrimitiveStore {
     @Override
     protected boolean insertRow(String hash, long version, byte @Nullable [] key, byte @Nullable [] value,
                                 State state, @Nullable Duration expiresAfter) {
-        String sql = INSERT.formatted(table) + ROW.formatted(dialect.now, expiryTime());
+        String sql = INSERT.formatted(table) + ROW.formatted(dialect.now, expiryTime(), dialect.now);
         try {
             return run(Kind.INSERT, connection -> {
                 try (PreparedStatement statement = prepare(connection, sql)) {
@@ -1136,11 +1158,36 @@ final class JdbcStore extends PrimitiveStore {
         }
     }
 
+    // the rows announced again for the polls (ChangeScan#announce): their announce time set to the statement's one
+    // reading of the clock, nothing else, in one statement per chunk; a missing row matches nothing
+    @Override
+    @SuppressWarnings("java:S6909") // each chunk prepares a statement of its own, the discriminator set on each
+    public void announce(Collection<String> hashes) {
+        List<String> all = new ArrayList<>(hashes);
+        for (int from = 0; from < all.size(); from += CHUNK) {
+            List<String> chunk = all.subList(from, Math.min(all.size(), from + CHUNK));
+            String sql = "UPDATE %s SET announce_time = %s WHERE discriminator = ? AND id IN (%s)".formatted(table,
+                    dialect.now, String.join(", ", Collections.nCopies(chunk.size(), "?")));
+            run(Kind.WRITE, connection -> {
+                try (PreparedStatement statement = prepare(connection, sql)) {
+                    statement.setString(1, discriminator);
+                    bindAll(statement, 2, chunk);
+                    return statement.executeUpdate();
+                }
+            });
+        }
+    }
+
+    @Override
+    protected void announceRow(String hash) {
+        announce(List.of(hash));
+    }
+
     // the silent renewal (Store#touch) in one UPDATE per chunk: each row's duration and version picked by CASE on its
     // id, the expiry time moved to the later of its own and now plus the duration (GREATEST of NULL stays NULL: a row
     // without one keeps none), only where the version still matches and the row holds a value not past its expiry
-    // time. The write time stays, so polling (by write time) does not see it. The count is of matched rows, as both
-    // drivers report by default (useAffectedRows off), so a row whose time was later already counts too
+    // time. The write time stays, and the announce time, so polling does not see it. The count is of matched rows, as
+    // both drivers report by default (useAffectedRows off), so a row whose time was later already counts too
     @Override
     @SuppressWarnings("java:S6909") // each chunk prepares a statement of its own, the discriminator set on each
     public int touch(Collection<Touch> touches) {

@@ -99,12 +99,24 @@ final class InMemoryTable {
     }
 
     @SuppressWarnings("ArrayRecordComponent") // never compared or hashed, only held by hash
-    // expiresAtMicros: the value's own expiry time (Write#expiresAfter), on the store's clock; null for none
+    // expiresAtMicros: the value's own expiry time (Write#expiresAfter), on the store's clock; null for none.
+    // announceMicros: when the row last counts as changed for the scans (ChangeScan#announce), its write time unless
+    // announced since
     private record StoredRow(byte[] key, byte @Nullable [] value, State state, long version, long writeTimeMicros,
-                             @Nullable Long expiresAtMicros) {
+                             @Nullable Long expiresAtMicros, long announceMicros) {
 
         StoredRow(byte[] key, byte @Nullable [] value, State state, long version, long writeTimeMicros) {
             this(key, value, state, version, writeTimeMicros, null);
+        }
+
+        StoredRow(byte[] key, byte @Nullable [] value, State state, long version, long writeTimeMicros,
+                  @Nullable Long expiresAtMicros) {
+            this(key, value, state, version, writeTimeMicros, expiresAtMicros, writeTimeMicros);
+        }
+
+        // the same row, announced at the given time
+        StoredRow announcedAt(long micros) {
+            return new StoredRow(key, value, state, version, writeTimeMicros, expiresAtMicros, micros);
         }
 
         // a value that counts at the given time: younger than the maximum age and its own expiry time
@@ -414,12 +426,30 @@ final class InMemoryTable {
                     long renewed = now + touch.expiresAfter().toNanos() / 1_000;
                     if (renewed > current.expiresAtMicros) {
                         journal(touch.hash(), rows.put(touch.hash(), new StoredRow(current.key, current.value,
-                                current.state, current.version, current.writeTimeMicros, renewed)));
+                                current.state, current.version, current.writeTimeMicros, renewed,
+                                current.announceMicros)));
                     }
                 }
             }
             return new Outcome<>(applied, List.of(), null);
         });
+    }
+
+    // an announcement for the polls (ChangeScan#announce): each row found announced now, nothing else of it changed,
+    // a missing one left missing. No message: a feed announces nothing. A commit for the polled stores all the same,
+    // which are idle again only after two more scans (InMemoryDatabase#committed)
+    synchronized void announce(Collection<String> hashes) {
+        committing(() -> {
+            long now = database.nextWriteTime();
+            for (String hash : hashes) {
+                StoredRow current = rows.get(hash);
+                if (current != null) {
+                    journal(hash, rows.put(hash, current.announcedAt(now)));
+                }
+            }
+            return new Outcome<>(Boolean.TRUE, List.of(), null);
+        });
+        database.committed();
     }
 
     // the value's own expiry time (Write#expiresAfter): its write time plus its own maximum age, none without one
@@ -509,7 +539,8 @@ final class InMemoryTable {
         return deleted.size();
     }
 
-    // the changes written within the window, by the store's clock: the latest state of each row, without values. Not
+    // the changes written or announced within the window, by the store's clock: the latest state of each row, without
+    // values. Not
     // failed by an injected read failure, which is meant for reads only (InMemoryDatabase#failNextReads): a poll every
     // few milliseconds would otherwise take it before the read a test aims it at
     synchronized List<Change> changedWithin(Duration within) {
@@ -521,8 +552,8 @@ final class InMemoryTable {
         long micros = within.toNanos() / 1_000;
         List<Change> changes = new ArrayList<>();
         lagged().forEach((hash, row) -> {
-            // the control row whatever its write time (ChangeScan)
-            if (now - row.writeTimeMicros <= micros || hash.equals(Store.CONTROL_HASH)) {
+            // the control row whatever its times (ChangeScan)
+            if (now - row.announceMicros <= micros || hash.equals(Store.CONTROL_HASH)) {
                 changes.add(new Change(switch (row.state) {
                     case VALUE -> Change.Kind.WRITTEN;
                     case TOMBSTONE -> Change.Kind.INVALIDATED;

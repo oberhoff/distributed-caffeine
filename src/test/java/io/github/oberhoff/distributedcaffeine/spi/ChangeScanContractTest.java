@@ -19,6 +19,7 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -123,10 +124,59 @@ public abstract class ChangeScanContractTest extends AbstractContractTest {
                 .containsEntry(Store.CONTROL_HASH, new Change(Change.Kind.WRITTEN, Store.CONTROL_HASH, control));
     }
 
-    // contract point 3: deletes report nothing
+    // contract point 3: an announced row reported again, nothing of it changed
 
     @Test
-    void contract3_deleted_rows_report_nothing() {
+    void contract3_an_announced_row_is_reported_again_with_nothing_of_it_changed() {
+        Store writer = open();
+        ChangeScan scan = scanning(open());
+        long version = written(writer, entry("announced", "v").expiring(Duration.ofHours(1)));
+        pause(1_500);
+        Row before = writer.read(List.of("announced"), LONG).get("announced");
+
+        scan.announce(List.of("announced"));
+
+        // wide margins, as for a row written before the window
+        assertThat(byHash(scan.changedWithin(Duration.ofSeconds(1))))
+                .containsEntry("announced", new Change(Change.Kind.WRITTEN, "announced", version));
+        Row after = writer.read(List.of("announced"), LONG).get("announced");
+        assertThat(after.version()).as("its version").isEqualTo(version);
+        assertThat(after.value()).as("its value").isEqualTo(before.value());
+        assertThat(after.age()).as("its write time: as old as before, or older").isGreaterThanOrEqualTo(before.age());
+        assertThat(after.expiresAfter()).as("its own maximum age, from its write time")
+                .isEqualTo(before.expiresAfter());
+    }
+
+    @Test
+    void contract3_an_announced_row_the_control_row_hides_stays_hidden() {
+        Store writer = open();
+        ChangeScan scan = scanning(open());
+        writer.write(List.of(entry("hidden", "v")));
+        pause(2);
+        writer.write(List.of(control()));
+
+        scan.announce(List.of("hidden"));
+
+        Map<String, Row> read = writer.read(List.of("hidden", Store.CONTROL_HASH), LONG);
+        assertThat(read.get("hidden").age()).as("written at or before the control row still")
+                .isGreaterThanOrEqualTo(read.get(Store.CONTROL_HASH).age());
+    }
+
+    @Test
+    void contract3_announcing_a_missing_row_creates_none() {
+        Store writer = open();
+        ChangeScan scan = scanning(open());
+
+        scan.announce(List.of("missing"));
+
+        assertThat(writer.read(List.of("missing"), LONG)).isEmpty();
+        assertThat(byHash(scan.changedWithin(Duration.ofSeconds(10)))).doesNotContainKey("missing");
+    }
+
+    // contract point 4: deletes report nothing
+
+    @Test
+    void contract4_deleted_rows_report_nothing() {
         Store writer = open();
         ChangeScan scan = scanning(open());
         writer.write(List.of(entry("pruned", "v")));
@@ -139,10 +189,10 @@ public abstract class ChangeScanContractTest extends AbstractContractTest {
         assertThat(byHash(scan.changedWithin(Duration.ofSeconds(10)))).containsOnlyKeys("kept");
     }
 
-    // contract point 4: the own cache's rows only
+    // contract point 5: the own cache's rows only
 
     @Test
-    void contract4_a_scan_reports_nothing_of_another_cache() {
+    void contract5_a_scan_reports_nothing_of_another_cache() {
         Store theirs = openOther();
         ChangeScan scan = scanning(open());
         theirs.write(List.of(entry("h1", "theirs")));
@@ -219,6 +269,11 @@ public abstract class ChangeScanContractTest extends AbstractContractTest {
             public List<Change> changedWithin(Duration within) {
                 throughWrapper.incrementAndGet();
                 return mine.changedWithin(within);
+            }
+
+            @Override
+            public void announce(Collection<String> hashes) {
+                mine.announce(hashes);
             }
 
             @Override

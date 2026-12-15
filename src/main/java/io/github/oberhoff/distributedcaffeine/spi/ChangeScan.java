@@ -18,6 +18,7 @@ package io.github.oberhoff.distributedcaffeine.spi;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -27,18 +28,25 @@ import java.util.Map;
  * the changes of its cache within a recent window. A store implementing {@link ChangeFeed} needs none; one
  * implementing neither supports only {@code DistributionMode.NONE}. The core polls every poll interval, reading back
  * an overlap further than its last poll (a write takes its time before it becomes visible), and turns a poll that
- * failed for longer than the grace period of tombstones into a loss; nothing of that is the store's.
+ * failed for longer than the grace period of tombstones into a loss; nothing of that is the store's. A write that may
+ * have become visible later than the overlap (its call slower than it, or its outcome unknown) the core announces
+ * again ({@link #announce}), so that the next polls report it: a store with a change feed of its own never needs
+ * that, as nothing of this interface is called on it.
  * <p>
  * The contract, checked by {@code ChangeScanContractTest}:
  * <ol>
- *     <li><b>Within the window:</b> every row of the cache written within the given duration before the scan, by the
- *     store's clock (the write time of {@link Row#age()}), is reported with its latest version: a value row as
+ *     <li><b>Within the window:</b> every row of the cache written or announced ({@link #announce}) within the given
+ *     duration before the scan, by the store's clock, is reported with its latest version: a value row as
  *     {@link Change.Kind#WRITTEN}, a tombstone as {@link Change.Kind#INVALIDATED}, an expired row as
  *     {@link Change.Kind#EXPIRED}. Rows written earlier may be reported too. Reserved rows are reported like any
  *     other.</li>
  *     <li><b>The control row always:</b> the {@link Store#CONTROL_HASH control row} is reported by every scan,
  *     whatever its write time: {@link Store#writeControl} stamps it before every window (VISION.md, "Refill while
  *     serving").</li>
+ *     <li><b>Announced, unchanged:</b> an announcement changes nothing of a row but the time it counts as changed for
+ *     the scans: not its state, its value, its version nor its write time ({@link Row#age()}), so that a row the
+ *     control row hides stays hidden and a value's own maximum age stays where it was. A row missing is not created.
+ *     </li>
  *     <li><b>No deletes:</b> deleted rows report nothing ({@link Store#pruneToSize}, {@link Store#pruneTombstones}),
  *     as in a change feed.</li>
  *     <li><b>Own cache only:</b> the rows of the store's own cache, none of another cache's, also where several caches
@@ -65,6 +73,20 @@ public interface ChangeScan {
      *                        lost (another server answering after a failover)
      */
     List<Change> changedWithin(Duration within);
+
+    /**
+     * Announces the given rows again: the scans from now on report each, at its state and version then, as one
+     * written now (the contract above, "Announced, unchanged"). The core calls it, for polling only, for the rows of a
+     * write that may have become visible too late for every poll; a row written again meanwhile is announced at its
+     * newer state, which is as correct, and a missing one is skipped. A store keeps the time of the announcement apart
+     * from the write time, as a column of its own with an index for the scans (the JDBC adapter's
+     * {@code announce_time}), which exists for polling only.
+     *
+     * @param hashes the rows' hashes
+     * @throws StoreException if the store cannot be written now: best effort, the rows then stay as unannounced as
+     *                        they were
+     */
+    void announce(Collection<String> hashes);
 
     /**
      * Returns what the scans that one call can serve together have in common, such as the database and table they

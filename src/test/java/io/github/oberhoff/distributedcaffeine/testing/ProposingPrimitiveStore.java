@@ -54,8 +54,14 @@ public final class ProposingPrimitiveStore extends PrimitiveStore {
     }
 
     @SuppressWarnings({"ArrayRecordComponent", "java:S6218"}) // never compared or shown
+    // announceTime: when the row last counts as changed for the scans, its write time unless announced since
     private record Stored(byte[] key, byte @Nullable [] value, State state, long version, long writeTime,
-                          @Nullable Long expireTime) {
+                          @Nullable Long expireTime, long announceTime) {
+
+        Stored(byte[] key, byte @Nullable [] value, State state, long version, long writeTime,
+               @Nullable Long expireTime) {
+            this(key, value, state, version, writeTime, expireTime, writeTime);
+        }
     }
 
     private static final byte[] NO_KEY = new byte[0];
@@ -186,7 +192,7 @@ public final class ProposingPrimitiveStore extends PrimitiveStore {
             long renewed = now + expiresAfter.toNanos() / 1_000;
             if (expireTime != null && renewed > expireTime) {
                 rows().put(hash, new Stored(stored.key(), stored.value(), stored.state(), stored.version(),
-                        stored.writeTime(), renewed));
+                        stored.writeTime(), renewed, stored.announceTime()));
             }
             return true;
         }
@@ -215,13 +221,24 @@ public final class ProposingPrimitiveStore extends PrimitiveStore {
     }
 
     @Override
-    protected List<Head> scanRowsWrittenWithin(Duration within) {
+    protected void announceRow(String hash) {
+        synchronized (table) {
+            Stored stored = rows().get(hash);
+            if (stored != null) {
+                rows().put(hash, new Stored(stored.key(), stored.value(), stored.state(), stored.version(),
+                        stored.writeTime(), stored.expireTime(), now()));
+            }
+        }
+    }
+
+    @Override
+    protected List<Head> scanRowsChangedWithin(Duration within) {
         synchronized (table) {
             long now = now();
             long from = now - within.toNanos() / 1_000;
             List<Head> heads = new ArrayList<>();
             rows().forEach((hash, stored) -> {
-                if (stored.writeTime() > from || Store.CONTROL_HASH.equals(hash)) {
+                if (stored.announceTime() > from || Store.CONTROL_HASH.equals(hash)) {
                     heads.add(head(hash, stored, now));
                 }
             });

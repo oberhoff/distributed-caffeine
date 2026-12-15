@@ -58,6 +58,10 @@ import static java.util.Objects.requireNonNull;
  *     <li><b>Write time by the store:</b> every write sets the row's write time on the store's clock; a read or a
  *     scan returns every row's age measured at one instant, so that the ages of one read or scan compare like the
  *     times of the writes.</li>
+ *     <li><b>Announce time, for polling only:</b> every write sets the row's announce time to its write time, and
+ *     an announcement ({@link #announceRow}) sets it alone, on the store's clock, nothing else of the row; the scan
+ *     the core polls ({@link #scanRowsChangedWithin}) selects by it. A store keeps it apart from the write time (a
+ *     column with an index of its own), which the control row's cut-off and the maximum age read.</li>
  *     <li><b>Own maximum age by the store:</b> a write of a value with a maximum age of its own keeps an expiry time
  *     on the store's clock, its write time plus it; every other write clears it. A read or a scan returns it as the
  *     duration from the row's write time ({@link Row#expiresAfter()}).</li>
@@ -237,15 +241,24 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
     protected abstract List<Head> scanRows();
 
     /**
-     * Returns the rows of the cache written within the given duration before the scan, by the store's clock, without
-     * key and value ({@link ChangeScan}), and the {@link Store#CONTROL_HASH control row} whatever its write time; rows
-     * written earlier may be returned too.
+     * Returns the rows of the cache written or announced within the given duration before the scan (by their announce
+     * time, on the store's clock), without key and value ({@link ChangeScan}), and the
+     * {@link Store#CONTROL_HASH control row} whatever its times; rows changed earlier may be returned too.
      *
      * @param within how far back
      * @return the rows
      */
     @ForOverride
-    protected abstract List<Head> scanRowsWrittenWithin(Duration within);
+    protected abstract List<Head> scanRowsChangedWithin(Duration within);
+
+    /**
+     * Sets a row's announce time to now, on the store's clock, and nothing else: not its state, value, version, write
+     * time nor expiry time ({@link ChangeScan#announce}). A missing row is left missing.
+     *
+     * @param hash the hash
+     */
+    @ForOverride
+    protected abstract void announceRow(String hash);
 
     // reads: every row as it is; which ones the control row hides is the core's to decide
 
@@ -317,6 +330,12 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
             }
         }
         return applied;
+    }
+
+    // one primitive per row, as touch loops; idempotent, so a failure part way needs nothing reported beyond it
+    @Override
+    public void announce(Collection<String> hashes) {
+        hashes.forEach(this::announceRow);
     }
 
     @Override
@@ -478,7 +497,7 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
 
     @Override
     public List<Change> changedWithin(Duration within) {
-        return changes(scanRowsWrittenWithin(within));
+        return changes(scanRowsChangedWithin(within));
     }
 
     /**
