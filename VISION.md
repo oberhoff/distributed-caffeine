@@ -111,7 +111,7 @@ users' version of it. Where the two differ, this section is right and the README
 7. **Internal invariants,** checked at every scheduling point: the reservations balanced, no trusted copy below a
    version announced to the instance, no store call inside one of Caffeine's calls into the core, epochs only rising
    (the last by construction: the epoch is only ever incremented; the store calls asserted in every test since
-   2026-12-14; the other two need to know which message reached which instance, which the scheduler of phase 3 knows).
+   2026-12-14; the other two checked by the explorer of phase 3 at every scheduling point since 2026-12-15).
 
 Executable so far (package `spec`, checked in the deterministic property test): part 1 (`Truth`, every commit of
 the in-memory store in order), the answers from L1 of part 2 (`InstanceHistory`: read your writes, monotonic reads),
@@ -400,8 +400,14 @@ runs grow with the depth to the power of k. Measured on the same scenario: k = 2
 4 between 17,645 and 47,966 (15 seconds for the three, in every build), 5 between 69,124 and 321,151 (70 seconds, with
 `-Dmodelchecking=true`); no violation. A planted gap distrusting nothing is reported for all three within 168 runs. What
 is beyond the bound is not explored: a bug needing more deviations than k (none found so far needed more than one or two
-reorderings and one fault). Next: the invariants at every point; the parity; the liveness per task source; the
-scenarios from the catalog's known gaps. Decided the same day too: every move
+reorderings and one fault). Then the invariants at every scheduling point (part 7 of the specification): no key
+reserved between two points (every operation runs within one), and no copy trusted below a version delivered to the
+instance once it is processed (a delivery queues, and a task of its own on the store executor processes it: the check
+waits until nothing delivered is left, `InternalCore#isDelivered`); every scenario above holds both. Planted, a
+reservation never released and an invalidation message ignored are each reported at the point they happen, before the
+checks at rest. The other two of part 7 hold by construction (the epoch only rising) or are asserted in every test (no
+store call inside Caffeine's calls). Next: the parity; the liveness per task source; the scenarios from the catalog's
+known gaps. Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
 behind the cut-off, a gap) goes one path, `distrust(settle)`: the epoch moves at once, and once `settle` has passed a
 pass moves it again at its start, reads the control row and checks every copy. It replaces the allowance's own move,
