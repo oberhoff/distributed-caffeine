@@ -406,8 +406,12 @@ instance once it is processed (a delivery queues, and a task of its own on the s
 waits until nothing delivered is left, `InternalCore#isDelivered`); every scenario above holds both. Planted, a
 reservation never released and an invalidation message ignored are each reported at the point they happen, before the
 checks at rest. The other two of part 7 hold by construction (the epoch only rising) or are asserted in every test (no
-store call inside Caffeine's calls). Next: the parity; the liveness per task source; the scenarios from the catalog's
-known gaps. Decided the same day too: every move
+store call inside Caffeine's calls). Then parity (part 3) in every order: each call that returned is made on a plain
+Caffeine holding what the instance held before it, and the result, the map, the stats and the removal events must be
+the same, except where the model forces a difference (a read of a copy not trusted, checked against the store, or of a
+key not held, read from it); and every removal event of a run, a message's or a check's included, is explicit or a
+replacement (no expiry or size reached in these scenarios). Every scenario holds it; a planted extra hit is reported at
+the read that counted it. Next: the liveness per task source; the scenarios from the catalog's known gaps. Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
 behind the cut-off, a gap) goes one path, `distrust(settle)`: the epoch moves at once, and once `settle` has passed a
 pass moves it again at its start, reads the control row and checks every copy. It replaces the allowance's own move,
