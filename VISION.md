@@ -362,8 +362,13 @@ order needs discrete choices, all from one place. In steps, each proven on its o
    again and again, each run a sequence of choices, the next one found by depth-first search over the choices left
    (stateless model checking, replaying the prefix: the core keeps no state between runs). After every step the
    specification's checks, at every point the invariants (the reservations balanced, no trusted copy below a version
-   announced, never late, no store call inside Caffeine's calls). Reductions only where measured necessary: runs
-   whose choices commute (two instances' steps on different keys) explored once.
+   announced, never late, no store call inside Caffeine's calls), and liveness: every scenario at rest within a
+   bounded number of scheduling steps once its operations are done, and no task source (maintenance, a poll, a beat,
+   a resume, a renewal, a pass, a drain) run more often than its rate allows, which names the loop. Reductions only
+   where measured necessary: runs whose choices commute (two instances' steps on different keys) explored once.
+   The property test's quiet window runs once per run since 2026-12-15 (after every phase it doubled the
+   deterministic runs and timed out CI): a loop starting in one phase and ending by itself before the run's end is
+   left to this check per task source, which is owed.
 4. **Scenarios from the catalog:** each known gap a scenario, or a reason why it is excluded; a cell the explorer has
    gone through exhaustively counts as covered (`@Covers` on the scenario).
 5. **The adapters' concurrent code** through deterministic fakes of their drivers: Redis's feed, MongoDB's watcher,
