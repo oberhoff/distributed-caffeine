@@ -593,9 +593,14 @@ final class InternalCore<K, V> {
         return reservations.isEmpty();
     }
 
+    // everything delivered processed (tests)
+    boolean isDelivered() {
+        return delivery == null || delivery.isIdle();
+    }
+
     // nothing delivered left to process and no background revalidation running (tests)
     boolean isQuiescent() {
-        return (delivery == null || delivery.isIdle()) && revalidations.get() == 0;
+        return isDelivered() && revalidations.get() == 0;
     }
 
     // reads
@@ -1648,6 +1653,12 @@ final class InternalCore<K, V> {
     // the number of keys reserved: zero whenever no operation runs (tests check it, a leak would show)
     int reservedKeys() {
         return reservations.size();
+    }
+
+    // the version of the key's copy held and trusted, null if none (tests: no trusted copy below a version announced)
+    @Nullable Long trustedVersion(K key) {
+        InternalValue<V> value = heldQuietly(wrap(key));
+        return value != null && isTrusted(value) ? value.version() : null;
     }
 
     // a reservation: the operations holding it, and the least version L1 must hold for the key when they install

@@ -19,6 +19,9 @@ import io.github.oberhoff.distributedcaffeine.catalog.Covers;
 import io.github.oberhoff.distributedcaffeine.catalog.Operation;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spec.AtRest;
+import io.github.oberhoff.distributedcaffeine.spi.Change;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spec.InstanceHistory;
 import io.github.oberhoff.distributedcaffeine.spec.Truth;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
@@ -220,6 +223,8 @@ class InternalExplorationTest {
         private final List<String> violations = new ArrayList<>();
         private final List<Injected> faults;
         private @Nullable Injected fault;
+        // per instance, the highest version delivered to it of each hash
+        private final List<Map<String, Long>> announced = List.of(new HashMap<>(), new HashMap<>());
 
         Run(ExhaustiveChoices choices, List<Injected> faults) {
             this.choices = choices;
@@ -228,7 +233,8 @@ class InternalExplorationTest {
             this.database = new InMemoryDatabase(() -> environment.currentTimeMillis() * 1_000, 1, StoreProfile.REDIS);
             database.simulate(environment.forDatabase());
             database.observeCommits(truth);
-            this.instances = List.of(cache(database, environment), cache(database, environment));
+            this.instances = List.of(cache(database, environment, announced.get(0)),
+                    cache(database, environment, announced.get(1)));
         }
 
         // the steps of each instance in their order, interleaved with each other and with the pending work as the
@@ -258,6 +264,7 @@ class InternalExplorationTest {
                         }));
                     }
                     options.get(options.size() == 1 ? 0 : (int) choices.next(options.size())).run();
+                    invariants();
                 }
                 if (fault != null) {
                     fault.end(database);
@@ -324,6 +331,36 @@ class InternalExplorationTest {
             }
         }
 
+        // the internal invariants at every scheduling point (VISION.md, "Specification", part 7): no key reserved
+        // between two points (every operation runs within one, so a reservation left is a leak), and no copy trusted
+        // below a version delivered to the instance and processed (a delivery is queued and processed by a task of its
+        // own on the store executor: checked where nothing delivered is left to process)
+        private void invariants() {
+            for (int instance = 0; instance < 2; instance++) {
+                InternalCore<String, String> core = core(instance);
+                if (core.reservedKeys() != 0) {
+                    violatedOnce("reservations: instance " + instance + " holds " + core.reservedKeys()
+                            + " between two scheduling points");
+                }
+                if (!core.isDelivered()) {
+                    continue;
+                }
+                Long trusted = core.trustedVersion(KEY);
+                Long delivered = announced.get(instance).get(core.hashOf(KEY));
+                if (trusted != null && delivered != null && !InternalVersion.atLeast(trusted, delivered)) {
+                    violatedOnce("trusted below announced: instance " + instance + " trusts its copy at " + trusted
+                            + ", " + delivered + " was delivered to it");
+                }
+            }
+        }
+
+        // a violation found at one point is seen again at every point after it: reported once
+        private void violatedOnce(String violation) {
+            if (!violations.contains(violation)) {
+                violations.add(violation);
+            }
+        }
+
         private void atRest() {
             List<AtRest.Instance> resting = new ArrayList<>();
             for (int instance = 0; instance < 2; instance++) {
@@ -348,7 +385,7 @@ class InternalExplorationTest {
             }
             violations.addAll(AtRest.leaks(resting));
             Map<String, @Nullable String> stored = new HashMap<>();
-            try (DistributedCache<String, String> fresh = cache(database, environment)) {
+            try (DistributedCache<String, String> fresh = cache(database, environment, new HashMap<>())) {
                 stored.put(KEY, fresh.getIfPresent(KEY));
             }
             violations.addAll(AtRest.divergences(resting, stored, List.of(KEY), (key, answer, inStore) -> false));
@@ -359,9 +396,33 @@ class InternalExplorationTest {
         }
     }
 
-    private static DistributedCache<String, String> cache(InMemoryDatabase database,
-                                                          SimulatedEnvironment environment) {
-        return DistributedCaffeine.<String, String>newBuilder(settings -> database.openStore(TABLE))
+    // its store recording the highest version delivered of each hash
+    private static DistributedCache<String, String> cache(InMemoryDatabase database, SimulatedEnvironment environment,
+                                                          Map<String, Long> announced) {
+        return DistributedCaffeine.<String, String>newBuilder(settings -> new InternalCoreTest.DelegatingStore(
+                        database.openStore(TABLE)) {
+                    @Override
+                    public ChangeSubscription subscribe(ChangeListener listener) {
+                        return super.subscribe(new ChangeListener() {
+                            @Override
+                            public void onChanges(List<Change> changes) {
+                                listener.onChanges(changes);
+                                changes.forEach(change -> announced.merge(change.hash(), change.version(),
+                                        (one, other) -> InternalVersion.atLeast(one, other) ? one : other));
+                            }
+
+                            @Override
+                            public void onGap() {
+                                listener.onGap();
+                            }
+
+                            @Override
+                            public void onLost(Throwable cause) {
+                                listener.onLost(cause);
+                            }
+                        });
+                    }
+                })
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
                 .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1)).withMaximumSize(1_000)
