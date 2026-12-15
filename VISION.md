@@ -374,7 +374,18 @@ order needs discrete choices, all from one place. In steps, each proven on its o
 5. **The adapters' concurrent code** through deterministic fakes of their drivers: Redis's feed, MongoDB's watcher,
    PostgreSQL's listener, the polling.
 
-A violation is replayed by its sequence of choices, as a seed replays a run today. Decided the same day too: every move
+A violation is replayed by its sequence of choices, as a seed replays a run today. **State 2026-12-15:** steps 1 to 3 begun. `Choices` and
+`ExhaustiveChoices` (depth first, a run replayed by its printed sequence, a run not deterministic given its choices
+failing); `SimulatedEnvironment` draws every choice from them, a seed as before; exploring, the hops to the store
+executor and the deliveries wait as pending tasks and the choices decide which one runs next (the jitter and the
+nodes from a fixed seed then, deciding no order). `InternalExplorationTest`: two instances on one key, every order of
+their operations, hops and deliveries once, read your writes after each write and convergence at rest: a write and a
+read elsewhere 15,736 orders, an invalidation 15,736, an invalidation of a value written elsewhere 13,908, two
+writers 32,140 (about 60 µs an order, together under two seconds, in every build),
+an `invalidateAll` and a write elsewhere 8,377,462 (two minutes, with `-Dmodelchecking=true`); no violation. A
+planted bug (every message ignored) is reported at once, with its sequence. Next: the specification's checks (the
+histories, at rest, the parity) and the invariants at every point in place of the two checks of its own; faults as
+choices; the liveness per task source; the scenarios from the catalog's known gaps. Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
 behind the cut-off, a gap) goes one path, `distrust(settle)`: the epoch moves at once, and once `settle` has passed a
 pass moves it again at its start, reads the control row and checks every copy. It replaces the allowance's own move,
