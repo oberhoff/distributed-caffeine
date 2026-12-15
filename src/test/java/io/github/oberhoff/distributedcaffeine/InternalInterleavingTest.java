@@ -141,7 +141,7 @@ class InternalInterleavingTest {
     }
 
     // invalidateAll during a load: a value read before its cut-off must not stay (the epoch its message moves). On a
-    // clock without allowance: with one, the epoch moves once more an allowance later (distrustWithinAllowance), which
+    // clock without allowance: with one, the epoch moves once more an allowance later (InternalCore#distrust), which
     // would cover a message not moving it (found: that mutation survived on the Redis profile's microseconds)
     @Test
     @Covers(operations = {Operation.LOAD, Operation.INVALIDATE_ALL})

@@ -328,7 +328,10 @@ final class InternalCore<K, V> {
     // recent reads of the user's that found no value in the store, by hash: the version they found (0: no row), if the
     // store's expiry decides on creation (expiryDecides). A put of such a key decides "creation" without reading again,
     // conditional on that version (putDecided), taking the miss out: a write elsewhere since has the write refused, and
-    // the key is read then, as without it, so nothing here needs forgetting for correctness
+    // the key is read then, as without it, so nothing here needs forgetting for correctness. An optimization, no
+    // guarantee: without it, such a put reads the row first, one round trip more in the very pattern a store's expiry
+    // deciding on creation is made for, a lookup finding nothing, the caller loading the value and putting it. Weighed
+    // and kept in phase 2 of step 9c in VISION.md, that round trip against a small map and a few lines in putDecided
     private final @Nullable Cache<String, Long> misses;
     // the synchronous loads in flight by the thread running them, and the load each waiting thread waits for: a load's
     // own thread asking for its key is a recursive load (getOrLoad), and a wait closing a cycle of them is not waited
@@ -1801,7 +1804,16 @@ final class InternalCore<K, V> {
             epoch.incrementAndGet();
             l1.synchronous().invalidateAll();
             clearing.unlockExclusive();
-            distrustWithinAllowance();
+            // the writes right after it: a write committed after the control row but within the store clock's
+            // allowance of it can carry the same write time (a clock counting in milliseconds) or an earlier one (a
+            // clock stepping back), and the store hides it like a row written before the control row, while the
+            // instance that wrote or loaded it holds its value, for good (found by the property test on the mongodb
+            // profile); the wait below covers only writes after this call. So the copies installed within the
+            // allowance are distrusted once it has passed. A clock without allowance (monotonic) needs none of this
+            Duration allowance = store.clockAllowance();
+            if (!allowance.isZero() && !allowance.isNegative()) {
+                distrust(allowance, KEEP_ALL);
+            }
         }
         sizeAfterFullInvalidateAll();
         // a put after this call returns must be written after the control row by the store's clock, also where that is
@@ -1871,28 +1883,12 @@ final class InternalCore<K, V> {
             // also after a failure, whose outcome may be unknown: checking every copy is always correct
             epoch.incrementAndGet();
             clearing.unlockExclusive();
-            revalidateAfter(Duration.ZERO, false);
+            distrust(Duration.ZERO, KEEP_ALL);
         }
     }
 
     // a mark of the store's time (DistributedPolicy.Store#mark), of this instance only
     record Mark(InternalCore<?, ?> core, Instant time) implements DistributedPolicy.Mark {
-    }
-
-    // the writes right after an invalidateAll applied here (its own, or announced): a write committed after the control
-    // row but within the store clock's allowance of it can carry the same write time (a clock counting in
-    // milliseconds) or an earlier one (a clock stepping back), and the store hides it like a row written before the
-    // control row, while the instance that wrote or loaded it holds its value, for good (found by the property test on
-    // the mongodb profile). The allowance after invalidateAll returns covers only writes after it. So the epoch moves
-    // once more, one allowance after this instance applied it: everything installed meanwhile, by an operation that
-    // began before then, is untrusted and checked against the store on its next read (one row read), a hidden row
-    // dropped. An operation beginning later commits more than the allowance after the control row (applied here no
-    // earlier than it was written) and is stamped after it. A clock without allowance (monotonic) needs none of this
-    private void distrustWithinAllowance() {
-        Duration allowance = store.clockAllowance();
-        if (!allowance.isZero() && !allowance.isNegative()) {
-            InternalMaintenance.scheduleOnce(environment, epoch::incrementAndGet, allowance);
-        }
     }
 
     // the key and value of the control row of invalidateAll(): valid in every format (JSON's null)
@@ -2817,7 +2813,7 @@ final class InternalCore<K, V> {
     // only if the store's clock stepped back, a failover moving the store onto a server whose clock is behind, which
     // no allowance bounds (VISION.md, "The clock"). This instance would then serve its own copy, trusted, while the
     // others find nothing. So the epoch moves once the clock has passed the cut-off, with the allowance on top, as
-    // after an invalidateAll (revalidateAfter): every copy installed meanwhile is checked then and dropped where
+    // after an invalidateAll (distrust): every copy installed meanwhile is checked then and dropped where
     // hidden. One comparison per read otherwise; scheduled once per cut-off, not per read (a later read in the same
     // window computes the same end, give or take the read's own time)
     private void aheadOfClock(@Nullable Duration controlAge) {
@@ -2829,7 +2825,7 @@ final class InternalCore<K, V> {
         long until = environment.nanoTime() + wait.toNanos();
         long previous = controlAheadUntil.getAndAccumulate(until, Math::max);
         if (previous == Long.MIN_VALUE || until - previous > allowance.toNanos()) {
-            revalidateAfter(wait, false);
+            distrust(wait, KEEP_ALL);
         }
     }
 
@@ -3198,7 +3194,10 @@ final class InternalCore<K, V> {
         // remove, so a value it read before the cut-off would stay trusted (found by InternalInterleavingTest)
         epoch.incrementAndGet();
         clears.incrementAndGet();
-        revalidateAfter(store.clockAllowance(), true);
+        // the allowance, as after its own (invalidateAll): a write right after the control row may be stamped at or
+        // before it and hidden. A full one's pass drops the copies from before the epoch now, its message's, once a
+        // read has told the kind, and checks those installed since
+        distrust(store.clockAllowance(), epoch.get());
         return true;
     }
 
@@ -3402,49 +3401,39 @@ final class InternalCore<K, V> {
         // must still apply, so the next one is taken whatever its version; at worst an echo clears once more
         controlVersion.set(Long.MIN_VALUE);
         // the epoch first: a load recording an absence after the set was cleared then sees the new epoch
-        int revalidating = epoch.incrementAndGet();
+        epoch.incrementAndGet();
         clears.incrementAndGet();
         if (absences != null) {
             absences.invalidateAll();
         }
-        revalidations.incrementAndGet();
-        revalidateInBackground(revalidating, KEEP_ALL, true, true);
+        distrust(Duration.ZERO, KEEP_ALL);
     }
 
-    // the pass after an invalidateAll that may keep L1 (backdated here, or announced), once the store clock's
-    // allowance has passed: a write right after the control row may be stamped at or before it and hidden, so the epoch
-    // moves once more then (see distrustWithinAllowance) and the pass checks against it. Counted from now, so that an
-    // instance waiting for quiescence waits for it too. clearIfFull: an announced one, whose kind the pass reads; a
-    // full one's drops the copies from before the epoch now (its message's), and checks those installed since
-    private void revalidateAfter(Duration allowance, boolean clearIfFull) {
+    // the one way the copies are distrusted beyond the epoch's move at once (each caller's, where its order matters): an
+    // invalidateAll (its own, announced, backdated), a store clock behind the cut-off (aheadOfClock), a gap. Once settle
+    // has passed (the store clock's allowance, or the wait for its clock), a pass on the store executor moves the epoch
+    // at its start, so that it checks every copy installed until then too, and checks them in batches, the copies below
+    // dropBelow dropped until a read has told the kind of an announced invalidateAll. At its start, not when scheduled:
+    // a failover onto a store's clock behind its cut-off hides a write stamped meanwhile, and the instance's own copy of
+    // it, installed after a gap's epoch and before its pass, counted as confirmed and was served while every other
+    // instance found nothing (found 2026-12-14 by the deterministic simulation once its store executor deferred tasks:
+    // the pass ran 21 ms after the gap, the store's clock past the cut-off again by then, so aheadOfClock had nothing to
+    // see). Counted from now (revalidations), so that an instance waiting for quiescence waits for it too
+    private void distrust(Duration settle, int dropBelow) {
         revalidations.incrementAndGet();
-        int dropBelow = clearIfFull ? epoch.get() : KEEP_ALL;
-        if (allowance.isZero() || allowance.isNegative()) {
-            revalidateInBackground(epoch.get(), dropBelow);
+        if (settle.isZero() || settle.isNegative()) {
+            revalidateInBackground(dropBelow);
         } else {
-            InternalMaintenance.scheduleOnce(environment,
-                    () -> revalidateInBackground(epoch.incrementAndGet(), dropBelow), allowance);
+            InternalMaintenance.scheduleOnce(environment, () -> revalidateInBackground(dropBelow), settle);
         }
     }
 
     // counted by the caller (revalidations), uncounted when done
-    private void revalidateInBackground(int revalidating, int dropBelow) {
-        revalidateInBackground(revalidating, dropBelow, false, false);
-    }
-
-    // controlAlways: after a gap, the control row read even where nothing is held, as a failover reports one and may
-    // have moved the store onto a clock behind its cut-off (aheadOfClock), which an instance that only writes would
-    // otherwise never read: one row, once per gap. atStart: the epoch moved once more when the pass begins, so that it checks the copies written since the epoch
-    // given too. A gap's pass does: a failover onto a store's clock behind its cut-off hides a write stamped meanwhile,
-    // and the instance's own copy of it, installed after the gap's epoch and before its pass, counted as confirmed and
-    // was served while every other instance found nothing (found 2026-12-14 by the deterministic simulation once its
-    // store executor deferred tasks: the pass ran 21 ms after the gap, the store's clock past the cut-off again by
-    // then, so aheadOfClock had nothing to see)
-    private void revalidateInBackground(int revalidating, int dropBelow, boolean controlAlways, boolean atStart) {
+    private void revalidateInBackground(int dropBelow) {
         try {
             storeExecutor.execute(() -> {
                 try {
-                    revalidateAll(atStart ? epoch.incrementAndGet() : revalidating, dropBelow, controlAlways);
+                    revalidateAll(epoch.incrementAndGet(), dropBelow);
                 } finally {
                     revalidations.decrementAndGet();
                 }
@@ -3742,12 +3731,15 @@ final class InternalCore<K, V> {
         });
     }
 
-    // the background pass after a gap: checks everything held in batches, rate-limited so that it does not load a
-    // store that has just recovered; stops when a newer gap starts a pass of its own, or the store stops answering
+    // the background pass (distrust): checks everything held in batches, rate-limited so that it does not load a store
+    // that has just recovered; stops when a newer move of the epoch starts a pass of its own, or the store stops
+    // answering. The control row read even where nothing is held: a failover reports a gap and may have moved the store
+    // onto a clock behind its cut-off (aheadOfClock), which an instance that only writes would otherwise never read; one
+    // row per pass
     @SuppressWarnings("java:S1181") // an error ends this pass as a failure does
-    private void revalidateAll(int revalidating, int dropBelow, boolean controlAlways) {
+    private void revalidateAll(int revalidating, int dropBelow) {
         try {
-            if (!revalidateBatches(revalidating, dropBelow) && controlAlways && !closed && !guard.isOpen()) {
+            if (!revalidateBatches(revalidating, dropBelow) && !closed && !guard.isOpen()) {
                 visible(readWithControl(List.of()));
             }
         } catch (RuntimeException | Error e) {
