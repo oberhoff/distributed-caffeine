@@ -139,7 +139,7 @@ final class JdbcStore extends PrimitiveStore {
     // supported. MySQL shares MariaDB's SQL (the MySQL trial, 2026-11-02, VISION.md "MariaDB and MySQL")
     enum Dialect {
         // MySQL Connector/J refused on MariaDB: neither Oracle nor MariaDB supports that pairing. MariaDB
-        // Connector/J is taken on MySQL, which MariaDB supports and users choose for its licence (LGPL, not GPL)
+        // Connector/J is taken on MySQL, which MariaDB supports and users choose for its license (LGPL, not GPL)
         MARIADB("MariaDB", "MariaDbAdapter", 10, 2, "MySQL Connector/J"),
         MYSQL("MySQL", "MySqlAdapter", 5, 7, null);
 

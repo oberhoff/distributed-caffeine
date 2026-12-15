@@ -50,7 +50,7 @@ final class InternalMaintenance {
         return heartbeatInterval.multipliedBy(5);
     }
 
-    // once, after the delay and never before it (no jitter), never cancelled
+    // once, after the delay and never before it (no jitter), never canceled
     @SuppressWarnings("FutureReturnValueIgnored") // nothing to cancel or wait for
     static void scheduleOnce(InternalEnvironment environment, Runnable task, Duration delay) {
         environment.schedule(task, delay);

@@ -280,7 +280,7 @@ final class InternalPollingStore implements Store, ChangeFeed {
         rewriteLater(delay, hashes, LATE_REWRITES);
     }
 
-    @SuppressWarnings("FutureReturnValueIgnored") // the delayed rewrite is scheduled for its effect, never cancelled
+    @SuppressWarnings("FutureReturnValueIgnored") // the delayed rewrite is scheduled for its effect, never canceled
     private void rewriteLater(Duration delay, Supplier<Map<String, Expected>> hashes, int lateRewrites) {
         Runnable rewrite = () -> {
             try {
@@ -447,7 +447,7 @@ final class InternalPollingStore implements Store, ChangeFeed {
     // control row's second read failing), in the background until the store answers: taken for "nothing applied", a
     // row from before an invalidateAll landing meanwhile came back with the rewrite's write time, after the
     // invalidateAll had returned (found 2026-12-14 by the review of state changed before a call that fails)
-    @SuppressWarnings("FutureReturnValueIgnored") // scheduled for its effect, never cancelled
+    @SuppressWarnings("FutureReturnValueIgnored") // scheduled for its effect, never canceled
     private void undoLater(@Nullable Row control, Map<String, Landed> rewritten, int attempts) {
         if (rewritten.isEmpty() || attempts == 0) {
             return;

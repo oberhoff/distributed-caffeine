@@ -47,7 +47,7 @@ final class InternalClearLock {
     // ones included until the JDK expunged them (and an application server's leak detector warns of)
     private final Map<Thread, Integer> holders = new ConcurrentHashMap<>();
     private final ReentrantLock lock = new ReentrantLock();
-    // signalled whenever the state changes in a way a waiter waits for: one condition for both sides, as the monitor's
+    // signaled whenever the state changes in a way a waiter waits for: one condition for both sides, as the monitor's
     // notifyAll was, so that the fairness between them stays as it was
     private final Condition changed = lock.newCondition();
     @GuardedBy("lock")

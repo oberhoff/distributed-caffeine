@@ -17,7 +17,7 @@
 /**
  * The service provider interface between the cache and a store adapter. A {@link Store} reads, writes and maintains
  * the values; for distribution, it also implements a {@link ChangeFeed} announcing its writes, or else a
- * {@link ChangeScan} the cache polls. The contract every implementation must fulfil is written out on {@link Store}
+ * {@link ChangeScan} the cache polls. The contract every implementation must fulfill is written out on {@link Store}
  * (storage, failures, settings), {@link ChangeFeed} (announcements, delivery, supervision) and {@link ChangeScan} (the
  * changes of a window), each point checked by the contract tests of its name; {@link StoreException} and
  * {@link ChangeSubscription} hold the details of failures and resuming.

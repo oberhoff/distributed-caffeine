@@ -30,7 +30,7 @@ import org.jspecify.annotations.Nullable;
  *     connection that could not be obtained or broke, a failover in progress); not, if it failed for good (a
  *     schema that does not fit, a row that cannot be read) or after waiting its whole timeout already.</li>
  *     <li>{@link #isRefusal()}: whether the store answered, refusing this call alone (a value too large, a deadlock).
- *     Such a failure does not count towards taking the store for one that does not answer.</li>
+ *     Such a failure does not count toward taking the store for one that does not answer.</li>
  * </ul>
  * For adapter authors: a store classifies each failure with these flags and never retries itself; the cache retries
  * what is retryable as far as repeating the call is safe, and takes anything else a store throws for a failure that

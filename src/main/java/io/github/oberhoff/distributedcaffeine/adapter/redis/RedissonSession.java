@@ -58,7 +58,7 @@ import static java.util.Objects.requireNonNull;
 
 /**
  * The commands of one cache over Redisson: through the client's async API, each waited for at most the timeout (plus
- * what the command itself may wait, a blocking read's block time), then cancelled. Scripts run on the primary
+ * what the command itself may wait, a blocking read's block time), then canceled. Scripts run on the primary
  * (READ_WRITE), their replies decoded by the type their RedisScript declares, values as bytes; stream entries are text.
  * Redisson's own timeout and retries apply within the bound; a write it sends again after the bound passed is still
  * applied once (RedisScripts#WRITE keeps each request's result). In a cluster, Redisson routes a script by its first
@@ -181,7 +181,7 @@ final class RedissonSession implements RedisSession {
         // nothing of its own: the client and its connections are the user's
     }
 
-    // waits for a command, at most the bound, cancelling it after that; failures classified
+    // waits for a command, at most the bound, canceling it after that; failures classified
     static <T extends @Nullable Object> T await(RFuture<T> future, Duration bound, String what) {
         try {
             return future.toCompletableFuture().get(bound.toNanos(), TimeUnit.NANOSECONDS);
@@ -195,7 +195,7 @@ final class RedissonSession implements RedisSession {
             // the command may have been sent and may run: as unknown as a timeout
             throw new RedisCommandException(Kind.TIMEOUT, what + " was interrupted waiting for its answer", e);
         } catch (CancellationException e) {
-            throw new RedisCommandException(Kind.CONNECTION, what + " was cancelled", e);
+            throw new RedisCommandException(Kind.CONNECTION, what + " was canceled", e);
         } catch (ExecutionException e) {
             throw classified(what, e.getCause() != null ? e.getCause() : e);
         }
@@ -324,7 +324,7 @@ final class RedissonSession implements RedisSession {
         }
 
         // a read without a thread waiting: the future completes with the answer, or with the failure classified,
-        // cancelling the command after the bound
+        // canceling the command after the bound
         private static <T extends @Nullable Object> CompletableFuture<T> boundedRead(RFuture<T> future,
                                                                                      Duration bound) {
             String what = "XREAD";
@@ -342,7 +342,7 @@ final class RedissonSession implements RedisSession {
                             + " ms", cause);
                 }
                 if (cause instanceof CancellationException) {
-                    throw new RedisCommandException(Kind.CONNECTION, what + " was cancelled", cause);
+                    throw new RedisCommandException(Kind.CONNECTION, what + " was canceled", cause);
                 }
                 throw classified(what, cause);
             });

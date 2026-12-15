@@ -27,7 +27,7 @@ import java.util.Map;
  * formats fixed when the store was created. A store that can announce its writes, which distribution needs, also
  * implements {@link ChangeFeed}; one that cannot supports only {@code DistributionMode.NONE}.
  * <p>
- * The contract every implementation must fulfil; each point is checked by the tests named after it in
+ * The contract every implementation must fulfill; each point is checked by the tests named after it in
  * {@code StoreContractTest} ({@code contractN_...}), points 8 and 9 by each adapter's own tests:
  * <ol>
  *     <li><b>Versions:</b> a row's version only ever grows, and the core learns every version a write applied at.

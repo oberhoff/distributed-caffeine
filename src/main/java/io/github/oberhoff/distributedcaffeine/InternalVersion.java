@@ -33,7 +33,7 @@ import java.util.function.LongConsumer;
  *     <li>Every version seen (a message, a read, a refusal) moves the clock forward ({@link #observe}), so that every
  *     version proposed afterwards ({@link #fresh}) is larger than every version seen; one more than a minute ahead
  *     of this clock is reported, one more than a day ahead is not followed (a clock grossly wrong would otherwise
- *     carry every instance towards the end of the range), and a write on it goes just above it ({@link #next}).</li>
+ *     carry every instance toward the end of the range), and a write on it goes just above it ({@link #next}).</li>
  *     <li>The store enforces the order: a write not decided on a read applies only above the stored version, so a
  *     key's version only grows and commit order equals version order. The clocks decide how often a write is refused
  *     (and proposed again, above), never what a reader sees.</li>
@@ -64,7 +64,7 @@ final class InternalVersion {
 
     /**
      * How far ahead of this clock a version seen may be and still be followed: beyond, the clock stays where it is, so
-     * that a clock grossly wrong (another year) cannot carry every instance towards the end of the range. A write on a
+     * that a clock grossly wrong (another year) cannot carry every instance toward the end of the range. A write on a
      * row so far ahead still succeeds, at a version just above it ({@link #next}).
      */
     static final long FOLLOW_LIMIT_MILLIS = 24 * 60 * 60_000L;

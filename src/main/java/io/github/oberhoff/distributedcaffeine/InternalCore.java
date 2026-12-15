@@ -4251,7 +4251,7 @@ final class InternalCore<K, V> {
                 // a lookup of the core's own (peek), past refreshAfterWrite: no read of the user's, so no refresh, as
                 // plain Caffeine refreshes on reads only. Started, it asked the source once more for every write and
                 // message on the key, and the user's reloader ran under the core's own locks (found 2026-12-14 by the
-                // review of the paths under Caffeine's lock). Declined as cancelled: Caffeine logs nothing, puts the
+                // review of the paths under Caffeine's lock). Declined as canceled: Caffeine logs nothing, puts the
                 // entry's write time back, so that the next read refreshes as in Caffeine, and records a load
                 // failure, left out of the user's stats
                 caffeineStats.skipLoadFailure();
