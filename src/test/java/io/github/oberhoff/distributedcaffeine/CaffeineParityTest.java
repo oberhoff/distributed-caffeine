@@ -23,6 +23,7 @@ import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.github.benmanes.caffeine.cache.Policy;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
+import io.github.oberhoff.distributedcaffeine.spec.Parity;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
@@ -51,7 +52,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
-import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.fail;
 
 /**
  * Feature parity with Caffeine (VISION.md), differentially: the same random sequence of calls goes to a plain Caffeine
@@ -843,7 +844,10 @@ public class CaffeineParityTest {
                 }
                 Object expected = outcome(named.call, caffeine);
                 Object actual = outcome(named.call, instance);
-                assertThat(actual).as("result, " + where).isEqualTo(expected);
+                String differs = Parity.result(expected, actual);
+                if (differs != null) {
+                    fail(differs + "\n" + where);
+                }
                 if (hold) {
                     held = true;
                     settleLocally();
@@ -857,21 +861,21 @@ public class CaffeineParityTest {
                 if (!compareLocal) {
                     continue;
                 }
-                assertThat(new TreeMap<>(instance.sync().asMap())).as("map, " + where)
-                        .isEqualTo(new TreeMap<>(caffeine.sync().asMap()));
                 // Caffeine records a refresh's load in a callback on its future, which may run just after the future
                 // completes for the caller (in Caffeine too, with an asynchronous executor): equal within a second
                 List<Long> expectedStats = statsOf(caffeine.sync().stats());
                 awaitQuietly(() -> statsOf(instance.sync().stats()).equals(expectedStats));
-                assertThat(statsOf(instance.sync().stats())).as("stats, " + where).isEqualTo(expectedStats);
-                assertThat(distributedRemovals.sortedFrom(distributedRemovalCount))
-                        .as("removal events, " + where + "\nall distributed events: "
-                                + distributedRemovals.sortedFrom(0)
-                                + "\nall caffeine events: " + caffeine.removals.sortedFrom(0))
-                        .isEqualTo(caffeine.removals.sortedFrom(caffeineRemovalCount));
-                if (ticker != null) {
-                    assertThat(policyOf(instance.sync(), timing)).as("policy, " + where)
-                            .isEqualTo(policyOf(caffeine.sync(), timing));
+                List<String> differences = Parity.state(
+                        new Parity.State(new TreeMap<>(caffeine.sync().asMap()), expectedStats,
+                                caffeine.removals.sortedFrom(caffeineRemovalCount),
+                                ticker == null ? null : policyOf(caffeine.sync(), timing)),
+                        new Parity.State(new TreeMap<>(instance.sync().asMap()), statsOf(instance.sync().stats()),
+                                distributedRemovals.sortedFrom(distributedRemovalCount),
+                                ticker == null ? null : policyOf(instance.sync(), timing)));
+                if (!differences.isEmpty()) {
+                    fail(String.join("\n", differences) + "\n" + where + "\nall distributed events: "
+                            + distributedRemovals.sortedFrom(0) + "\nall caffeine events: "
+                            + caffeine.removals.sortedFrom(0));
                 }
             }
         }
