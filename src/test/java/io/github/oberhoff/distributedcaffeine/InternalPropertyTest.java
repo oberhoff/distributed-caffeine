@@ -579,7 +579,9 @@ public class InternalPropertyTest {
                         awaitQuiescence(backend, instances, simulated);
                     }
                     check(seed, phase, instances);
-                    quietWindow(seed, phase, backend, instances, simulated);
+                    if (phase == phases - 1) {
+                        quietWindow(seed, phase, backend, instances, simulated);
+                    }
                     checked++;
                     continue;
                 }
@@ -1072,8 +1074,12 @@ public class InternalPropertyTest {
         }
     }
 
-    // at rest after a phase: the simulated time moves on over a quiet window, and the store's calls meanwhile are only
-    // the periodic work (heartbeats, polls, maintenance), never a loop without a pause (the specification's liveness)
+    // at rest after the last phase, every fault healed: the simulated time moves on over a quiet window, and the store's
+    // calls meanwhile are only the periodic work (heartbeats, polls, maintenance), never a loop without a pause (the
+    // specification's liveness). Once per run, not after every phase: ten simulated seconds of maintenance every 5 ms
+    // after each of 40 phases doubled the deterministic runs and timed out CI (2026-12-15). A loop that starts in a
+    // phase and stops by itself before the end goes unseen here; the explorer's check per task source covers it
+    // (VISION.md, step 9c, phase 3)
     private void quietWindow(long seed, int phase, PropertyBackend backend,
                              List<DistributedLoadingCache<String, String>> instances, SimulatedEnvironment simulated) {
         if (!(backend instanceof InMemoryBackend inMemory)) {
