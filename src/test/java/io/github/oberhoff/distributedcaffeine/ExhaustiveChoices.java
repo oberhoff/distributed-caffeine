@@ -28,6 +28,11 @@ import java.util.stream.Stream;
  * offering another number of options than the run before at the same depth fails at once, since what was explored
  * would no longer be what runs. A sequence is printed ({@link #toString()}) and given back ({@link #replaying}) to
  * replay one run, as a seed replays a seeded one.
+ * <p>
+ * Bounded ({@link #deviatingAtMost}), a run deviates from the first option at most so many times: delay bounding, as
+ * CHESS does it. The first option is the default order, every other one a deviation; the runs grow with the depth to
+ * the power of the bound, not exponentially, and every run reaching a violation with at most so many deviations is among
+ * them.
  *
  * @author Andreas Oberhoff
  */
@@ -44,14 +49,31 @@ final class ExhaustiveChoices implements Choices {
 
     // replaying: every choice given, none explored beyond
     private final boolean replaying;
+    private final int mostDeviations;
 
     ExhaustiveChoices() {
+        this(Integer.MAX_VALUE);
+    }
+
+    private ExhaustiveChoices(int mostDeviations) {
         this.replaying = false;
+        this.mostDeviations = mostDeviations;
     }
 
     private ExhaustiveChoices(List<long[]> path) {
         this.path.addAll(path);
         this.replaying = true;
+        this.mostDeviations = Integer.MAX_VALUE;
+    }
+
+    /**
+     * Returns the choices of every run deviating from the first option at most the given number of times.
+     *
+     * @param mostDeviations the most choices of another option than the first in one run
+     * @return the choices, bounded
+     */
+    static ExhaustiveChoices deviatingAtMost(int mostDeviations) {
+        return new ExhaustiveChoices(mostDeviations);
     }
 
     /**
@@ -100,12 +122,17 @@ final class ExhaustiveChoices implements Choices {
             return false;
         }
         depth = 0;
+        long deviations = path.stream().filter(point -> point[0] != 0).count();
         while (!path.isEmpty()) {
             long[] last = path.get(path.size() - 1);
-            if (last[0] + 1 < last[1]) {
+            // a point at its first option deviates once it moves on: only within the bound
+            if (last[0] + 1 < last[1] && (last[0] != 0 || deviations < mostDeviations)) {
                 last[0]++;
                 runs++;
                 return true;
+            }
+            if (last[0] != 0) {
+                deviations--;
             }
             path.remove(path.size() - 1);
         }

@@ -53,6 +53,8 @@ import static java.util.Objects.requireNonNull;
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @EnabledIfSystemProperty(named = "redis.external", matches = ".+")
+// the tests are in the nested classes, which the rule does not see (it reported this class only now and then)
+@SuppressWarnings("java:S2187")
 class RedisManagedServiceTest {
 
     private final boolean clustered = Boolean.getBoolean("redis.external.cluster");

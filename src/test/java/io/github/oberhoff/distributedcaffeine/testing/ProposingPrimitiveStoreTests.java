@@ -37,6 +37,8 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
  */
 // seven minutes, most of it Caffeine's parity waiting for polls: in the nightly's group of the proposing profile only
 @EnabledIfSystemProperty(named = "inmemory.profile", matches = "proposing")
+// the tests are in the nested classes, which the rule does not see (it reported this class only now and then)
+@SuppressWarnings("java:S2187")
 class ProposingPrimitiveStoreTests {
 
     @Nested

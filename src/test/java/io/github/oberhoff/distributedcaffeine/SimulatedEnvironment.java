@@ -62,6 +62,9 @@ final class SimulatedEnvironment implements InternalEnvironment {
     private final Random fixed = new Random(0);
     // guarded by this, exploring only: the tasks that may run at any point from now, in the order handed over
     private final List<Runnable> pending = new ArrayList<>();
+    // guarded by this, exploring only: settling, every task in one order (the pending ones as handed over, then the
+    // ones due), no choice taken
+    private boolean settling;
     // guarded by this: the tasks due, the time (nanoseconds since the start), the order of tasks due at once
     private final PriorityQueue<Task> due = new PriorityQueue<>();
     private long now;
@@ -218,6 +221,26 @@ final class SimulatedEnvironment implements InternalEnvironment {
     }
 
     /**
+     * Moves the time on as {@link #advance} does, but exploring, in one order without a choice: the pending tasks as
+     * they were handed over, then the ones due. For the rest after a scenario, whose orders would multiply every run
+     * by every order of the periodic work and the back-offs (a store down: a resume tried again and again).
+     *
+     * @param duration how far
+     */
+    void settle(Duration duration) {
+        synchronized (this) {
+            settling = true;
+        }
+        try {
+            advance(duration);
+        } finally {
+            synchronized (this) {
+                settling = false;
+            }
+        }
+    }
+
+    /**
      * Returns whether a pending task waits (exploring).
      *
      * @return whether one does
@@ -259,7 +282,7 @@ final class SimulatedEnvironment implements InternalEnvironment {
         if (options == 0) {
             return null;
         }
-        int choice = options == 1 ? 0 : (int) choices.next(options);
+        int choice = options == 1 || settling ? 0 : (int) choices.next(options);
         if (choice < pending.size()) {
             return pending.remove(choice);
         }

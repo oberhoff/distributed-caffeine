@@ -28,7 +28,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The sources of the simulation's choices (Choices): a seed gives what {@link Random} gave, the exhaustive choices
- * every sequence once, depth first, and a run that is not deterministic given its choices fails.
+ * every sequence once, depth first (bounded, every sequence deviating at most so often), and a run that is not deterministic given its choices fails.
  *
  * @author Andreas Oberhoff
  */
@@ -59,6 +59,17 @@ class ChoicesTest {
 
         assertThat(order).containsExactly("0,0", "0,1", "0,2", "1");
         assertThat(choices.runs()).isEqualTo(4);
+    }
+
+    @Test
+    void bounded_every_sequence_deviating_at_most_so_often_runs_once() {
+        ExhaustiveChoices choices = ExhaustiveChoices.deviatingAtMost(1);
+        List<String> order = new ArrayList<>();
+        do {
+            order.add(choices.next(2) + "," + choices.next(3) + "," + choices.next(2));
+        } while (choices.nextRun());
+
+        assertThat(order).containsExactly("0,0,0", "0,0,1", "0,1,0", "0,2,0", "1,0,0");
     }
 
     @Test

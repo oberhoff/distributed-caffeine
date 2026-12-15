@@ -26,6 +26,8 @@ import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -35,6 +37,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -59,30 +62,72 @@ class InternalExplorationTest {
     private static final String KEY = "k";
     private static final String TABLE = "cache";
 
+    // the faults a run may meet, one at most, at any point the choices take it: each with its injection and its end
+    // before the checks at rest (VISION.md, "Fault catalog")
+    enum Injected {
+        WRITE_FAILS, WRITE_OF_UNKNOWN_OUTCOME, READ_FAILS, GAP, INTERRUPTION, STORE_DOWN;
+
+        void inject(InMemoryDatabase database) {
+            switch (this) {
+                case WRITE_FAILS -> database.failNextWrites(1, false);
+                case WRITE_OF_UNKNOWN_OUTCOME -> database.failNextWrites(1, true);
+                case READ_FAILS -> database.failNextReads(1);
+                case GAP -> database.gap();
+                case INTERRUPTION -> database.interruptSubscriptions();
+                case STORE_DOWN -> database.setDown(true);
+            }
+        }
+
+        void end(InMemoryDatabase database) {
+            switch (this) {
+                case WRITE_FAILS, WRITE_OF_UNKNOWN_OUTCOME -> database.failNextWrites(0, false);
+                case READ_FAILS -> database.failNextReads(0);
+                case GAP -> {
+                    // a gap is over once told
+                }
+                case INTERRUPTION -> database.resumeSubscriptions(false);
+                case STORE_DOWN -> database.setDown(false);
+            }
+        }
+    }
+
+    // the faults of a single operation
+    static Stream<Injected> operationFaults() {
+        return Stream.of(Injected.WRITE_FAILS, Injected.WRITE_OF_UNKNOWN_OUTCOME, Injected.READ_FAILS);
+    }
+
+    // the faults with recovery work of their own
+    static Stream<Injected> recoveredFaults() {
+        return Stream.of(Injected.GAP, Injected.INTERRUPTION, Injected.STORE_DOWN);
+    }
+
     // one operation of one instance, and what the specification checks right after it
     private record Step(int instance, String name, BiConsumer<DistributedCache<String, String>, Run> run) {
 
         static Step put(int instance, String value) {
             return new Step(instance, "put " + value, (cache, run) -> {
-                cache.put(KEY, value);
-                run.wrote(instance);
+                if (run.succeeded(() -> cache.put(KEY, value))) {
+                    run.wrote(instance);
+                }
                 run.read(instance);
             });
         }
 
         static Step invalidate(int instance) {
             return new Step(instance, "invalidate", (cache, run) -> {
-                cache.invalidate(KEY);
-                run.wrote(instance);
-                run.readNothing(instance, "invalidated");
+                if (run.succeeded(() -> cache.invalidate(KEY))) {
+                    run.wrote(instance);
+                    run.readNothing(instance, "invalidated");
+                }
             });
         }
 
         // by the first instance
         static Step invalidateAll() {
             return new Step(0, "invalidateAll", (cache, run) -> {
-                cache.invalidateAll();
-                run.readNothing(0, "invalidated all");
+                if (run.succeeded(cache::invalidateAll)) {
+                    run.readNothing(0, "invalidated all");
+                }
             });
         }
 
@@ -106,6 +151,23 @@ class InternalExplorationTest {
         explore(List.of(Step.put(0, "v1"), Step.read(1), Step.invalidate(1), Step.read(0)));
     }
 
+    // the faults of a single operation: two to three seconds each
+    @ParameterizedTest
+    @MethodSource("operationFaults")
+    void an_invalidation_of_a_value_written_elsewhere_meeting_a_fault_at_every_point(Injected fault) {
+        explore(List.of(Step.put(0, "v1"), Step.read(1), Step.invalidate(1), Step.read(0)), List.of(fault));
+    }
+
+    // the faults of the feed and the store: their recovery is work of its own, which the choices interleave too (in
+    // every order, a gap took more than two million runs even with a step less), so every run deviating from the
+    // default order at most four times (about 15 seconds for the three), five with the model checking (70 seconds)
+    @ParameterizedTest
+    @MethodSource("recoveredFaults")
+    void an_invalidation_of_a_value_written_elsewhere_meeting_a_recovered_fault_at_every_point(Injected fault) {
+        explore(List.of(Step.put(0, "v1"), Step.read(1), Step.invalidate(1), Step.read(0)), List.of(fault),
+                ExhaustiveChoices.deviatingAtMost(Boolean.getBoolean("modelchecking") ? 5 : 4));
+    }
+
     @Test
     void two_instances_writing_the_key_in_every_order() {
         explore(List.of(Step.put(0, "v1"), Step.put(1, "v2"), Step.read(0), Step.read(1)));
@@ -119,20 +181,28 @@ class InternalExplorationTest {
     }
 
     private static void explore(List<Step> steps) {
-        ExhaustiveChoices choices = new ExhaustiveChoices();
+        explore(steps, List.of());
+    }
+
+    private static void explore(List<Step> steps, List<Injected> faults) {
+        explore(steps, faults, new ExhaustiveChoices());
+    }
+
+    // with the given faults, each at every point of every order the choices take, one per run (and none)
+    private static void explore(List<Step> steps, List<Injected> faults, ExhaustiveChoices choices) {
         List<String> violations = new ArrayList<>();
         long started = System.nanoTime();
         long depth = 0;
         do {
             assertThat(choices.runs()).as("explored to its end within " + MOST_RUNS + " runs").isLessThan(MOST_RUNS);
-            List<String> found = new Run(choices).go(steps);
+            List<String> found = new Run(choices, faults).go(steps);
             depth = Math.max(depth, choices.toString().isEmpty() ? 0 : choices.toString().split(" ", -1).length);
             if (!found.isEmpty()) {
                 violations.add(found + " (replay: " + choices + ")");
             }
         } while (choices.nextRun() && violations.size() < 3);
-        System.out.printf("%s: %,d runs, at most %d choices deep, %d ms%n",
-                steps.stream().map(step -> step.instance() + " " + step.name()).toList(), choices.runs(), depth,
+        System.out.printf("%s, faults %s: %,d runs, at most %d choices deep, %d ms%n",
+                steps.stream().map(step -> step.instance() + " " + step.name()).toList(), faults, choices.runs(), depth,
                 (System.nanoTime() - started) / 1_000_000);
         assertThat(violations).as("violations, each with the choices that replay it").isEmpty();
     }
@@ -148,9 +218,12 @@ class InternalExplorationTest {
         private final List<InstanceHistory> histories = List.of(new InstanceHistory("instance 0"),
                 new InstanceHistory("instance 1"));
         private final List<String> violations = new ArrayList<>();
+        private final List<Injected> faults;
+        private @Nullable Injected fault;
 
-        Run(ExhaustiveChoices choices) {
+        Run(ExhaustiveChoices choices, List<Injected> faults) {
             this.choices = choices;
+            this.faults = faults;
             this.environment = SimulatedEnvironment.exploring(choices);
             this.database = new InMemoryDatabase(() -> environment.currentTimeMillis() * 1_000, 1, StoreProfile.REDIS);
             database.simulate(environment.forDatabase());
@@ -165,8 +238,12 @@ class InternalExplorationTest {
                 List<Deque<Step>> queues = List.of(new ArrayDeque<>(), new ArrayDeque<>());
                 steps.forEach(step -> queues.get(step.instance()).add(step));
                 while (!queues.get(0).isEmpty() || !queues.get(1).isEmpty() || environment.hasPending()) {
-                    // the options: each instance's next step, and a pending task
+                    // the options: a pending task first (the default order, every deviation from it a race: an
+                    // operation overtaking work in flight, or a fault), then each instance's next step
                     List<Runnable> options = new ArrayList<>();
+                    if (environment.hasPending()) {
+                        options.add(environment::step);
+                    }
                     for (int instance = 0; instance < 2; instance++) {
                         Deque<Step> queue = queues.get(instance);
                         DistributedCache<String, String> cache = instances.get(instance);
@@ -174,19 +251,40 @@ class InternalExplorationTest {
                             options.add(() -> queue.remove().run().accept(cache, this));
                         }
                     }
-                    if (environment.hasPending()) {
-                        options.add(environment::step);
+                    if (fault == null) {
+                        faults.forEach(injected -> options.add(() -> {
+                            fault = injected;
+                            injected.inject(database);
+                        }));
                     }
                     options.get(options.size() == 1 ? 0 : (int) choices.next(options.size())).run();
                 }
+                if (fault != null) {
+                    fault.end(database);
+                }
+                // the rest in one order: the races are the operations' and the fault's (VISION.md, step 9c, phase 3)
                 for (int rest = 0; rest < 30; rest++) {
-                    environment.advance(Duration.ofMillis(100));
+                    environment.settle(Duration.ofMillis(100));
                 }
                 atRest();
             } finally {
                 instances.forEach(DistributedCache::close);
             }
+            if (!violations.isEmpty() && fault != null) {
+                violations.add("with the fault " + fault);
+            }
             return violations;
+        }
+
+        // whether the operation returned; one that failed (a fault) may have committed or not, so nothing of it is
+        // checked as the instance's own write
+        boolean succeeded(Runnable operation) {
+            try {
+                operation.run();
+                return true;
+            } catch (RuntimeException e) {
+                return false;
+            }
         }
 
         // the instance's own write returned: the store's last commit of the row is its own, or a later one
