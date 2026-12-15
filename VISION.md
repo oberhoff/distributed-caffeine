@@ -329,6 +329,26 @@ a message before its write is visible (13), a feed's history lost (12, tested on
 silently (10), and 26 more; by seam, the messages (35), the hops to an executor (28) and the store's calls (26); by
 operation, refresh, renewal, bulk load and the start without the store the most.
 
+**Phase 2, the simplification** (begun 2026-12-15). Decided with the user the same day: a polled store's late write
+(slower than the overlap, of unknown outcome, or a late expiry) is announced again rather than rewritten. A new
+`ChangeScan#announce(hashes)`, for polled stores only (a store with a feed never implements `ChangeScan`), has the next
+scans report the rows again at their current state and version, their value, version and write time (`Row#age`)
+unchanged, so that a row an `invalidateAll` hid stays hidden; the scan's window counts a row written or announced
+within it. `JdbcStore` keeps the time in a column of its own, `announce_time`, indexed with the discriminator for
+polling only (the `write_time` index stays, for expiry, pruning and the count); the table's marker stays, no
+migration: no cache uses the JDBC adapter yet. It replaces the rewrite and everything its new version and write time needed:
+the control row read again and the undo with its retries, the writer's result rewired to the rewrite's version, rows
+of unknown outcome matched by content, and the value's remaining time carried over. Only the repeat of a touch late
+itself stays. Its cost, polled stores only: one more index kept per write (to measure on MySQL; indexing
+`announce_time` alone, with `write_time` as a filter, is the fallback if it shows). Decided the same day too: every move
+of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
+behind the cut-off, a gap) goes one path, `distrust(settle)`: the epoch moves at once, and once `settle` has passed a
+pass moves it again at its start, reads the control row and checks every copy. It replaces the allowance's own move,
+the two branches of the delayed pass and the pass's two flags (at start, the control row always); its cost, one pass
+after the instance's own `invalidateAll` (L1 just cleared) and a row per pass. And `misses` stays: an optimization, no
+guarantee, but without it a put after a miss reads the row first where the store's expiry decides on creation, one
+round trip more in the very pattern that expiry is for (`getIfPresent` missing, the caller loading, `put`).
+
 **Nothing of the base is lost** on the way: the suites of today (the parity tests, the property test, the
 linearizability tests, the adapters' contracts, failover and outage suites, every test a bug of the ledger left) keep
 running unchanged while the new structure grows beside them, so that a change breaking something old fails as before.
@@ -457,7 +477,7 @@ fixing it; taken up again when its reason changes):
 | *Backfilled 2026-12-10 from this document and the READMEs (details stay in the sections named):* | | | | |
 | A load, refresh or atomic map method racing another instance's `invalidateAll` whose message is still on its way writes a value read before it, which outlives it ("`invalidateAll` by the store's time", *Parked* above) | normal operation (an `invalidateAll` under traffic) | consistency, bounded by the delivery delay since 2026-12-05 | **weighed again 2026-12-10 with the user: accepted (A).** No regression: the race is the design's since 2026-10-28, narrowed 2026-12-05 to a write already on its way when another instance's `invalidateAll` happens (milliseconds on a feed store, about a poll interval on MariaDB/MySQL); the full fixes cost every write on three of four stores (a shared lock on the control row in SQL, a transaction on MongoDB) for that window, and no comparable library offers distributed atomic operations with it closed across store types. README caveat. **On demand:** B and C for Redis (see the last column) | B: every atomic method and refresh reads first (a read each) plus a log of decisions for the window between read and write (the complexity reverted 2026-11-05); C for Redis: the control row checked inside the conditional write's script, free there, an SPI capability and the guarantee then differing by store, about a day with its property-test oracle |
 | A load racing a refill's mark keeps a value written before it ("Refill while serving", windows left open) | normal operation, during a refill | consistency, until the next write or expiry | accepted as for `invalidateAll`; the property test allows it | as above |
-| Polling: a commit visible later than the poll's overlap (a transaction held past 2 s) is missed by every poll; an instance's own slow write is rewritten (a late rewrite up to three times more), another application's long transaction is not, nor a store slower than the overlap for longer than those rewrites ("The polling feed") | normal operation under long transactions (MariaDB, MySQL) | consistency | covered, weighed again 2026-12-10: only caches write the cache's table (README, "Changes only through the cache"), and a cache's write slower than the overlap is rewritten before it returns (`InternalPollingStore#rewritingIfLate`), so no other writer's long transaction can hold a row back; a change made by another application is the row "A change made to the store directly" | a longer overlap (more rows per poll), or an order by commit the scan reads |
+| Polling: a commit visible later than the poll's overlap (a transaction held past 2 s) is missed by every poll; an instance's own slow write is announced again (a late announcement up to three times more), another application's long transaction is not, nor a store slower than the overlap for longer than those announcements ("The polling feed") | normal operation under long transactions (MariaDB, MySQL) | consistency | covered, weighed again 2026-12-10: only caches write the cache's table (README, "Changes only through the cache"), and a cache's write slower than the overlap is rewritten before it returns (`InternalPollingStore#rewritingIfLate`), so no other writer's long transaction can hold a row back; a change made by another application is the row "A change made to the store directly" | a longer overlap (more rows per poll), or an order by commit the scan reads |
 | A row pruned to size while a load slower than the grace (4 s) writes it, the cache turning over its whole maximum size meanwhile: stale up to the maximum age (*Parked* above) | normal operation under thrashing | consistency | grace 4 s; pruning in place deferred 2026-11-01 | an update and a message per pruned row on every instance |
 | L1 stale for at most the delivery delay, with `DistributionMode.NONE` until expiry ("The thin SPI") | normal operation | consistency, bounded | by design, as every near cache | synchronous invalidation, which no feed offers |
 | A change made to the store directly (by hand, a script, another application) is not guaranteed to reach the instances (README, "Consistency") | normal operation, for whoever does it | consistency | documented: the store's data belongs to the cache | n/a |
@@ -488,7 +508,7 @@ fixing it; taken up again when its reason changes):
 | Untested setups named in the READMEs: driver wrappers, a single writer behind a proxy (MariaDB, MySQL), PG Proxy, managed services (Atlas, RDS, Cloud SQL, Azure and others, by their documentation) | normal operation, for their users | untested | documented as untested | a test setup per service (accounts) |
 | The deterministic property mode runs no message and no operation during a synchronous load's source call (*On demand* above) | test model | — | the threaded mode covers it, inexactly. Since 2026-12-14 what the core hands to its store executor runs at once or later, from the seed, with deliveries and other work between (step 9a), so that much of the core's work interleaves there; a synchronous load in the caller still runs in one piece | the store's calls themselves running due deliveries at a time from the seed |
 | A refresh of a key not held completing before its caller has returned from Caffeine's insertion of its future: the release finds nothing to check, an invalidation during the load lost (the sibling hunt, 2026-12-14) | very rare: the caller stalled for a store round trip and a source load inside Caffeine's insertion | consistency | not shown by a test; the load runs on the store executor since 2026-12-14, which closed the common case | a barrier on Caffeine's lock of the key before the release's check (a removal of a value never held) |
-| A polled store's expiry slower than the overlap rewrites the expired rows as tombstones, announced as invalidations: with the maximum age for the store only, every instance then drops those copies (the sibling hunt, 2026-12-14) | rare: an `expire` over 2 s, MariaDB/MySQL | cost (reloads) | not shown by a test; a decision of design: the SPI has no expired write | `Write.expired` in the SPI, or no rewrite of expired rows where expiries are ignored |
+| A polled store's expiry slower than the overlap rewrites the expired rows as tombstones, announced as invalidations: with the maximum age for the store only, every instance then drops those copies (the sibling hunt, 2026-12-14) | rare: an `expire` over 2 s, MariaDB/MySQL | cost (reloads) | **gone 2026-12-15:** the rows are announced, not rewritten, and reported as expired (step 9c phase 2) | `Write.expired` in the SPI, or no rewrite of expired rows where expiries are ignored |
 | MongoDB: a reopen for a cache joining or leaving that the server refuses is tried again at once, without a pause, the joining cache waiting its timeout (the sibling hunt, 2026-12-14) | rare (a privilege revoked while caches come and go) | cost (a busy loop) | not shown by a test | a pause and the joiners told, as for a failed read |
 | Two losses in quick succession: a resume after the second counts as one of a feed taken for silent, a needless reconnect (PostgreSQL: a gap for every cache on the session) (the sibling hunt, 2026-12-14) | rare (a flapping network) | cost | not shown by a test | the core telling the adapter which loss a resume covers |
 | Redis: a lost registration's resume racing a reader's split returns on the old reader, delivery resumed late, by the heartbeat (the sibling hunt, 2026-12-14) | very rare | consistency, bounded by the heartbeat | not shown by a test | the resume sent on to the registration's new reader |
@@ -2316,28 +2336,30 @@ period is in effect zero); with the poll it must take the store's time, so that 
 period counts from the expiry. Ages only matter for value rows, so nothing else changes. Size pruning and the delete
 of hidden rows are silent, and the poll does not see them, as intended.
 
-**One index for poll and maintenance:** `(discriminator, write_time)` instead of today's
-`(discriminator, state, write_time)`. The poll is a range on it; expiry (value rows older than the maximum age) and
-tombstone pruning become ranges with the state as a filter, scanning the few tombstones and expired rows along.
+**An index for maintenance, one for the poll:** `(discriminator, write_time)` instead of today's
+`(discriminator, state, write_time)`: expiry (value rows older than the maximum age), tombstone pruning and the count
+are ranges on it with the state as a filter, scanning the few tombstones and expired rows along. The poll reads
+`(discriminator, announce_time)` (since 2026-12-15, step 9c phase 2): the time a row last counts as changed, set to the
+write time by every write and alone by an announcement (below), so that a late write is reported again without a new
+write time, which the cut-off and the maximum age read.
 
 **The overlap: why, and how small.** A write gets its time when its statement runs and becomes visible at commit, a
 moment later (the window found for `invalidateAll`). A poll advancing its cursor to "now" would miss a row committed
 just after with an earlier write time. So each poll reads from `cursor - overlap`, and duplicates are no-ops by the
 version rule. **The overlap stays small (default 2 s), and the writers cover what it does not:** a write whose call
 took longer than the overlap, or failed with its outcome unknown, may have committed too late for every poll; the
-writer recognizes that (it timed its own call) and touches the key again once the write must be over (after twice
-the store timeout for an unknown outcome): an invalidation, announced through the next poll. A rare case, one extra
-write, a miss for holders. The writer keeps its own copy: the write reports, for each row its rewrite found at the
-write's own version, the rewrite's, so that the rewrite's message is the writer's own echo. Reported at the write's,
-the message came above the copy and was taken for another writer's change, the copy dropped (`INVALIDATE`) or read
-again (`UPDATE`): found 2026-12-14 by the parity test on MySQL in the nightlies, a key missing right after its write
-(`InternalPollingTest#a_writer_keeps_its_own_copy…`). A row written again before the rewrite read it keeps the
-write's version, so the newer write applies over the copy; a rewrite repeated in the background (below) still comes
-as another writer's change, a store slow for a while then. A rewrite slower than the overlap itself is repeated, in the background, up to three times
-(a store slow for a while: without, the write and its one rewrite were both missed and every other instance kept its
-copy, `InternalPollingTest#a_write_and_its_rewrite_both_committing_late…`, 2026-12-14). A store slower than the
-overlap for longer than that loses the writes of that time to the polls; the copies they leave behind end at the
-store's maximum age.
+writer recognizes that (it timed its own call) and announces its rows again (`ChangeScan#announce`) once the write must
+be over (at once, or after twice the store timeout for an unknown outcome): the next polls report each row as it is
+then, at its version, nothing of it changed, not its value, its version nor its write time. A rare case, one extra
+statement. So the writer's own copy meets its own version in the message, an echo (a rewrite at a version of its own,
+the design until 2026-12-15, came above the copy and was taken for another writer's change: found 2026-12-14 by the
+parity test on MySQL, `InternalPollingTest#a_writer_keeps_its_own_copy…`); a row written again meanwhile is announced
+at its newer state, as correct; and a row an `invalidateAll` hid stays hidden, whatever lands in between, as its write
+time stays. An announcement slower than the overlap itself is repeated, in the background, up to three times (a store
+slow for a while: without, the write and its one rewrite were both missed and every other instance kept its copy,
+`InternalPollingTest#a_write_and_its_announcement_both_committing_late…`, 2026-12-13). A store slower than the overlap
+for longer than that loses the writes of that time to the polls; the copies they leave behind end at the store's
+maximum age.
 
 **Loss without loss:** a failed poll keeps its cursor and tries again; nothing is lost, since rows persist. The only
 limit is the grace period: tombstones and expired rows are deleted after it (5 minutes), so a poller that could not
@@ -2369,24 +2391,18 @@ without values) but no `ChangeFeed`, and is one: the core chooses a native feed 
 - **The scan reports no `INVALIDATED_ALL`:** every poll reads the cut-off (a read of no keys) and announces a change of
   it itself, so a slow `invalidateAll` cannot slip past the overlap (re-announcing it would mean another
   `invalidateAll`, which hides the writes in between).
-- **The touch rewrites a key as it is, conditionally on its version** (a value with the same bytes, a tombstone or
-  expired row as a tombstone), not with an invalidation, so a slow put keeps its value; rows hidden by the cut-off
-  are skipped (rewritten, they would come back). A slow expiry, which returns no keys, touches the expired rows a
-  scan of its window finds.
-- **An `invalidateAll` landing during the touch** (found 2026-11-28 by `InternalCoreTest` on MariaDB and MySQL: a
-  `putAll` of 1,500 values, one row per transaction, was touched in the background while the test's `invalidateAll` ran,
-  and values came back after it returned): the touch reads, finds nothing hidden, and rewrites after the control row was
-  written, so the rows get a write time after the cut-off. Fixed in two parts. **The touch of a write that returned late
-  runs as part of that write, before it returns**, not in the background: an `invalidateAll` its caller issues
-  afterwards comes after the touch, so it cannot race (a slow write takes about twice as long, rare and the price of
-  correctness). **The touch checks the cut-off after its rewrite, as a load does**, for what remains (an `invalidateAll`
-  running concurrently with the write, here or on another instance, and the later touch of a write whose outcome was
-  unknown): if the control row moved, every row the rewrite applied is invalidated, conditionally on the version it
-  applied, so that a newer write meanwhile stays. The undo alone, the first fix, was not enough: on MySQL the rewrite of
-  1,500 rows takes seconds, all visible until it. Where the new cut-off is a backdated one that may not have hidden the
-  row, the undo costs a load of it, never a value that should be gone (the absolute write times the exact check would
-  need are not in the SPI, ages only). No SPI change. Reproduced first by
-  `InternalPollingTest#a_row_touched_while_an_invalidate_all_lands_does_not_come_back`.
+- **A late write is announced again, not rewritten** (since 2026-12-15, step 9c phase 2, decided with the user): its
+  rows' announce time moves, nothing else of them. The rewrite it replaced, a row written again as it was at a version
+  above its own, gave the row a new write time and version, and each of the two needed fixes: rows an
+  `invalidateAll` hid came back (found 2026-11-28 by `InternalCoreTest` on MariaDB and MySQL, a `putAll` of 1,500
+  values touched while the test's `invalidateAll` ran), so the rewrite ran before its write returned, read the
+  control row again afterwards and undid what it applied, retried where it could not tell; the writer's result was
+  rewired to the rewrite's version; rows of an unknown outcome were matched by content on stores assigning their own
+  versions; a value's remaining time was carried over. All of it went with the rewrite; the polling store lost about
+  200 lines. A slow expiry, which returns no keys, announces the expired rows a scan of its window finds, reported as
+  expired (rewritten, they were tombstones, announced as invalidations). Covered by
+  `InternalPollingTest#an_invalidate_all_before_the_announcement_of_a_late_write_keeps_its_row_hidden` (slow, unknown
+  outcome, the announcement failing) and `ChangeScanContractTest`'s point 3.
 - **A failed poll reads from the same point next time;** only failures longer than the grace period of tombstones
   minus the overlap report a loss. `withPollInterval` (1 s by default) must be at most half the heartbeat interval,
   checked at build.
