@@ -19,6 +19,7 @@ import io.github.oberhoff.distributedcaffeine.catalog.Covers;
 import io.github.oberhoff.distributedcaffeine.catalog.Operation;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spec.AtRest;
+import io.github.oberhoff.distributedcaffeine.spec.Parity;
 import io.github.oberhoff.distributedcaffeine.spi.Change;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
@@ -26,6 +27,10 @@ import io.github.oberhoff.distributedcaffeine.spec.InstanceHistory;
 import io.github.oberhoff.distributedcaffeine.spec.Truth;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.RemovalCause;
+import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -40,6 +45,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -109,7 +115,10 @@ class InternalExplorationTest {
 
         static Step put(int instance, String value) {
             return new Step(instance, "put " + value, (cache, run) -> {
-                if (run.succeeded(() -> cache.put(KEY, value))) {
+                if (run.called(instance, false, plain -> {
+                    plain.put(KEY, value);
+                    return null;
+                })) {
                     run.wrote(instance);
                 }
                 run.read(instance);
@@ -118,7 +127,10 @@ class InternalExplorationTest {
 
         static Step invalidate(int instance) {
             return new Step(instance, "invalidate", (cache, run) -> {
-                if (run.succeeded(() -> cache.invalidate(KEY))) {
+                if (run.called(instance, false, plain -> {
+                    plain.invalidate(KEY);
+                    return null;
+                })) {
                     run.wrote(instance);
                     run.readNothing(instance, "invalidated");
                 }
@@ -128,14 +140,20 @@ class InternalExplorationTest {
         // by the first instance
         static Step invalidateAll() {
             return new Step(0, "invalidateAll", (cache, run) -> {
-                if (run.succeeded(cache::invalidateAll)) {
+                if (run.called(0, false, plain -> {
+                    plain.invalidateAll();
+                    return null;
+                })) {
                     run.readNothing(0, "invalidated all");
                 }
             });
         }
 
         static Step read(int instance) {
-            return new Step(instance, "read", (cache, run) -> run.read(instance));
+            return new Step(instance, "read", (cache, run) -> {
+                run.called(instance, true, plain -> plain.getIfPresent(KEY));
+                run.read(instance);
+            });
         }
     }
 
@@ -223,8 +241,9 @@ class InternalExplorationTest {
         private final List<String> violations = new ArrayList<>();
         private final List<Injected> faults;
         private @Nullable Injected fault;
-        // per instance, the highest version delivered to it of each hash
+        // per instance, the highest version delivered to it of each hash, and its removal events
         private final List<Map<String, Long>> announced = List.of(new HashMap<>(), new HashMap<>());
+        private final List<List<String>> removals = List.of(new ArrayList<>(), new ArrayList<>());
 
         Run(ExhaustiveChoices choices, List<Injected> faults) {
             this.choices = choices;
@@ -233,8 +252,8 @@ class InternalExplorationTest {
             this.database = new InMemoryDatabase(() -> environment.currentTimeMillis() * 1_000, 1, StoreProfile.REDIS);
             database.simulate(environment.forDatabase());
             database.observeCommits(truth);
-            this.instances = List.of(cache(database, environment, announced.get(0)),
-                    cache(database, environment, announced.get(1)));
+            this.instances = List.of(cache(database, environment, announced.get(0), removals.get(0)),
+                    cache(database, environment, announced.get(1), removals.get(1)));
         }
 
         // the steps of each instance in their order, interleaved with each other and with the pending work as the
@@ -266,6 +285,7 @@ class InternalExplorationTest {
                     options.get(options.size() == 1 ? 0 : (int) choices.next(options.size())).run();
                     invariants();
                 }
+                removalCauses();
                 if (fault != null) {
                     fault.end(database);
                 }
@@ -283,15 +303,58 @@ class InternalExplorationTest {
             return violations;
         }
 
-        // whether the operation returned; one that failed (a fault) may have committed or not, so nothing of it is
-        // checked as the instance's own write
-        boolean succeeded(Runnable operation) {
+        // the call on the instance, and whether it returned; one that failed (a fault) may have committed or not, so
+        // nothing of it is checked as the instance's own write. Where it returned, parity with plain Caffeine (VISION.md,
+        // "Specification", part 3): the same call on a Caffeine holding what the instance held gives the same result,
+        // map, stats and removal events, except where the model forces a difference: a read of a copy not trusted (it is
+        // checked against the store, which may hold another value) or of a key not held (read from the store)
+        boolean called(int instance, boolean reads, Function<Cache<String, String>, @Nullable Object> call) {
+            InternalCore<String, String> core = core(instance);
+            DistributedCache<String, String> cache = instances.get(instance);
+            boolean compared = !reads || core.trustedVersion(KEY) != null;
+            Map<String, String> before = held(instance);
+            List<String> plainRemovals = new ArrayList<>();
+            Cache<String, String> plain = Caffeine.newBuilder().recordStats().executor(Runnable::run)
+                    .removalListener((String key, String value, RemovalCause cause) ->
+                            plainRemovals.add(cause + " " + key + "=" + value))
+                    .build();
+            plain.putAll(before);
+            CacheStats plainStats = plain.stats();
+            CacheStats stats = cache.stats();
+            int removed = removals.get(instance).size();
+            Object result;
             try {
-                operation.run();
-                return true;
+                result = call.apply(cache);
             } catch (RuntimeException e) {
                 return false;
             }
+            if (compared) {
+                String differs = Parity.result(call.apply(plain), result);
+                if (differs != null) {
+                    violations.add("parity: instance " + instance + ", " + differs);
+                }
+                List<String> instanceRemovals = removals.get(instance);
+                violations.addAll(Parity.state(
+                        new Parity.State(plain.asMap(), counts(plain.stats().minus(plainStats)),
+                                plainRemovals.stream().sorted().toList(), null),
+                        new Parity.State(held(instance), counts(cache.stats().minus(stats)),
+                                instanceRemovals.subList(removed, instanceRemovals.size()).stream().sorted().toList(),
+                                null)).stream().map(violation -> "parity: instance " + instance + ", " + violation)
+                        .toList());
+            }
+            return true;
+        }
+
+        // what the instance holds, read quietly
+        private Map<String, String> held(int instance) {
+            InternalCore<String, String> core = core(instance);
+            InternalValue<String> value = core.l1().synchronous().policy().getIfPresentQuietly(core.wrap(KEY));
+            return value == null ? Map.of() : Map.of(KEY, value.value());
+        }
+
+        private static List<Long> counts(CacheStats stats) {
+            return List.of(stats.hitCount(), stats.missCount(), stats.loadSuccessCount(), stats.loadFailureCount(),
+                    stats.evictionCount());
         }
 
         // the instance's own write returned: the store's last commit of the row is its own, or a later one
@@ -354,6 +417,18 @@ class InternalExplorationTest {
             }
         }
 
+        // a removal by a message or a check gives the event a local removal gives (part 3): in these scenarios, with no
+        // expiry and no size reached, every event is explicit or a replacement
+        private void removalCauses() {
+            for (int instance = 0; instance < 2; instance++) {
+                for (String event : removals.get(instance)) {
+                    if (!event.startsWith(RemovalCause.EXPLICIT.name()) && !event.startsWith(RemovalCause.REPLACED.name())) {
+                        violatedOnce("removal event: instance " + instance + " reports " + event);
+                    }
+                }
+            }
+        }
+
         // a violation found at one point is seen again at every point after it: reported once
         private void violatedOnce(String violation) {
             if (!violations.contains(violation)) {
@@ -385,7 +460,8 @@ class InternalExplorationTest {
             }
             violations.addAll(AtRest.leaks(resting));
             Map<String, @Nullable String> stored = new HashMap<>();
-            try (DistributedCache<String, String> fresh = cache(database, environment, new HashMap<>())) {
+            try (DistributedCache<String, String> fresh = cache(database, environment, new HashMap<>(),
+                    new ArrayList<>())) {
                 stored.put(KEY, fresh.getIfPresent(KEY));
             }
             violations.addAll(AtRest.divergences(resting, stored, List.of(KEY), (key, answer, inStore) -> false));
@@ -398,7 +474,7 @@ class InternalExplorationTest {
 
     // its store recording the highest version delivered of each hash
     private static DistributedCache<String, String> cache(InMemoryDatabase database, SimulatedEnvironment environment,
-                                                          Map<String, Long> announced) {
+                                                          Map<String, Long> announced, List<String> removals) {
         return DistributedCaffeine.<String, String>newBuilder(settings -> new InternalCoreTest.DelegatingStore(
                         database.openStore(TABLE)) {
                     @Override
@@ -427,7 +503,8 @@ class InternalExplorationTest {
                         .withValueSerializer(StringSerializer.ofString()))
                 .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1)).withMaximumSize(1_000)
                         .withExecutor(environment::hop))
-                .withCaffeine(caffeine -> caffeine.executor(Runnable::run).ticker(environment::nanoTime))
+                .withCaffeine(caffeine -> caffeine.executor(Runnable::run).ticker(environment::nanoTime).recordStats()
+                        .removalListener((key, value, cause) -> removals.add(cause + " " + key + "=" + value)))
                 .withEnvironment(environment)
                 .build();
     }
