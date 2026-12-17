@@ -19,6 +19,7 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import org.jspecify.annotations.Nullable;
 
+import java.io.Serial;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -249,7 +250,7 @@ final class SimulatedEnvironment implements InternalEnvironment {
                 throw new AssertionError("liveness: more than " + TASKS_AT_ONE_INSTANT + " tasks at one instant of "
                         + "simulated time: a loop without a pause");
             }
-            next.run();
+            runTask(next::run);
         }
     }
 
@@ -263,7 +264,7 @@ final class SimulatedEnvironment implements InternalEnvironment {
             next = chosen(now);
         }
         if (next != null) {
-            next.run();
+            runTask(next);
         }
     }
 
@@ -315,7 +316,7 @@ final class SimulatedEnvironment implements InternalEnvironment {
                 throw new AssertionError("liveness: more than " + TASKS_AT_ONE_INSTANT + " tasks at one instant of "
                         + "simulated time: a loop without a pause");
             }
-            next.run();
+            runTask(next);
         }
     }
 
@@ -336,6 +337,30 @@ final class SimulatedEnvironment implements InternalEnvironment {
         Task next = requireNonNull(due.poll());
         now = Math.max(now, next.at);
         return next::run;
+    }
+
+    // a task as a thread of a pool runs it: an injected error ends it, as it ends the thread it hits, and the pool goes
+    // on (another thread takes the next task)
+    private static void runTask(Runnable task) {
+        try {
+            task.run();
+        } catch (InjectedError e) {
+            // the thread's end, which the pool replaces
+        }
+    }
+
+    /**
+     * An {@code Error} a test injects (the heap full for a moment) where the code expects a {@code RuntimeException}:
+     * one ending a task ends that task only, as on a thread of a pool.
+     */
+    static final class InjectedError extends OutOfMemoryError {
+
+        @Serial
+        private static final long serialVersionUID = 1L;
+
+        InjectedError(String where) {
+            super("injected: " + where);
+        }
     }
 
     // a task due at a time; canceled, it does not run

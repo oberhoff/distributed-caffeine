@@ -16,13 +16,18 @@
 package io.github.oberhoff.distributedcaffeine;
 
 import io.github.oberhoff.distributedcaffeine.catalog.Covers;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
 import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spec.AtRest;
 import io.github.oberhoff.distributedcaffeine.spec.Parity;
 import io.github.oberhoff.distributedcaffeine.spi.Change;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeFeed;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeScan;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
+import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spec.InstanceHistory;
 import io.github.oberhoff.distributedcaffeine.spec.Truth;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
@@ -37,6 +42,11 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -44,10 +54,13 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
+import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -78,7 +91,15 @@ class InternalExplorationTest {
     // the faults a run may meet, one at most, at any point the choices take it: each with its injection and its end
     // before the checks at rest (VISION.md, "Fault catalog")
     enum Injected {
-        WRITE_FAILS, WRITE_OF_UNKNOWN_OUTCOME, READ_FAILS, GAP, INTERRUPTION, STORE_DOWN;
+        WRITE_FAILS, WRITE_OF_UNKNOWN_OUTCOME, READ_FAILS, GAP, INTERRUPTION, STORE_DOWN,
+        // an Error (the heap full for a moment) in a call of the store, by either instance, in the foreground or the
+        // background: before the call reaches the store, or after it returned (a write applied). Not injected at a
+        // point between steps but chosen at every call of the store (StoreErrors), as one operation may call it twice
+        ERROR_BEFORE_STORE_CALL, ERROR_AFTER_STORE_CALL;
+
+        boolean atStoreCall() {
+            return this == ERROR_BEFORE_STORE_CALL || this == ERROR_AFTER_STORE_CALL;
+        }
 
         void inject(InMemoryDatabase database) {
             switch (this) {
@@ -88,6 +109,9 @@ class InternalExplorationTest {
                 case GAP -> database.gap();
                 case INTERRUPTION -> database.interruptSubscriptions();
                 case STORE_DOWN -> database.setDown(true);
+                case ERROR_BEFORE_STORE_CALL, ERROR_AFTER_STORE_CALL -> {
+                    // chosen at the store's calls
+                }
             }
         }
 
@@ -100,7 +124,84 @@ class InternalExplorationTest {
                 }
                 case INTERRUPTION -> database.resumeSubscriptions(false);
                 case STORE_DOWN -> database.setDown(false);
+                case ERROR_BEFORE_STORE_CALL, ERROR_AFTER_STORE_CALL -> {
+                    // disarmed with the operations' end (StoreErrors)
+                }
             }
+        }
+    }
+
+    // an Error in one call of the store: while armed, every call of either instance's store (the feed's subscription
+    // and the store's closing excepted) is a choice, failing or not, until one fails; before it reaches the store or
+    // after it returned
+    static final class StoreErrors {
+
+        private @Nullable Choices choices;
+        private @Nullable Boolean afterCall;
+        private boolean thrown;
+        private final Set<String> hit = new TreeSet<>();
+
+        void arm(Choices choices, boolean after) {
+            this.choices = choices;
+            this.afterCall = after;
+            this.thrown = false;
+        }
+
+        void disarm() {
+            afterCall = null;
+        }
+
+        // whether one was thrown in this run
+        boolean thrown() {
+            return thrown;
+        }
+
+        // the calls the errors hit across the runs, named by the store's method and the core's method calling it
+        Set<String> hit() {
+            return hit;
+        }
+
+        Store wrap(Store store) {
+            return (Store) Proxy.newProxyInstance(Store.class.getClassLoader(),
+                    new Class<?>[]{Store.class, ChangeFeed.class, ChangeScan.class}, (proxy, method, arguments) -> {
+                        boolean storage = method.getDeclaringClass() == Store.class
+                                && !method.getName().equals("close") && !method.getName().equals("clockAllowance");
+                        Boolean after = (storage && afterCall != null && requireNonNull(choices).next(2) == 1)
+                                ? afterCall : null;
+                        if (after != null) {
+                            afterCall = null;
+                            thrown = true;
+                            hit.add(method.getName() + " from " + caller());
+                        }
+                        if (Boolean.FALSE.equals(after)) {
+                            throw new SimulatedEnvironment.InjectedError("before " + method.getName());
+                        }
+                        Object result;
+                        try {
+                            result = method.invoke(store, arguments);
+                        } catch (InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                        if (Boolean.TRUE.equals(after)) {
+                            throw new SimulatedEnvironment.InjectedError("after " + method.getName());
+                        }
+                        return result;
+                    });
+        }
+
+        // the core's methods on the stack past the store guard and the executors: the outermost (the API's call, or the
+        // background task)
+        // and the innermost (the step calling the store)
+        private static String caller() {
+            List<String> core = StackWalker.getInstance().walk(frames -> frames
+                    .filter(frame -> frame.getClassName().startsWith(InternalCore.class.getPackageName() + ".Internal")
+                            && !frame.getClassName().startsWith(InternalStoreGuard.class.getName())
+                            && !frame.getClassName().startsWith(InternalExecutors.class.getName())
+                            && !frame.getClassName().contains("Test"))
+                    .map(frame -> frame.getClassName().substring(frame.getClassName().lastIndexOf('.') + 1) + "#"
+                            + frame.getMethodName().replaceFirst("^lambda\\$", "").replaceFirst("\\$\\d+$", ""))
+                    .toList());
+            return core.isEmpty() ? "unknown" : core.get(core.size() - 1) + " via " + core.get(0);
         }
     }
 
@@ -114,6 +215,11 @@ class InternalExplorationTest {
         return Stream.of(Injected.GAP, Injected.INTERRUPTION, Injected.STORE_DOWN);
     }
 
+    // the faults of the store's calls ending in an Error, hit by whichever call of either instance comes next
+    static Stream<Injected> errorFaults() {
+        return Stream.of(Injected.ERROR_BEFORE_STORE_CALL, Injected.ERROR_AFTER_STORE_CALL);
+    }
+
     // one operation of one instance, and what the specification checks right after it
     private record Step(int instance, String name, BiConsumer<DistributedCache<String, String>, Run> run) {
 
@@ -123,6 +229,21 @@ class InternalExplorationTest {
                     plain.put(KEY, value);
                     return null;
                 })) {
+                    run.wrote(instance);
+                }
+                run.read(instance);
+            });
+        }
+
+        // an atomic write: stored only where the key is absent, everywhere
+        static Step putIfAbsent(int instance, String value) {
+            return new Step(instance, "putIfAbsent " + value, (cache, run) -> {
+                List<@Nullable Object> previous = new ArrayList<>();
+                if (run.called(instance, true, plain -> {
+                    String answer = plain.asMap().putIfAbsent(KEY, value);
+                    previous.add(answer);
+                    return answer;
+                }) && previous.get(0) == null) {
                     run.wrote(instance);
                 }
                 run.read(instance);
@@ -183,6 +304,50 @@ class InternalExplorationTest {
         explore(List.of(Step.put(0, "v1"), Step.read(1), Step.invalidate(1), Step.read(0)), List.of(fault));
     }
 
+    // An Error (the heap full for a moment) in a call of the store, before it reaches the store or after it returned
+    // (a write applied), in every call of every order: the call it hits fails, the API's with the error, and the
+    // specification holds as for any failure (Fault.ERROR relaxes nothing). Three to five seconds
+    @ParameterizedTest
+    @MethodSource("errorFaults")
+    @Covers(operations = {Operation.READ, Operation.WRITE, Operation.INVALIDATE, Operation.APPLY_MESSAGE},
+            seams = Seam.STORE_CALL, faults = Fault.ERROR)
+    void an_invalidation_of_a_value_written_elsewhere_meeting_an_error_in_every_call(Injected fault) {
+        exploreErrors(List.of(Step.put(0, "v1"), Step.read(1), Step.invalidate(1), Step.read(0)), fault,
+                new ExhaustiveChoices(), "InternalDistributedCache#getIfPresent", "InternalDistributedCache#put",
+                "InternalDistributedCache#invalidate", "InternalDelivery#drain");
+    }
+
+    @ParameterizedTest
+    @MethodSource("errorFaults")
+    @Covers(operations = Operation.ATOMIC, seams = Seam.STORE_CALL, faults = Fault.ERROR)
+    void two_instances_putting_if_absent_meeting_an_error_in_every_call(Injected fault) {
+        exploreErrors(List.of(Step.putIfAbsent(0, "v1"), Step.putIfAbsent(1, "v2"), Step.read(1)), fault,
+                new ExhaustiveChoices(), "putIfAbsent via InternalCore#readWithControl",
+                "putIfAbsent via InternalCore#decide");
+    }
+
+    // the errors of two writers hit no call the scenarios above leave out (a put, a read, a message's check): with the
+    // model checking only (143,000 and 206,000 runs, 26 seconds for the two)
+    @ParameterizedTest
+    @MethodSource("errorFaults")
+    @EnabledIfSystemProperty(named = "modelchecking", matches = "true")
+    void two_instances_writing_the_key_meeting_an_error_in_every_call(Injected fault) {
+        exploreErrors(List.of(Step.put(0, "v1"), Step.put(1, "v2"), Step.read(0), Step.read(1)), fault,
+                new ExhaustiveChoices(), "InternalDistributedCache#put");
+    }
+
+    // in every order 2.6 and 3.0 million runs (five minutes for the two), so with the model checking only; in every
+    // build every run deviating from the default order at most four times (27,000 and 30,000 runs, four seconds)
+    @ParameterizedTest
+    @MethodSource("errorFaults")
+    @Covers(operations = {Operation.INVALIDATE_ALL, Operation.REVALIDATION}, seams = Seam.STORE_CALL,
+            faults = Fault.ERROR)
+    void an_invalidate_all_of_a_value_read_elsewhere_meeting_an_error_in_every_call(Injected fault) {
+        exploreErrors(List.of(Step.put(0, "v1"), Step.read(1), Step.invalidateAll(), Step.read(1)), fault,
+                Boolean.getBoolean("modelchecking") ? new ExhaustiveChoices() : ExhaustiveChoices.deviatingAtMost(4),
+                "InternalDistributedCache#invalidateAll", "InternalCore#revalidateInBackground");
+    }
+
     // the faults of the feed and the store: their recovery is work of its own, which the choices interleave too (in
     // every order, a gap took more than two million runs even with a step less), so every run deviating from the
     // default order at most four times (about 15 seconds for the three), five with the model checking (70 seconds)
@@ -205,6 +370,25 @@ class InternalExplorationTest {
         explore(List.of(Step.put(0, "v1"), Step.read(1), Step.invalidateAll(), Step.put(1, "v2")));
     }
 
+    // the core logs every error it meets, with its stack, which in hundreds of thousands of runs would take the test's
+    // time: what is logged meanwhile is dropped (the tests' logging writes to the System.err of the moment, LogCapture)
+    // The calls hit are checked against the callers given (the API's methods, or the background work), which the
+    // scenario's @Covers claims: a coverage claimed but not reached fails
+    private static void exploreErrors(List<Step> steps, Injected fault, ExhaustiveChoices choices, String... callers) {
+        StoreErrors errors = new StoreErrors();
+        PrintStream original = System.err;
+        System.setErr(new PrintStream(OutputStream.nullOutputStream(), false, StandardCharsets.UTF_8));
+        try {
+            explore(steps, List.of(fault), choices, errors);
+        } finally {
+            System.setErr(original);
+            System.out.println("the errors hit: " + errors.hit());
+        }
+        for (String caller : callers) {
+            assertThat(errors.hit()).as("the calls of the store an error hit").anyMatch(hit -> hit.contains(caller));
+        }
+    }
+
     private static void explore(List<Step> steps) {
         explore(steps, List.of());
     }
@@ -215,12 +399,17 @@ class InternalExplorationTest {
 
     // with the given faults, each at every point of every order the choices take, one per run (and none)
     private static void explore(List<Step> steps, List<Injected> faults, ExhaustiveChoices choices) {
+        explore(steps, faults, choices, new StoreErrors());
+    }
+
+    private static void explore(List<Step> steps, List<Injected> faults, ExhaustiveChoices choices,
+                                StoreErrors errors) {
         List<String> violations = new ArrayList<>();
         long started = System.nanoTime();
         long depth = 0;
         do {
             assertThat(choices.runs()).as("explored to its end within " + MOST_RUNS + " runs").isLessThan(MOST_RUNS);
-            List<String> found = new Run(choices, faults).go(steps);
+            List<String> found = new Run(choices, faults, errors).go(steps);
             depth = Math.max(depth, choices.toString().isEmpty() ? 0 : choices.toString().split(" ", -1).length);
             if (!found.isEmpty()) {
                 violations.add(found + " (replay: " + choices + ")");
@@ -244,20 +433,25 @@ class InternalExplorationTest {
                 new InstanceHistory("instance 1"));
         private final List<String> violations = new ArrayList<>();
         private final List<Injected> faults;
+        private final StoreErrors errors;
         private @Nullable Injected fault;
         // per instance, the highest version delivered to it of each hash, and its removal events
         private final List<Map<String, Long>> announced = List.of(new HashMap<>(), new HashMap<>());
         private final List<List<String>> removals = List.of(new ArrayList<>(), new ArrayList<>());
 
-        Run(ExhaustiveChoices choices, List<Injected> faults) {
+        Run(ExhaustiveChoices choices, List<Injected> faults, StoreErrors errors) {
             this.choices = choices;
             this.faults = faults;
+            this.errors = errors;
+            errors.disarm();
+            faults.stream().filter(Injected::atStoreCall).findFirst()
+                    .ifPresent(injected -> errors.arm(choices, injected == Injected.ERROR_AFTER_STORE_CALL));
             this.environment = SimulatedEnvironment.exploring(choices);
             this.database = new InMemoryDatabase(() -> environment.currentTimeMillis() * 1_000, 1, StoreProfile.REDIS);
             database.simulate(environment.forDatabase());
             database.observeCommits(truth);
-            this.instances = List.of(cache(database, environment, announced.get(0), removals.get(0)),
-                    cache(database, environment, announced.get(1), removals.get(1)));
+            this.instances = List.of(cache(database, environment, errors, announced.get(0), removals.get(0)),
+                    cache(database, environment, errors, announced.get(1), removals.get(1)));
         }
 
         // the steps of each instance in their order, interleaved with each other and with the pending work as the
@@ -281,15 +475,24 @@ class InternalExplorationTest {
                         }
                     }
                     if (fault == null) {
-                        faults.forEach(injected -> options.add(() -> {
-                            fault = injected;
-                            injected.inject(database);
-                        }));
+                        faults.stream().filter(injected -> !injected.atStoreCall())
+                                .forEach(injected -> options.add(() -> {
+                                    fault = injected;
+                                    injected.inject(database);
+                                }));
                     }
-                    options.get(options.size() == 1 ? 0 : (int) choices.next(options.size())).run();
+                    try {
+                        options.get(options.size() == 1 ? 0 : (int) choices.next(options.size())).run();
+                    } catch (SimulatedEnvironment.InjectedError e) {
+                        // an error thrown to the caller: the call failed, and nothing of it is checked
+                    }
                     invariants();
                 }
                 removalCauses();
+                if (errors.thrown()) {
+                    fault = faults.stream().filter(Injected::atStoreCall).findFirst().orElseThrow();
+                }
+                errors.disarm();
                 if (fault != null) {
                     fault.end(database);
                 }
@@ -473,7 +676,7 @@ class InternalExplorationTest {
             }
             violations.addAll(AtRest.leaks(resting));
             Map<String, @Nullable String> stored = new HashMap<>();
-            try (DistributedCache<String, String> fresh = cache(database, environment, new HashMap<>(),
+            try (DistributedCache<String, String> fresh = cache(database, environment, errors, new HashMap<>(),
                     new ArrayList<>())) {
                 stored.put(KEY, fresh.getIfPresent(KEY));
             }
@@ -487,9 +690,10 @@ class InternalExplorationTest {
 
     // its store recording the highest version delivered of each hash
     private static DistributedCache<String, String> cache(InMemoryDatabase database, SimulatedEnvironment environment,
-                                                          Map<String, Long> announced, List<String> removals) {
+                                                          StoreErrors errors, Map<String, Long> announced,
+                                                          List<String> removals) {
         return DistributedCaffeine.<String, String>newBuilder(settings -> new InternalCoreTest.DelegatingStore(
-                        database.openStore(TABLE)) {
+                        errors.wrap(database.openStore(TABLE))) {
                     @Override
                     public ChangeSubscription subscribe(ChangeListener listener) {
                         return super.subscribe(new ChangeListener() {
