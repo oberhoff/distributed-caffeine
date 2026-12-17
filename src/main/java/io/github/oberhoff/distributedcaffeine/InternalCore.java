@@ -1626,7 +1626,7 @@ final class InternalCore<K, V> {
         try {
             storeExecutor.execute(outsideCaffeine(task));
         } catch (RejectedExecutionException e) {
-            if (InternalExecutors.runOnOwnThread(task) == null) {
+            if (environment.refusedOnOwnThread(task)) {
                 environment.schedule(() -> onStoreExecutor(task), REFUSED_RETRY);
             }
         }
@@ -3218,6 +3218,8 @@ final class InternalCore<K, V> {
         Set<String> toRead = new LinkedHashSet<>();
         Map<InternalKey<K>, InternalValue<V>> toCheck = new LinkedHashMap<>();
         for (Change message : messages) {
+            // an Error from here on leaves the batch applied in part, which the delivery reports as a gap
+            environment.failurePoint("applying a message");
             clock.observe(message.version());
             if (appliedAsSignal(message) || ignoredExpiry(message)) {
                 continue;
@@ -3283,6 +3285,7 @@ final class InternalCore<K, V> {
                 forgetAbsence(hash);
             }
         }
+        environment.failurePoint("after applying the messages");
         if (!toRead.isEmpty()) {
             populate(new ArrayList<>(toRead));
         }

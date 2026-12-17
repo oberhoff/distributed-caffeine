@@ -456,7 +456,7 @@ public final class DistributedCaffeine<K, V> {
             InternalSerializer<K> keySerializer = serializers.keySerializer();
             InternalSerializer<V> valueSerializer = serializers.valueSerializer();
             Executor executor = InternalExecutors.accepting(requireNonNullElseGet(store().executor(),
-                    InternalExecutors::defaultStoreExecutor));
+                    InternalExecutors::defaultStoreExecutor), environment);
             StoreSettings settings = new StoreSettings(keySerializer.format(), valueSerializer.format(),
                     store().operationTimeout());
             InternalPendingStore.Created attempt = InternalPendingStore.create(adapter, settings, store().failFast(),

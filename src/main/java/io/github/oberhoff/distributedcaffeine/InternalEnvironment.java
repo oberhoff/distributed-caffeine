@@ -50,6 +50,19 @@ interface InternalEnvironment {
     // a random number from 0 (inclusive) to the bound (exclusive, positive)
     long random(long bound);
 
+    // runs the task on a thread of its own, where the store executor refused it or failed to start a thread for it
+    // (InternalExecutors); true where none can be started either, the task refused
+    default boolean refusedOnOwnThread(Runnable task) {
+        return InternalExecutors.runOnOwnThread(task) == null;
+    }
+
+    // A point where the JVM may throw an Error where the code expects an exception (the heap full for a moment): the
+    // real one does at any allocation, so nothing happens here. A simulation throws one at the points its choices
+    // take, so that the handling of an Error is explored at the seams it matters most (VISION.md, step 9c, phase 3)
+    default void failurePoint(String where) {
+        // the real JVM: an Error comes by itself, if ever
+    }
+
     // the JVM's own: one daemon thread schedules for every cache, each task handed on to a cache's executor
     @SuppressWarnings("java:S9398") // the one real implementation, reached only through REAL
     final class Real implements InternalEnvironment {

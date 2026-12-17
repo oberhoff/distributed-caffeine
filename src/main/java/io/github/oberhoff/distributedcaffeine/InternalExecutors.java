@@ -51,7 +51,12 @@ final class InternalExecutors {
 
     // the executor, a task it refuses run on a thread of its own instead (Accepting)
     static Executor accepting(Executor executor) {
-        return new Accepting(executor);
+        return accepting(executor, InternalEnvironment.REAL);
+    }
+
+    // the same, the thread of its own started by the environment (a simulation runs it as a task of its own)
+    static Executor accepting(Executor executor, InternalEnvironment environment) {
+        return new Accepting(executor, environment);
     }
 
     // whether the executor was shut down by its owner: what it refuses then is over, not to be tried again
@@ -79,8 +84,9 @@ final class InternalExecutors {
     // a poll its loop (found by the review of 2026-12-11, VISION.md, "Weighed and deferred"). So the task runs on a
     // thread of its own, beyond the executor's bound for as long as it takes (decided with the user: rather than
     // failing calls under load); refused only where that fails too, or the executor was shut down. Equal by the
-    // executor, so that caches sharing one share their polling (InternalPollingStore)
-    private record Accepting(Executor executor) implements Executor {
+    // executor (and the environment, the real one in use), so that caches sharing one share their polling
+    // (InternalPollingStore)
+    private record Accepting(Executor executor, InternalEnvironment environment) implements Executor {
 
         @Override
         @SuppressWarnings("java:S1181") // as above; a task's own error is passed on
@@ -95,7 +101,7 @@ final class InternalExecutors {
                 if (started.get()) {
                     throw e; // the task ran in this thread and failed by itself
                 }
-                if (isShutdown(executor) || runOnOwnThread(task) == null) {
+                if (isShutdown(executor) || environment.refusedOnOwnThread(task)) {
                     throw new RejectedExecutionException("The store executor refuses tasks", e);
                 }
             }
