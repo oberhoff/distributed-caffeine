@@ -4219,12 +4219,19 @@ final class InternalCore<K, V> {
             }, storeHop).thenComposeAsync(ignored -> load(key, singleLoader, null, storeHop, true), storeHop)
                     .thenApply(result -> result.cacheable && result.value != null ? result.value.bind(key) : null);
             // on the very future Caffeine holds, so that it is complete when the release checks it (a chained one would
-            // complete after the release); on the store executor, as the future may complete before this attaches,
-            // and the release would then run here, under Caffeine's lock (the same deadlock, found the same way).
-            // Released whatever the executor does (onStoreExecutor), or the reservation would leak
+            // complete after the release). In the thread completing it, the load's last step on the store executor,
+            // released at once: a task of its own left the loaded copy trusted below a write elsewhere processed
+            // meanwhile, for as long as the store executor's queue took (found by the explorer, VISION.md, step 9c,
+            // phase 3). Where the future completed before this attaches, the release runs here, under Caffeine's lock:
+            // then on the store executor (the same deadlock, found the same way), released whatever the executor does
+            // (onStoreExecutor), or the reservation would leak
             loaded.whenComplete((value, failure) -> {
                 if (reserved.get()) {
-                    onStoreExecutor(() -> release(key));
+                    if (insideCaffeine()) {
+                        onStoreExecutor(() -> release(key));
+                    } else {
+                        release(key);
+                    }
                 }
             });
             return heldFuture(loaded);
