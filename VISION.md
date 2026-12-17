@@ -440,21 +440,28 @@ the real environment, called before each message of a batch and after the last; 
 choices say. New steps: a load (`get` with a mapping function), a bulk load, a refresh, a refill's `mark` and
 `invalidateAllBeforeMark`. A scenario per operation against every site it reaches (`a_scenario_meeting_an_error_at_every_call_of_a_site`,
 32 combinations, every run with at most three deviations in every build, seven seconds; six with the model checking),
-each checking that its errors hit the calls it claims: no violation, 17 more known gaps covered, 99 left. Two things
+each checking that its errors hit the calls it claims: no violation, 17 more known gaps covered, 99 left (98 with the
+refresh's store calls below). Two things
 the exploration showed. A refresh holds its key's reservation past the end of its future, until its release runs as a
 task of its own, so the invariant of no reservation between two points now holds for an instance with a refresh only
 where nothing is pending. And where neither the store executor nor a thread of its own takes the delivery's drain, what
 is queued waits for the next message, a heartbeat's at the latest (`InternalDelivery#schedule`, decided before): the
-rest after such a run is two heartbeat intervals and five seconds, not three seconds. **Open, for a decision:** a refresh's copy
-stays trusted below a version delivered and processed while the refresh holds the key's reservation: `apply` leaves a
-reserved key's copy to the release, which drops it by the raised minimum (so that an operation's own echo, often
-faster than its install, costs no drop and no extra removal event). For a put that window lies within the caller's
-call; a refresh holds it until its release task runs, with a slow loader as long as the load, and a read meanwhile
-serves the older copy although a newer write was processed. Shown with an `Error` at a store call and with a plain
-write failure (`WRITE_FAILS`, the explorer's refresh scenario with at most four deviations: instance 0's put failing,
-its refresh then writing the source's value, the other instance's write processed while the refresh is reserved); no
-violation without a fault within five deviations. So REFRESH at the store's calls with an `Error` stays a known gap
-until it is decided. Next: the `Error` cells left (an asynchronous cache; the background work: heartbeat, resume,
+rest after such a run is two heartbeat intervals and five seconds, not three seconds. Then a refresh's copy trusted below a version delivered and processed, shown with an `Error` at a store call and with a
+plain write failure, and then without any fault: a refresh of a key not held (an explicit `refresh`; Caffeine's
+`refreshAfterWrite` refreshes held keys only) is reserved from the start of its load (`InternalCore#startLoad`), and
+`apply` leaves a reserved key's copy to the release, which drops it by the raised minimum (so that an operation's own
+echo, often faster than its install, costs no drop and no population read). The release ran as a task of its own on
+the store executor, so the loaded copy stayed trusted below a write elsewhere processed meanwhile for as long as the
+store executor's queue took, longest under load: 13,550 of 1,196,776 orders (`[0 refresh, 1 put v2, 0 read]`), every
+one with the key reserved and the refresh's future done. Not a slow loader's window: a reload of a held key is
+unreserved until its write (`startReload`), so a message during it drops the old copy at once (every order, 3.5 million
+runs, no violation), and a load of a key not held has nothing to serve until it completes. Decided with the user the
+same day: closed rather than documented, as it costs nothing in normal operation, where documenting it would have put
+an exemption into the explorer's invariant before the asynchronous caches are explored. The release now runs at once in
+the thread completing the future, the load's last step on the store executor, and hops only where the future completed
+before the release was attached, under Caffeine's lock (`insideCaffeine`), as before. What is left is the few
+instructions between the completion and the release in that thread; every order of the scenario since: no violation.
+Next: the `Error` cells left (an asynchronous cache; the background work: heartbeat, resume,
 renewal, poll, maintenance, the start without the store), then the others of the list.
 Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
