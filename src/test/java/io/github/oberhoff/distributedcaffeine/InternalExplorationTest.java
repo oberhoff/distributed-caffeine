@@ -169,12 +169,46 @@ class InternalExplorationTest {
         // the hop that failed with no thread to be started: its fallback's thread fails to start too
         private boolean noThread;
         private final Set<String> hit = new TreeSet<>();
+        // targeted (InternalBackgroundErrorTest): only the calls of the site whose caller contains this, the first
+        // failing, the later ones counted
+        private @Nullable String within;
+        private @Nullable Site targeted;
+        private int after;
+        // every call of every site with its caller, while recorded
+        private @Nullable Set<String> seen;
+        // the feed's subscribe counted as a call of the store too (a resume's)
+        private boolean feedCalls;
 
         void arm(Choices choices, Site site) {
             this.choices = choices;
             this.armed = site;
             this.thrown = false;
             this.noThread = false;
+        }
+
+        // an Error at the nth call (from 1) of the site by a caller containing the text (a background task's method)
+        void arm(Site site, String within, int nth) {
+            int[] calls = {0};
+            arm(options -> ++calls[0] == nth ? 1 : 0, site);
+            this.within = within;
+            this.targeted = site;
+            this.after = 0;
+        }
+
+        // the calls of the targeted site by its caller after the error: the work went on
+        int after() {
+            return after;
+        }
+
+        // the feed's subscribe and resume calls of the store as well
+        void withFeedCalls() {
+            feedCalls = true;
+        }
+
+        // records every call from now on
+        Set<String> recording() {
+            seen = new TreeSet<>();
+            return seen;
         }
 
         void disarm() {
@@ -198,7 +232,22 @@ class InternalExplorationTest {
 
         // the choice at a call of the site: throws where it fails
         private void at(Site site, String call) {
-            if (site == armed && !plain && requireNonNull(choices).next(2) == 1) {
+            if (plain) {
+                return;
+            }
+            if (seen != null) {
+                seen.add(site + " " + call + " from " + caller());
+            }
+            if (within != null) {
+                if (site != targeted || !chain().contains(within)) {
+                    return;
+                }
+                if (thrown) {
+                    after++;
+                    return;
+                }
+            }
+            if (site == armed && requireNonNull(choices).next(2) == 1) {
                 armed = null;
                 thrown = true;
                 noThread = site == Site.HOP_NO_THREAD;
@@ -231,10 +280,18 @@ class InternalExplorationTest {
         }
 
         Store wrap(Store store) {
-            return (Store) Proxy.newProxyInstance(Store.class.getClassLoader(),
-                    new Class<?>[]{Store.class, ChangeFeed.class, ChangeScan.class}, (proxy, method, arguments) -> {
-                        boolean storage = method.getDeclaringClass() == Store.class
-                                && !method.getName().equals("close") && !method.getName().equals("clockAllowance");
+            List<Class<?>> types = new ArrayList<>(List.of(Store.class));
+            if (store instanceof ChangeFeed) {
+                types.add(ChangeFeed.class);
+            }
+            if (store instanceof ChangeScan) {
+                types.add(ChangeScan.class);
+            }
+            return (Store) Proxy.newProxyInstance(Store.class.getClassLoader(), types.toArray(Class<?>[]::new),
+                    (proxy, method, arguments) -> {
+                        boolean storage = (method.getDeclaringClass() == Store.class
+                                && !method.getName().equals("close") && !method.getName().equals("clockAllowance"))
+                                || (feedCalls && method.getName().equals("subscribe"));
                         if (storage) {
                             at(Site.BEFORE_STORE_CALL, method.getName());
                         }
@@ -247,14 +304,56 @@ class InternalExplorationTest {
                         if (storage) {
                             at(Site.AFTER_STORE_CALL, method.getName());
                         }
+                        if (feedCalls && result instanceof ChangeSubscription subscription) {
+                            return subscribed(subscription);
+                        }
                         return result;
                     });
+        }
+
+        // a subscription whose resume is a call of the store too (the feed's calls)
+        private ChangeSubscription subscribed(ChangeSubscription subscription) {
+            return new ChangeSubscription() {
+                @Override
+                public void resume() {
+                    at(Site.BEFORE_STORE_CALL, "resume");
+                    subscription.resume();
+                    at(Site.AFTER_STORE_CALL, "resume");
+                }
+
+                @Override
+                public void check() {
+                    subscription.check();
+                }
+
+                @Override
+                public void close() {
+                    subscription.close();
+                }
+            };
+        }
+
+        // the adapter's creating the store, a call of it outside its interface: an Error before or after it
+        void creating(Runnable step) {
+            at(Site.BEFORE_STORE_CALL, "createStore");
+            step.run();
+            at(Site.AFTER_STORE_CALL, "createStore");
         }
 
         // the core's methods on the stack past the store guard and the executors: the outermost (the API's call, or the
         // background task) and the innermost (the step making the call)
         private static String caller() {
-            List<String> core = StackWalker.getInstance().walk(frames -> frames
+            List<String> core = core();
+            return core.isEmpty() ? "unknown" : core.get(core.size() - 1) + " via " + core.get(0);
+        }
+
+        // every one of them, innermost first
+        private static String chain() {
+            return String.join(" ", core());
+        }
+
+        private static List<String> core() {
+            return StackWalker.getInstance().walk(frames -> frames
                     .filter(frame -> frame.getClassName().startsWith(InternalCore.class.getPackageName() + ".Internal")
                             && !frame.getClassName().startsWith(InternalStoreGuard.class.getName())
                             && !frame.getClassName().startsWith(InternalExecutors.class.getName())
@@ -262,7 +361,6 @@ class InternalExplorationTest {
                     .map(frame -> frame.getClassName().substring(frame.getClassName().lastIndexOf('.') + 1) + "#"
                             + frame.getMethodName().replaceFirst("^lambda\\$", "").replaceFirst("\\$\\d+$", ""))
                     .toList());
-            return core.isEmpty() ? "unknown" : core.get(core.size() - 1) + " via " + core.get(0);
         }
     }
 
