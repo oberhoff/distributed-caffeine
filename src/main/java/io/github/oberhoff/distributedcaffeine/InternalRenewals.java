@@ -230,6 +230,7 @@ final class InternalRenewals<K> {
         return taken;
     }
 
+    @SuppressWarnings("java:S1181") // an Error must not lose the keys taken (see the catch)
     private void renew(Map<InternalKey<K>, Pending> renewing) {
         if (renewing.isEmpty()) {
             return;
@@ -246,10 +247,12 @@ final class InternalRenewals<K> {
         int applied;
         try {
             applied = host.touch(touches);
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             // a StoreException, or the store failing otherwise: tried again by a later check where another call can
             // still finish before the row's end (a failure that came fast: the guard open, a connection refused),
-            // otherwise the copies cannot count on their renewal
+            // otherwise the copies cannot count on their renewal. An Error too, passed on afterwards: the keys taken
+            // were otherwise lost, their rows ending unrenewed although read, early (found by
+            // InternalBackgroundErrorTest)
             host.counted(0, 0, touches.size());
             long failedAt = host.now();
             renewing.forEach((key, read) -> {
@@ -260,6 +263,9 @@ final class InternalRenewals<K> {
                     fellBack(key, read);
                 }
             });
+            if (e instanceof Error error) {
+                throw error;
+            }
             return;
         }
         host.counted(applied, touches.size() - applied, 0);
