@@ -69,6 +69,10 @@ class InternalExplorationTest {
     // largest so far, an invalidateAll and a write elsewhere: 8,377,462 runs, 26 choices deep, two minutes)
     private static final long MOST_RUNS = 10_000_000;
     private static final String KEY = "k";
+    // the most tasks one source may hand over in the rest (three seconds): one per 30 ms on average. Measured
+    // 2026-12-16 at most 6 (a resume after an interruption or an outage); a loop with a short pause makes thousands
+    private static final long MOST_TASKS_PER_SOURCE_AT_REST = 100;
+
     private static final String TABLE = "cache";
 
     // the faults a run may meet, one at most, at any point the choices take it: each with its injection and its end
@@ -290,9 +294,18 @@ class InternalExplorationTest {
                     fault.end(database);
                 }
                 // the rest in one order: the races are the operations' and the fault's (VISION.md, step 9c, phase 3)
+                environment.countSources();
                 for (int rest = 0; rest < 30; rest++) {
                     environment.settle(Duration.ofMillis(100));
                 }
+                // liveness per task source (part 5): no source handing over more than its rate allows, which names
+                // the loop; the explored part before is bounded by the choices' depth
+                environment.sources().forEach((source, count) -> {
+                    if (count > MOST_TASKS_PER_SOURCE_AT_REST) {
+                        violations.add("liveness: " + source + " handed over " + count + " tasks in the rest of "
+                                + "three seconds, more than " + MOST_TASKS_PER_SOURCE_AT_REST + ": a loop");
+                    }
+                });
                 atRest();
             } finally {
                 instances.forEach(DistributedCache::close);

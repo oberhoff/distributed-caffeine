@@ -22,8 +22,10 @@ import org.jspecify.annotations.Nullable;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Random;
+import java.util.TreeMap;
 import java.util.concurrent.Delayed;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -69,6 +71,9 @@ final class SimulatedEnvironment implements InternalEnvironment {
     private final PriorityQueue<Task> due = new PriorityQueue<>();
     private long now;
     private long sequence;
+    // guarded by this, while counted (countingSources): per source, the tasks it handed over, a source named by the
+    // code that scheduled them (the liveness per task source, VISION.md, step 9c, phase 3)
+    private @Nullable Map<String, Long> sources;
 
     SimulatedEnvironment(long seed) {
         this(Choices.seeded(seed));
@@ -102,6 +107,7 @@ final class SimulatedEnvironment implements InternalEnvironment {
     @SuppressWarnings("FutureReturnValueIgnored") // a hop is never canceled
     synchronized void hop(Runnable task) {
         if (exploring) {
+            counted();
             pending.add(task);
         } else {
             schedule(task, Duration.ofNanos(1));
@@ -130,9 +136,50 @@ final class SimulatedEnvironment implements InternalEnvironment {
 
     @Override
     public synchronized ScheduledFuture<?> schedule(Runnable task, Duration delay) {
+        counted();
         Task scheduled = new Task(task, now + Math.max(1, delay.toNanos()), sequence++);
         due.add(scheduled);
         return scheduled;
+    }
+
+    /**
+     * Counts from now on the tasks each source hands over, a source named by the method that scheduled them.
+     */
+    synchronized void countSources() {
+        sources = new TreeMap<>();
+    }
+
+    /**
+     * Returns the tasks each source handed over since {@link #countSources()}.
+     *
+     * @return per source, its tasks
+     */
+    synchronized Map<String, Long> sources() {
+        return sources == null ? Map.of() : Map.copyOf(sources);
+    }
+
+    // a task handed over: counted for the first method on the stack that is no scheduling glue (this class, the JDK,
+    // the core's executors and periodic scheduling, its hand-over to the store executor), a lambda named by its
+    // enclosing method: a heartbeat is InternalCore#scheduleHeartbeat, however it reached the executor
+    private void counted() {
+        if (sources == null) {
+            return;
+        }
+        String source = StackWalker.getInstance().walk(frames -> frames
+                .filter(frame -> !isGlue(frame.getClassName(), frame.getMethodName()))
+                .findFirst()
+                .map(frame -> frame.getClassName().substring(frame.getClassName().lastIndexOf('.') + 1) + "#"
+                        + frame.getMethodName().replaceFirst("^lambda\\$", "").replaceFirst("\\$\\d+$", ""))
+                .orElse("unknown"));
+        sources.merge(source, 1L, Long::sum);
+    }
+
+    private static boolean isGlue(String className, String methodName) {
+        return className.startsWith(SimulatedEnvironment.class.getName()) || className.startsWith("java.")
+                || className.startsWith("jdk.") || className.startsWith(InternalExecutors.class.getName())
+                || className.startsWith(InternalMaintenance.class.getName())
+                || methodName.equals("execute") || methodName.equals("onStoreExecutor")
+                || methodName.equals("loopOnStoreExecutor");
     }
 
     @Override
