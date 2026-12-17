@@ -27,6 +27,7 @@ import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeFeed;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeScan;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
+import io.github.oberhoff.distributedcaffeine.spi.Row;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spec.InstanceHistory;
 import io.github.oberhoff.distributedcaffeine.spec.Truth;
@@ -86,6 +87,7 @@ class InternalExplorationTest {
     // largest so far, an invalidateAll and a write elsewhere: 8,377,462 runs, 26 choices deep, two minutes)
     private static final long MOST_RUNS = 10_000_000;
     private static final String KEY = "k";
+    private static final String KEY_HASH = new InternalHasher<String>(null).wrap(KEY).hash();
     // the most tasks one source may hand over in a rest of three seconds: one per 30 ms on average. Measured
     // 2026-12-16 at most 6 (a resume after an interruption or an outage); a loop with a short pause makes thousands
     private static final long MOST_TASKS_PER_SOURCE_AT_REST = 100;
@@ -98,6 +100,10 @@ class InternalExplorationTest {
     // before the checks at rest (VISION.md, "Fault catalog")
     enum Injected {
         WRITE_FAILS, WRITE_OF_UNKNOWN_OUTCOME, READ_FAILS, GAP, INTERRUPTION, STORE_DOWN,
+        // the feed's history lost (an oplog rolled over): the messages not delivered lost and a gap reported, as GAP,
+        // but the store's rows intact, so that no guarantee is relaxed (Fault.HISTORY_LOST); the key's row deleted
+        // without a tombstone (an eviction): a holder may keep a value the store forgot (Fault.ROW_LOST)
+        HISTORY_LOST, ROW_LOST,
         // an Error (the heap full for a moment) where an exception is expected, by either instance, in the foreground
         // or the background: in a call of the store, before it reaches the store or after it returned (a write
         // applied); in the source, called back by Caffeine for a load or a reload; in a hop to the store executor, no
@@ -125,7 +131,8 @@ class InternalExplorationTest {
                 case WRITE_FAILS -> database.failNextWrites(1, false);
                 case WRITE_OF_UNKNOWN_OUTCOME -> database.failNextWrites(1, true);
                 case READ_FAILS -> database.failNextReads(1);
-                case GAP -> database.gap();
+                case GAP, HISTORY_LOST -> database.gap();
+                case ROW_LOST -> database.evict(KEY_HASH);
                 case INTERRUPTION -> database.interruptSubscriptions();
                 case STORE_DOWN -> database.setDown(true);
                 case ERROR_BEFORE_STORE_CALL, ERROR_AFTER_STORE_CALL, ERROR_IN_SOURCE, ERROR_AT_HOP,
@@ -139,8 +146,8 @@ class InternalExplorationTest {
             switch (this) {
                 case WRITE_FAILS, WRITE_OF_UNKNOWN_OUTCOME -> database.failNextWrites(0, false);
                 case READ_FAILS -> database.failNextReads(0);
-                case GAP -> {
-                    // a gap is over once told
+                case GAP, HISTORY_LOST, ROW_LOST -> {
+                    // over once told, or done
                 }
                 case INTERRUPTION -> database.resumeSubscriptions(false);
                 case STORE_DOWN -> database.setDown(false);
@@ -657,6 +664,38 @@ class InternalExplorationTest {
         explore(List.of(Step.refresh(), Step.put(1, "v2"), Step.read(0)), List.of(), new ExhaustiveChoices());
     }
 
+    // A lost history (a gap reported, the store intact: no relaxation) and a lost row (the key's row evicted: a holder
+    // may keep the value the store forgot) at every point of each scenario, every run deviating from the default order
+    // at most three times, four with the model checking
+    static Stream<Arguments> lostHistoryOrRow() {
+        Map<String, List<Step>> named = new LinkedHashMap<>();
+        named.put("invalidation", List.of(Step.put(0, "v1"), Step.read(1), Step.invalidate(1), Step.read(0)));
+        named.put("load", List.of(Step.load(0), Step.load(1), Step.read(1)));
+        named.put("loadAll", List.of(Step.loadAll(0), Step.loadAll(1)));
+        named.put("refresh", List.of(Step.put(0, "v1"), Step.refresh(), Step.put(1, "v2"), Step.read(0)));
+        named.put("refill", List.of(Step.put(0, "v1"), Step.read(1), Step.mark(), Step.invalidateAllBeforeMark(),
+                Step.read(1)));
+        named.put("invalidateAll", List.of(Step.put(0, "v1"), Step.read(1), Step.invalidateAll(), Step.read(1)));
+        Stream.Builder<Arguments> scenarios = Stream.builder();
+        named.forEach((name, steps) -> {
+            scenarios.add(Arguments.of(name, steps, Injected.HISTORY_LOST));
+            scenarios.add(Arguments.of(name, steps, Injected.ROW_LOST));
+        });
+        return scenarios.build();
+    }
+
+    @ParameterizedTest(name = "{0}, {2}")
+    @MethodSource("lostHistoryOrRow")
+    @Covers(operations = {Operation.READ, Operation.LOAD, Operation.BULK_LOAD, Operation.REFRESH,
+            Operation.INVALIDATE_ALL, Operation.REFILL, Operation.APPLY_MESSAGE, Operation.REVALIDATION},
+            seams = Seam.FEED, faults = Fault.HISTORY_LOST)
+    @Covers(operations = {Operation.BULK_LOAD, Operation.REFRESH, Operation.INVALIDATE_ALL}, seams = Seam.STORE_STATE,
+            faults = Fault.ROW_LOST)
+    void a_scenario_meeting_a_lost_history_or_row_at_every_point(String name, List<Step> steps, Injected fault) {
+        explore(steps, List.of(fault),
+                ExhaustiveChoices.deviatingAtMost(Boolean.getBoolean("modelchecking") ? 4 : 3), new Errors());
+    }
+
     // the faults of the feed and the store: their recovery is work of its own, which the choices interleave too (in
     // every order, a gap took more than two million runs even with a step less), so every run deviating from the
     // default order at most four times (about 15 seconds for the three), five with the model checking (70 seconds)
@@ -750,6 +789,8 @@ class InternalExplorationTest {
         private @Nullable Injected fault;
         // per instance, the highest version delivered to it of each hash, and its removal events
         private final List<Map<String, Long>> announced = List.of(new HashMap<>(), new HashMap<>());
+        // the version of the row a lost row fault deleted, null before (ROW_LOST)
+        private @Nullable Long lostUpTo;
         private final List<List<String>> removals = List.of(new ArrayList<>(), new ArrayList<>());
 
         Run(ExhaustiveChoices choices, List<Injected> faults, Errors errors) {
@@ -792,6 +833,12 @@ class InternalExplorationTest {
                         faults.stream().filter(injected -> injected.site() == null)
                                 .forEach(injected -> options.add(() -> {
                                     fault = injected;
+                                    if (injected == Injected.ROW_LOST) {
+                                        // the row's versions lost with it: a later write may apply below those
+                                        // written before (Fault.ROW_LOST), so they bind no copy any more, also
+                                        // those delivered after it (still in flight)
+                                        lostUpTo = lostVersion();
+                                    }
                                     injected.inject(database);
                                 }));
                     }
@@ -899,10 +946,26 @@ class InternalExplorationTest {
                     stats.evictionCount());
         }
 
+        // the version of the key's row now, or the one noted before where it has none (ROW_LOST)
+        private @Nullable Long lostVersion() {
+            try (Store store = database.openStore(TABLE)) {
+                Row row = store.read(List.of(KEY_HASH), Duration.ofDays(1)).get(KEY_HASH);
+                return row == null ? lostUpTo : Long.valueOf(row.version());
+            }
+        }
+
+        // the gaps the instance was told of: after one the checks start anew (a failover may have lost writes), except
+        // where the history alone was lost, the store intact, which relaxes nothing
+        private void gaps(int instance, InternalCore<String, String> core) {
+            if (fault != Injected.HISTORY_LOST) {
+                histories.get(instance).gaps(core.gapsTold());
+            }
+        }
+
         // the instance's own write returned: the store's last commit of the row is its own, or a later one
         void wrote(int instance) {
             InternalCore<String, String> core = core(instance);
-            histories.get(instance).gaps(core.gapsTold());
+            gaps(instance, core);
             histories.get(instance).wrote(KEY, truth.latest(TABLE, core.hashOf(KEY)));
         }
 
@@ -920,7 +983,7 @@ class InternalExplorationTest {
             }
             long commit = truth.sequenceOf(TABLE, core.hashOf(KEY), held.version(), core.serialized(answer));
             if (commit >= 0) {
-                histories.get(instance).gaps(core.gapsTold());
+                gaps(instance, core);
                 String violation = histories.get(instance).answered(KEY, commit);
                 if (violation != null) {
                     violations.add(violation);
@@ -953,6 +1016,9 @@ class InternalExplorationTest {
                 }
                 Long trusted = core.trustedVersion(KEY);
                 Long delivered = announced.get(instance).get(core.hashOf(KEY));
+                if (delivered != null && lostUpTo != null && InternalVersion.atLeast(lostUpTo, delivered)) {
+                    delivered = null; // written before the row was lost
+                }
                 if (trusted != null && delivered != null && !InternalVersion.atLeast(trusted, delivered)) {
                     violatedOnce("trusted below announced: instance " + instance + " trusts its copy at " + trusted
                             + ", " + delivered + " was delivered to it (keys reserved: " + core.reservedKeys()
@@ -981,6 +1047,20 @@ class InternalExplorationTest {
         }
 
         private void atRest() {
+            List<AtRest.Instance> resting = resting();
+            violations.addAll(AtRest.leaks(resting));
+            Map<String, @Nullable String> stored = new HashMap<>();
+            try (DistributedLoadingCache<String, String> fresh = cache(database, environment, errors, new HashMap<>(),
+                    new ArrayList<>())) {
+                stored.put(KEY, fresh.getIfPresent(KEY));
+            }
+            // a lost row relaxes convergence: a holder may keep the value the store forgot, no newer write existing
+            violations.addAll(AtRest.divergences(resting, stored, List.of(KEY),
+                    (key, answer, inStore) -> fault == Injected.ROW_LOST && inStore == null));
+        }
+
+        // the instances as the checks at rest see them
+        private List<AtRest.Instance> resting() {
             List<AtRest.Instance> resting = new ArrayList<>();
             for (int instance = 0; instance < 2; instance++) {
                 InternalCore<String, String> core = core(instance);
@@ -1002,13 +1082,7 @@ class InternalExplorationTest {
                     }
                 });
             }
-            violations.addAll(AtRest.leaks(resting));
-            Map<String, @Nullable String> stored = new HashMap<>();
-            try (DistributedLoadingCache<String, String> fresh = cache(database, environment, errors, new HashMap<>(),
-                    new ArrayList<>())) {
-                stored.put(KEY, fresh.getIfPresent(KEY));
-            }
-            violations.addAll(AtRest.divergences(resting, stored, List.of(KEY), (key, answer, inStore) -> false));
+            return resting;
         }
 
         private InternalCore<String, String> core(int instance) {

@@ -218,6 +218,114 @@ class InternalBackgroundErrorTest {
         }
     }
 
+    // A lost row (evicted, no tombstone) and a lost history (a gap, or what the feed or the polls missed while
+    // down, the store intact) in the background work and the asynchronous cache. After each, the same checks as after
+    // an Error: synchronized again, a write reaching the holder, no reservation left, every future complete. The
+    // explorer covers the API's operations (InternalExplorationTest)
+    static Stream<Scenario> lostRowsAndHistories() {
+        String keyHash = new InternalHasher<String>(null).wrap(KEY).hash();
+        return Stream.of(
+                // the heartbeat's own row evicted: the beats go on, no silence taken for one
+                new Scenario("heartbeat, its row lost", StoreProfile.POSTGRESQL, Site.BEFORE_STORE_CALL, "-", false,
+                        Kind.PLAIN, world -> {
+                    world.database.evict("#heartbeat");
+                    world.advance(Duration.ofMinutes(2));
+                }),
+                // the key's row evicted while the holder renews it by reads
+                new Scenario("renewal, the row lost", StoreProfile.POSTGRESQL, Site.BEFORE_STORE_CALL, "-", false,
+                        Kind.PLAIN, world -> {
+                    for (int i = 0; i < 15; i++) {
+                        if (i == 4) {
+                            world.database.evict(keyHash);
+                        }
+                        world.two.read(world);
+                        world.advance(Duration.ofMinutes(1));
+                    }
+                }),
+                // the key's row evicted, then written again (perhaps below its lost version)
+                new Scenario("poll, the row lost", StoreProfile.JDBC, Site.BEFORE_STORE_CALL, "-", false, Kind.PLAIN,
+                        world -> {
+                    world.database.evict(keyHash);
+                    world.advance(Duration.ofSeconds(5));
+                    world.one.put("v2");
+                    world.advance(Duration.ofSeconds(5));
+                    assertThat(world.two.read(world)).as("the write after the loss reached the holder")
+                            .isEqualTo("v2");
+                }),
+                new Scenario("asynchronous, the row lost", StoreProfile.POSTGRESQL, Site.BEFORE_STORE_CALL, "-", false,
+                        Kind.ASYNC, world -> {
+                    world.database.evict(keyHash);
+                    world.advance(Duration.ofSeconds(5));
+                    world.one.put("v2");
+                    world.advance(Duration.ofSeconds(5));
+                    assertThat(world.two.read(world)).as("the write after the loss reached the holder")
+                            .isEqualTo("v2");
+                }),
+                // the messages not delivered lost and a gap reported, the beats going on
+                new Scenario("heartbeat, the history lost", StoreProfile.POSTGRESQL, Site.BEFORE_STORE_CALL, "-",
+                        false, Kind.PLAIN, world -> {
+                    world.database.pauseDelivery();
+                    world.one.put("v2");
+                    world.advance(Duration.ofSeconds(1));
+                    world.database.gap();
+                    world.database.resumeDelivery();
+                    world.advance(Duration.ofMinutes(2));
+                    assertThat(world.two.read(world)).as("the write whose message was lost, after the gap")
+                            .isEqualTo("v2");
+                }),
+                // the feed lost, written meanwhile, resumed without what it missed
+                new Scenario("resume, the history lost", StoreProfile.POSTGRESQL, Site.BEFORE_STORE_CALL, "-", false,
+                        Kind.PLAIN, world -> {
+                    world.database.interruptSubscriptions();
+                    world.advance(Duration.ofSeconds(1));
+                    world.one.put("v2");
+                    world.advance(Duration.ofSeconds(5));
+                    world.database.resumeSubscriptions(false);
+                    world.advance(Duration.ofMinutes(1));
+                    assertThat(world.two.read(world)).as("the write made while the feed was lost").isEqualTo("v2");
+                }),
+                // the polls failing past the tombstones' retention while the key is removed: its delete unseen by any
+                // poll, which reports delivery lost
+                new Scenario("poll, the history lost", StoreProfile.JDBC, Site.BEFORE_STORE_CALL, "-", false,
+                        Kind.PLAIN, world -> {
+                    world.database.setPollsFailing(true);
+                    world.advance(Duration.ofSeconds(2));
+                    world.one.invalidate();
+                    world.advance(InternalMaintenance.TOMBSTONE_RETENTION.plusMinutes(2));
+                    world.database.setPollsFailing(false);
+                    world.advance(Duration.ofMinutes(1));
+                    assertThat(world.two.read(world)).as("the removal no poll reported").isNull();
+                }),
+                // started without its store, written to by the other meanwhile: what it loaded from the source is
+                // checked once it connects
+                new Scenario("start without the store, the history lost", StoreProfile.POSTGRESQL,
+                        Site.BEFORE_STORE_CALL, "-", false, Kind.WITHOUT_STORE, world -> {
+                    world.one.put("v2");
+                    world.advance(Duration.ofSeconds(2));
+                    world.reachable.set(true);
+                    world.advance(Duration.ofMinutes(1));
+                    assertThat(world.two.read(world)).as("the write made before the connect").isEqualTo("v2");
+                }));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("lostRowsAndHistories")
+    @Covers(operations = {Operation.ASYNC, Operation.HEARTBEAT, Operation.POLL, Operation.RENEWAL},
+            seams = Seam.STORE_STATE, faults = Fault.ROW_LOST)
+    @Covers(operations = {Operation.HEARTBEAT, Operation.RESUME, Operation.POLL, Operation.START_WITHOUT_STORE},
+            seams = Seam.FEED, faults = Fault.HISTORY_LOST)
+    void a_lost_row_or_history_in_the_background(Scenario scenario) {
+        PrintStream original = System.err;
+        System.setErr(new PrintStream(OutputStream.nullOutputStream(), false, StandardCharsets.UTF_8));
+        try (World world = new World(scenario)) {
+            world.warmUp();
+            scenario.activity().accept(world);
+            world.check(1);
+        } finally {
+            System.setErr(original);
+        }
+    }
+
     // A renewal meeting an Error (InternalRenewals#renew), before or after its call: tried again as after an
     // exception, so that the row a read renewed does not end at its earlier end, early (it ended there, the keys taken
     // lost). Never late either way: a copy is served until its row's confirmed end (InternalExpiry)
