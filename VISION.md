@@ -431,7 +431,31 @@ only, as they hit no call the others leave out); no violation. Six known gaps co
 of a write, an atomic method, an invalidation, an `invalidateAll`, a message applied and the pass after it; the read's
 was covered already): 116 left. The core logs every error it meets, with its stack: the scenarios drop the log, which
 in hundreds of thousands of runs took most of their time. The explorer, everything in every build, now takes about 40
-seconds. Next: the other cells of the `Error` (a hop, a message, Caffeine's callbacks), then the others of the list.
+seconds. The same day the other sites of the `Error`: the source Caffeine calls back for a load or a reload (the
+explorer's instances are loading caches since, with a source of the test's); a hop to the store executor failing with an
+`OutOfMemoryError` (no thread to be started), the fallback's thread of its own started or not; and the processing of a
+delivered message. For the last two the core's environment got two seams: `InternalEnvironment#runOnOwnThread`, so that
+the fallback of `InternalExecutors` runs as a task of the simulation, not a real thread, and `failurePoint`, a no-op in
+the real environment, called before each message of a batch and after the last; the simulation throws there where its
+choices say. New steps: a load (`get` with a mapping function), a bulk load, a refresh, a refill's `mark` and
+`invalidateAllBeforeMark`. A scenario per operation against every site it reaches (`a_scenario_meeting_an_error_at_every_call_of_a_site`,
+32 combinations, every run with at most three deviations in every build, seven seconds; six with the model checking),
+each checking that its errors hit the calls it claims: no violation, 17 more known gaps covered, 99 left. Two things
+the exploration showed. A refresh holds its key's reservation past the end of its future, until its release runs as a
+task of its own, so the invariant of no reservation between two points now holds for an instance with a refresh only
+where nothing is pending. And where neither the store executor nor a thread of its own takes the delivery's drain, what
+is queued waits for the next message, a heartbeat's at the latest (`InternalDelivery#schedule`, decided before): the
+rest after such a run is two heartbeat intervals and five seconds, not three seconds. **Open, for a decision:** a refresh's copy
+stays trusted below a version delivered and processed while the refresh holds the key's reservation: `apply` leaves a
+reserved key's copy to the release, which drops it by the raised minimum (so that an operation's own echo, often
+faster than its install, costs no drop and no extra removal event). For a put that window lies within the caller's
+call; a refresh holds it until its release task runs, with a slow loader as long as the load, and a read meanwhile
+serves the older copy although a newer write was processed. Shown with an `Error` at a store call and with a plain
+write failure (`WRITE_FAILS`, the explorer's refresh scenario with at most four deviations: instance 0's put failing,
+its refresh then writing the source's value, the other instance's write processed while the refresh is reserved); no
+violation without a fault within five deviations. So REFRESH at the store's calls with an `Error` stays a known gap
+until it is decided. Next: the `Error` cells left (an asynchronous cache; the background work: heartbeat, resume,
+renewal, poll, maintenance, the start without the store), then the others of the list.
 Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
 behind the cut-off, a gap) goes one path, `distrust(settle)`: the epoch moves at once, and once `settle` has passed a
