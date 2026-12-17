@@ -472,9 +472,7 @@ class InternalExplorationTest {
     // An Error at the other sites (the source, a hop to the store executor with or without a thread of its own, a
     // delivered message's processing), and at the store's calls of the operations the scenarios above leave out, in
     // every call of every run: each scenario with the sites it reaches, and the calls its errors must hit. Every run
-    // deviating from the default order at most three times, six with the model checking. Not yet: an Error at a store
-    // call of the refresh scenario, which shows a refresh's copy trusted below a version processed (VISION.md, step 9c,
-    // phase 3: open, as a plain write failure shows it too)
+    // deviating from the default order at most three times, six with the model checking
     static Stream<Arguments> errorsAtEverySite() {
         List<Step> invalidation = List.of(Step.put(0, "v1"), Step.read(1), Step.invalidate(1), Step.read(0));
         List<Step> load = List.of(Step.load(0), Step.load(1), Step.read(1));
@@ -505,6 +503,8 @@ class InternalExplorationTest {
                     "write from InternalDistributedCache#get via")));
             scenarios.add(Arguments.of("loadAll", loadAll, fault, List.of("read from InternalDistributedCache#getAll",
                     "write from InternalDistributedCache#getAll")));
+            scenarios.add(Arguments.of("refresh", refresh, fault, List.of("from InternalCore#outsideCaffeine via",
+                    "write from InternalDistributedCache#put")));
             scenarios.add(Arguments.of("refill", refill, fault,
                     List.of("time from InternalDistributedPolicy$StoreView#mark",
                             "writeControl from InternalDistributedPolicy$StoreView#invalidateAllBeforeMark")));
@@ -525,8 +525,8 @@ class InternalExplorationTest {
 
     @ParameterizedTest(name = "{0}, {2}")
     @MethodSource("errorsAtEverySite")
-    @Covers(operations = {Operation.LOAD, Operation.BULK_LOAD, Operation.REFILL}, seams = Seam.STORE_CALL,
-            faults = Fault.ERROR)
+    @Covers(operations = {Operation.LOAD, Operation.BULK_LOAD, Operation.REFRESH, Operation.REFILL},
+            seams = Seam.STORE_CALL, faults = Fault.ERROR)
     @Covers(operations = {Operation.LOAD, Operation.REFRESH}, seams = Seam.CAFFEINE_CALLBACK, faults = Fault.ERROR)
     @Covers(operations = {Operation.READ, Operation.LOAD, Operation.BULK_LOAD, Operation.REFRESH, Operation.WRITE,
             Operation.ATOMIC, Operation.INVALIDATE, Operation.INVALIDATE_ALL, Operation.REFILL}, seams = Seam.MESSAGE,
@@ -537,6 +537,26 @@ class InternalExplorationTest {
                                                              List<String> hits) {
         exploreErrors(steps, fault, ExhaustiveChoices.deviatingAtMost(Boolean.getBoolean("modelchecking") ? 6 : 3),
                 hits.toArray(String[]::new));
+    }
+
+    // A refresh's copy against a write elsewhere, delivered while the refresh runs (VISION.md, step 9c, phase 3: the
+    // open question of a refresh's reservation). Of a key held, the reload runs unreserved (InternalCore#startReload
+    // reserves only for its write), so a message meanwhile drops the old copy at once: no copy trusted below it in any
+    // order (3.5 million runs, 100 seconds: with the model checking)
+    @Test
+    @EnabledIfSystemProperty(named = "modelchecking", matches = "true")
+    void a_refresh_of_a_held_key_trusts_no_copy_below_a_write_processed_during_its_reload() {
+        explore(List.of(Step.put(0, "v1"), Step.refresh(), Step.put(1, "v2"), Step.read(0)), List.of(),
+                new ExhaustiveChoices());
+    }
+
+    // Of a key not held, the load is reserved from its start (InternalCore#startLoad) and released once the future
+    // Caffeine holds is complete, in the task completing it: a write elsewhere processed during the load leaves no
+    // loaded copy trusted below it in any order (a release as a task of its own left one, for as long as the store
+    // executor's queue took; 196,830 runs, five seconds)
+    @Test
+    void a_refresh_of_a_missing_key_trusts_no_copy_below_a_write_processed_during_its_load() {
+        explore(List.of(Step.refresh(), Step.put(1, "v2"), Step.read(0)), List.of(), new ExhaustiveChoices());
     }
 
     // the faults of the feed and the store: their recovery is work of its own, which the choices interleave too (in
@@ -837,7 +857,8 @@ class InternalExplorationTest {
                 Long delivered = announced.get(instance).get(core.hashOf(KEY));
                 if (trusted != null && delivered != null && !InternalVersion.atLeast(trusted, delivered)) {
                     violatedOnce("trusted below announced: instance " + instance + " trusts its copy at " + trusted
-                            + ", " + delivered + " was delivered to it");
+                            + ", " + delivered + " was delivered to it (keys reserved: " + core.reservedKeys()
+                            + ")");
                 }
             }
         }
