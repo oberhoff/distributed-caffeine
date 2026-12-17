@@ -461,8 +461,23 @@ an exemption into the explorer's invariant before the asynchronous caches are ex
 the thread completing the future, the load's last step on the store executor, and hops only where the future completed
 before the release was attached, under Caffeine's lock (`insideCaffeine`), as before. What is left is the few
 instructions between the completion and the release in that thread; every order of the scenario since: no violation.
-Next: the `Error` cells left (an asynchronous cache; the background work: heartbeat, resume,
-renewal, poll, maintenance, the start without the store), then the others of the list.
+The `Error` cells left, the same night: the background work and the asynchronous cache in
+`InternalBackgroundErrorTest`, as the background's calls come over minutes of simulated time, not within the explorer's
+few steps. Two instances on the in-memory store, the order of the tasks seeded; per scenario an `Error` at one call of
+a site by the work's code (`Errors#arm(site, within, nth)`: within names a method on the call's stack), the first call
+in the first run, the next in the next, until a run makes no more: the heartbeat's beat, its hop and its messages (with
+nothing written, every message is a beat), the maintenance's hop, a resume's `ChangeSubscription#resume` and hops
+(the feed's calls counted by `Errors#withFeedCalls`), a poll's hops and messages (a store without a feed), a renewal's
+touch and the hop of its call, the connect of a cache started without its store (the adapter's creating the store, and
+the hops), and an asynchronous cache's writes, loads, bulk loads and reads at every call of any caller (store calls,
+messages, its source, hops). After each: periodic work calls again, a resume or connect ends synchronized, a write
+reaches the other instance holding the key, no reservation is left, every future returned is complete; 28 scenarios,
+about 900 runs, nine seconds. One finding: a renewal's touch meeting an `Error` lost the keys taken for the call
+(`InternalRenewals#renew` caught exceptions only), so the rows a read had renewed ended at their earlier end, early;
+never late, as a copy is served until its row's confirmed end. Now an `Error` is handled as an exception, tried again,
+and passed on (`a_renewal_meeting_an_error_is_tried_again`). The asynchronous loads' hops cover LOAD and BULK_LOAD at a
+hop, as a synchronous load makes none of its own. Every `Error` cell covered: 81 gaps left.
+Next: the others of the list, by fault.
 Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
 behind the cut-off, a gap) goes one path, `distrust(settle)`: the epoch moves at once, and once `settle` has passed a
