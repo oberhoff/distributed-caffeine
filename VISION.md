@@ -497,6 +497,18 @@ back the fix weighed then, the highest version processed remembered per key for 
 trusted (a map entry per message and a check per install), or, free, the control row's alone (`controlVersion` kept
 already: a pass whose read shows an older control row waits and reads again). The test stays, asserting the bound
 until the maximum age, so that it tells when a fix makes it strict. 58 gaps left.
+Then a lost history and a lost row, the same day, no fix needed. In the explorer two more faults at every point
+(`a_scenario_meeting_a_lost_history_or_row_at_every_point`, six scenarios, three deviations): `HISTORY_LOST`, a gap
+reported with the messages not delivered lost while the store stays intact, which relaxes nothing, so the instance
+histories are not started anew at its gap as at a `GAP` (where a failover may have lost writes); `ROW_LOST`, the key's
+row evicted, a holder allowed to keep the value the store forgot at rest. The invariant of no copy trusted below a
+version delivered assumed a row's versions only grow, which a lost row breaks by definition (a write after it may apply
+below the lost version, a load's after an eviction did, at once): the versions up to the evicted row's bind no copy
+after it, those still in flight included. In the time-driven test (`a_lost_row_or_history_in_the_background`): the
+heartbeat's row evicted, a row evicted while reads renew it, a row evicted and written again on a polled store and
+through an asynchronous cache; a gap with a write's message lost, a feed resumed without what it missed, polls failing
+past the tombstones' retention while the key is removed (its delete seen by no poll), and a cache started without its
+store while the other wrote. Each then converged, synchronized, no reservation left. 39 gaps left.
 Next: the others of the list, by fault.
 Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
