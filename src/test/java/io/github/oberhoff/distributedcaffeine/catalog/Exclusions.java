@@ -16,6 +16,8 @@
 package io.github.oberhoff.distributedcaffeine.catalog;
 
 import java.util.Map;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Cells no test covers on purpose, each with its reason (a cell that cannot happen in the core, or one an adapter's
@@ -28,6 +30,17 @@ final class Exclusions {
     private Exclusions() {
     }
 
-    // none yet: every cell is covered, or a known gap (src/test/resources/catalog/known-gaps.txt)
-    static final Map<Cell, String> CELLS = Map.of();
+    // a message before its write is visible to a read on another connection: the adapters read the primary's latest
+    // committed state (VISION.md, area 2 of the assumption hunt), so it takes a store misconfigured against the
+    // README. Its effect measured (InternalMessageFaultTest: the holder stale at most until the maximum age) and kept
+    // for phase 4, whose conformance tests check each adapter on the real servers; decided with the user 2026-12-18
+    private static final String BEFORE_VISIBLE = "the adapters read the primary's latest committed state (VISION.md, "
+            + "area 2); checked per adapter in phase 4, the effect bounded by the maximum age meanwhile "
+            + "(InternalMessageFaultTest)";
+
+    static final Map<Cell, String> CELLS = Stream.of(Operation.READ, Operation.LOAD, Operation.BULK_LOAD,
+                    Operation.REFRESH, Operation.WRITE, Operation.ATOMIC, Operation.INVALIDATE, Operation.INVALIDATE_ALL,
+                    Operation.REFILL, Operation.ASYNC, Operation.APPLY_MESSAGE, Operation.HEARTBEAT, Operation.POLL)
+            .collect(Collectors.toUnmodifiableMap(operation -> new Cell(operation, Seam.MESSAGE,
+                    Fault.BEFORE_VISIBLE), operation -> BEFORE_VISIBLE));
 }

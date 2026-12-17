@@ -27,13 +27,16 @@ import java.util.ArrayDeque;
 import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
@@ -310,6 +313,38 @@ public final class InMemoryDatabase {
     }
 
     /**
+     * Loses one message silently, without a gap reported: the nth from now (from 1) of a key the filter takes, counted
+     * per subscription and, for the change scans (the polls), once per change, which no later scan reports then either.
+     *
+     * @param nth    which message, from 1; 0 for none
+     * @param hashes the keys' hashes whose messages count
+     */
+    public void dropNth(int nth, Predicate<String> hashes) {
+        faults.dropNth(nth, hashes);
+    }
+
+    /**
+     * Returns whether the message {@link #dropNth(int, Predicate)} chose was lost.
+     *
+     * @return whether it was
+     */
+    public boolean dropped() {
+        return faults.dropped();
+    }
+
+    /**
+     * Has the reads of every connection but the writer's see a write only the given time after it applied, its
+     * message delivered meanwhile: a message before its write is visible to a read on another connection (a read from
+     * a replica behind the primary, a change stream ahead of a read's snapshot). The scans (the polls) see the rows
+     * as they are; the conditional writes decide on them as they are, as a primary does.
+     *
+     * @param lag the lag, zero for none
+     */
+    public void setReadLag(Duration lag) {
+        faults.readLagNanos = lag.toNanos();
+    }
+
+    /**
      * Something told of every change of a row, as it is committed (the specification's truth, {@code spec.Truth}).
      */
     public interface CommitObserver {
@@ -477,6 +512,9 @@ public final class InMemoryDatabase {
     }
 
     // the monotonic time: the simulation's, or System.nanoTime
+    // the connection (InMemoryStore) making the current call: a read lag spares the writer's own reads
+    static final ThreadLocal<@Nullable Object> CONNECTION = new ThreadLocal<>();
+
     long nanoTime() {
         Simulation current = simulation;
         return current == null ? System.nanoTime() : current.nanoTime();
@@ -724,6 +762,32 @@ public final class InMemoryDatabase {
         volatile @Nullable Runnable beforeInvalidateAllApplies;
         volatile @Nullable Runnable betweenRows;
         volatile double dropProbability;
+        volatile long readLagNanos;
+        // dropNth: the countdown to the message lost, the keys whose messages count, those seen, and the one lost
+        private int dropCountdown;
+        private @Nullable Predicate<String> dropHashes;
+        private final Set<String> dropSeen = new HashSet<>();
+        private @Nullable String droppedMessage;
+
+        synchronized void dropNth(int nth, Predicate<String> hashes) {
+            dropCountdown = nth;
+            dropHashes = hashes;
+            dropSeen.clear();
+            droppedMessage = null;
+        }
+
+        synchronized boolean dropped() {
+            return droppedMessage != null;
+        }
+
+        // whether the message, named once per subscription or scan group, is the one lost
+        synchronized boolean takeDrop(String message, String hash) {
+            Predicate<String> counted = dropHashes;
+            if (counted != null && counted.test(hash) && dropSeen.add(message) && --dropCountdown == 0) {
+                droppedMessage = message;
+            }
+            return message.equals(droppedMessage);
+        }
 
         synchronized void failNextWritesPartly(int count) {
             this.partlyFailingWrites = count;

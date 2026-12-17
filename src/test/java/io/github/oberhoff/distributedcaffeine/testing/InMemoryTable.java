@@ -131,7 +131,8 @@ final class InMemoryTable {
     }
 
     // a row as it was before a change (null: missing), and when the change happened
-    private record Undo(long nanoTime, String hash, @Nullable StoredRow previous) {
+    // writer: the connection that made the change (InMemoryDatabase#connection), null for the store's own
+    private record Undo(long nanoTime, String hash, @Nullable StoredRow previous, @Nullable Object writer) {
     }
 
     // reads: every age of one read measured at the same instant; the rows at that instant too (one snapshot), or
@@ -285,7 +286,7 @@ final class InMemoryTable {
             checkRead();
             now = database.nowMicros();
             if (database.profile().snapshotReads()) {
-                hashes.forEach(hash -> reader.accept(hash, rows.get(hash), now));
+                hashes.forEach(hash -> reader.accept(hash, visible(hash), now));
                 return;
             }
         }
@@ -298,10 +299,36 @@ final class InMemoryTable {
             first = false;
             StoredRow row;
             synchronized (this) {
-                row = rows.get(hash);
+                row = visible(hash);
             }
             reader.accept(hash, row, now);
         }
+    }
+
+    // the row as the current connection's read sees it: as it is, or, under a read lag (InMemoryDatabase#setReadLag),
+    // without the changes of other connections younger than the lag, back to the reader's own latest change
+    // under the table's monitor
+    private @Nullable StoredRow visible(String hash) {
+        StoredRow row = rows.get(hash);
+        long lag = database.faults.readLagNanos;
+        if (lag <= 0) {
+            return row;
+        }
+        Object reader = InMemoryDatabase.CONNECTION.get();
+        long since = database.nanoTime() - lag;
+        for (Iterator<Undo> undos = journal.descendingIterator(); undos.hasNext(); ) {
+            Undo undo = undos.next();
+            if (undo.nanoTime < since) {
+                break;
+            }
+            if (undo.hash.equals(hash)) {
+                if (undo.writer != null && undo.writer.equals(reader)) {
+                    break;
+                }
+                row = undo.previous;
+            }
+        }
+        return row;
     }
 
     // writes
@@ -553,12 +580,15 @@ final class InMemoryTable {
         List<Change> changes = new ArrayList<>();
         lagged().forEach((hash, row) -> {
             // the control row whatever its times (ChangeScan)
-            if (now - row.announceMicros <= micros || hash.equals(Store.CONTROL_HASH)) {
-                changes.add(new Change(switch (row.state) {
-                    case VALUE -> Change.Kind.WRITTEN;
-                    case TOMBSTONE -> Change.Kind.INVALIDATED;
-                    case EXPIRED -> Change.Kind.EXPIRED;
-                }, hash, row.version));
+            Change.Kind kind = switch (row.state) {
+                case VALUE -> Change.Kind.WRITTEN;
+                case TOMBSTONE -> Change.Kind.INVALIDATED;
+                case EXPIRED -> Change.Kind.EXPIRED;
+            };
+            // a change lost (InMemoryDatabase#dropNth): by no scan of the group reported
+            if ((now - row.announceMicros <= micros || hash.equals(Store.CONTROL_HASH))
+                    && !database.faults.takeDrop("scan " + hash + "@" + row.version + " " + kind, hash)) {
+                changes.add(new Change(kind, hash, row.version));
             }
         });
         return changes;
@@ -704,7 +734,7 @@ final class InMemoryTable {
         committed(hash);
         remember(hash, previous);
         long now = database.nanoTime();
-        journal.addLast(new Undo(now, hash, previous));
+        journal.addLast(new Undo(now, hash, previous, InMemoryDatabase.CONNECTION.get()));
         while (!journal.isEmpty() && now - journal.peekFirst().nanoTime > JOURNAL_NANOS) {
             journal.pollFirst();
         }

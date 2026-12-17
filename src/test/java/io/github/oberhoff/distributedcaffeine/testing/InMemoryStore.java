@@ -35,6 +35,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
 
@@ -56,19 +57,19 @@ public final class InMemoryStore implements Store, ChangeFeed, ChangeScan {
     @Override
     public Map<String, Row> read(Collection<String> hashes, Duration maxAge) {
         checkOpen();
-        return table.read(requireNonNull(hashes), requireNonNull(maxAge));
+        return as(() -> table.read(requireNonNull(hashes), requireNonNull(maxAge)));
     }
 
     @Override
     public VersionsResult readVersions(Collection<String> hashes, Duration maxAge) {
         checkOpen();
-        return table.readVersions(requireNonNull(hashes), requireNonNull(maxAge));
+        return as(() -> table.readVersions(requireNonNull(hashes), requireNonNull(maxAge)));
     }
 
     @Override
     public ScanPage scan(@Nullable String after, int limit, Duration maxAge) {
         checkOpen();
-        return table.scan(after, limit, requireNonNull(maxAge));
+        return as(() -> table.scan(after, limit, requireNonNull(maxAge)));
     }
 
     @Override
@@ -80,30 +81,33 @@ public final class InMemoryStore implements Store, ChangeFeed, ChangeScan {
     @Override
     public int touch(Collection<Touch> touches) {
         checkOpen();
-        return table.touch(requireNonNull(touches));
+        return as(() -> table.touch(requireNonNull(touches)));
     }
 
     @Override
     public void announce(Collection<String> hashes) {
         checkOpen();
         List<String> rows = List.copyOf(requireNonNull(hashes));
-        table.database().write(table, rows, () -> {
+        as(() -> table.database().write(table, rows, () -> {
             table.announce(rows);
             return Boolean.TRUE;
-        });
+        }));
     }
 
     @Override
     public WriteResult write(Collection<Write> writes) {
         checkOpen();
-        if (requireNonNull(writes).stream().anyMatch(write -> !write.isAdvance())) {
-            table.database().beforeConditionalWrite();
-        }
-        // a write of the control row is the core's invalidateAll: its own fault window (setBeforeInvalidateAllApplies)
-        if (writes.stream().anyMatch(write -> Store.CONTROL_HASH.equals(write.hash()))) {
-            return table.database().invalidating(() -> table.write(writes));
-        }
-        return table.database().write(table, writes.stream().map(Write::hash).toList(), () -> table.write(writes));
+        return as(() -> {
+            if (requireNonNull(writes).stream().anyMatch(write -> !write.isAdvance())) {
+                table.database().beforeConditionalWrite();
+            }
+            // a write of the control row is the core's invalidateAll: its own fault window
+            // (setBeforeInvalidateAllApplies)
+            if (writes.stream().anyMatch(write -> Store.CONTROL_HASH.equals(write.hash()))) {
+                return table.database().invalidating(() -> table.write(writes));
+            }
+            return table.database().write(table, writes.stream().map(Write::hash).toList(), () -> table.write(writes));
+        });
     }
 
     @Override
@@ -116,28 +120,30 @@ public final class InMemoryStore implements Store, ChangeFeed, ChangeScan {
     @Override
     public WriteResult writeControl(Write control, Instant before) {
         checkOpen();
-        if (!Store.CONTROL_HASH.equals(control.hash()) || !control.isAdvance() || control.isTombstone()) {
-            throw new IllegalArgumentException("control must be an advancing value write of the control row");
-        }
-        return table.database().invalidating(() -> table.writeControl(control, requireNonNull(before)));
+        return as(() -> {
+            if (!Store.CONTROL_HASH.equals(control.hash()) || !control.isAdvance() || control.isTombstone()) {
+                throw new IllegalArgumentException("control must be an advancing value write of the control row");
+            }
+            return table.database().invalidating(() -> table.writeControl(control, requireNonNull(before)));
+        });
     }
 
     @Override
     public int expire(Duration maxAge, long version, int limit) {
         checkOpen();
-        return table.database().write(() -> table.expire(requireNonNull(maxAge), version, limit));
+        return as(() -> table.database().write(() -> table.expire(requireNonNull(maxAge), version, limit)));
     }
 
     @Override
     public int pruneToSize(long maxSize, Duration minAge, int limit) {
         checkOpen();
-        return table.pruneToSize(maxSize, requireNonNull(minAge), limit);
+        return as(() -> table.pruneToSize(maxSize, requireNonNull(minAge), limit));
     }
 
     @Override
     public int pruneTombstones(Duration retention, int limit) {
         checkOpen();
-        return table.pruneTombstones(requireNonNull(retention), limit);
+        return as(() -> table.pruneTombstones(requireNonNull(retention), limit));
     }
 
     @Override
@@ -175,6 +181,18 @@ public final class InMemoryStore implements Store, ChangeFeed, ChangeScan {
     }
 
     // every call of the store counted first (the specification's liveness: no loop without a pause at rest)
+    // the call as this connection's (InMemoryDatabase#connection)
+    private <T> T as(Supplier<T> call) {
+        ThreadLocal<@Nullable Object> connection = InMemoryDatabase.CONNECTION;
+        Object before = connection.get();
+        connection.set(this);
+        try {
+            return call.get();
+        } finally {
+            connection.set(before);
+        }
+    }
+
     private void checkOpen() {
         table.database().called();
         if (closed) {

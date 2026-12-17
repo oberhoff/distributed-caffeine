@@ -118,6 +118,10 @@ final class InMemoryDelivery implements ChangeSubscription {
             if (database.faults.dropProbability > 0 && database.nextDouble() < database.faults.dropProbability) {
                 continue; // lost silently (InMemoryDatabase#setDropProbability)
             }
+            if (database.faults.takeDrop(System.identityHashCode(this) + " " + message.hash() + "@"
+                    + message.version() + " " + message.kind(), message.hash())) {
+                continue; // lost silently (InMemoryDatabase#dropNth)
+            }
             queue.addLast(message);
             if (database.faults.duplicateProbability > 0
                     && database.nextDouble() < database.faults.duplicateProbability) {
