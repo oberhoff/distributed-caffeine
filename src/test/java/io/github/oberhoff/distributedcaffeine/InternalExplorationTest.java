@@ -40,6 +40,7 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.OutputStream;
@@ -53,8 +54,11 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.TreeSet;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
@@ -82,23 +86,38 @@ class InternalExplorationTest {
     // largest so far, an invalidateAll and a write elsewhere: 8,377,462 runs, 26 choices deep, two minutes)
     private static final long MOST_RUNS = 10_000_000;
     private static final String KEY = "k";
-    // the most tasks one source may hand over in the rest (three seconds): one per 30 ms on average. Measured
+    // the most tasks one source may hand over in a rest of three seconds: one per 30 ms on average. Measured
     // 2026-12-16 at most 6 (a resume after an interruption or an outage); a loop with a short pause makes thousands
     private static final long MOST_TASKS_PER_SOURCE_AT_REST = 100;
 
     private static final String TABLE = "cache";
+    // what the source returns for every key
+    private static final String SOURCE_VALUE = "s";
 
     // the faults a run may meet, one at most, at any point the choices take it: each with its injection and its end
     // before the checks at rest (VISION.md, "Fault catalog")
     enum Injected {
         WRITE_FAILS, WRITE_OF_UNKNOWN_OUTCOME, READ_FAILS, GAP, INTERRUPTION, STORE_DOWN,
-        // an Error (the heap full for a moment) in a call of the store, by either instance, in the foreground or the
-        // background: before the call reaches the store, or after it returned (a write applied). Not injected at a
-        // point between steps but chosen at every call of the store (StoreErrors), as one operation may call it twice
-        ERROR_BEFORE_STORE_CALL, ERROR_AFTER_STORE_CALL;
+        // an Error (the heap full for a moment) where an exception is expected, by either instance, in the foreground
+        // or the background: in a call of the store, before it reaches the store or after it returned (a write
+        // applied); in the source, called back by Caffeine for a load or a reload; in a hop to the store executor, no
+        // thread to be started (an OutOfMemoryError), a thread of its own started instead or not even that; while a
+        // delivered message is applied. Not injected at a point between steps but chosen at every such call (Errors),
+        // as one operation may make several
+        ERROR_BEFORE_STORE_CALL, ERROR_AFTER_STORE_CALL, ERROR_IN_SOURCE, ERROR_AT_HOP, ERROR_AT_HOP_NO_THREAD,
+        ERROR_IN_MESSAGE;
 
-        boolean atStoreCall() {
-            return this == ERROR_BEFORE_STORE_CALL || this == ERROR_AFTER_STORE_CALL;
+        // where it is chosen, or null for a fault injected between steps
+        Errors.@Nullable Site site() {
+            return switch (this) {
+                case ERROR_BEFORE_STORE_CALL -> Errors.Site.BEFORE_STORE_CALL;
+                case ERROR_AFTER_STORE_CALL -> Errors.Site.AFTER_STORE_CALL;
+                case ERROR_IN_SOURCE -> Errors.Site.SOURCE;
+                case ERROR_AT_HOP -> Errors.Site.HOP;
+                case ERROR_AT_HOP_NO_THREAD -> Errors.Site.HOP_NO_THREAD;
+                case ERROR_IN_MESSAGE -> Errors.Site.MESSAGE;
+                default -> null;
+            };
         }
 
         void inject(InMemoryDatabase database) {
@@ -109,8 +128,9 @@ class InternalExplorationTest {
                 case GAP -> database.gap();
                 case INTERRUPTION -> database.interruptSubscriptions();
                 case STORE_DOWN -> database.setDown(true);
-                case ERROR_BEFORE_STORE_CALL, ERROR_AFTER_STORE_CALL -> {
-                    // chosen at the store's calls
+                case ERROR_BEFORE_STORE_CALL, ERROR_AFTER_STORE_CALL, ERROR_IN_SOURCE, ERROR_AT_HOP,
+                        ERROR_AT_HOP_NO_THREAD, ERROR_IN_MESSAGE -> {
+                    // chosen at the calls (Errors)
                 }
             }
         }
@@ -124,31 +144,41 @@ class InternalExplorationTest {
                 }
                 case INTERRUPTION -> database.resumeSubscriptions(false);
                 case STORE_DOWN -> database.setDown(false);
-                case ERROR_BEFORE_STORE_CALL, ERROR_AFTER_STORE_CALL -> {
-                    // disarmed with the operations' end (StoreErrors)
+                case ERROR_BEFORE_STORE_CALL, ERROR_AFTER_STORE_CALL, ERROR_IN_SOURCE, ERROR_AT_HOP,
+                        ERROR_AT_HOP_NO_THREAD, ERROR_IN_MESSAGE -> {
+                    // disarmed with the operations' end (Errors)
                 }
             }
         }
     }
 
-    // an Error in one call of the store: while armed, every call of either instance's store (the feed's subscription
-    // and the store's closing excepted) is a choice, failing or not, until one fails; before it reaches the store or
-    // after it returned
-    static final class StoreErrors {
+    // An Error in one call at a site: while armed, every call there by either instance is a choice, failing or not,
+    // until one fails. The sites: a call of the store (the feed's subscription and the store's closing excepted),
+    // before it reaches the store or after it returned; the source, called back by Caffeine; a hop to the store
+    // executor (the fallback's thread of its own started, or not); the core's failure points while a delivered message
+    // is applied. The calls on the plain Caffeine the parity compares with are none of them
+    static final class Errors implements SimulatedEnvironment.Faults {
+
+        enum Site { BEFORE_STORE_CALL, AFTER_STORE_CALL, SOURCE, HOP, HOP_NO_THREAD, MESSAGE }
+
 
         private @Nullable Choices choices;
-        private @Nullable Boolean afterCall;
+        private @Nullable Site armed;
         private boolean thrown;
+        private boolean plain;
+        // the hop that failed with no thread to be started: its fallback's thread fails to start too
+        private boolean noThread;
         private final Set<String> hit = new TreeSet<>();
 
-        void arm(Choices choices, boolean after) {
+        void arm(Choices choices, Site site) {
             this.choices = choices;
-            this.afterCall = after;
+            this.armed = site;
             this.thrown = false;
+            this.noThread = false;
         }
 
         void disarm() {
-            afterCall = null;
+            armed = null;
         }
 
         // whether one was thrown in this run
@@ -156,9 +186,48 @@ class InternalExplorationTest {
             return thrown;
         }
 
-        // the calls the errors hit across the runs, named by the store's method and the core's method calling it
+        // the calls the errors hit across the runs, named by the site's call and the core's methods calling it
         Set<String> hit() {
             return hit;
+        }
+
+        // while the plain Caffeine of the parity is called: no error
+        void plain(boolean calling) {
+            plain = calling;
+        }
+
+        // the choice at a call of the site: throws where it fails
+        private void at(Site site, String call) {
+            if (site == armed && !plain && requireNonNull(choices).next(2) == 1) {
+                armed = null;
+                thrown = true;
+                noThread = site == Site.HOP_NO_THREAD;
+                hit.add(call + " from " + caller());
+                throw new SimulatedEnvironment.InjectedError(site + " " + call);
+            }
+        }
+
+        @Override
+        public void beforeHop() {
+            at(Site.HOP, "execute");
+            at(Site.HOP_NO_THREAD, "execute");
+        }
+
+        @Override
+        public boolean ownThreadStarts() {
+            boolean starts = !noThread;
+            noThread = false;
+            return starts;
+        }
+
+        @Override
+        public void at(String where) {
+            at(Site.MESSAGE, where);
+        }
+
+        // a call of the source of the loads and reloads, called back by Caffeine: an Error, or on to its value
+        void source() {
+            at(Site.SOURCE, "source");
         }
 
         Store wrap(Store store) {
@@ -166,15 +235,8 @@ class InternalExplorationTest {
                     new Class<?>[]{Store.class, ChangeFeed.class, ChangeScan.class}, (proxy, method, arguments) -> {
                         boolean storage = method.getDeclaringClass() == Store.class
                                 && !method.getName().equals("close") && !method.getName().equals("clockAllowance");
-                        Boolean after = (storage && afterCall != null && requireNonNull(choices).next(2) == 1)
-                                ? afterCall : null;
-                        if (after != null) {
-                            afterCall = null;
-                            thrown = true;
-                            hit.add(method.getName() + " from " + caller());
-                        }
-                        if (Boolean.FALSE.equals(after)) {
-                            throw new SimulatedEnvironment.InjectedError("before " + method.getName());
+                        if (storage) {
+                            at(Site.BEFORE_STORE_CALL, method.getName());
                         }
                         Object result;
                         try {
@@ -182,16 +244,15 @@ class InternalExplorationTest {
                         } catch (InvocationTargetException e) {
                             throw e.getCause();
                         }
-                        if (Boolean.TRUE.equals(after)) {
-                            throw new SimulatedEnvironment.InjectedError("after " + method.getName());
+                        if (storage) {
+                            at(Site.AFTER_STORE_CALL, method.getName());
                         }
                         return result;
                     });
         }
 
         // the core's methods on the stack past the store guard and the executors: the outermost (the API's call, or the
-        // background task)
-        // and the innermost (the step calling the store)
+        // background task) and the innermost (the step making the call)
         private static String caller() {
             List<String> core = StackWalker.getInstance().walk(frames -> frames
                     .filter(frame -> frame.getClassName().startsWith(InternalCore.class.getPackageName() + ".Internal")
@@ -221,7 +282,7 @@ class InternalExplorationTest {
     }
 
     // one operation of one instance, and what the specification checks right after it
-    private record Step(int instance, String name, BiConsumer<DistributedCache<String, String>, Run> run) {
+    record Step(int instance, String name, BiConsumer<DistributedLoadingCache<String, String>, Run> run) {
 
         static Step put(int instance, String value) {
             return new Step(instance, "put " + value, (cache, run) -> {
@@ -247,6 +308,66 @@ class InternalExplorationTest {
                     run.wrote(instance);
                 }
                 run.read(instance);
+            });
+        }
+
+        // a load through Caffeine's callback, the source's value where the key is missing everywhere
+        static Step load(int instance) {
+            return new Step(instance, "load", (cache, run) -> {
+                run.called(instance, true, plain -> plain.get(KEY, key -> {
+                    run.errors.source();
+                    return SOURCE_VALUE;
+                }));
+                run.read(instance);
+            });
+        }
+
+        // a bulk load of the key
+        static Step loadAll(int instance) {
+            return new Step(instance, "loadAll", (cache, run) -> {
+                run.called(instance, true, plain -> plain.getAll(List.of(KEY),
+                        keys -> {
+                            run.errors.source();
+                            return Map.of(KEY, SOURCE_VALUE);
+                        }));
+                run.read(instance);
+            });
+        }
+
+        // a refresh by the first instance's loader: its future not waited for, its work pending as any other (no parity:
+        // its result is a future, and a plain Caffeine's reload would run at once)
+        static Step refresh() {
+            return new Step(0, "refresh", (cache, run) -> {
+                try {
+                    run.refreshes.get(0).add(cache.refresh(KEY));
+                } catch (RuntimeException e) {
+                    // a failure, as any call may meet
+                }
+            });
+        }
+
+        // the mark of a refill by the first instance, kept for the invalidation by it
+        static Step mark() {
+            return new Step(0, "mark", (cache, run) -> {
+                try {
+                    run.mark = cache.distributedPolicy().store().mark();
+                } catch (RuntimeException e) {
+                    // the store not read: no mark, and no invalidation by it
+                }
+            });
+        }
+
+        // the end of the first instance's refill: every value written before its mark invalidated, those since kept
+        static Step invalidateAllBeforeMark() {
+            return new Step(0, "invalidateAllBeforeMark", (cache, run) -> {
+                DistributedPolicy.Mark mark = run.mark;
+                if (mark != null) {
+                    try {
+                        cache.distributedPolicy().store().invalidateAllBeforeMark(mark);
+                    } catch (RuntimeException e) {
+                        // a failure, as any call may meet
+                    }
+                }
             });
         }
 
@@ -348,6 +469,76 @@ class InternalExplorationTest {
                 "InternalDistributedCache#invalidateAll", "InternalCore#revalidateInBackground");
     }
 
+    // An Error at the other sites (the source, a hop to the store executor with or without a thread of its own, a
+    // delivered message's processing), and at the store's calls of the operations the scenarios above leave out, in
+    // every call of every run: each scenario with the sites it reaches, and the calls its errors must hit. Every run
+    // deviating from the default order at most three times, six with the model checking. Not yet: an Error at a store
+    // call of the refresh scenario, which shows a refresh's copy trusted below a version processed (VISION.md, step 9c,
+    // phase 3: open, as a plain write failure shows it too)
+    static Stream<Arguments> errorsAtEverySite() {
+        List<Step> invalidation = List.of(Step.put(0, "v1"), Step.read(1), Step.invalidate(1), Step.read(0));
+        List<Step> load = List.of(Step.load(0), Step.load(1), Step.read(1));
+        List<Step> loadAll = List.of(Step.loadAll(0), Step.loadAll(1));
+        List<Step> refresh = List.of(Step.put(0, "v1"), Step.refresh(), Step.put(1, "v2"), Step.read(0));
+        List<Step> refill = List.of(Step.put(0, "v1"), Step.read(1), Step.mark(), Step.invalidateAllBeforeMark(),
+                Step.read(1));
+        List<Step> putIfAbsent = List.of(Step.putIfAbsent(0, "v1"), Step.putIfAbsent(1, "v2"), Step.read(1));
+        List<Step> invalidateAll = List.of(Step.put(0, "v1"), Step.read(1), Step.invalidateAll(), Step.read(1));
+        String drain = "execute from InternalDelivery#onChanges";
+        String message = "applying a message from InternalDelivery#drain";
+        Stream.Builder<Arguments> scenarios = Stream.builder();
+        Map<String, List<Step>> named = new LinkedHashMap<>();
+        named.put("invalidation", invalidation);
+        named.put("load", load);
+        named.put("loadAll", loadAll);
+        named.put("refresh", refresh);
+        named.put("refill", refill);
+        named.put("putIfAbsent", putIfAbsent);
+        named.put("invalidateAll", invalidateAll);
+        named.forEach((name, steps) -> {
+            scenarios.add(Arguments.of(name, steps, Injected.ERROR_AT_HOP, List.of(drain)));
+            scenarios.add(Arguments.of(name, steps, Injected.ERROR_AT_HOP_NO_THREAD, List.of(drain)));
+            scenarios.add(Arguments.of(name, steps, Injected.ERROR_IN_MESSAGE, List.of(message)));
+        });
+        for (Injected fault : List.of(Injected.ERROR_BEFORE_STORE_CALL, Injected.ERROR_AFTER_STORE_CALL)) {
+            scenarios.add(Arguments.of("load", load, fault, List.of("read from InternalDistributedCache#get via",
+                    "write from InternalDistributedCache#get via")));
+            scenarios.add(Arguments.of("loadAll", loadAll, fault, List.of("read from InternalDistributedCache#getAll",
+                    "write from InternalDistributedCache#getAll")));
+            scenarios.add(Arguments.of("refill", refill, fault,
+                    List.of("time from InternalDistributedPolicy$StoreView#mark",
+                            "writeControl from InternalDistributedPolicy$StoreView#invalidateAllBeforeMark")));
+        }
+        scenarios.add(Arguments.of("load", load, Injected.ERROR_IN_SOURCE,
+                List.of("source from InternalDistributedCache#get via")));
+        scenarios.add(Arguments.of("loadAll", loadAll, Injected.ERROR_IN_SOURCE,
+                List.of("source from InternalDistributedCache#getAll")));
+        scenarios.add(Arguments.of("refresh", refresh, Injected.ERROR_IN_SOURCE,
+                List.of("source from InternalCore#on via InternalCore$Loader")));
+        scenarios.add(Arguments.of("refresh", refresh, Injected.ERROR_AT_HOP,
+                List.of("execute from InternalDistributedLoadingCache#refresh")));
+        scenarios.add(Arguments.of("refill", refill, Injected.ERROR_AT_HOP,
+                List.of("execute from InternalDistributedPolicy$StoreView#invalidateAllBeforeMark via "
+                        + "InternalCore#revalidateInBackground")));
+        return scenarios.build();
+    }
+
+    @ParameterizedTest(name = "{0}, {2}")
+    @MethodSource("errorsAtEverySite")
+    @Covers(operations = {Operation.LOAD, Operation.BULK_LOAD, Operation.REFILL}, seams = Seam.STORE_CALL,
+            faults = Fault.ERROR)
+    @Covers(operations = {Operation.LOAD, Operation.REFRESH}, seams = Seam.CAFFEINE_CALLBACK, faults = Fault.ERROR)
+    @Covers(operations = {Operation.READ, Operation.LOAD, Operation.BULK_LOAD, Operation.REFRESH, Operation.WRITE,
+            Operation.ATOMIC, Operation.INVALIDATE, Operation.INVALIDATE_ALL, Operation.REFILL}, seams = Seam.MESSAGE,
+            faults = Fault.ERROR)
+    @Covers(operations = {Operation.APPLY_MESSAGE, Operation.REFRESH, Operation.REVALIDATION},
+            seams = Seam.EXECUTOR_HOP, faults = Fault.ERROR)
+    void a_scenario_meeting_an_error_at_every_call_of_a_site(String name, List<Step> steps, Injected fault,
+                                                             List<String> hits) {
+        exploreErrors(steps, fault, ExhaustiveChoices.deviatingAtMost(Boolean.getBoolean("modelchecking") ? 6 : 3),
+                hits.toArray(String[]::new));
+    }
+
     // the faults of the feed and the store: their recovery is work of its own, which the choices interleave too (in
     // every order, a gap took more than two million runs even with a step less), so every run deviating from the
     // default order at most four times (about 15 seconds for the three), five with the model checking (70 seconds)
@@ -375,7 +566,7 @@ class InternalExplorationTest {
     // The calls hit are checked against the callers given (the API's methods, or the background work), which the
     // scenario's @Covers claims: a coverage claimed but not reached fails
     private static void exploreErrors(List<Step> steps, Injected fault, ExhaustiveChoices choices, String... callers) {
-        StoreErrors errors = new StoreErrors();
+        Errors errors = new Errors();
         PrintStream original = System.err;
         System.setErr(new PrintStream(OutputStream.nullOutputStream(), false, StandardCharsets.UTF_8));
         try {
@@ -399,11 +590,11 @@ class InternalExplorationTest {
 
     // with the given faults, each at every point of every order the choices take, one per run (and none)
     private static void explore(List<Step> steps, List<Injected> faults, ExhaustiveChoices choices) {
-        explore(steps, faults, choices, new StoreErrors());
+        explore(steps, faults, choices, new Errors());
     }
 
     private static void explore(List<Step> steps, List<Injected> faults, ExhaustiveChoices choices,
-                                StoreErrors errors) {
+                                Errors errors) {
         List<String> violations = new ArrayList<>();
         long started = System.nanoTime();
         long depth = 0;
@@ -428,25 +619,30 @@ class InternalExplorationTest {
         private final SimulatedEnvironment environment;
         private final InMemoryDatabase database;
         private final Truth truth = new Truth();
-        private final List<DistributedCache<String, String>> instances;
+        private final List<DistributedLoadingCache<String, String>> instances;
         private final List<InstanceHistory> histories = List.of(new InstanceHistory("instance 0"),
                 new InstanceHistory("instance 1"));
         private final List<String> violations = new ArrayList<>();
         private final List<Injected> faults;
-        private final StoreErrors errors;
+        private final Errors errors;
+        // per instance, its refreshes
+        private final List<List<CompletableFuture<?>>> refreshes = List.of(new ArrayList<>(), new ArrayList<>());
+        // the first instance's mark of its refill
+        private DistributedPolicy.@Nullable Mark mark;
         private @Nullable Injected fault;
         // per instance, the highest version delivered to it of each hash, and its removal events
         private final List<Map<String, Long>> announced = List.of(new HashMap<>(), new HashMap<>());
         private final List<List<String>> removals = List.of(new ArrayList<>(), new ArrayList<>());
 
-        Run(ExhaustiveChoices choices, List<Injected> faults, StoreErrors errors) {
+        Run(ExhaustiveChoices choices, List<Injected> faults, Errors errors) {
             this.choices = choices;
             this.faults = faults;
             this.errors = errors;
             errors.disarm();
-            faults.stream().filter(Injected::atStoreCall).findFirst()
-                    .ifPresent(injected -> errors.arm(choices, injected == Injected.ERROR_AFTER_STORE_CALL));
+            faults.stream().map(Injected::site).filter(Objects::nonNull).findFirst()
+                    .ifPresent(site -> errors.arm(choices, site));
             this.environment = SimulatedEnvironment.exploring(choices);
+            environment.inject(errors);
             this.database = new InMemoryDatabase(() -> environment.currentTimeMillis() * 1_000, 1, StoreProfile.REDIS);
             database.simulate(environment.forDatabase());
             database.observeCommits(truth);
@@ -469,13 +665,13 @@ class InternalExplorationTest {
                     }
                     for (int instance = 0; instance < 2; instance++) {
                         Deque<Step> queue = queues.get(instance);
-                        DistributedCache<String, String> cache = instances.get(instance);
+                        DistributedLoadingCache<String, String> cache = instances.get(instance);
                         if (!queue.isEmpty()) {
                             options.add(() -> queue.remove().run().accept(cache, this));
                         }
                     }
                     if (fault == null) {
-                        faults.stream().filter(injected -> !injected.atStoreCall())
+                        faults.stream().filter(injected -> injected.site() == null)
                                 .forEach(injected -> options.add(() -> {
                                     fault = injected;
                                     injected.inject(database);
@@ -490,7 +686,7 @@ class InternalExplorationTest {
                 }
                 removalCauses();
                 if (errors.thrown()) {
-                    fault = faults.stream().filter(Injected::atStoreCall).findFirst().orElseThrow();
+                    fault = faults.stream().filter(injected -> injected.site() != null).findFirst().orElseThrow();
                 }
                 errors.disarm();
                 if (fault != null) {
@@ -498,15 +694,20 @@ class InternalExplorationTest {
                 }
                 // the rest in one order: the races are the operations' and the fault's (VISION.md, step 9c, phase 3)
                 environment.countSources();
-                for (int rest = 0; rest < 30; rest++) {
+                // three seconds; where no thread could be started for the delivery's drain, what it queued waits for
+                // the next message, a heartbeat's at the latest (InternalDelivery#schedule): two heartbeat intervals
+                long restMillis = faults.contains(Injected.ERROR_AT_HOP_NO_THREAD)
+                        ? 2 * StoreConfigurer.DEFAULT_HEARTBEAT_INTERVAL.toMillis() + 5_000 : 3_000;
+                for (int rest = 0; rest < restMillis / 100; rest++) {
                     environment.settle(Duration.ofMillis(100));
                 }
                 // liveness per task source (part 5): no source handing over more than its rate allows, which names
                 // the loop; the explored part before is bounded by the choices' depth
+                long most = MOST_TASKS_PER_SOURCE_AT_REST * restMillis / 3_000;
                 environment.sources().forEach((source, count) -> {
-                    if (count > MOST_TASKS_PER_SOURCE_AT_REST) {
+                    if (count > most) {
                         violations.add("liveness: " + source + " handed over " + count + " tasks in the rest of "
-                                + "three seconds, more than " + MOST_TASKS_PER_SOURCE_AT_REST + ": a loop");
+                                + restMillis + " ms, more than " + most + ": a loop");
                     }
                 });
                 atRest();
@@ -526,7 +727,7 @@ class InternalExplorationTest {
         // checked against the store, which may hold another value) or of a key not held (read from the store)
         boolean called(int instance, boolean reads, Function<Cache<String, String>, @Nullable Object> call) {
             InternalCore<String, String> core = core(instance);
-            DistributedCache<String, String> cache = instances.get(instance);
+            DistributedLoadingCache<String, String> cache = instances.get(instance);
             boolean compared = !reads || core.trustedVersion(KEY) != null;
             Map<String, String> before = held(instance);
             List<String> plainRemovals = new ArrayList<>();
@@ -545,7 +746,14 @@ class InternalExplorationTest {
                 return false;
             }
             if (compared) {
-                String differs = Parity.result(call.apply(plain), result);
+                Object plainResult;
+                errors.plain(true);
+                try {
+                    plainResult = call.apply(plain);
+                } finally {
+                    errors.plain(false);
+                }
+                String differs = Parity.result(plainResult, result);
                 if (differs != null) {
                     violations.add("parity: instance " + instance + ", " + differs);
                 }
@@ -611,13 +819,14 @@ class InternalExplorationTest {
         }
 
         // the internal invariants at every scheduling point (VISION.md, "Specification", part 7): no key reserved
-        // between two points (every operation runs within one, so a reservation left is a leak), and no copy trusted
+        // between two points (every operation runs within one, so a reservation left is a leak; a refresh's runs on as
+        // tasks of their own, its release the last of them: checked where none is pending), and no copy trusted
         // below a version delivered to the instance and processed (a delivery is queued and processed by a task of its
         // own on the store executor: checked where nothing delivered is left to process)
         private void invariants() {
             for (int instance = 0; instance < 2; instance++) {
                 InternalCore<String, String> core = core(instance);
-                if (core.reservedKeys() != 0) {
+                if (core.reservedKeys() != 0 && (refreshes.get(instance).isEmpty() || !environment.hasPending())) {
                     violatedOnce("reservations: instance " + instance + " holds " + core.reservedKeys()
                             + " between two scheduling points");
                 }
@@ -656,7 +865,7 @@ class InternalExplorationTest {
             List<AtRest.Instance> resting = new ArrayList<>();
             for (int instance = 0; instance < 2; instance++) {
                 InternalCore<String, String> core = core(instance);
-                DistributedCache<String, String> cache = instances.get(instance);
+                DistributedLoadingCache<String, String> cache = instances.get(instance);
                 resting.add(new AtRest.Instance() {
                     @Override
                     public int reservedKeys() {
@@ -676,7 +885,7 @@ class InternalExplorationTest {
             }
             violations.addAll(AtRest.leaks(resting));
             Map<String, @Nullable String> stored = new HashMap<>();
-            try (DistributedCache<String, String> fresh = cache(database, environment, errors, new HashMap<>(),
+            try (DistributedLoadingCache<String, String> fresh = cache(database, environment, errors, new HashMap<>(),
                     new ArrayList<>())) {
                 stored.put(KEY, fresh.getIfPresent(KEY));
             }
@@ -684,14 +893,14 @@ class InternalExplorationTest {
         }
 
         private InternalCore<String, String> core(int instance) {
-            return ((InternalDistributedCache<String, String>) instances.get(instance)).core;
+            return ((InternalDistributedLoadingCache<String, String>) instances.get(instance)).core;
         }
     }
 
     // its store recording the highest version delivered of each hash
-    private static DistributedCache<String, String> cache(InMemoryDatabase database, SimulatedEnvironment environment,
-                                                          StoreErrors errors, Map<String, Long> announced,
-                                                          List<String> removals) {
+    private static DistributedLoadingCache<String, String> cache(InMemoryDatabase database,
+                                                                 SimulatedEnvironment environment, Errors errors,
+                                                                 Map<String, Long> announced, List<String> removals) {
         return DistributedCaffeine.<String, String>newBuilder(settings -> new InternalCoreTest.DelegatingStore(
                         errors.wrap(database.openStore(TABLE))) {
                     @Override
@@ -723,6 +932,9 @@ class InternalExplorationTest {
                 .withCaffeine(caffeine -> caffeine.executor(Runnable::run).ticker(environment::nanoTime).recordStats()
                         .removalListener((key, value, cause) -> removals.add(cause + " " + key + "=" + value)))
                 .withEnvironment(environment)
-                .build();
+                .build(key -> {
+                    errors.source();
+                    return SOURCE_VALUE;
+                });
     }
 }

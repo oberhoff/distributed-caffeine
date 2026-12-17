@@ -75,6 +75,8 @@ final class SimulatedEnvironment implements InternalEnvironment {
     // guarded by this, while counted (countingSources): per source, the tasks it handed over, a source named by the
     // code that scheduled them (the liveness per task source, VISION.md, step 9c, phase 3)
     private @Nullable Map<String, Long> sources;
+    // guarded by this: where a test injects errors
+    private Faults faults = Faults.NONE;
 
     SimulatedEnvironment(long seed) {
         this(Choices.seeded(seed));
@@ -105,14 +107,80 @@ final class SimulatedEnvironment implements InternalEnvironment {
      *
      * @param task the task
      */
-    @SuppressWarnings("FutureReturnValueIgnored") // a hop is never canceled
     synchronized void hop(Runnable task) {
+        faults.beforeHop();
+        pend(task);
+    }
+
+    @SuppressWarnings("FutureReturnValueIgnored") // a hop is never canceled
+    private synchronized void pend(Runnable task) {
         if (exploring) {
             counted();
             pending.add(task);
         } else {
             schedule(task, Duration.ofNanos(1));
         }
+    }
+
+    /**
+     * Where a test injects errors: before a hop to the store executor, at the start of a thread of its own, at the
+     * core's failure points. Each does nothing unless overridden.
+     */
+    interface Faults {
+
+        Faults NONE = new Faults() {
+        };
+
+        // before a task is handed to the store executor: may throw (an OutOfMemoryError: no thread could be started)
+        default void beforeHop() {
+        }
+
+        // whether a thread of its own can be started for a task the executor refused
+        default boolean ownThreadStarts() {
+            return true;
+        }
+
+        // at a failure point of the core (InternalEnvironment#failurePoint): may throw
+        default void at(String where) {
+        }
+    }
+
+    /**
+     * Sets where the test injects errors.
+     *
+     * @param faults the injections
+     */
+    synchronized void inject(Faults faults) {
+        this.faults = faults;
+    }
+
+    /**
+     * Runs a task on a thread of its own, as the store executor's fallback: one more task that may run at any later
+     * point, as a hop does.
+     *
+     * @param task the task
+     * @return whether no thread could be started, the task refused
+     */
+    @Override
+    public boolean refusedOnOwnThread(Runnable task) {
+        Faults injected;
+        synchronized (this) {
+            injected = faults;
+        }
+        if (!injected.ownThreadStarts()) {
+            return true;
+        }
+        pend(task);
+        return false;
+    }
+
+    @Override
+    public void failurePoint(String where) {
+        Faults injected;
+        synchronized (this) {
+            injected = faults;
+        }
+        injected.at(where);
     }
 
     @Override
@@ -205,7 +273,7 @@ final class SimulatedEnvironment implements InternalEnvironment {
             @Override
             public void runAfter(Runnable task, Duration delay) {
                 if (exploring) {
-                    hop(task);
+                    pend(task);
                 } else {
                     schedule(task, delay);
                 }
