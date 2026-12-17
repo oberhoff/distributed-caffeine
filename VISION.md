@@ -368,7 +368,7 @@ order needs discrete choices, all from one place. In steps, each proven on its o
    where measured necessary: runs whose choices commute (two instances' steps on different keys) explored once.
    The property test's quiet window runs once per run since 2026-12-15 (after every phase it doubled the
    deterministic runs and timed out CI): a loop starting in one phase and ending by itself before the run's end is
-   left to this check per task source, which is owed.
+   left to the explorer's check per task source (built 2026-12-16, below).
 4. **Scenarios from the catalog:** each known gap a scenario, or a reason why it is excluded; a cell the explorer has
    gone through exhaustively counts as covered (`@Covers` on the scenario).
 5. **The adapters' concurrent code** through deterministic fakes of their drivers: Redis's feed, MongoDB's watcher,
@@ -411,7 +411,15 @@ Caffeine holding what the instance held before it, and the result, the map, the 
 the same, except where the model forces a difference (a read of a copy not trusted, checked against the store, or of a
 key not held, read from it); and every removal event of a run, a message's or a check's included, is explicit or a
 replacement (no expiry or size reached in these scenarios). Every scenario holds it; a planted extra hit is reported at
-the read that counted it. Next: the liveness per task source; the scenarios from the catalog's known gaps. Decided the same day too: every move
+the read that counted it. Then the liveness per task source (part 5): in the rest, the simulation counts the tasks
+each source hands over, a source named by the method that scheduled it behind the scheduling glue
+(`SimulatedEnvironment#countSources`; a heartbeat is `InternalCore#scheduleHeartbeat`), and none may hand over more
+than 100 in the three seconds; measured at most 6 (a resume after an interruption or an outage). A planted heartbeat
+every millisecond is reported by name (12,022 tasks). The explored part before the rest needs no such check: a loop
+there grows the choices' depth without end, and the run never ends within the cap. Not reached by it: the periodic
+work of longer intervals (maintenance, the beats), which does not fall into three seconds; the property test's quiet
+window covers it at rest. The explorer, everything in every build, now takes about 31 seconds. Next: the scenarios from
+the catalog's known gaps. Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
 behind the cut-off, a gap) goes one path, `distrust(settle)`: the epoch moves at once, and once `settle` has passed a
 pass moves it again at its start, reads the control row and checks every copy. It replaces the allowance's own move,
