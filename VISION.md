@@ -477,6 +477,26 @@ about 900 runs, nine seconds. One finding: a renewal's touch meeting an `Error` 
 never late, as a copy is served until its row's confirmed end. Now an `Error` is handled as an exception, tried again,
 and passed on (`a_renewal_meeting_an_error_is_tried_again`). The asynchronous loads' hops cover LOAD and BULK_LOAD at a
 hop, as a synchronous load makes none of its own. Every `Error` cell covered: 81 gaps left.
+Then the messages' faults (2026-12-18, `InternalMessageFaultTest`), after each operation (a write, an atomic method,
+an invalidation, an `invalidateAll`, a refill, a load, a bulk load, a refresh, an asynchronous write, and a write on a
+polled store), the first instance making it on a key the second holds. Two hooks of the in-memory store for them:
+`dropNth` loses one message of the keys a filter takes, counted per subscription, and for the polls once per change,
+which no later scan reports either; `setReadLag` has every connection's reads but the writer's see a write only a
+while after it applied, its message delivered meanwhile (each store call marks its connection). Lost silently: in each
+run one message, the first in the first run, the next in the next, until none is left; the holder held the store's
+state once its copy's maximum age had passed, in every run (35 runs), and no reservation was left: 10 cells covered,
+no fix. Before visible, for lags of 200 ms, 2 s and 10 s and five seeds, the holder reading meanwhile: in every
+scenario it installs the row it reads, older than the message it processed, trusted, and serves it until the maximum
+age (the store holding `v2`, the holder `v1`). Decided with the user the same day: excluded rather than fixed
+(`catalog.Exclusions`, the first exclusions, 13 cells), as the adapters read the primary's latest committed state
+(area 2 of the assumption hunt: MongoDB pinned to the primary with majority reads, PostgreSQL checking for recovery on
+every operation, MariaDB/MySQL polls failing on a read-only server, Redis reading in scripts on the primary), so it
+takes a store misconfigured against the README. Open for phase 4: its conformance tests check each adapter on the real
+servers, a message received and its row read on another connection, failovers included; an adapter failing it brings
+back the fix weighed then, the highest version processed remembered per key for a few seconds and no read below it
+trusted (a map entry per message and a check per install), or, free, the control row's alone (`controlVersion` kept
+already: a pass whose read shows an older control row waits and reads again). The test stays, asserting the bound
+until the maximum age, so that it tells when a fix makes it strict. 58 gaps left.
 Next: the others of the list, by fault.
 Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
