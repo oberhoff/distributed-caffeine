@@ -418,8 +418,21 @@ than 100 in the three seconds; measured at most 6 (a resume after an interruptio
 every millisecond is reported by name (12,022 tasks). The explored part before the rest needs no such check: a loop
 there grows the choices' depth without end, and the run never ends within the cap. Not reached by it: the periodic
 work of longer intervals (maintenance, the beats), which does not fall into three seconds; the property test's quiet
-window covers it at rest. The explorer, everything in every build, now takes about 31 seconds. Next: the scenarios from
-the catalog's known gaps. Decided the same day too: every move
+window covers it at rest. Step 4 begun 2026-12-17 with the `Error` where an exception is expected, at the store's
+calls: every call of either instance's store, in the foreground or the background, is a choice (failing or not) until
+one fails, with an `Error` before it reaches the store or after it returned, a write applied; an `Error` ending a task
+of the simulation ends that task only, as on a thread of a pool. Every call, not the next one after a point between
+steps: one operation may call the store twice (`putIfAbsent` reads, then writes conditionally). Each scenario checks
+that its errors hit the calls its `@Covers` claims, named by the core's outermost method. An invalidation of a value
+written elsewhere 55,528 and 82,336 runs (before and after the call), two instances putting if absent 672 and 876, an
+`invalidateAll` of a value read elsewhere 2.6 and 3.0 million (five minutes, with `-Dmodelchecking=true`; in every
+build at most four deviations, 27,000 and 30,000 runs), two writers 143,000 and 206,000 (with the model checking
+only, as they hit no call the others leave out); no violation. Six known gaps covered (an `Error` at the store's call
+of a write, an atomic method, an invalidation, an `invalidateAll`, a message applied and the pass after it; the read's
+was covered already): 116 left. The core logs every error it meets, with its stack: the scenarios drop the log, which
+in hundreds of thousands of runs took most of their time. The explorer, everything in every build, now takes about 40
+seconds. Next: the other cells of the `Error` (a hop, a message, Caffeine's callbacks), then the others of the list.
+Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
 behind the cut-off, a gap) goes one path, `distrust(settle)`: the epoch moves at once, and once `settle` has passed a
 pass moves it again at its start, reads the control row and checks every copy. It replaces the allowance's own move,
