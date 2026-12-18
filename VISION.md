@@ -509,6 +509,16 @@ heartbeat's row evicted, a row evicted while reads renew it, a row evicted and w
 through an asynchronous cache; a gap with a write's message lost, a feed resumed without what it missed, polls failing
 past the tombstones' retention while the key is removed (its delete seen by no poll), and a cache started without its
 store while the other wrote. Each then converged, synchronized, no reservation left. 39 gaps left.
+Then a call or a hop slower than its window, the same day, no fix needed (`InternalSlowCallTest`, 117 sweeps). The
+time-driven harness slows the nth call of a work instead of failing it: a request or an answer arriving late, the
+simulated world running meanwhile (re-entered on its one thread, as other threads would), or a hop's task starting
+late, the world going on. Each by 3 s (past the polls' overlap), 25 s (past the heartbeat's silence and the operation
+timeout) and 6 minutes (past the tombstones' retention), in the background work and the asynchronous cache as for the
+errors, and in the operations of a holder while the other instance writes the key a second in: load, bulk load,
+refresh, an atomic decision, invalidate, refill, applying a message in the mode UPDATE (its population read), a
+revalidation after a gap. After each, at rest: every answer the store's value or none (nothing relaxed), then the
+checks after an error. Messages that no longer raise a reservation make six of the sweeps fail, a stale copy at rest,
+so the sweeps see what they are for. 19 gaps left.
 Next: the others of the list, by fault.
 Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
