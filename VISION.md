@@ -571,7 +571,29 @@ position on the new server, and the round reporting the gap sets the subscriptio
 ahead and takes none of its entries, which may be the old server's (the first fix compared before such an answer moved
 the position past the stream's again; seed 18930 found it). Both cases kept as tests of their own. The exploration
 finds the miss without the fix within 3,000 runs, with the failover's clock placed where IDs recur.
-Next: MongoDB's watcher and PostgreSQL's listener, each first behind an internal interface of its driver, as Redis's is.
+Then MongoDB's watcher (2026-12-18, `MongoWatcherExplorationTest`): first behind an internal interface of what it needs
+from the driver and from threads (`MongoStreams`: the majority time, opening a stream, the barrier's write, the
+watching loop, the wait of a cache joining; `MongoDriverStreams` on the client, as before), its loop's body one round
+(`MongoStreams.Round`), which the driver's thread runs, pausing where there is nothing to read. The fake holds the
+database's oplog, each event with its cluster time and resume token; a cursor returns its collections' events one at a
+time and moves its token past the others. Faults: the cursors broken, or silent (a network that stopped carrying,
+which only the core's heartbeat notices), the store down, the oplog truncated behind a cursor (error 286 on its next
+read and on a resume from a token behind it), a collection dropped; meanwhile inserts and updates of two collections
+and two discriminators, caches joining and leaving (the stream reopened from its token), the core's resumes. Checked
+as the Redis feed, and the store's cluster time at an event's before its message is handed on. 5,000 runs, six
+seconds; 100,000 of 200 steps with up to six faults passed once. Mutations caught: the cluster time advanced after
+the message (seed 0), a resume without the token telling the others of no gap (the fix of 2026-12-11; within 5,000
+runs once a truncation may cut every event not read yet). One finding, in both feeds, fixed: a resume of a
+subscription that suspects silence reopens, says the contract, though the stream seems alive, but both took a reopen
+since the subscription's last resume or join, for whatever reason (another cache's join, leave or resume), for one of
+the same silence, and did nothing: the writes after it stayed undelivered until the core's next resume. Found once
+the explorations' rest resumed each subscription once, as `resume()` returns once every later write is delivered,
+where they had resumed until a write came through. Now only a resume after a loss is deduplicated (whoever asks
+first); every resume suspecting silence reopens, from the token or on a new connection, losing nothing, a reopen per
+cache suspecting the same silence. The core served nothing stale meanwhile (it checks every read while it suspects
+silence); recovery took a heartbeat cycle longer. The subscriptions' generations and the watcher's counter went with
+the deduplication, the special case of 2026-10-31 (a cache joining) with them.
+Next: PostgreSQL's listener, first behind an internal interface of its driver.
 Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
 behind the cut-off, a gap) goes one path, `distrust(settle)`: the epoch moves at once, and once `settle` has passed a
