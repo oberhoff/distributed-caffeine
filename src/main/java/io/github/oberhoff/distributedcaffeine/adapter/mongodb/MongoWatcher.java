@@ -17,18 +17,11 @@ package io.github.oberhoff.distributedcaffeine.adapter.mongodb;
 
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
-import com.mongodb.ClientSessionOptions;
 import com.mongodb.MongoCommandException;
 import com.mongodb.MongoException;
 import com.mongodb.MongoServerException;
 import com.mongodb.ServerAddress;
-import com.mongodb.client.ChangeStreamIterable;
-import com.mongodb.client.ClientSession;
-import com.mongodb.client.MongoChangeStreamCursor;
 import com.mongodb.client.MongoClient;
-import com.mongodb.client.MongoDatabase;
-import com.mongodb.client.model.Filters;
-import com.mongodb.client.model.Updates;
 import com.mongodb.client.model.changestream.ChangeStreamDocument;
 import com.mongodb.client.model.changestream.OperationType;
 import io.github.oberhoff.distributedcaffeine.spi.Change;
@@ -90,20 +83,20 @@ final class MongoWatcher {
     // the library's one logger, as the core's: the message names the adapter (README, "Deployment")
     private static final Logger LOGGER = System.getLogger("io.github.oberhoff.distributedcaffeine");
     private static final String LISTENER_FAILED = ": A listener failed";
-    private static final long MAX_AWAIT_MILLIS = 100;
     // the flag of an update that wrote a value, in its changed fields (a name no document field has)
     private static final String VALUE_WRITTEN = "valueWritten";
     // every operation of the watcher answers within this (the client's own timeout aside): a getMore that waits
     // longer, on a network that silently stopped carrying or a server that does not answer, fails and the stream is
     // resumed or reopened, instead of blocking the watching thread for good while the caches believe they are
-    // synchronized (the getMores themselves wait at most MAX_AWAIT_MILLIS for events). Fixed, unlike a cache's
-    // operation timeout: no caller waits for the watcher, which is shared by caches with different timeouts, and its
-    // failures are recovered (or noticed by the heartbeat) by the library, so the right bound follows from the
-    // stream's own waits, not from anyone's latency budget
+    // synchronized (the getMores themselves wait at most MongoDriverStreams#MAX_AWAIT_MILLIS for events). Fixed,
+    // unlike a cache's operation timeout: no caller waits for the watcher, which is shared by caches with different
+    // timeouts, and its failures are recovered (or noticed by the heartbeat) by the library, so the right bound
+    // follows from the stream's own waits, not from anyone's latency budget
     static final long OPERATION_TIMEOUT_SECONDS = 10;
     private static final long JOIN_TIMEOUT_SECONDS = 10;
     private static final Set<Integer> HISTORY_LOST = Set.of(280, 286, 136);
-    private static final IdentityHashMap<MongoClient, Map<String, Watcher>> WATCHERS = new IdentityHashMap<>();
+    // by client (a test's stand-in for one too) and database
+    private static final IdentityHashMap<Object, Map<String, Watcher>> WATCHERS = new IdentityHashMap<>();
 
     // the clients being watched: none once every cache using them is closed (tests check it, a leak would show)
     static int watchedClients() {
@@ -119,20 +112,26 @@ final class MongoWatcher {
      * Subscribes a cache instance: returns once the change stream covers its collection, so every write committed
      * afterwards is delivered (contract point 4).
      */
-    @SuppressWarnings("java:S1181") // whatever fails, the registration is released before it is rethrown
     static ChangeSubscription subscribe(MongoClient client, MongoLocation location, ChangeListener listener,
                                         MongoClusterTime clusterTime) {
+        return subscribe(client, location, listener, clusterTime, new MongoDriverStreams(client, location));
+    }
+
+    // the same on the streams given: the driver's, or a test's; a watcher already there keeps its own
+    @SuppressWarnings("java:S1181") // whatever fails, the registration is released before it is rethrown
+    static ChangeSubscription subscribe(Object client, MongoLocation location, ChangeListener listener,
+                                        MongoClusterTime clusterTime, MongoStreams streams) {
         // a read, so outside the lock every cache of the JVM takes to subscribe and to leave
-        BsonTimestamp since = majorityTime(client, MongoSchema.database(client, location), location.collectionName);
+        BsonTimestamp since = streams.majorityTime(location.collectionName);
         Watcher watcher;
         Registration registration;
         synchronized (WATCHERS) {
             watcher = WATCHERS.computeIfAbsent(client, ignored -> new java.util.HashMap<>())
-                    .computeIfAbsent(location.databaseName, name -> new Watcher(client, location));
+                    .computeIfAbsent(location.databaseName, name -> new Watcher(client, streams, name));
             registration = watcher.register(location, listener, since, clusterTime);
         }
         try {
-            watcher.cover(location.collectionName, registration);
+            watcher.cover(location.collectionName);
         } catch (RuntimeException | Error e) {
             registration.close();
             throw e;
@@ -220,24 +219,6 @@ final class MongoWatcher {
         return covered;
     }
 
-    /**
-     * The time of the majority snapshot now: a majority read in a causally consistent session reports it as its
-     * operation time. Every write outside the snapshot has a later time, so a stream started at it delivers it,
-     * and every write inside is visible to the majority reads that follow. Not the latest applied time (a fresh
-     * stream's default start, and {@code hello}'s operation time): a write applied but not yet majority-committed
-     * would then be neither in the stream nor in the reads (measured on MongoDB 4.4 by the property test).
-     */
-    private static @Nullable BsonTimestamp majorityTime(MongoClient client, MongoDatabase database,
-                                                        String collection) {
-        try (ClientSession session = client.startSession(ClientSessionOptions.builder().causallyConsistent(true)
-                .build())) {
-            database.getCollection(collection, BsonDocument.class).find(session).limit(1).first();
-            return session.getOperationTime();
-        } catch (MongoException e) {
-            return null;
-        }
-    }
-
     // the fields an event carries: the whole document (insert, replace) or the updated ones
     private static @Nullable BsonDocument changedFields(ChangeStreamDocument<BsonDocument> event) {
         if (event.getFullDocument() != null) {
@@ -290,9 +271,7 @@ final class MongoWatcher {
         private final @Nullable BsonTimestamp since;
         // the store's, advanced by every event before its message is handed on
         private final MongoClusterTime clusterTime;
-        // guarded by the watcher (not expressible as @GuardedBy): the stream it was last delivered on, and whether it
-        // was told that delivery stopped
-        private long generation;
+        // guarded by the watcher (not expressible as @GuardedBy): whether it was told that delivery stopped
         private boolean lost;
         private volatile boolean closed;
 
@@ -324,8 +303,8 @@ final class MongoWatcher {
     // one change stream; the cursor belongs to the watching thread, joins hand it the collections to cover
     private static final class Watcher {
 
-        private final MongoClient client;
-        private final MongoDatabase database;
+        private final Object client;
+        private final MongoStreams streams;
         private final String databaseName;
         private final Map<String, List<Registration>> scopes = new ConcurrentHashMap<>();
         private final Map<String, CompletableFuture<@Nullable Void>> barriers = new ConcurrentHashMap<>();
@@ -335,25 +314,22 @@ final class MongoWatcher {
         @GuardedBy("this")
         private @Nullable CompletableFuture<@Nullable Void> widening;
         @GuardedBy("this")
-        private @Nullable MongoChangeStreamCursor<ChangeStreamDocument<BsonDocument>> cursor;
+        private MongoStreams.@Nullable Cursor cursor;
         @GuardedBy("this")
         private @Nullable BsonDocument resumeToken;
+        // whether the watching loop runs
         @GuardedBy("this")
-        private @Nullable Thread thread;
+        private boolean started;
         private volatile boolean closed;
         private volatile boolean historyLost;
         private volatile boolean interrupted;
         private volatile boolean lagging;
         private volatile boolean refuseFreshOpen;
-        // counts the streams opened, so that a loss is re-established once, whoever asks first
-        @GuardedBy("this")
-        private long generation;
 
-        Watcher(MongoClient client, MongoLocation location) {
+        Watcher(Object client, MongoStreams streams, String databaseName) {
             this.client = client;
-            this.databaseName = location.databaseName;
-            this.database = MongoSchema.database(client, location).withTimeout(OPERATION_TIMEOUT_SECONDS,
-                    TimeUnit.SECONDS);
+            this.streams = streams;
+            this.databaseName = databaseName;
         }
 
 
@@ -370,24 +346,20 @@ final class MongoWatcher {
         }
 
         // returns once the stream covers the collection: opened here for the first one, reopened by the watching
-        // thread from its resume token for a further one. The registration is delivered on the stream that covers
-        // it: taken before, its generation predated the stream opened for it, and its first resume suspecting the
-        // stream silent took that for a reopen by another cache and did nothing (found 2026-10-31)
-        void cover(String collection, Registration registration) {
+        // thread from its resume token for a further one
+        void cover(String collection) {
             CompletableFuture<@Nullable Void> covering;
             synchronized (this) {
                 wanted.add(collection);
-                if (thread == null) {
+                if (!started) {
                     try {
                         open(new LinkedHashSet<>(wanted), null);
                     } catch (MongoException e) {
                         throw new StoreException("Opening a change stream on " + databaseName + " failed: "
                                 + e.getMessage(), e, false);
                     }
-                    thread = new Thread(this::run, "distributed-caffeine-mongodb-" + databaseName);
-                    thread.setDaemon(true);
-                    thread.start();
-                    registration.generation = generation;
+                    started = true;
+                    streams.start("distributed-caffeine-mongodb-" + databaseName, this::guarded);
                     return;
                 }
                 if (cursor == null) {
@@ -395,7 +367,6 @@ final class MongoWatcher {
                     reopen();
                 }
                 if (covered.contains(collection)) {
-                    registration.generation = generation;
                     return;
                 }
                 if (widening == null) {
@@ -404,7 +375,7 @@ final class MongoWatcher {
                 covering = widening;
             }
             try {
-                covering.get(JOIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                streams.await(covering, JOIN_TIMEOUT_SECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new StoreException("Interrupted while the change stream on " + databaseName
@@ -412,9 +383,6 @@ final class MongoWatcher {
             } catch (ExecutionException | TimeoutException e) {
                 throw new StoreException("The change stream on " + databaseName + " did not take collection "
                         + collection + " in time", e, false);
-            }
-            synchronized (this) {
-                registration.generation = generation;
             }
         }
 
@@ -445,40 +413,34 @@ final class MongoWatcher {
                     BsonDocument.parse("{$project: {'fullDocument.value': 0, 'fullDocument.key': 0, "
                             + "'updateDescription.updatedFields.value': 0, "
                             + "'updateDescription.updatedFields.key': 0}}"));
-            ChangeStreamIterable<BsonDocument> stream = database.watch(stages, BsonDocument.class)
-                    .maxAwaitTime(MAX_AWAIT_MILLIS, TimeUnit.MILLISECONDS);
-            if (token != null) {
-                stream = stream.resumeAfter(token);
-            } else {
+            BsonTimestamp start = null;
+            if (token == null) {
                 if (refuseFreshOpen) {
                     refuseFreshOpen = false;
                     throw new MongoCommandException(new BsonDocument("code", new BsonInt32(286))
                             .append("errmsg", new BsonString("simulated: the history is lost")), new ServerAddress());
                 }
-                BsonTimestamp start = majorityTime(client, database, collections.iterator().next());
-                if (start != null) {
-                    stream = stream.startAtOperationTime(start);
-                }
+                start = streams.majorityTime(collections.iterator().next());
             }
-            MongoChangeStreamCursor<ChangeStreamDocument<BsonDocument>> opened = stream.cursor();
+            MongoStreams.Cursor opened = streams.open(stages, token, start);
             if (closed) {
                 closeQuietly(opened); // the last cache left meanwhile
                 return;
             }
             closeCursor();
             cursor = opened;
-            generation++;
             covered = Set.copyOf(collections);
-            BsonDocument position = opened.getResumeToken();
+            BsonDocument position = opened.resumeToken();
             if (position != null || token == null) {
                 resumeToken = position;
             }
         }
 
-        @SuppressWarnings({"java:S3776", "java:S135", "java:S1181"}) // each way out of a read is a case of its own
-        private void run() {
+        // a round of the watching loop (MongoStreams#start), whatever fails in it
+        @SuppressWarnings("java:S1181") // whatever fails, the caches are told before it is rethrown
+        private MongoStreams.Round guarded() {
             try {
-                watch();
+                return round();
             } catch (RuntimeException | Error e) {
                 // never expected: the caches are told that delivery stopped rather than left trusting a dead stream
                 LOGGER.log(Level.ERROR, name() + ": The change stream stopped", e);
@@ -487,65 +449,66 @@ final class MongoWatcher {
             }
         }
 
-        // the watching loop: each way out of a read is a case of its own, an error among them
-        @SuppressWarnings({"java:S3776", "java:S135", "java:S1181"})
-        private void watch() {
-            while (!closed) {
-                // the cursor being read, whose failure is the one to report
-                MongoChangeStreamCursor<ChangeStreamDocument<BsonDocument>> reading = null;
-                try {
-                    reopenIfAsked();
-                    if (historyLost) {
-                        historyLost = false;
-                        reopenFresh(new IllegalStateException("simulated: history lost"));
-                        continue;
-                    }
-                    if (interrupted) {
-                        interrupted = false;
-                        lose(currentCursor(), new IllegalStateException("simulated: connection lost"));
-                        continue;
-                    }
-                    // the stream's cursor, closed by whoever replaces or loses it
-                    MongoChangeStreamCursor<ChangeStreamDocument<BsonDocument>> current = currentCursor();
-                    if (lagging || current == null) {
-                        pause(); // lagging, or lost until a cache resumes the stream
-                        continue;
-                    }
-                    reading = current;
-                    ChangeStreamDocument<BsonDocument> event = current.tryNext();
-                    BsonDocument position = current.getResumeToken();
-                    if (position != null) {
-                        advanceResumeToken(current, position);
-                    }
-                    if (event != null) {
-                        OperationType type = event.getOperationType();
-                        if (type == null) {
-                            dispatchOrGap(event);
-                        } else {
-                            switch (type) {
-                                // every document of the collection is gone, which no message announces: a gap
-                                case DROP, RENAME -> collectionGone(event);
-                                case DROP_DATABASE -> {
-                                    // the invalidate event that ends the stream follows
-                                }
-                                // the stream ended and cannot be resumed; what was dropped is gone: a gap
-                                case INVALIDATE -> reopenFresh(new IllegalStateException("the database was dropped"));
-                                default -> dispatchOrGap(event);
+        // a round of the watching loop: each way out of a read is a case of its own, an error among them
+        @SuppressWarnings({"java:S3776", "java:S1181"})
+        private MongoStreams.Round round() {
+            if (closed) {
+                return MongoStreams.Round.STOP;
+            }
+            // the cursor being read, whose failure is the one to report
+            MongoStreams.Cursor reading = null;
+            try {
+                reopenIfAsked();
+                if (historyLost) {
+                    historyLost = false;
+                    reopenFresh(new IllegalStateException("simulated: history lost"));
+                    return MongoStreams.Round.READ;
+                }
+                if (interrupted) {
+                    interrupted = false;
+                    lose(currentCursor(), new IllegalStateException("simulated: connection lost"));
+                    return MongoStreams.Round.READ;
+                }
+                // the stream's cursor, closed by whoever replaces or loses it
+                MongoStreams.Cursor current = currentCursor();
+                if (lagging || current == null) {
+                    return MongoStreams.Round.IDLE; // lagging, or lost until a cache resumes the stream
+                }
+                reading = current;
+                ChangeStreamDocument<BsonDocument> event = current.tryNext();
+                BsonDocument position = current.resumeToken();
+                if (position != null) {
+                    advanceResumeToken(current, position);
+                }
+                if (event != null) {
+                    OperationType type = event.getOperationType();
+                    if (type == null) {
+                        dispatchOrGap(event);
+                    } else {
+                        switch (type) {
+                            // every document of the collection is gone, which no message announces: a gap
+                            case DROP, RENAME -> collectionGone(event);
+                            case DROP_DATABASE -> {
+                                // the invalidate event that ends the stream follows
                             }
+                            // the stream ended and cannot be resumed; what was dropped is gone: a gap
+                            case INVALIDATE -> reopenFresh(new IllegalStateException("the database was dropped"));
+                            default -> dispatchOrGap(event);
                         }
                     }
-                } catch (RuntimeException | Error e) {
-                    // an Error too (the heap full for a moment): the thread goes on, and the stream is resumed by the
-                    // caches as after any other failure, rather than read by nobody from then on
-                    if (closed) {
-                        return;
-                    }
-                    failed(reading, e);
                 }
+            } catch (RuntimeException | Error e) {
+                // an Error too (the heap full for a moment): the loop goes on, and the stream is resumed by the
+                // caches as after any other failure, rather than read by nobody from then on
+                if (closed) {
+                    return MongoStreams.Round.STOP;
+                }
+                failed(reading, e);
             }
+            return MongoStreams.Round.READ;
         }
 
-        private synchronized @Nullable MongoChangeStreamCursor<ChangeStreamDocument<BsonDocument>> currentCursor() {
+        private synchronized MongoStreams.@Nullable Cursor currentCursor() {
             return cursor;
         }
 
@@ -656,10 +619,10 @@ final class MongoWatcher {
         // just reopened and told every cache on it (found 2026-10-31). A failure outside a read (reopening for a join)
         // is the current cursor's
         // only the cursor that failed counts; the cursors are the watcher's, closed when replaced, not here
-        @SuppressWarnings({"ReferenceEquality", "resource"})
-        private void failed(@Nullable MongoChangeStreamCursor<ChangeStreamDocument<BsonDocument>> reading,
+        @SuppressWarnings("ReferenceEquality")
+        private void failed(MongoStreams.@Nullable Cursor reading,
                             Throwable failure) {
-            MongoChangeStreamCursor<ChangeStreamDocument<BsonDocument>> failedCursor = reading != null ? reading
+            MongoStreams.Cursor failedCursor = reading != null ? reading
                     : currentCursor();
             if (failedCursor != null && failedCursor != currentCursor()) {
                 return; // replaced meanwhile: the next round reads the new one
@@ -673,7 +636,7 @@ final class MongoWatcher {
 
         // the stream lost: every cache is told, and resumes it when it can
         @SuppressWarnings("ReferenceEquality") // only the cursor that failed is the current one
-        private void lose(@Nullable MongoChangeStreamCursor<ChangeStreamDocument<BsonDocument>> failedCursor,
+        private void lose(MongoStreams.@Nullable Cursor failedCursor,
                           Throwable failure) {
             List<Registration> told = new ArrayList<>();
             synchronized (this) {
@@ -700,10 +663,8 @@ final class MongoWatcher {
                     resumeToken = null;
                     open(new LinkedHashSet<>(wanted), null);
                     joined(null);
-                    long opened = generation;
                     forEachRegistration(registration -> {
                         if (!registration.lost) {
-                            registration.generation = opened;
                             told.add(registration);
                         }
                     });
@@ -716,17 +677,21 @@ final class MongoWatcher {
             told.forEach(registration -> notify(registration.listener::onGap));
         }
 
-        // reopens the stream for a registration (VISION.md, "Supervision"): if another one did since this one lost
-        // it, nothing is left to do; otherwise from the token (so that the others on it miss nothing), also if the
-        // stream seems alive (suspected silent). Only a registration not told of a loss can suspect the stream: for
-        // one told, a stream there now is a newer one. The core counts every resume as a gap
+        // reopens the stream for a registration (VISION.md, "Supervision"), from the token, so that the others on it
+        // miss nothing: once for a loss, whoever asks first (for a registration told of one, a stream there now is a
+        // newer one), and always for a registration that suspects the stream silent, though it seems alive. Taken
+        // for a reopen of the same silence, a reopen since the registration's last resume or join, for whatever
+        // reason (another cache's join or leave, its resume), left the first resume after a silence doing nothing,
+        // and the writes after it undelivered (found 2026-12-18 by MongoWatcherExplorationTest; a cache joining had
+        // shown it before, 2026-10-31). Caches suspecting the same silence reopen once each, from the token. The core
+        // counts every resume as a gap
         void resume(Registration registration) {
             List<Registration> missing = new ArrayList<>();
             synchronized (this) {
                 if (closed) {
                     return;
                 }
-                if (cursor == null || (!registration.lost && generation == registration.generation)) {
+                if (cursor == null || !registration.lost) {
                     if (cursor != null) {
                         LOGGER.log(Level.WARNING, "{0}: The change stream is suspected silent; reopening", name());
                     }
@@ -740,7 +705,6 @@ final class MongoWatcher {
                         });
                     }
                 }
-                registration.generation = generation;
                 registration.lost = false;
             }
             missing.forEach(other -> notify(other.listener::onGap));
@@ -807,8 +771,7 @@ final class MongoWatcher {
             CompletableFuture<@Nullable Void> arrived = new CompletableFuture<>();
             barriers.put(token, arrived);
             try {
-                database.getCollection(location.collectionName).updateOne(
-                        Filters.eq("_id", MongoLocation.MARKER_ID), Updates.set("barrier", token));
+                streams.mark(location.collectionName, token);
                 arrived.get(5, TimeUnit.SECONDS);
                 return true;
             } catch (InterruptedException e) {
@@ -834,7 +797,7 @@ final class MongoWatcher {
         }
 
         void unregister(Registration registration) {
-            MongoChangeStreamCursor<ChangeStreamDocument<BsonDocument>> last = null;
+            MongoStreams.Cursor last = null;
             synchronized (WATCHERS) {
                 synchronized (this) {
                     List<Registration> registrations = scopes.get(registration.scope);
@@ -869,7 +832,7 @@ final class MongoWatcher {
         // the watching thread's position, read by a reopen on another thread; a cursor replaced meanwhile moves it no
         // more
         @SuppressWarnings("ReferenceEquality") // only the current cursor's position counts
-        private synchronized void advanceResumeToken(MongoChangeStreamCursor<?> current, BsonDocument position) {
+        private synchronized void advanceResumeToken(MongoStreams.Cursor current, BsonDocument position) {
             if (cursor == current) {
                 resumeToken = position;
             }
@@ -881,22 +844,13 @@ final class MongoWatcher {
             cursor = null;
         }
 
-        private static void closeQuietly(@Nullable MongoChangeStreamCursor<?> cursor) {
+        private static void closeQuietly(MongoStreams.@Nullable Cursor cursor) {
             if (cursor != null) {
                 try {
                     cursor.close();
                 } catch (RuntimeException ignored) {
                     // closing a broken cursor
                 }
-            }
-        }
-
-        // a moment's wait of the watching thread, while there is nothing to read
-        private static void pause() {
-            try {
-                Thread.sleep(10);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
             }
         }
     }
