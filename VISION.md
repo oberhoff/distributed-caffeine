@@ -623,7 +623,65 @@ escaped the answer's handler, which nobody waits for, and the reader never read 
 silent until a heartbeat resumed it. Now a closed one is told nothing, and every call into a listener on the reader's
 thread is guarded, the losses included. Both had passed the explorations before, the rest's resumes healing them; the
 Redis exploration's listener records what it finds broken, as the others' do, instead of throwing into the feed.
-Next: the polling.
+Then the polling (2026-12-18, `InternalPollingExplorationTest`): no driver to put behind an interface, as it is the
+core's (`InternalPollingStore`) over the `ChangeScan` of any store, run on the simulated environment, whose clock a
+store call moves on (the polls due meanwhile running, its commit not visible to them yet). The fake table keeps per row
+its state, version, write time and announcement time by the store's clock; a write commits as its call ends, so one
+slower than the overlap commits after every window that could report it unless announced; one of unknown outcome
+fails at its timeout or earlier and commits or not within twice the timeout; writes advance (a row's version only
+grows); the control row is backdated and reported by every scan; tombstones and expired rows are pruned past the
+grace plus the overlap. Three caches on one table poll as one group, the group's scan one statement as the JDBC
+store's; a cache without a subscription stands for one whose polls stopped (lost), which still writes and expires.
+Faults: the store down (past the grace too), a failover losing the latest commits, each store's first scan on the new
+server failing for it, whoever makes it. Checked by the contract of the change feed, the control row's version
+delivered last not delivered again (the fix of 2026-12-14). 30,000 runs, fourteen seconds; 100,000 of 200 steps with
+up to six faults passed once. Mutations caught: no announcement of a slow write (seed 4) or of one of unknown outcome
+(seed 195), no overlap in the window (seed 23), no gap after failed polls (seed 13), no announcement of a slow expiry
+(seed 14), the control row forgotten (the fix of 2026-12-14, seed 25). One survives: no loss past the grace, as a gap
+makes the core check what it holds alike, which the contract cannot tell apart. Three findings, fixed, all in the
+announcements of `InternalPollingStore`, none in a dialect (MySQL and MariaDB differ in nothing the polling sees):
+- an expiry run of unknown outcome announced the rows expired within twice the timeout plus the overlap, counted back
+  from when the announcement ran, twice the timeout after the call failed: with a timeout longer than about half the
+  overlap, the window no longer reached the rows' write time, and rows expired late were reported by no poll and no
+  announcement, the other caches holding them until their own expiry. Now the window counts from the call's start,
+  whenever the announcement runs; a slow expiry's alike;
+- the announcements' delay was jittered as maintenance is, up to a fifth shorter: an announcement could run before a
+  write of unknown outcome that failed early (a connection reset while it commits) had landed. Now not jittered;
+- a store may fail a scan to tell of another server, once, whoever scans: the expiry announcement's scan, the only
+  scan outside the polls, swallowed that failure, so the store's own subscriptions went on without a gap after a
+  failover (holding writes it lost), and the announcement was lost too. Now such a failure counts as a failed poll of
+  the store's subscriptions, and an announcement that fails is tried once more at once.
+Step 5 is done: every adapter's concurrent code and the polling explored, seven findings fixed.
+
+**Phase 4, the work list** (kept since 2026-12-18): what phase 3 left to the real servers, each a conformance test per
+adapter, failovers included where they apply; a behavior a server does not show changes the model (the fake or the
+catalog's fault) and its exploration runs again, and a check that fails brings back the fix weighed for it.
+1. *The cells excluded:* a message before its write is visible to a read on another connection (`catalog.Exclusions`,
+   13 cells, decided 2026-12-18): on every adapter, a message received and its row read at once on another
+   connection, during a failover too. Decided with the user 2026-12-18: the rule of gap triage holds, phase 4
+   decides. An adapter showing it brings back the fix weighed then (the highest version processed remembered per key
+   for a few seconds; the control row's alone, free, covers `invalidateAll` only), and the cells become covered,
+   strict; none showing it keeps them excluded, the reason then checked on every adapter. Until fixed they are
+   bounded, not strict: the holder stale at most until the maximum age (`InternalMessageFaultTest`), which a store
+   misconfigured against the README still gets.
+2. *The core explorer's faults:* every `Fault` of the catalog as each store produces it, at the seams it names (a
+   reopen refused right after a truncation, a history lost, a row lost, a message lost silently).
+3. *What the Redis feed's fake assumes:* a blocking read answers with entries or ends by its block time; a read across
+   hash slots is refused; a failover loses the stream's tail, its connections broken or kept on the replica
+   (Redisson's default); the new server's clock where it was or back where the lost tail began, so that IDs recur;
+   a connection that goes silent without an error.
+4. *What MongoDB's watcher's fake assumes:* a cursor returns its collections' events in cluster-time order, its resume
+   token moving past the others' events; a truncated oplog fails the next read and a resume from a token behind it
+   (error 286); a collection dropped; a cursor silent without an error; the majority time not behind an event read.
+5. *What PostgreSQL's listener's fake assumes:* notifications in commit order, to the connections listening since
+   before the notification was queued; a connection listening while a notifying transaction commits misses it (up to
+   PostgreSQL 12, at least); a backend terminated sends an ErrorResponse; notifications that arrive while connecting
+   are pgjdbc's early ones; a connection silent without an error.
+6. *What the polling's fake assumes (MariaDB, MySQL):* a write is visible to scans once its call ends and not before,
+   on the primary with no lag beyond that (the one mutation the exploration missed, an expiry window without the
+   overlap, needs such a lag); a write of unknown outcome commits, if at all, within twice the timeout of its start,
+   and its failure may come before its timeout; a failover loses the latest commits, and each store's first scan on
+   the new server fails (`server_id`), the group's scan included; every scan reports the control row.
 Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
 behind the cut-off, a gap) goes one path, `distrust(settle)`: the epoch moves at once, and once `settle` has passed a
@@ -819,6 +877,8 @@ not slow, and the Redis Cluster watch item on Valkey 7.2; the one on d79349d (20
 
 | Since 2026-11-17 | Seen | Last | Kind | Status |
 |---|---|---|---|---|
+| MySQL 26 latest (Connector/J), local, `an_instance_whose_connections_went_silent_is_calm_once_it_is_back`: the silenced instance still DEGRADED after a minute (its silence found once, one interruption) | 1 | 12-18 | ? | watch: 5 of 5 reruns green; the polling's fixes of 12-18 can only mark a subscription failed until its next successful poll, so a lasting DEGRADED needs polls failing, as on pooled connections still silenced |
+| Tier 2, local, `InternalRefillTest.another_instance_keeps_its_rewritten_copies_hot_and_drops_the_hidden_ones[1]` (INVALIDATE): "old" read where "new" was expected | 1 | 12-18 | ? | watch: 8 of 8 reruns green; possibly a race in the core, to be explained before the gate |
 | MySQL 26.7.0 (Connector/J), "Applying changes failed": `A lookup key holds no user key` in the user's expiry | 1 | 12-13 | product | fixed 12-14: with `UPDATE`, a message replaces a held copy under its hash alone, and Caffeine's `replace` hands the user's `Expiry` and `Weigher` that key, not the entry's; every such message became a gap (all copies checked, no wrong value). The user's key now comes from the held value (`InternalKey#userKey`); `InternalDistributionTest.with_population_a_users_expiry_and_weigher…` |
 | MySQL 8 latest (Connector/J), `CaffeineParity` "sync INVALIDATE VARIABLE", seed 7: `b` lost after `invalidateAll()`, a revalidation and `refresh(b)` | 1 | 12-14 | product? | fixed 12-14, most likely the cause: a write slower than the poll overlap was rewritten at a version above the copy its writer held, and the rewrite's message dropped that copy (`INVALIDATE`) or read it again (`UPDATE`, an extra `REPLACED`); a write now reports its own rewrite's version (`InternalPollingStore`, "The overlap"). One write stalling past 2 s is enough, the store otherwise not slow (the job took 13 min, as the green one the day before); the log does not show the write's time, so the cause is inferred: not reproduced in 10 runs of the method, the drop shown by `InternalPollingTest#a_writer_keeps_its_own_copy…`, failing before the fix in both modes |
 | MySQL 26.7.0 (Connector/J), `CaffeineParity` (seeds 2, 5, 6; a key lost after `merge` and `computeIfAbsent`, an extra `REPLACED`), with Core tests timing out on a slow store | 1 | 12-13 | product? | fixed 12-14 (see the MySQL 8 row above: the writer's own copy dropped after a write slower than the overlap, here on a slow store; the extra `REPLACED` its `UPDATE` form); before: watch, in a job whose store was slow (size refreshes timing out at 10 s, a value expiring early in the Core tests). Two local failures on JDK 17 came from the Mac sleeping on battery (Docker's clock jumping ahead, rows looking expired), not evidence; awake, the topology's parity passed 5 of 5 runs (12-14). Candidate mechanism, not shown to be this one: a write and its catch-up rewrite both slower than the poll overlap, so that no poll finds the change and another instance keeps its copy: shown in memory with a 10 ms overlap and fixed 12-14 (a late rewrite repeated up to three times, `InternalPollingTest#a_write_and_its_rewrite_both_committing_late…`). The experiment also showed the in-memory store's commit delay letting a later write of a row apply first, which on the MariaDB/MySQL profile brought removed keys back; a delayed commit now holds its rows as a statement holds its row locks (`InMemoryDatabaseFaultsTest#a_delayed_write_holds_its_row…`). With both, the experiment (parity, overlap 10 ms, 30 % of commits up to 30 ms late) shows no wrong result on the proposing profile and two on the MariaDB/MySQL one, open: a `refreshAll` after `invalidateAll` and `invalidate` returning nothing instead of the loaded value, and a copy on the other instance left stale after a `merge`; read so far: a rewrite gives a row a new version, which operations conditioned on the old one take for another writer's change (only with writes slower than the overlap) |
