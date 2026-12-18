@@ -1,0 +1,705 @@
+/*
+ * Copyright © 2023-2026 Dr. Andreas Oberhoff (All rights reserved)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.github.oberhoff.distributedcaffeine.adapter.redis;
+
+import io.github.oberhoff.distributedcaffeine.spi.Change;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
+import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import org.jspecify.annotations.Nullable;
+import org.junit.jupiter.api.Test;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * The Redis change feed's concurrent code (RedisFeed) run on one thread against a fake of its driver, every step chosen
+ * by a seeded random (VISION.md, phase 3, step 5): each seed one run, replayed by its seed. The fake holds each
+ * keyspace's stream with its counter and the server's identity; a read waits until the run answers it (the entries
+ * after its positions, or none as a block time ending), fails it (the connection lost), or the server refuses it (a
+ * read across hash slots, as a managed service sharding behind one endpoint); the answers are handled by the feed's
+ * tasks, which the run starts one at a time. Faults: a read failing, the store down for a while (its commands and reads
+ * failing), and a failover losing the streams' tails onto another server, its clock behind or not, the connection
+ * broken or kept (Redisson's default, Lettuce healing it), the change of server told or hidden (as behind a proxy).
+ * Meanwhile writes to two keyspaces sharing one reader, subscriptions opened and closed, and the core's part: the
+ * heartbeat's check after each beat, a resume after a loss, and a resume of a subscription that seems silent.
+ * <p>
+ * Checked by the contract of the change feed (ChangeListener, ChangeSubscription): per key no version older than one
+ * delivered since the subscription's last marker (a gap, a loss, a resume, after which the core checks what it holds),
+ * nothing delivered that was never written or after closing; at rest every entry still in the stream delivered or
+ * followed by a marker, every entry delivered and then lost in a failover followed by one, and a write after the core's
+ * resumes delivered to every subscription; once every subscription is closed, no reader, connection or session left.
+ *
+ * @author Andreas Oberhoff
+ */
+class RedisFeedExplorationTest {
+
+    private static final int SEEDS = 10_000;
+    private static final int STEPS = 120;
+    private static final int MOST_FAULTS = 4;
+    private static final int MOST_SUBSCRIPTIONS = 3;
+    private static final List<String> KEYSPACES = List.of("a", "b");
+    private static final List<String> HASHES = List.of("h1", "h2");
+
+    @Test
+    void every_change_reaches_every_subscription_or_a_marker_follows_it() {
+        for (long seed = 0; seed < SEEDS; seed++) {
+            Run run = new Run(seed);
+            try {
+                run.explore();
+                run.rest();
+                run.closeAll();
+            } catch (AssertionError | RuntimeException e) {
+                throw new AssertionError("seed " + seed + ", the last steps:\n" + String.join("\n", run.trace), e);
+            }
+        }
+    }
+
+    // the case the exploration found first (seed 65, before the fake broke a connection for good): a subscription has
+    // read the stream's last entry when a failover loses it onto a server whose clock stands where the lost entry's
+    // time was, the connection kept on the replica (Redisson's default); the heartbeat's check tells of the other
+    // server, and the next write gets the lost entry's very ID and number. Read after the old position, it is passed
+    // over, and the one after it follows its number: missed without a gap, unless the position is set back first
+    @Test
+    void a_write_at_the_id_of_an_entry_lost_in_a_failover_reaches_a_subscription_that_read_the_lost_one() {
+        Run run = new Run(0);
+        run.fake.refusingCrossSlot = false;
+        run.steady = true;
+        Subscriber subscriber = new Subscriber(run, 0, "a");
+        subscriber.subscribedAt = ++run.tick;
+        subscriber.subscription = run.stores.get("a").subscribe(subscriber);
+        subscriber.open = true;
+        run.subscribers.add(subscriber);
+        run.write("a", "h1");
+        Stored lost = run.write("a", "h2");
+        run.drain();
+        assertThat(subscriber.delivered).contains(lost.serial());
+
+        long at = ++run.tick;
+        run.fake.failover(1, 0, true).forEach(stored -> run.lostAt.put(stored.serial(), at));
+        subscriber.checkSubscription();
+        run.drain();
+        Stored again = run.write("a", "h1");
+        assertThat(again.id()).as("the lost entry's ID again").isEqualTo(lost.id());
+        assertThat(again.number()).as("and its number").isEqualTo(lost.number());
+        run.write("a", "h2");
+        run.drain();
+
+        assertThat(subscriber.delivered.contains(again.serial()) || subscriber.markedAfter(run.writtenAt.get(
+                again.serial()))).as("the write at the lost entry's ID delivered, or a marker after it").isTrue();
+    }
+
+    // the same with the lost entries already read, their answer handled only after the check (seed 18930, against the
+    // first fix, which compared the positions before that answer moved the position past the stream's again): the
+    // answer is the old server's, and taken it would pass over the later writes at the lost entries' IDs
+    @Test
+    void entries_read_before_a_failover_that_lost_them_do_not_hide_the_writes_at_their_ids() {
+        Run run = new Run(0);
+        run.fake.refusingCrossSlot = false;
+        run.steady = true;
+        Subscriber subscriber = new Subscriber(run, 0, "a");
+        subscriber.subscribedAt = ++run.tick;
+        subscriber.subscription = run.stores.get("a").subscribe(subscriber);
+        subscriber.open = true;
+        run.subscribers.add(subscriber);
+        run.write("a", "h1");
+        run.drain();
+        Stored lost = run.write("a", "h2");
+        run.write("a", "h1");
+        RedisFeedExplorationTest.Fake.Read read = run.fake.pending.remove(0);
+        read.future().complete(run.fake.after(read.afterIds()));
+        assertThat(run.fake.tasks).as("the answer not handled yet").isNotEmpty();
+
+        long at = ++run.tick;
+        run.fake.failover(2, 0, true).forEach(stored -> run.lostAt.put(stored.serial(), at));
+        subscriber.checkSubscription();
+        run.drain();
+        Stored again = run.write("a", "h1");
+        assertThat(again.id()).as("the first lost entry's ID again").isEqualTo(lost.id());
+        run.write("a", "h2");
+        run.drain();
+
+        assertThat(subscriber.delivered.contains(again.serial()) || subscriber.markedAfter(run.writtenAt.get(
+                again.serial()))).as("the write at the lost entry's ID delivered, or a marker after it").isTrue();
+    }
+
+    // an entry of a stream: its stream, ID, number, key and version (the entry's serial, unique across the run)
+    private record Stored(String stream, String id, long number, String hash, long serial) {
+    }
+
+    private static final class Run {
+
+        final Random random;
+        final Deque<String> trace = new ArrayDeque<>();
+        final Fake fake = new Fake();
+        final List<Subscriber> subscribers = new ArrayList<>();
+        final Map<String, RedisStore> stores = new LinkedHashMap<>();
+        // every entry ever written, by serial, with the tick it was written at
+        final Map<Long, Stored> written = new HashMap<>();
+        final Map<Long, Long> writtenAt = new HashMap<>();
+        // the entries a failover lost, by serial, with the failover's tick
+        final Map<Long, Long> lostAt = new HashMap<>();
+        // orders every write and every listener's event
+        long tick;
+        long serial;
+        int faults;
+        // whether the server's clock stands still between writes, so that a test can place them
+        boolean steady;
+        // the readers of other drivers, of tests before
+        final int readersBefore = RedisFeed.openReaders();
+
+        Run(long seed) {
+            random = new Random(seed);
+            fake.refusingCrossSlot = random.nextInt(4) == 0;
+            for (String keyspace : KEYSPACES) {
+                RedisKeys keys = new RedisKeys(keyspace, "d");
+                stores.put(keyspace, new RedisStore(fake.driver, fake.driver.open(Duration.ofSeconds(1)), keys,
+                        "Redis"));
+                fake.streams.put(keys.stream(), new ArrayList<>());
+            }
+        }
+
+        void step(String what) {
+            trace.addLast(what);
+            if (trace.size() > 60) {
+                trace.removeFirst();
+            }
+        }
+
+        void explore() {
+            subscribe();
+            for (int step = 0; step < STEPS; step++) {
+                List<Runnable> enabled = new ArrayList<>();
+                enabled.add(this::write);
+                enabled.add(this::write);
+                if (!fake.tasks.isEmpty()) {
+                    enabled.add(this::runTask);
+                    enabled.add(this::runTask);
+                }
+                if (!fake.pending.isEmpty()) {
+                    enabled.add(this::answer);
+                    enabled.add(this::answer);
+                }
+                if (!open().isEmpty()) {
+                    enabled.add(this::check);
+                    enabled.add(this::resume);
+                    enabled.add(this::close);
+                }
+                if (open().size() < MOST_SUBSCRIPTIONS) {
+                    enabled.add(this::subscribe);
+                }
+                if (faults < MOST_FAULTS && random.nextInt(6) == 0) {
+                    enabled.add(this::fault);
+                }
+                enabled.get(random.nextInt(enabled.size())).run();
+            }
+        }
+
+        List<Subscriber> open() {
+            return subscribers.stream().filter(subscriber -> subscriber.open).toList();
+        }
+
+        void write() {
+            String keyspace = KEYSPACES.get(random.nextInt(KEYSPACES.size()));
+            write(keyspace, HASHES.get(random.nextInt(HASHES.size())));
+        }
+
+        Stored write(String keyspace, String hash) {
+            Stored stored = fake.append(new RedisKeys(keyspace, "d"), hash, ++serial, steady ? 0 : random.nextInt(3));
+            written.put(stored.serial(), stored);
+            writtenAt.put(stored.serial(), ++tick);
+            step("write " + keyspace + " " + stored);
+            return stored;
+        }
+
+        void runTask() {
+            step("task");
+            fake.tasks.removeFirst().run();
+        }
+
+        // a read answered: with the entries after its positions, or none (its block time ended); a read on a store
+        // down fails, as its connection does
+        void answer() {
+            Fake.Read read = fake.pending.remove(random.nextInt(fake.pending.size()));
+            if (fake.down) {
+                step("read failing, the store down");
+                read.fail("the store down");
+            } else {
+                Map<String, List<RedisStreamReader.Entry>> entries = fake.after(read.afterIds());
+                step("read answered " + entries.keySet());
+                read.future().complete(entries);
+            }
+        }
+
+        void check() {
+            Subscriber subscriber = pick(open());
+            step("check " + subscriber.index);
+            subscriber.checkSubscription();
+        }
+
+        // the core's resume: after a loss, or of a subscription that seems silent
+        void resume() {
+            Subscriber subscriber = pick(open());
+            step("resume " + subscriber.index + (subscriber.lost ? " (lost)" : " (silent)"));
+            resume(subscriber);
+        }
+
+        void resume(Subscriber subscriber) {
+            try {
+                subscriber.resumeSubscription();
+                subscriber.lost = false;
+                subscriber.marker(++tick);
+            } catch (StoreException e) {
+                // the core tries again later
+                step("resume failed: " + e.getMessage());
+            }
+        }
+
+        void close() {
+            Subscriber subscriber = pick(open());
+            step("close " + subscriber.index);
+            subscriber.open = false;
+            subscriber.closeSubscription();
+        }
+
+        void subscribe() {
+            String keyspace = KEYSPACES.get(random.nextInt(KEYSPACES.size()));
+            Subscriber subscriber = new Subscriber(this, subscribers.size(), keyspace);
+            step("subscribe " + subscriber.index + " to " + keyspace);
+            try {
+                subscriber.subscribedAt = ++tick;
+                subscriber.subscription = stores.get(keyspace).subscribe(subscriber);
+                subscriber.open = true;
+                subscribers.add(subscriber);
+            } catch (StoreException e) {
+                step("subscribe failed: " + e.getMessage());
+            }
+        }
+
+        void fault() {
+            faults++;
+            switch (random.nextInt(3)) {
+                case 0 -> {
+                    if (fake.pending.isEmpty()) {
+                        return;
+                    }
+                    step("read failing");
+                    fake.pending.remove(random.nextInt(fake.pending.size())).fail("the connection lost");
+                }
+                case 1 -> {
+                    fake.down = !fake.down;
+                    step(fake.down ? "the store down" : "the store back");
+                }
+                default -> {
+                    int lose = 1 + random.nextInt(3);
+                    // the new server's clock where it was, or back where the lost tail began (behind by about the
+                    // replication's lag), so that later entries may get the lost ones' IDs
+                    long behind = random.nextBoolean() ? -1 : random.nextInt(3);
+                    boolean kept = random.nextBoolean();
+                    long at = ++tick;
+                    List<Stored> lost = fake.failover(lose, behind, kept);
+                    lost.forEach(stored -> lostAt.put(stored.serial(), at));
+                    step("failover losing " + lost + ", the clock behind " + behind + (kept ? ", kept" : ", broken"));
+                }
+            }
+        }
+
+        <T> T pick(List<T> options) {
+            return options.get(random.nextInt(options.size()));
+        }
+
+        // the faults over: the core's heartbeat checks, resumes what is lost, and resumes what seems silent until a
+        // write after its resumes reaches every subscription
+        void rest() {
+            step("rest");
+            fake.down = false;
+            open().forEach(Subscriber::checkSubscription);
+            drain();
+            for (int round = 0; round < 3; round++) {
+                Map<String, Stored> beats = new HashMap<>();
+                KEYSPACES.forEach(keyspace -> beats.put(keyspace, write(keyspace, "beat")));
+                drain();
+                List<Subscriber> silent = open().stream().filter(subscriber -> subscriber.lost
+                        || !subscriber.delivered.contains(beats.get(subscriber.keyspace).serial())).toList();
+                if (silent.isEmpty()) {
+                    break;
+                }
+                silent.forEach(this::resume);
+                drain();
+            }
+            Map<String, Stored> last = new HashMap<>();
+            KEYSPACES.forEach(keyspace -> last.put(keyspace, write(keyspace, "last")));
+            drain();
+            for (Subscriber subscriber : open()) {
+                assertThat(subscriber.lost).as("subscription %d lost at rest", subscriber.index).isFalse();
+                assertThat(subscriber.delivered).as("subscription %d: the write after the resumes",
+                        subscriber.index).contains(last.get(subscriber.keyspace).serial());
+            }
+            for (Subscriber subscriber : open()) {
+                String stream = new RedisKeys(subscriber.keyspace, "d").stream();
+                for (Stored stored : fake.streams.get(stream)) {
+                    long at = writtenAt.get(stored.serial());
+                    if (at > subscriber.subscribedAt) {
+                        assertThat(subscriber.delivered.contains(stored.serial()) || subscriber.markedAfter(at))
+                                .as("subscription %d: %s in the stream, delivered or followed by a marker",
+                                        subscriber.index, stored).isTrue();
+                    }
+                }
+                for (long delivered : subscriber.delivered) {
+                    Long lost = lostAt.get(delivered);
+                    if (lost != null) {
+                        assertThat(subscriber.markedAfter(lost)).as("subscription %d: %s delivered, lost in a "
+                                + "failover, followed by a marker", subscriber.index, written.get(delivered)).isTrue();
+                    }
+                }
+            }
+        }
+
+        // runs the tasks and answers the reads with entries; reads waiting for none answered a few times (block times
+        // ending), so that every round's work is done
+        void drain() {
+            int empty = 0;
+            for (int steps = 0; steps < 10_000; steps++) {
+                if (!fake.tasks.isEmpty()) {
+                    fake.tasks.removeFirst().run();
+                    continue;
+                }
+                Fake.Read ready = fake.pending.stream().filter(read -> !fake.after(read.afterIds()).isEmpty())
+                        .findFirst().orElse(null);
+                if (ready != null) {
+                    fake.pending.remove(ready);
+                    ready.future().complete(fake.after(ready.afterIds()));
+                    continue;
+                }
+                if (fake.pending.isEmpty() || empty++ >= 3) {
+                    return;
+                }
+                Fake.Read waiting = fake.pending.remove(0);
+                waiting.future().complete(Map.of());
+            }
+            throw new AssertionError("the feed never came to rest");
+        }
+
+        void closeAll() {
+            open().forEach(subscriber -> {
+                subscriber.open = false;
+                subscriber.closeSubscription();
+            });
+            while (!fake.tasks.isEmpty()) {
+                fake.tasks.removeFirst().run();
+            }
+            assertThat(RedisFeed.openReaders()).as("readers left").isEqualTo(readersBefore);
+            assertThat(RedisFeed.isSplit(fake.driver)).as("the driver remembered as split").isFalse();
+            assertThat(fake.openConnections).as("connections left open").isZero();
+            assertThat(fake.openSessions).as("sessions left open, the stores' own two").isEqualTo(KEYSPACES.size());
+        }
+    }
+
+    // a subscription and what its listener was told
+    private static final class Subscriber implements ChangeListener {
+
+        final Run run;
+        final int index;
+        final String keyspace;
+        @Nullable ChangeSubscription subscription;
+
+        void checkSubscription() {
+            if (subscription == null) {
+                throw new IllegalStateException("not subscribed");
+            }
+            subscription.check();
+        }
+
+        void resumeSubscription() {
+            if (subscription == null) {
+                throw new IllegalStateException("not subscribed");
+            }
+            subscription.resume();
+        }
+
+        void closeSubscription() {
+            if (subscription == null) {
+                throw new IllegalStateException("not subscribed");
+            }
+            subscription.close();
+        }
+        boolean open;
+        boolean lost;
+        long subscribedAt;
+        final Set<Long> delivered = new HashSet<>();
+        final List<Long> markers = new ArrayList<>();
+        // per key the newest version delivered since the last marker
+        final Map<String, Long> newest = new HashMap<>();
+
+        Subscriber(Run run, int index, String keyspace) {
+            this.run = run;
+            this.index = index;
+            this.keyspace = keyspace;
+        }
+
+        void marker(long at) {
+            markers.add(at);
+            newest.clear();
+        }
+
+        boolean markedAfter(long at) {
+            return markers.stream().anyMatch(marker -> marker > at);
+        }
+
+        @Override
+        public void onChanges(List<Change> changes) {
+            assertThat(open).as("subscription %d delivered to after closing", index).isTrue();
+            assertThat(changes).isNotEmpty();
+            for (Change change : changes) {
+                Stored stored = run.written.get(change.version());
+                assertThat(stored).as("subscription %d: %s written", index, change).isNotNull();
+                assertThat(stored.hash()).isEqualTo(change.hash());
+                assertThat(stored.stream()).as("of its stream").isEqualTo(new RedisKeys(keyspace, "d").stream());
+                Long before = newest.get(change.hash());
+                assertThat(before == null || before <= change.version()).as("subscription %d: %s after %s, no "
+                        + "marker between", index, change, before).isTrue();
+                newest.put(change.hash(), change.version());
+                delivered.add(change.version());
+            }
+            run.step("  delivered to " + index + ": " + changes.stream().map(Change::version).toList());
+        }
+
+        @Override
+        public void onGap() {
+            assertThat(open).as("subscription %d told of a gap after closing", index).isTrue();
+            run.step("  gap to " + index);
+            marker(++run.tick);
+        }
+
+        @Override
+        public void onLost(Throwable cause) {
+            assertThat(open).as("subscription %d told of a loss after closing", index).isTrue();
+            run.step("  lost to " + index);
+            lost = true;
+            marker(++run.tick);
+        }
+    }
+
+    // the driver, its sessions and connections, and the server they reach
+    private static final class Fake {
+
+        final Map<String, List<Stored>> streams = new HashMap<>();
+        final Map<String, Long> counters = new HashMap<>();
+        final List<Read> pending = new ArrayList<>();
+        final Deque<Runnable> tasks = new ArrayDeque<>();
+        final Driver driver = new Driver();
+        long clockMillis = 1_000;
+        int server = 1;
+        boolean down;
+        boolean refusingCrossSlot;
+        int openSessions;
+        int openConnections;
+        int connectionsOpened;
+        final List<Connection> connections = new ArrayList<>();
+
+        // a read waiting for its answer
+        // the connection by its number, which tells it apart
+        record Read(int connection, Map<String, String> afterIds,
+                    CompletableFuture<Map<String, List<RedisStreamReader.Entry>>> future) {
+
+            void fail(String why) {
+                future.completeExceptionally(new RedisCommandException(RedisCommandException.Kind.UNAVAILABLE,
+                        "XREAD failed: " + why, new IllegalStateException(why)));
+            }
+        }
+
+        // an entry added as XADD with an ID of the server's time adds it, numbered by the stream's counter; the
+        // server's clock moved on by the given milliseconds first
+        Stored append(RedisKeys keys, String hash, long serial, long millis) {
+            clockMillis += millis;
+            List<Stored> stream = streams.get(keys.stream());
+            long[] last = stream.isEmpty() ? new long[]{0, 0} : parts(stream.get(stream.size() - 1).id());
+            long time = Math.max(clockMillis, last[0]);
+            long sequence = time == last[0] ? last[1] + 1 : 0;
+            long number = counters.merge(keys.sequence(), 1L, Long::sum);
+            Stored stored = new Stored(keys.stream(), time + "-" + sequence, number, hash, serial);
+            stream.add(stored);
+            return stored;
+        }
+
+        static long[] parts(String id) {
+            int dash = id.indexOf('-');
+            return new long[]{Long.parseLong(id.substring(0, dash)), Long.parseLong(id.substring(dash + 1))};
+        }
+
+        Map<String, List<RedisStreamReader.Entry>> after(Map<String, String> afterIds) {
+            Map<String, List<RedisStreamReader.Entry>> entries = new LinkedHashMap<>();
+            afterIds.forEach((stream, afterId) -> {
+                List<RedisStreamReader.Entry> of = streams.getOrDefault(stream, List.of()).stream()
+                        .filter(stored -> RedisFeed.after(stored.id(), afterId))
+                        .map(stored -> new RedisStreamReader.Entry(stored.id(), Map.of("n",
+                                Long.toString(stored.number()), "c", "W", "h", stored.hash(), "vh", "0", "vl",
+                                Long.toString(stored.serial()))))
+                        .toList();
+                if (!of.isEmpty()) {
+                    entries.put(stream, of);
+                }
+            });
+            return entries;
+        }
+
+        // onto a replica lacking the streams' last entries (and their counters' last numbers), another server (its run
+        // ID another), its clock where it was (behind negative) or that many milliseconds before the oldest lost
+        // entry's time; the connections broken, or kept on the replica
+        List<Stored> failover(int lose, long behind, boolean kept) {
+            List<Stored> lost = new ArrayList<>();
+            streams.forEach((stream, entries) -> {
+                for (int i = 0; i < lose && !entries.isEmpty(); i++) {
+                    lost.add(entries.remove(entries.size() - 1));
+                }
+                counters.put(counterOf(stream), entries.isEmpty() ? 0 : entries.get(entries.size() - 1).number());
+            });
+            if (behind >= 0 && !lost.isEmpty()) {
+                clockMillis = lost.stream().mapToLong(stored -> parts(stored.id())[0]).min().orElseThrow() - behind;
+            }
+            server++;
+            if (!kept) {
+                List.copyOf(connections).forEach(Connection::close);
+            }
+            return lost;
+        }
+
+        String counterOf(String stream) {
+            return KEYSPACES.stream().map(keyspace -> new RedisKeys(keyspace, "d"))
+                    .filter(keys -> keys.stream().equals(stream)).findFirst().orElseThrow().sequence();
+        }
+
+        final class Driver extends RedisDriver {
+
+            Driver() {
+                super(new Object());
+            }
+
+            @Override
+            RedisSession open(Duration timeout) {
+                openSessions++;
+                return new Session();
+            }
+
+            @Override
+            Executor handling() {
+                return tasks::addLast;
+            }
+        }
+
+        final class Session implements RedisSession {
+
+            private boolean closed;
+
+            @Override
+            public Object eval(RedisScript script, List<String> keys, List<byte[]> arguments) {
+                if (down) {
+                    throw new RedisCommandException(RedisCommandException.Kind.UNAVAILABLE, "the store down",
+                            new IllegalStateException("down"));
+                }
+                if (script.equals(RedisScripts.POSITION)) {
+                    List<Stored> stream = streams.get(keys.get(0));
+                    String id = stream.isEmpty() ? "0-0" : stream.get(stream.size() - 1).id();
+                    return List.of(id.getBytes(StandardCharsets.UTF_8), counters.getOrDefault(keys.get(1), 0L));
+                }
+                if (script.equals(RedisScripts.SERVER)) {
+                    return ("server-" + server).getBytes(StandardCharsets.UTF_8);
+                }
+                throw new UnsupportedOperationException(script.toString());
+            }
+
+            @Override
+            public RedisServer server() {
+                throw new UnsupportedOperationException();
+            }
+
+            // opened without a round trip, as the libraries open it: the first read connects
+            @Override
+            public RedisStreamReader openReader() {
+                openConnections++;
+                Connection connection = new Connection();
+                connections.add(connection);
+                return connection;
+            }
+
+            @Override
+            public void close() {
+                if (!closed) {
+                    closed = true;
+                    openSessions--;
+                }
+            }
+        }
+
+        final class Connection implements RedisStreamReader {
+
+            private final int number = ++connectionsOpened;
+            private boolean closed;
+
+            @Override
+            public Map<String, List<Entry>> read(Map<String, String> afterIds, Duration block, int count) {
+                throw new UnsupportedOperationException("read asynchronously");
+            }
+
+            @Override
+            public CompletableFuture<Map<String, List<Entry>>> readAsync(Map<String, String> afterIds,
+                                                                          Duration block, int count) {
+                if (closed) {
+                    return CompletableFuture.failedFuture(new RedisCommandException(
+                            RedisCommandException.Kind.UNAVAILABLE, "the connection closed",
+                            new IllegalStateException("closed")));
+                }
+                if (refusingCrossSlot && afterIds.size() > 1) {
+                    return CompletableFuture.failedFuture(new RedisCommandException(
+                            RedisCommandException.Kind.REFUSED,
+                            "XREAD failed: CROSSSLOT Keys in request don't hash to the same slot",
+                            new IllegalStateException("CROSSSLOT")));
+                }
+                Read read = new Read(number, Map.copyOf(afterIds), new CompletableFuture<>());
+                pending.add(read);
+                return read.future();
+            }
+
+            // fails the read waiting on it, as closing a connection does
+            @Override
+            public void close() {
+                if (!closed) {
+                    closed = true;
+                    openConnections--;
+                    connections.remove(this);
+                    List.copyOf(pending).stream().filter(read -> read.connection() == number).forEach(read -> {
+                        pending.remove(read);
+                        read.fail("the connection closed");
+                    });
+                }
+            }
+        }
+    }
+}
