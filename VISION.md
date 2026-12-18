@@ -535,7 +535,22 @@ writes alone, each applied and its answer lost, reported as a `StoreException` o
 expiry and pruning while the key is written and invalidated every minute (45 writes), the renewals' touch, the connect
 of a cache started without its store, and the heartbeat's beats. After each, every answer at rest is the store's value
 or none, then the checks after an error. 7 gaps left.
-Next: the others of the list, by fault.
+Then the last seven, the store's state and the feed in the background work, no fix needed (`InternalStoreStateTest`).
+The renewals (both instances reading every minute for 24) and the maintenance (the key written, invalidated and loaded
+again every minute for twelve), each meeting at one minute, every minute across the runs, a version reused for another
+value, a failover losing the last 90 seconds (the store's own sequence set back with them, or not), or two writable
+primaries for two minutes: the instances' commands on the old one, their feeds on the new one, where none of their
+writes arrive, the old one's writes lost when the split ends. Every minute outside the split each answer is the store's
+value or none and the store holds what the last step wrote; with the version reused the renewed row outlives the reads
+(presence not relaxed). The in-memory store's reused write now keeps the lost one's expiry, as the same cache writing
+it would. And a cache started without its store meeting a gap or the feed's loss (resumed with what was missed, or
+without) at each of its calls from the connect on (`Errors#acting`: an action at the targeted call instead of a
+failure), while it loads the key every second and the other instance writes it. The gap is reported right after
+the other instance's next write, losing that write's message but no heartbeat echo: losing every message for a
+while, the first model, the heartbeat found the feed silent, and the test passed with gaps ignored by the core. Ignoring
+gaps now fails 2 of these 4, as it fails 43 of the 84 runs of the store's state. At rest every answer is the store's value or none,
+then the checks after an error. No gap left: every cell covered or excluded with a reason, step 4 done.
+Next: step 5, the adapters' concurrent code through deterministic fakes of their drivers.
 Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
 behind the cut-off, a gap) goes one path, `distrust(settle)`: the epoch moves at once, and once `settle` has passed a
