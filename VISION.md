@@ -593,7 +593,37 @@ first); every resume suspecting silence reopens, from the token or on a new conn
 cache suspecting the same silence. The core served nothing stale meanwhile (it checks every read while it suspects
 silence); recovery took a heartbeat cycle longer. The subscriptions' generations and the watcher's counter went with
 the deduplication, the special case of 2026-10-31 (a cache joining) with them.
-Next: PostgreSQL's listener, first behind an internal interface of its driver.
+Then PostgreSQL's listener (2026-12-18, `PostgresListenerExplorationTest`): first behind an internal interface of what
+it needs from pgjdbc and from threads (`PostgresSessions`: a connection taken over and listening, its stream's
+messages one at a time, a simple query sent, the reading loop, the waits for an answer or a probe, and a notifier on
+each cache's own data source for the probe and the wait for writes committing; `PostgresDriverSessions` on pgjdbc, the
+reflection on `pgStream` with it), its reading loop's body one round. The fake holds the server's notification queue:
+a notification reaches the connections listening on its channel since before it was queued, in commit order;
+notifying transactions commit one at a time, so at most one write is queued and not committed, and a connection
+listening from then on misses it (PostgreSQL up to 12), which only the listener's notification after its LISTENs
+covers. Faults: the connections broken, the backends terminated (an ErrorResponse), the connections silent, the store
+down; meanwhile writes to three channels, committed at once or later, a write committing while the listener connects
+(pgjdbc's early notifications), caches joining and leaving (LISTEN, UNLISTEN on the stream), the core's resumes. A
+wait runs the loops but reads no connection's failure: the listener waits under its session's lock, which the reading
+thread would wait for to report the loss. 5,000 runs, three seconds; 100,000 of 200 steps with up to six faults passed
+once. Mutations caught: no wait for the writes committing (seed 5), no gap to the others on a reconnect (seed 0), no
+loss to them where no connection could be had (the fix of 2026-12-11, seed 225), the failure of a replaced connection
+taken for the current one's (the fix of 2026-10-31, seed 691), a resume suspecting silence doing nothing after another
+reconnect (seed 194). One survives, as it should: pgjdbc's early notifications not dispatched, since every reconnect
+is a gap to the caches on it and a new subscription is owed only what commits after it returns. No finding in the
+listener.
+The three explorations' rest now holds the feeds to more: a subscription seeming silent at rest (a write not
+delivered, nothing told) is allowed only where a connection went silent in the run, as the core's heartbeat is the
+fallback for a network that stopped carrying, not for a loss the feed knew of; a resume that failed is tried again as
+after a loss, as the core does. Two findings in the Redis feed, fixed: a subscription joining a reader lost, which none
+of the others told resumed yet, was never read for and never told (now it opens the reader's connection, lazily, the
+others resuming onto it as after any loss); and a gap pending was told to a subscription closed since the read
+started, outside the guard the deliveries have, so a listener failing there (the exploration's, on the closed one)
+escaped the answer's handler, which nobody waits for, and the reader never read again: every subscription on it
+silent until a heartbeat resumed it. Now a closed one is told nothing, and every call into a listener on the reader's
+thread is guarded, the losses included. Both had passed the explorations before, the rest's resumes healing them; the
+Redis exploration's listener records what it finds broken, as the others' do, instead of throwing into the feed.
+Next: the polling.
 Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
 behind the cut-off, a gap) goes one path, `distrust(settle)`: the epoch moves at once, and once `settle` has passed a
