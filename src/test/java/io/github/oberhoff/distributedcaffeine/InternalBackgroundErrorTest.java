@@ -42,7 +42,9 @@ import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
@@ -61,7 +63,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class InternalBackgroundErrorTest {
 
     private static final String KEY = "k";
-    private static final String SOURCE_VALUE = "s";
+    static final String SOURCE_VALUE = "s";
     // more runs mean a site reached more often than any scenario here does: a loop
     private static final int MOST_RUNS = 200;
 
@@ -76,8 +78,9 @@ class InternalBackgroundErrorTest {
         }
     }
 
-    // UPDATE: distributing in the mode UPDATE, holders reading the new rows of the messages
-    enum Kind { PLAIN, ASYNC, WITHOUT_STORE, FEED_CALLS, UPDATE }
+    // UPDATE: distributing in the mode UPDATE, holders reading the new rows of the messages; AHEAD: the first instance's
+    // wall clock ahead by World#aheadMillis (InternalClockTest)
+    enum Kind { PLAIN, ASYNC, WITHOUT_STORE, FEED_CALLS, UPDATE, AHEAD }
 
     static Stream<Arguments> scenarios() {
         List<Scenario> scenarios = new ArrayList<>();
@@ -365,11 +368,16 @@ class InternalBackgroundErrorTest {
         final Instance one;
         final Instance two;
         final Set<String> seen = errors.recording();
+        // the store's clock behind the simulated time by this much, set back while the instances run (a failover onto
+        // a clock behind), and the first instance's wall clock ahead by this much (Kind.AHEAD): InternalClockTest
+        final AtomicLong storeBehindMillis = new AtomicLong();
+        final AtomicLong aheadMillis = new AtomicLong();
 
         World(Scenario scenario) {
             this.scenario = scenario;
             environment.inject(errors);
-            database = new InMemoryDatabase(() -> environment.currentTimeMillis() * 1_000, 42, scenario.profile());
+            database = new InMemoryDatabase(() -> (environment.currentTimeMillis() - storeBehindMillis.get()) * 1_000,
+                    42, scenario.profile());
             database.simulate(environment.forDatabase());
             reachable = new AtomicBoolean(scenario.kind() != Kind.WITHOUT_STORE);
             if (scenario.kind() == Kind.FEED_CALLS) {
@@ -431,7 +439,7 @@ class InternalBackgroundErrorTest {
                     .withStore(store -> store.expireEverywhereAfter(DistributedExpiry.accessing((key, value) ->
                                     Duration.ofMinutes(10))).withMaximumSize(1_000).withExecutor(environment::hop))
                     .withCaffeine(caffeine -> caffeine.executor(Runnable::run).ticker(environment::nanoTime))
-                    .withEnvironment(environment);
+                    .withEnvironment(reached && scenario.kind() == Kind.AHEAD ? ahead() : environment);
             if (scenario.kind() == Kind.UPDATE) {
                 builder.withDistributionMode(DistributionMode.UPDATE);
             }
@@ -445,6 +453,46 @@ class InternalBackgroundErrorTest {
                 errors.source();
                 return SOURCE_VALUE;
             }));
+        }
+
+        // the simulated environment with the wall clock ahead by aheadMillis: the versions the instance proposes
+        private InternalEnvironment ahead() {
+            return new InternalEnvironment() {
+                @Override
+                public long nanoTime() {
+                    return environment.nanoTime();
+                }
+
+                @Override
+                public long currentTimeMillis() {
+                    return environment.currentTimeMillis() + aheadMillis.get();
+                }
+
+                @Override
+                public void sleep(Duration duration) throws InterruptedException {
+                    environment.sleep(duration);
+                }
+
+                @Override
+                public ScheduledFuture<?> schedule(Runnable task, Duration delay) {
+                    return environment.schedule(task, delay);
+                }
+
+                @Override
+                public long random(long bound) {
+                    return environment.random(bound);
+                }
+
+                @Override
+                public boolean refusedOnOwnThread(Runnable task) {
+                    return environment.refusedOnOwnThread(task);
+                }
+
+                @Override
+                public void failurePoint(String where) {
+                    environment.failurePoint(where);
+                }
+            };
         }
 
         @Override
