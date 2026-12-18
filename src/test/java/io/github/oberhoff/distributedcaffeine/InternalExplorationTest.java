@@ -60,6 +60,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.TreeSet;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
@@ -190,6 +191,9 @@ class InternalExplorationTest {
         private @Nullable Duration slow;
         private @Nullable SimulatedEnvironment slowed;
         private Duration hopDelay = Duration.ZERO;
+        // refusing instead of failing, for InternalRefusedHopTest: a targeted hop meets the executor's refusal, a
+        // RejectedExecutionException (its fallback's thread starting or not, by the site)
+        private boolean refusing;
 
         void arm(Choices choices, Site site) {
             this.choices = choices;
@@ -211,6 +215,11 @@ class InternalExplorationTest {
         void slowing(SimulatedEnvironment environment, Duration duration) {
             this.slowed = environment;
             this.slow = duration;
+        }
+
+        // a targeted hop refused by the executor instead of failing with an Error
+        void refusing() {
+            this.refusing = true;
         }
 
         // the calls of the targeted site by its caller after the error: the work went on
@@ -273,6 +282,9 @@ class InternalExplorationTest {
             hit.add(call + " from " + caller());
             if (slow == null) {
                 noThread = site == Site.HOP_NO_THREAD;
+                if (refusing && (site == Site.HOP || site == Site.HOP_NO_THREAD)) {
+                    throw new RejectedExecutionException("injected: " + site + " " + call);
+                }
                 throw new SimulatedEnvironment.InjectedError(site + " " + call);
             }
             if (site == Site.HOP) {

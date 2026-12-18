@@ -184,7 +184,7 @@ class InternalSlowCallTest {
     }
 
     // at rest after the slow call: each instance answers the store's value or nothing, nothing relaxed
-    private static void converged(World world, Duration slow, int nth) {
+    static void converged(World world, Duration slow, int nth) {
         world.advance(slow.plusMinutes(1)); // a hop late by the duration runs meanwhile
         String stored = world.one.stored();
         for (InternalBackgroundErrorTest.Instance instance : List.of(world.one, world.two)) {
