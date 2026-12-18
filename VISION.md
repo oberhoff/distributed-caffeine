@@ -550,7 +550,28 @@ the other instance's next write, losing that write's message but no heartbeat ec
 while, the first model, the heartbeat found the feed silent, and the test passed with gaps ignored by the core. Ignoring
 gaps now fails 2 of these 4, as it fails 43 of the 84 runs of the store's state. At rest every answer is the store's value or none,
 then the checks after an error. No gap left: every cell covered or excluded with a reason, step 4 done.
-Next: step 5, the adapters' concurrent code through deterministic fakes of their drivers.
+Step 5 begun with the Redis feed (2026-12-18, `RedisFeedExplorationTest`): `RedisFeed` on one thread against a fake of
+its driver behind the interfaces the bindings already implement (`RedisSession`, `RedisStreamReader`), each step chosen
+by a seeded random, a run replayed by its seed. The fake holds two keyspaces' streams with their counters and the
+server's identity; a read waits until the run answers it (its entries, or none as a block time ending), fails it, or
+the server refuses it across hash slots; the feed's answers are handled by tasks the run starts one at a time, the one
+hook the feed needed (`RedisDriver#handling`, its own threads by default). Faults: a read failing, the store down for a
+while, a failover losing the streams' tails, its connections broken or kept on the replica (Redisson's default), the
+new server's clock where it was or back where the lost tail began. Meanwhile subscriptions opened and closed, and the
+core's part: the heartbeat's check, a resume after a loss, a resume of a subscription that seems silent. Checked by the
+feed's contract: per key no older version delivered since the last marker (a gap, a loss, a resume), nothing never
+written or after closing; at rest every entry in the stream delivered or followed by a marker, every entry delivered and
+then lost followed by one, a write after the core's resumes delivered everywhere, and no reader, connection or session
+left once every subscription is closed. 10,000 runs of 120 steps, three seconds; 100,000 of 200 steps with up to six
+faults passed once. One finding, fixed: a failover losing the stream's tail onto a server whose clock stands where the
+lost tail was gives a later entry a lost one's very ID and number. A subscription that had read the lost entry reads
+after it, passes the new one over, and the entry after follows its number: missed without a gap, though the heartbeat's
+check had told of the other server (the gap came, the position stayed ahead). Now the check also takes the stream's
+position on the new server, and the round reporting the gap sets the subscription's position back to it where it is
+ahead and takes none of its entries, which may be the old server's (the first fix compared before such an answer moved
+the position past the stream's again; seed 18930 found it). Both cases kept as tests of their own. The exploration
+finds the miss without the fix within 3,000 runs, with the failover's clock placed where IDs recur.
+Next: MongoDB's watcher and PostgreSQL's listener, each first behind an internal interface of its driver, as Redis's is.
 Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
 behind the cut-off, a gap) goes one path, `distrust(settle)`: the epoch moves at once, and once `settle` has passed a
