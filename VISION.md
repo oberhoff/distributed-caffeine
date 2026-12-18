@@ -523,6 +523,13 @@ Then a hop the executor refuses, no fix needed (`InternalRefusedHopTest`, 18 swe
 meeting a `RejectedExecutionException` instead of an Error, its fallback's thread starting (the task runs on it) or not
 (refused for good), in the background work, the asynchronous cache, a refresh and a revalidation. After each, every
 answer at rest is the store's value or none, then the checks after an error. 14 gaps left.
+Then the clocks in the maintenance and the renewals, no fix needed (`InternalClockTest`): the store's clock set back
+three minutes in (a failover onto a clock behind, by 30 seconds or 10 minutes), or the writer's wall clock ahead (by 90
+seconds or a day, past the store's lead). The renewals of rows expiring ten minutes after their last access, both
+instances reading every minute for fifteen; the maintenance pruning the tombstones while the key is written,
+invalidated and loaded again every minute for twelve. Every minute each answer is the store's value or none and the
+store holds what the last step wrote, with the clock ahead the renewed row outlives the reads (a clock behind relaxes
+presence only), then the checks after an error. 10 gaps left.
 Next: the others of the list, by fault.
 Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
