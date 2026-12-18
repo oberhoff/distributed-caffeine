@@ -228,7 +228,6 @@ final class RedisFeed {
         private volatile @Nullable Position repositionTo;
         // guarded by the reader
         private boolean lost;
-        private long generation;
         private @Nullable Reader reader;
 
         @SuppressWarnings("java:S2637") // every field is assigned here, the volatile position included
@@ -376,7 +375,6 @@ final class RedisFeed {
 
         synchronized void add(Registration registration) {
             registration.reader = this;
-            registration.generation = generation;
             registrations.add(registration);
         }
 
@@ -413,8 +411,12 @@ final class RedisFeed {
             }
         }
 
-        // the first resume after a loss opens a new connection, as does one from a subscription that is not lost
-        // (its heartbeat suspects the reader silent); a lost subscription then starts again from the stream's position
+        // the first resume after a loss opens a new connection, whoever asks first, as does every one from a
+        // subscription that is not lost (its heartbeat suspects the reader silent): taken for a reopen of the same
+        // silence, a connection opened since the subscription's last resume or start, for whatever reason (another
+        // subscription's resume), left the first resume after a silence doing nothing, and the writes after it
+        // undelivered (found 2026-12-18 by RedisFeedExplorationTest). Subscriptions suspecting the same silence open
+        // one each, their positions kept. A lost subscription then starts again from the stream's position
         void resume(Registration registration) {
             boolean lost;
             synchronized (this) {
@@ -444,12 +446,11 @@ final class RedisFeed {
                 if (ended) {
                     return;
                 }
-                if (connection == null || (!registration.lost && registration.generation == generation)) {
+                if (connection == null || !registration.lost) {
                     replaced = connection;
                     connection = session.openReader();
                     generation++;
                 }
-                registration.generation = generation;
                 reposition = registration.lost;
                 if (!reposition && now != null && after(registration.position.id(), now.id())) {
                     registration.position = now;
