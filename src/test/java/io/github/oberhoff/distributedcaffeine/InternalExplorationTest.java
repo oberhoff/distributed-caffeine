@@ -29,6 +29,7 @@ import io.github.oberhoff.distributedcaffeine.spi.ChangeScan;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
+import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spec.InstanceHistory;
 import io.github.oberhoff.distributedcaffeine.spec.Truth;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
@@ -194,6 +195,11 @@ class InternalExplorationTest {
         // refusing instead of failing, for InternalRefusedHopTest: a targeted hop meets the executor's refusal, a
         // RejectedExecutionException (its fallback's thread starting or not, by the site)
         private boolean refusing;
+        // a write of unknown outcome instead of an Error, for InternalUnknownOutcomeTest: a targeted write applied, its
+        // answer lost, reported as a StoreException of unknown outcome
+        private boolean unknown;
+        private static final Set<String> WRITES = Set.of("write", "touch", "writeControl", "expire", "pruneToSize",
+                "pruneTombstones", "createStore");
 
         void arm(Choices choices, Site site) {
             this.choices = choices;
@@ -215,6 +221,12 @@ class InternalExplorationTest {
         void slowing(SimulatedEnvironment environment, Duration duration) {
             this.slowed = environment;
             this.slow = duration;
+        }
+
+        // a targeted write, applied, reported as of unknown outcome instead of failing with an Error; other calls not
+        // targeted
+        void unknownOutcome() {
+            this.unknown = true;
         }
 
         // a targeted hop refused by the executor instead of failing with an Error
@@ -274,7 +286,7 @@ class InternalExplorationTest {
                     return;
                 }
             }
-            if (site != armed || requireNonNull(choices).next(2) == 0) {
+            if (site != armed || (unknown && !WRITES.contains(call)) || requireNonNull(choices).next(2) == 0) {
                 return;
             }
             armed = null;
@@ -282,6 +294,9 @@ class InternalExplorationTest {
             hit.add(call + " from " + caller());
             if (slow == null) {
                 noThread = site == Site.HOP_NO_THREAD;
+                if (unknown) {
+                    throw new StoreException("injected: " + site + " " + call + ", outcome unknown", null, true, true);
+                }
                 if (refusing && (site == Site.HOP || site == Site.HOP_NO_THREAD)) {
                     throw new RejectedExecutionException("injected: " + site + " " + call);
                 }
