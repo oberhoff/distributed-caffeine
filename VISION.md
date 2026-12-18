@@ -519,6 +519,10 @@ refresh, an atomic decision, invalidate, refill, applying a message in the mode 
 revalidation after a gap. After each, at rest: every answer the store's value or none (nothing relaxed), then the
 checks after an error. Messages that no longer raise a reservation make six of the sweeps fail, a stale copy at rest,
 so the sweeps see what they are for. 19 gaps left.
+Then a hop the executor refuses, no fix needed (`InternalRefusedHopTest`, 18 sweeps): the same nth-hop sweep, the hop
+meeting a `RejectedExecutionException` instead of an Error, its fallback's thread starting (the task runs on it) or not
+(refused for good), in the background work, the asynchronous cache, a refresh and a revalidation. After each, every
+answer at rest is the store's value or none, then the checks after an error. 14 gaps left.
 Next: the others of the list, by fault.
 Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
