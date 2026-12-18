@@ -32,11 +32,13 @@ final class Exclusions {
 
     // a message before its write is visible to a read on another connection: the adapters read the primary's latest
     // committed state (VISION.md, area 2 of the assumption hunt), so it takes a store misconfigured against the
-    // README. Its effect measured (InternalMessageFaultTest: the holder stale at most until the maximum age) and kept
-    // for phase 4, whose conformance tests check each adapter on the real servers; decided with the user 2026-12-18
+    // README. Its effect measured (InternalMessageFaultTest: the holder stale at most until the maximum age): bounded,
+    // not strict, unlike a covered cell. Phase 4 decides (decided with the user 2026-12-18): its conformance tests
+    // check each adapter on the real servers; an adapter showing it brings back the fix weighed, and the cells become
+    // covered
     private static final String BEFORE_VISIBLE = "the adapters read the primary's latest committed state (VISION.md, "
-            + "area 2); checked per adapter in phase 4, the effect bounded by the maximum age meanwhile "
-            + "(InternalMessageFaultTest)";
+            + "area 2); bounded, not strict: the holder stale at most until the maximum age "
+            + "(InternalMessageFaultTest); phase 4 checks each adapter, and one showing it brings back the fix";
 
     static final Map<Cell, String> CELLS = Stream.of(Operation.READ, Operation.LOAD, Operation.BULK_LOAD,
                     Operation.REFRESH, Operation.WRITE, Operation.ATOMIC, Operation.INVALIDATE, Operation.INVALIDATE_ALL,
