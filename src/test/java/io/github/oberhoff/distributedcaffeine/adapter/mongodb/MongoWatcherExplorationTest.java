@@ -68,9 +68,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Checked by the contract of the change feed (ChangeListener, ChangeSubscription): per key no version older than one
  * delivered since the subscription's last marker (a gap, a loss, a resume), nothing delivered that was never written to
  * its collection and discriminator or after closing, the store's cluster time at the event's before its message is
- * handed on; at rest every event after the subscription delivered or followed by a marker, and, after one resume of
- * each subscription lost and then one of each that seems silent, a write delivered to every subscription, as a resume
- * returns once every later write is delivered; once every subscription is closed, no watcher or cursor left.
+ * handed on; at rest every event after the subscription delivered or followed by a marker, a subscription seeming
+ * silent (a write not delivered, nothing told) only where a cursor went silent, and, after one resume of each
+ * subscription lost (or whose resume failed) and then one of each that seems silent, a write delivered to every
+ * subscription, as a resume returns once every later write is delivered; once every subscription is closed, no
+ * watcher or cursor left.
  *
  * @author Andreas Oberhoff
  */
@@ -204,9 +206,11 @@ class MongoWatcherExplorationTest {
             try {
                 subscriber.resumeSubscription();
                 subscriber.lost = false;
+                subscriber.failed = false;
                 subscriber.marker(++tick);
             } catch (StoreException e) {
                 // the core tries again later
+                subscriber.failed = true;
                 step("resume failed: " + e.getMessage());
             }
         }
@@ -245,6 +249,7 @@ class MongoWatcherExplorationTest {
                 case 4 -> {
                     step("the cursors silent");
                     fake.cursors.forEach(cursor -> cursor.silent = true);
+                    fake.silenced = true;
                 }
                 case 1 -> {
                     fake.down = !fake.down;
@@ -267,20 +272,26 @@ class MongoWatcherExplorationTest {
             return options.get(random.nextInt(options.size()));
         }
 
-        // the faults over: what is lost resumed once, then what seems silent (a write not delivered) resumed once,
-        // after which a write reaches every subscription, as a resume returns once every later write is delivered
+        // the faults over: what is lost (or failed to resume) resumed once, then what seems silent (a write not
+        // delivered) resumed once, after which a write reaches every subscription, as a resume returns once every
+        // later write is delivered. Only a cursor gone silent may leave one seeming silent: the core's heartbeat is
+        // the fallback for a network that stopped carrying, not for a loss the watcher knew of and did not tell
         void rest() {
             step("rest");
             fake.down = false;
             drain();
-            open().stream().filter(subscriber -> subscriber.lost).toList().forEach(this::resume);
+            open().stream().filter(subscriber -> subscriber.lost || subscriber.failed).toList().forEach(this::resume);
             drain();
             Map<Subscriber, Event> beats = new HashMap<>();
             open().forEach(subscriber -> beats.put(subscriber, write(subscriber.collection, subscriber.discriminator,
                     "beat")));
             drain();
-            open().stream().filter(subscriber -> subscriber.lost
-                    || !subscriber.delivered.contains(beats.get(subscriber).serial())).toList().forEach(this::resume);
+            List<Subscriber> silent = open().stream().filter(subscriber -> !subscriber.lost
+                    && !subscriber.delivered.contains(beats.get(subscriber).serial())).toList();
+            assertThat(silent.isEmpty() || fake.silenced).as("subscriptions %s missing a write, told nothing, with no "
+                    + "cursor silent", silent.stream().map(subscriber -> subscriber.index).toList()).isTrue();
+            open().stream().filter(subscriber -> subscriber.lost || silent.contains(subscriber)).toList()
+                    .forEach(this::resume);
             drain();
             checked();
             Map<Subscriber, Event> last = new HashMap<>();
@@ -348,6 +359,8 @@ class MongoWatcherExplorationTest {
         @Nullable ChangeSubscription subscription;
         boolean open;
         boolean lost;
+        // whether its last resume failed, which the core tries again, as after a loss
+        boolean failed;
         long subscribedAt;
         final Set<Long> delivered = new HashSet<>();
         final List<Long> markers = new ArrayList<>();
@@ -452,6 +465,8 @@ class MongoWatcherExplorationTest {
         // the first place still in the oplog
         long historyStart = 1;
         boolean down;
+        // whether a cursor went silent in this run
+        boolean silenced;
 
         Fake(Run run) {
             this.run = run;

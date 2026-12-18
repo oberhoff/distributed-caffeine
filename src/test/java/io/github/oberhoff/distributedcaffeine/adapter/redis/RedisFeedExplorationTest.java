@@ -56,10 +56,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Checked by the contract of the change feed (ChangeListener, ChangeSubscription): per key no version older than one
  * delivered since the subscription's last marker (a gap, a loss, a resume, after which the core checks what it holds),
  * nothing delivered that was never written or after closing; at rest every entry still in the stream delivered or
- * followed by a marker, every entry delivered and then lost in a failover followed by one, and, after one resume of
- * each subscription lost and then one of each that seems silent, a write delivered to every subscription, as a resume
- * returns once every later write is delivered; once every subscription is closed, no reader, connection or session
- * left.
+ * followed by a marker, every entry delivered and then lost in a failover followed by one, a subscription seeming
+ * silent (a write not delivered, nothing told) only where a connection went silent, and, after one resume of each
+ * subscription lost (or whose resume failed) and then one of each that seems silent, a write delivered to every
+ * subscription, as a resume returns once every later write is delivered; once every subscription is closed, no
+ * reader, connection or session left.
  *
  * @author Andreas Oberhoff
  */
@@ -174,6 +175,8 @@ class RedisFeedExplorationTest {
         long tick;
         long serial;
         int faults;
+        // the first check a listener found broken
+        @Nullable AssertionError broken;
         // whether the server's clock stands still between writes, so that a test can place them
         boolean steady;
         // the readers of other drivers, of tests before
@@ -223,6 +226,7 @@ class RedisFeedExplorationTest {
                     enabled.add(this::fault);
                 }
                 enabled.get(random.nextInt(enabled.size())).run();
+                checked();
             }
         }
 
@@ -279,9 +283,11 @@ class RedisFeedExplorationTest {
             try {
                 subscriber.resumeSubscription();
                 subscriber.lost = false;
+                subscriber.failed = false;
                 subscriber.marker(++tick);
             } catch (StoreException e) {
                 // the core tries again later
+                subscriber.failed = true;
                 step("resume failed: " + e.getMessage());
             }
         }
@@ -313,6 +319,7 @@ class RedisFeedExplorationTest {
                 case 3 -> {
                     step("the connections silent");
                     fake.connections.forEach(Fake.Connection::silence);
+                    fake.silenced = true;
                 }
                 case 0 -> {
                     if (fake.pending.isEmpty()) {
@@ -343,26 +350,33 @@ class RedisFeedExplorationTest {
             return options.get(random.nextInt(options.size()));
         }
 
-        // the faults over: the core's heartbeat checks, resumes what is lost once, then what seems silent (a write not
-        // delivered) once, after which a write reaches every subscription, as a resume returns once every later write
-        // is delivered
+        // the faults over: the core's heartbeat checks, resumes what is lost (or failed to resume) once, then what
+        // seems silent (a write not delivered) once, after which a write reaches every subscription, as a resume
+        // returns once every later write is delivered. Only a connection gone silent may leave one seeming silent: the
+        // core's heartbeat is the fallback for a network that stopped carrying, not for a loss the feed knew of and
+        // did not tell
         void rest() {
             step("rest");
             fake.down = false;
             open().forEach(Subscriber::checkSubscription);
             drain();
-            open().stream().filter(subscriber -> subscriber.lost).toList().forEach(this::resume);
+            open().stream().filter(subscriber -> subscriber.lost || subscriber.failed).toList().forEach(this::resume);
             drain();
             Map<String, Stored> beats = new HashMap<>();
             KEYSPACES.forEach(keyspace -> beats.put(keyspace, write(keyspace, "beat")));
             drain();
-            open().stream().filter(subscriber -> subscriber.lost
-                    || !subscriber.delivered.contains(beats.get(subscriber.keyspace).serial())).toList()
+            checked();
+            List<Subscriber> silent = open().stream().filter(subscriber -> !subscriber.lost
+                    && !subscriber.delivered.contains(beats.get(subscriber.keyspace).serial())).toList();
+            assertThat(silent.isEmpty() || fake.silenced).as("subscriptions %s missing a write, told nothing, with no "
+                    + "connection silent", silent.stream().map(subscriber -> subscriber.index).toList()).isTrue();
+            open().stream().filter(subscriber -> subscriber.lost || silent.contains(subscriber)).toList()
                     .forEach(this::resume);
             drain();
             Map<String, Stored> last = new HashMap<>();
             KEYSPACES.forEach(keyspace -> last.put(keyspace, write(keyspace, "last")));
             drain();
+            checked();
             for (Subscriber subscriber : open()) {
                 assertThat(subscriber.lost).as("subscription %d lost at rest", subscriber.index).isFalse();
                 assertThat(subscriber.delivered).as("subscription %d: the write after the resumes",
@@ -413,6 +427,13 @@ class RedisFeedExplorationTest {
             throw new AssertionError("the feed never came to rest");
         }
 
+        // what a listener found broken, raised here: thrown into the feed, it would be handled as a listener's failure
+        void checked() {
+            if (broken != null) {
+                throw broken;
+            }
+        }
+
         void closeAll() {
             open().forEach(subscriber -> {
                 subscriber.open = false;
@@ -421,6 +442,7 @@ class RedisFeedExplorationTest {
             while (!fake.tasks.isEmpty()) {
                 fake.tasks.removeFirst().run();
             }
+            checked();
             assertThat(RedisFeed.openReaders()).as("readers left").isEqualTo(readersBefore);
             assertThat(RedisFeed.isSplit(fake.driver)).as("the driver remembered as split").isFalse();
             assertThat(fake.openConnections).as("connections left open").isZero();
@@ -458,6 +480,8 @@ class RedisFeedExplorationTest {
         }
         boolean open;
         boolean lost;
+        // whether its last resume failed, which the core tries again, as after a loss
+        boolean failed;
         long subscribedAt;
         final Set<Long> delivered = new HashSet<>();
         final List<Long> markers = new ArrayList<>();
@@ -481,6 +505,16 @@ class RedisFeedExplorationTest {
 
         @Override
         public void onChanges(List<Change> changes) {
+            try {
+                changed(changes);
+            } catch (AssertionError e) {
+                if (run.broken == null) {
+                    run.broken = e;
+                }
+            }
+        }
+
+        private void changed(List<Change> changes) {
             assertThat(open).as("subscription %d delivered to after closing", index).isTrue();
             assertThat(changes).isNotEmpty();
             for (Change change : changes) {
@@ -499,14 +533,18 @@ class RedisFeedExplorationTest {
 
         @Override
         public void onGap() {
-            assertThat(open).as("subscription %d told of a gap after closing", index).isTrue();
+            if (!open && run.broken == null) {
+                run.broken = new AssertionError("subscription " + index + " told of a gap after closing");
+            }
             run.step("  gap to " + index);
             marker(++run.tick);
         }
 
         @Override
         public void onLost(Throwable cause) {
-            assertThat(open).as("subscription %d told of a loss after closing", index).isTrue();
+            if (!open && run.broken == null) {
+                run.broken = new AssertionError("subscription " + index + " told of a loss after closing");
+            }
             run.step("  lost to " + index);
             lost = true;
             marker(++run.tick);
@@ -524,6 +562,8 @@ class RedisFeedExplorationTest {
         long clockMillis = 1_000;
         int server = 1;
         boolean down;
+        // whether a connection went silent in this run
+        boolean silenced;
         boolean refusingCrossSlot;
         int openSessions;
         int openConnections;
