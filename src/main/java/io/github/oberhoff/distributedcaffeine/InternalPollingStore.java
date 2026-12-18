@@ -38,6 +38,8 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
@@ -91,6 +93,9 @@ final class InternalPollingStore implements Store, ChangeFeed {
     private final Duration timeout;
     private final Executor executor;
     private final InternalEnvironment environment;
+    // the subscriptions of this store not closed (subscribe), which a scan of its own outside the polls fails for too
+    // (expiredSince)
+    private final Set<Poller> pollers = ConcurrentHashMap.newKeySet();
 
     // environment: the timing of polls and the scheduling of the next one
     // each a setting of its own, all given by the builder: an object would only group them
@@ -196,29 +201,46 @@ final class InternalPollingStore implements Store, ChangeFeed {
         return store.writeControl(control, before);
     }
 
-    // which rows it expired is not returned: if late, the expired rows of the window are announced
+    // which rows it expired is not returned: if late, the rows expired since the call began are announced
     @Override
     public int expire(Duration maxAge, long version, int limit) {
         long start = environment.nanoTime();
         try {
             int expired = store.expire(maxAge, version, limit);
-            Duration took = Duration.ofNanos(environment.nanoTime() - start);
-            if (took.compareTo(overlap) > 0) {
-                announceLater(Duration.ZERO, () -> expiredWithin(took.plus(overlap)));
+            if (environment.nanoTime() - start > overlap.toNanos()) {
+                announceLater(Duration.ZERO, () -> expiredSince(start));
             }
             return expired;
         } catch (StoreException e) {
             if (e.isOutcomeUnknown()) {
-                Duration window = timeout.multipliedBy(2).plus(overlap);
-                announceLater(timeout.multipliedBy(2), () -> expiredWithin(window));
+                announceLater(timeout.multipliedBy(2), () -> expiredSince(start));
             }
             throw e;
         }
     }
 
-    // the rows expired within the window
-    private List<String> expiredWithin(Duration window) {
-        return scan.changedWithin(window).stream().filter(change -> change.kind() == Change.Kind.EXPIRED)
+    // the rows expired since the call that began at start (the environment's nanoTime), plus the overlap: measured
+    // when the announcement runs. A window fixed when the call ended, twice the timeout plus the overlap, counted back
+    // from an announcement that runs twice the timeout after the call failed (later still where the call took its
+    // timeout to fail), no longer reached the rows a call of unknown outcome expired once the timeout was longer than
+    // about half the overlap: they were announced by no poll and no announcement (found 2026-12-18 by
+    // InternalPollingExplorationTest)
+    // The only scan outside the polls. A store may fail a scan to tell of another server answering, once, whoever
+    // scans (ChangeScan#changedWithin): taken here, that failure reached none of this store's polls, which went on
+    // without a gap, the writes the failover lost held, and the announcement was lost too, every other cache
+    // missing the rows. So it counts as a failed poll of this store's subscriptions (a gap once one succeeds), and
+    // the announcement is tried once more (announceLater). Found 2026-12-18 by InternalPollingExplorationTest, with a
+    // store whose subscription was lost (no polls of its own since the failover) expiring rows
+    private List<String> expiredSince(long start) {
+        Duration window = Duration.ofNanos(environment.nanoTime() - start).plus(overlap);
+        List<Change> changes;
+        try {
+            changes = scan.changedWithin(window);
+        } catch (RuntimeException e) {
+            pollers.forEach(Poller::failedOutsidePolls);
+            throw e;
+        }
+        return changes.stream().filter(change -> change.kind() == Change.Kind.EXPIRED)
                 .map(change -> requireNonNull(change.hash())).toList();
     }
 
@@ -228,11 +250,11 @@ final class InternalPollingStore implements Store, ChangeFeed {
     // never in normal operation, where an announcement is as fast as any write. Nothing of a row changes, so nothing
     // here needs undoing, whatever lands in between
     private void announceLater(Duration delay, Supplier<List<String>> hashes) {
-        announceLater(delay, hashes, LATE_ANNOUNCEMENTS);
+        announceLater(delay, hashes, LATE_ANNOUNCEMENTS, true);
     }
 
     @SuppressWarnings("FutureReturnValueIgnored") // scheduled for its effect, never canceled
-    private void announceLater(Duration delay, Supplier<List<String>> hashes, int lateRepeats) {
+    private void announceLater(Duration delay, Supplier<List<String>> hashes, int lateRepeats, boolean retry) {
         Runnable announce = () -> {
             try {
                 List<String> rows = hashes.get();
@@ -242,16 +264,23 @@ final class InternalPollingStore implements Store, ChangeFeed {
                 long start = environment.nanoTime();
                 scan.announce(rows);
                 if (environment.nanoTime() - start > overlap.toNanos() && lateRepeats > 0) {
-                    announceLater(Duration.ZERO, () -> rows, lateRepeats - 1);
+                    announceLater(Duration.ZERO, () -> rows, lateRepeats - 1, true);
                 }
             } catch (RuntimeException e) {
-                // the store does not answer: the late write stays unannounced, as it would without the announcement
+                // tried once more at once: the failure may only have told of another server (expiredSince). A store
+                // that does not answer fails again: the late write stays unannounced, as it would without the
+                // announcement
+                if (retry) {
+                    announceLater(Duration.ZERO, hashes, lateRepeats, false);
+                }
             }
         };
         if (delay.isZero()) {
             execute(announce);
         } else {
-            InternalMaintenance.schedule(environment, () -> execute(announce), delay);
+            // not jittered, as maintenance is: the delay is the time by which the write has landed, and an
+            // announcement up to a fifth earlier could run before it
+            InternalMaintenance.scheduleOnce(environment, () -> execute(announce), delay);
         }
     }
 
@@ -273,6 +302,7 @@ final class InternalPollingStore implements Store, ChangeFeed {
     @Override
     public ChangeSubscription subscribe(ChangeListener listener) {
         Poller poller = new Poller(listener);
+        pollers.add(poller);
         PollGroup.join(this, poller);
         return poller;
     }
@@ -552,6 +582,18 @@ final class InternalPollingStore implements Store, ChangeFeed {
             }
         }
 
+        // a scan of its store outside the polls failed (expiredSince): as a failed poll, a gap once one succeeds
+        void failedOutsidePolls() {
+            lock.lock();
+            try {
+                if (!closed && !lost) {
+                    failed = true;
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+
         // the group ended without it (its executor was shut down): it polls no more, which shows as failing polls, so
         // that no copy is trusted
         void stop() {
@@ -651,6 +693,7 @@ final class InternalPollingStore implements Store, ChangeFeed {
         @Override
         public void close() {
             closed = true;
+            pollers.remove(this);
             Membership current = membership.get();
             if (current != null) {
                 current.group().remove(current.scan(), this);
