@@ -404,7 +404,7 @@ final class InMemoryTable {
                         // the row was purged since it was read: the store's upsert of a batch inserts, and writes a
                         // tombstone so that no value from a failed condition is visible (MongoDB's bulk write, step
                         // 5; its single write does not upsert there)
-                        store(write.hash(), NO_KEY, null, State.TOMBSTONE, write.version());
+                        store(write.hash(), NO_KEY, State.TOMBSTONE, write.version());
                         messages.add(new Change(Change.Kind.INVALIDATED, write.hash(), write.version()));
                     }
                     continue;
@@ -415,7 +415,7 @@ final class InMemoryTable {
                     assigned.put(write.hash(), version);
                 }
                 if (write.isTombstone()) {
-                    store(write.hash(), current == null ? NO_KEY : current.key, null, State.TOMBSTONE, version);
+                    store(write.hash(), current == null ? NO_KEY : current.key, State.TOMBSTONE, version);
                     messages.add(new Change(Change.Kind.INVALIDATED, write.hash(), version));
                 } else if (backdated != null) {
                     long writeTime = current == null ? backdated : Math.max(current.writeTimeMicros, backdated);
@@ -522,7 +522,7 @@ final class InMemoryTable {
                         && !current.live(maxAge, now) && (assigning || current.version < version)) {
                     long expired = assigning ? assign(current, version) : version;
                     // the write time of the expiry: its grace period before pruning counts from now
-                    store(hash, current.key, null, State.EXPIRED, expired);
+                    store(hash, current.key, State.EXPIRED, expired);
                     messages.add(new Change(Change.Kind.EXPIRED, hash, expired));
                 }
             }
@@ -643,14 +643,18 @@ final class InMemoryTable {
     }
 
     // a value row's write lost in a failover and another value written at its very version: every subscription told
-    // about the gap, then the later write announced; nothing where the row is no value (false)
+    // about the gap, then the later write announced, valid as long as the lost one was, as the same cache writing it
+    // would have it; nothing where the row is no value (false)
     synchronized boolean reuseVersion(String hash, byte[] value) {
         StoredRow lost = rows.get(hash);
         if (lost == null || lost.state != State.VALUE) {
             return false;
         }
         deliveries.forEach(InMemoryDelivery::gap);
-        store(hash, lost.key, value, State.VALUE, lost.version);
+        long writeTime = database.nextWriteTime();
+        Duration expiresAfter = lost.expiresAfter();
+        journal(hash, rows.put(hash, new StoredRow(lost.key, value, State.VALUE, lost.version, writeTime,
+                expiresAfter == null ? null : writeTime + expiresAfter.toNanos() / 1_000)));
         List<Change> messages = List.of(new Change(Change.Kind.WRITTEN, hash, lost.version));
         deliveries.forEach(delivery -> delivery.enqueue(messages));
         database.committed();
@@ -718,9 +722,10 @@ final class InMemoryTable {
         return requireNonNull(outcome.result);
     }
 
-    // the version as the core chose it: stored, never computed here
-    private void store(String hash, byte[] key, byte @Nullable [] value, State state, long version) {
-        journal(hash, rows.put(hash, new StoredRow(key, value, state, version, database.nextWriteTime())));
+    // a row without a value (a tombstone, an expired row) at the version as the core chose it: stored, never computed
+    // here
+    private void store(String hash, byte[] key, State state, long version) {
+        journal(hash, rows.put(hash, new StoredRow(key, null, state, version, database.nextWriteTime())));
     }
 
     private void remove(String hash) {

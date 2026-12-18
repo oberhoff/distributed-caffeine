@@ -178,8 +178,8 @@ class InternalExplorationTest {
         // the hop that failed with no thread to be started: its fallback's thread fails to start too
         private boolean noThread;
         private final Set<String> hit = new TreeSet<>();
-        // targeted (InternalBackgroundErrorTest): only the calls of the site whose caller contains this, the first
-        // failing, the later ones counted
+        // targeted (InternalBackgroundErrorTest): only the calls of the site whose callers contain this (or one of
+        // its alternatives, split by |), the first failing, the later ones counted
         private @Nullable String within;
         private @Nullable Site targeted;
         private int after;
@@ -198,6 +198,9 @@ class InternalExplorationTest {
         // a write of unknown outcome instead of an Error, for InternalUnknownOutcomeTest: a targeted write applied, its
         // answer lost, reported as a StoreException of unknown outcome
         private boolean unknown;
+        // an action instead of a failure, for InternalStoreStateTest: the store's state or its feed changed at the
+        // targeted call (a gap reported, the feed lost), the call itself going on
+        private @Nullable Runnable action;
         private static final Set<String> WRITES = Set.of("write", "touch", "writeControl", "expire", "pruneToSize",
                 "pruneTombstones", "createStore");
 
@@ -227,6 +230,11 @@ class InternalExplorationTest {
         // targeted
         void unknownOutcome() {
             this.unknown = true;
+        }
+
+        // the action run at the targeted call instead of failing
+        void acting(Runnable action) {
+            this.action = action;
         }
 
         // a targeted hop refused by the executor instead of failing with an Error
@@ -278,7 +286,8 @@ class InternalExplorationTest {
                 seen.add(site + " " + call + " from " + caller());
             }
             if (within != null) {
-                if (site != targeted || !chain().contains(within)) {
+                String chain = chain();
+                if (site != targeted || Stream.of(within.split("\\|")).noneMatch(chain::contains)) {
                     return;
                 }
                 if (thrown) {
@@ -292,6 +301,10 @@ class InternalExplorationTest {
             armed = null;
             thrown = true;
             hit.add(call + " from " + caller());
+            if (action != null) {
+                action.run();
+                return;
+            }
             if (slow == null) {
                 noThread = site == Site.HOP_NO_THREAD;
                 if (unknown) {
