@@ -185,6 +185,11 @@ class InternalExplorationTest {
         private @Nullable Set<String> seen;
         // the feed's subscribe counted as a call of the store too (a resume's)
         private boolean feedCalls;
+        // slowing instead of failing, for InternalSlowCallTest: a targeted call takes this long while the time-driven
+        // world goes on, its request or its answer late; a targeted hop's task starts this late
+        private @Nullable Duration slow;
+        private @Nullable SimulatedEnvironment slowed;
+        private Duration hopDelay = Duration.ZERO;
 
         void arm(Choices choices, Site site) {
             this.choices = choices;
@@ -200,6 +205,12 @@ class InternalExplorationTest {
             this.within = within;
             this.targeted = site;
             this.after = 0;
+        }
+
+        // the targeted call slower by the duration instead of failing, on the time-driven environment
+        void slowing(SimulatedEnvironment environment, Duration duration) {
+            this.slowed = environment;
+            this.slow = duration;
         }
 
         // the calls of the targeted site by its caller after the error: the work went on
@@ -254,12 +265,22 @@ class InternalExplorationTest {
                     return;
                 }
             }
-            if (site == armed && requireNonNull(choices).next(2) == 1) {
-                armed = null;
-                thrown = true;
+            if (site != armed || requireNonNull(choices).next(2) == 0) {
+                return;
+            }
+            armed = null;
+            thrown = true;
+            hit.add(call + " from " + caller());
+            if (slow == null) {
                 noThread = site == Site.HOP_NO_THREAD;
-                hit.add(call + " from " + caller());
                 throw new SimulatedEnvironment.InjectedError(site + " " + call);
+            }
+            if (site == Site.HOP) {
+                hopDelay = slow;
+            } else {
+                // the rest of the world running while this call waits, as other threads would (re-entered here, on
+                // the simulation's one thread)
+                requireNonNull(slowed).advance(slow);
             }
         }
 
@@ -267,6 +288,13 @@ class InternalExplorationTest {
         public void beforeHop() {
             at(Site.HOP, "execute");
             at(Site.HOP_NO_THREAD, "execute");
+        }
+
+        @Override
+        public Duration hopDelay() {
+            Duration delay = hopDelay;
+            hopDelay = Duration.ZERO;
+            return delay;
         }
 
         @Override

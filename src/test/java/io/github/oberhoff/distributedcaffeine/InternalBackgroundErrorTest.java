@@ -76,7 +76,8 @@ class InternalBackgroundErrorTest {
         }
     }
 
-    enum Kind { PLAIN, ASYNC, WITHOUT_STORE, FEED_CALLS }
+    // UPDATE: distributing in the mode UPDATE, holders reading the new rows of the messages
+    enum Kind { PLAIN, ASYNC, WITHOUT_STORE, FEED_CALLS, UPDATE }
 
     static Stream<Arguments> scenarios() {
         List<Scenario> scenarios = new ArrayList<>();
@@ -431,6 +432,9 @@ class InternalBackgroundErrorTest {
                                     Duration.ofMinutes(10))).withMaximumSize(1_000).withExecutor(environment::hop))
                     .withCaffeine(caffeine -> caffeine.executor(Runnable::run).ticker(environment::nanoTime))
                     .withEnvironment(environment);
+            if (scenario.kind() == Kind.UPDATE) {
+                builder.withDistributionMode(DistributionMode.UPDATE);
+            }
             if (scenario.kind() == Kind.ASYNC) {
                 return new AsyncInstance(builder.buildAsync(key -> {
                     errors.source();
@@ -461,6 +465,9 @@ class InternalBackgroundErrorTest {
         void invalidate();
 
         @Nullable String read(World world);
+
+        // what the store holds of the key
+        @Nullable String stored();
 
         // every future it returned is complete
         default void settled(int nth) {
@@ -497,6 +504,12 @@ class InternalBackgroundErrorTest {
         @Override
         public @Nullable String read(World world) {
             return cache.getIfPresent(KEY);
+        }
+
+        @Override
+        public @Nullable String stored() {
+            StoredValue<String> stored = cache.distributedPolicy().store().get(KEY);
+            return stored == null ? null : stored.value();
         }
 
         @Override
@@ -537,9 +550,18 @@ class InternalBackgroundErrorTest {
         public @Nullable String read(World world) {
             CompletableFuture<String> future = cache.getIfPresent(KEY);
             futures.add(future);
-            world.advance(Duration.ofSeconds(1));
+            // a second, longer where a hop runs late (InternalSlowCallTest)
+            for (int second = 0; second < 600 && (second == 0 || !future.isDone()); second++) {
+                world.advance(Duration.ofSeconds(1));
+            }
             assertThat(future).as("completed").isDone();
             return future.isCompletedExceptionally() ? null : future.join();
+        }
+
+        @Override
+        public @Nullable String stored() {
+            StoredValue<String> stored = cache.synchronous().distributedPolicy().store().get(KEY);
+            return stored == null ? null : stored.value();
         }
 
         @Override

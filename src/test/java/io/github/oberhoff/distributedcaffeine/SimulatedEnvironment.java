@@ -107,9 +107,15 @@ final class SimulatedEnvironment implements InternalEnvironment {
      *
      * @param task the task
      */
+    @SuppressWarnings("FutureReturnValueIgnored") // a hop is never canceled
     synchronized void hop(Runnable task) {
         faults.beforeHop();
-        pend(task);
+        Duration delay = faults.hopDelay();
+        if (!exploring && !delay.isZero() && !delay.isNegative()) {
+            schedule(task, delay); // a hop taking its time, the rest of the world going on meanwhile
+        } else {
+            pend(task);
+        }
     }
 
     @SuppressWarnings("FutureReturnValueIgnored") // a hop is never canceled
@@ -133,6 +139,11 @@ final class SimulatedEnvironment implements InternalEnvironment {
 
         // before a task is handed to the store executor: may throw (an OutOfMemoryError: no thread could be started)
         default void beforeHop() {
+        }
+
+        // how much later than at once the task handed over now starts (time-driven only)
+        default Duration hopDelay() {
+            return Duration.ZERO;
         }
 
         // whether a thread of its own can be started for a task the executor refused
