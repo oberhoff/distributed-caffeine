@@ -373,9 +373,17 @@ final class RedisFeed {
             this.connection = session.openReader();
         }
 
+        // a subscription joining a reader lost, which none of the others told resumed yet, opens its connection (lazy,
+        // no round trip): it was not told of the loss, so it would have heard nothing, and been told nothing, until
+        // its heartbeat suspected silence (found 2026-12-18 by RedisFeedExplorationTest). The others resume as after
+        // any loss, onto this connection, from the stream's position
         synchronized void add(Registration registration) {
             registration.reader = this;
             registrations.add(registration);
+            if (connection == null && !ended) {
+                connection = session.openReader();
+                generation++;
+            }
         }
 
         // the last one out ends the reader
@@ -559,38 +567,65 @@ final class RedisFeed {
             read();
         }
 
-        // the entries of a read to each subscription it was for, a gap pending reported first
-        @SuppressWarnings("java:S1181") // an error must not end the reader
+        // the entries of a read to each subscription it was for and still open, a gap pending reported first. Every
+        // call into a listener is guarded: what escaped here escaped the answer's handler, which nobody waits for, so
+        // the next read never started and every subscription of the reader went silent until a heartbeat resumed it.
+        // A closed one is told nothing: the gap pending was told to one closed since the read started, whose listener
+        // (the exploration's) threw (found 2026-12-18 by RedisFeedExplorationTest)
         private static void deliverAll(List<Registration> delivering,
                                        Map<String, List<RedisStreamReader.Entry>> entries) {
             for (Registration registration : delivering) {
-                if (registration.gapPending) {
-                    registration.gapPending = false;
-                    registration.listener.onGap();
-                    Position to = registration.repositionTo;
-                    if (to != null) {
-                        // another server (check): this read's entries may be the old one's, the tail it lost among
-                        // them, so none of them is taken; the next read goes on from the stream's position on the new
-                        // one where this position is ahead of it, from this position otherwise
-                        registration.repositionTo = null;
-                        if (after(registration.position.id(), to.id())) {
-                            registration.position = to;
-                        }
-                        continue;
+                if (!registration.closed && !gapReported(registration)) {
+                    List<RedisStreamReader.Entry> of = entries.get(registration.stream);
+                    if (of != null) {
+                        deliver(registration, of);
                     }
                 }
-                List<RedisStreamReader.Entry> of = entries.get(registration.stream);
-                if (of != null) {
-                    try {
-                        registration.deliver(of);
-                    } catch (RuntimeException | Error e) {
-                        // an entry this reader cannot parse, a listener failing, or an Error (the heap full for a
-                        // moment): the others go on, and so does the reader
-                        LOGGER.log(Logger.Level.WARNING, registration.store.name() + ": Delivering the changes failed; "
-                                + "the cache checks what it holds against the store", e);
-                        registration.listener.onGap();
-                    }
-                }
+            }
+        }
+
+        // a gap pending reported: whether the read's entries are to be passed over, as after a change of server
+        private static boolean gapReported(Registration registration) {
+            if (!registration.gapPending) {
+                return false;
+            }
+            registration.gapPending = false;
+            notify(registration, registration.listener::onGap);
+            Position to = registration.repositionTo;
+            if (to == null) {
+                return false;
+            }
+            // another server (check): this read's entries may be the old one's, the tail it lost among them, so none
+            // of them is taken; the next read goes on from the stream's position on the new one where this position
+            // is ahead of it, from this position otherwise
+            registration.repositionTo = null;
+            if (after(registration.position.id(), to.id())) {
+                registration.position = to;
+            }
+            return true;
+        }
+
+        @SuppressWarnings("java:S1181") // an error must not end the reader
+        private static void deliver(Registration registration, List<RedisStreamReader.Entry> entries) {
+            try {
+                registration.deliver(entries);
+            } catch (RuntimeException | Error e) {
+                // an entry this reader cannot parse, a listener failing, or an Error (the heap full for a moment): the
+                // others go on, and so does the reader
+                LOGGER.log(Logger.Level.WARNING, registration.store.name() + ": Delivering the changes failed; the "
+                        + "cache checks what it holds against the store", e);
+                notify(registration, registration.listener::onGap);
+            }
+        }
+
+        // a listener told of a gap or a loss on the reader's thread: its failure is logged, the others are told, and
+        // the reader goes on
+        @SuppressWarnings("java:S1181") // an error must not end the reader
+        private static void notify(Registration registration, Runnable call) {
+            try {
+                call.run();
+            } catch (RuntimeException | Error e) {
+                LOGGER.log(Logger.Level.WARNING, registration.store.name() + ": Its listener failed", e);
             }
         }
 
@@ -652,7 +687,7 @@ final class RedisFeed {
             used.close();
             LOGGER.log(Logger.Level.WARNING, names(lost) + ": Reading the changes failed; delivery lost until "
                     + "resumed: " + cause.getMessage());
-            lost.forEach(registration -> registration.listener.onLost(cause));
+            lost.forEach(registration -> notify(registration, () -> registration.listener.onLost(cause)));
         }
 
         // whether a read failed for spanning hash slots, as a server refuses it where it shards behind one endpoint
