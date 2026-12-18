@@ -530,6 +530,11 @@ instances reading every minute for fifteen; the maintenance pruning the tombston
 invalidated and loaded again every minute for twelve. Every minute each answer is the store's value or none and the
 store holds what the last step wrote, with the clock ahead the renewed row outlives the reads (a clock behind relaxes
 presence only), then the checks after an error. 10 gaps left.
+Then a background write of unknown outcome, no fix needed (`InternalUnknownOutcomeTest`): the nth-call sweep at the
+writes alone, each applied and its answer lost, reported as a `StoreException` of unknown outcome. The maintenance's
+expiry and pruning while the key is written and invalidated every minute (45 writes), the renewals' touch, the connect
+of a cache started without its store, and the heartbeat's beats. After each, every answer at rest is the store's value
+or none, then the checks after an error. 7 gaps left.
 Next: the others of the list, by fault.
 Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
