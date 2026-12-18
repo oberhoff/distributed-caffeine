@@ -20,24 +20,18 @@ import io.github.oberhoff.distributedcaffeine.spi.Change;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.adapter.postgresql.PostgresSessions.Failure;
+import io.github.oberhoff.distributedcaffeine.adapter.postgresql.PostgresSessions.Link;
+import io.github.oberhoff.distributedcaffeine.adapter.postgresql.PostgresSessions.Message;
+import io.github.oberhoff.distributedcaffeine.adapter.postgresql.PostgresSessions.Notification;
+import io.github.oberhoff.distributedcaffeine.adapter.postgresql.PostgresSessions.Notifier;
+import io.github.oberhoff.distributedcaffeine.adapter.postgresql.PostgresSessions.Round;
 import org.jspecify.annotations.Nullable;
-import org.postgresql.PGConnection;
-import org.postgresql.PGNotification;
-import org.postgresql.core.BaseConnection;
-import org.postgresql.core.PGStream;
-import org.postgresql.core.QueryExecutorBase;
-import org.postgresql.util.DriverInfo;
 
 import javax.sql.DataSource;
 import java.io.IOException;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
-import java.lang.reflect.Field;
-import java.nio.charset.StandardCharsets;
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.SQLException;
-import java.sql.Statement;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
@@ -50,7 +44,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -67,7 +60,8 @@ import java.util.stream.Collectors;
  * message. pgjdbc's own way to them ({@code getNotifications}) hands out only about 750 notifications/s per session;
  * reading the stream directly is as fast as R2DBC was (measured, VISION.md). Later {@code LISTEN}s and
  * {@code UNLISTEN}s are sent on the same stream as simple queries, answered through the listener's thread. The stream
- * is reached through reflection on one protected field, checked at the first subscription.
+ * is reached through reflection on one protected field, checked at the first subscription. What the listener needs
+ * from pgjdbc and from threads is behind {@link PostgresSessions}.
  * <p>
  * The session proves it receives notifications on every subscription: a notification sent through the store's data
  * source must arrive within 5 seconds (which detects a transaction-mode pooler). A lost session is reported as
@@ -80,8 +74,6 @@ import java.util.stream.Collectors;
  *
  * @author Andreas Oberhoff
  */
-// the SQL runs against the user's database, unknown to the IDE; what is formatted into it are quoted channel names
-@SuppressWarnings({"SqlNoDataSourceInspection", "java:S2077", "SqlSourceToSinkFlow"})
 final class PostgresListener {
 
     // the library's one logger, as the core's: the message names the adapter (README, "Deployment")
@@ -90,13 +82,14 @@ final class PostgresListener {
     // with different timeouts, and its failures are recovered (or noticed by the heartbeat) by the library, so the
     // bounds follow from its own commands (LISTEN, UNLISTEN, the probe of a notification), not from anyone's latency
     // budget
-    private static final Duration COMMAND_TIMEOUT = Duration.ofSeconds(10);
+    static final Duration COMMAND_TIMEOUT = Duration.ofSeconds(10);
     static final long PROBE_TIMEOUT_SECONDS = 5;
     private static final int PROBE_ATTEMPTS = 3;
-    private static final IdentityHashMap<DataSource, Session> SESSIONS = new IdentityHashMap<>();
+    // by listener data source (a test's stand-in for one too)
+    private static final IdentityHashMap<Object, Session> SESSIONS = new IdentityHashMap<>();
     // what the sessions of listener data sources do, for a test's trace (observe); empty outside tests, replaced whole
     // on a change (never changed once set) so that a notification looks it up without a lock
-    private static final AtomicReference<IdentityHashMap<DataSource, Consumer<String>>> OBSERVERS =
+    private static final AtomicReference<IdentityHashMap<Object, Consumer<String>>> OBSERVERS =
             new AtomicReference<>(new IdentityHashMap<>());
 
     // the listening sessions open: none once every cache using them is closed (tests check it, a leak would show)
@@ -105,8 +98,6 @@ final class PostgresListener {
             return SESSIONS.size();
         }
     }
-    // pgjdbc's stream behind a connection: protected, with no getter; null if this pgjdbc does not have it
-    private static final @Nullable Field PG_STREAM = pgStreamField();
 
     private PostgresListener() {
     }
@@ -115,19 +106,22 @@ final class PostgresListener {
      * Subscribes a cache instance to its channel: returns once the session listens on it and has proven that
      * notifications arrive, so every write committed afterwards is delivered (contract point 4).
      */
-    @SuppressWarnings("java:S1181") // whatever fails, the registration is released before it is rethrown
     static ChangeSubscription subscribe(DataSource listenerDataSource, DataSource dataSource, String channel,
                                         String name, ChangeListener listener) {
-        if (PG_STREAM == null) {
-            throw new StoreException("Listening on PostgreSQL reads pgjdbc's stream, reached through the field "
-                    + "QueryExecutorBase.pgStream, which pgjdbc " + DriverInfo.DRIVER_VERSION + " does not have or "
-                    + "does not let be reached; use a pgjdbc version this library supports", false);
-        }
+        PostgresDriverSessions.requireStream();
+        return subscribe(listenerDataSource, new PostgresDriverSessions(listenerDataSource),
+                PostgresDriverSessions.notifier(dataSource), channel, name, listener);
+    }
+
+    // the same on the sessions given (the driver's, or a test's), notifying through the cache's notifier
+    @SuppressWarnings("java:S1181") // whatever fails, the registration is released before it is rethrown
+    static ChangeSubscription subscribe(Object listenerDataSource, PostgresSessions sessions, Notifier notifier,
+                                        String channel, String name, ChangeListener listener) {
         Session session;
         Registration registration;
         synchronized (SESSIONS) {
-            session = SESSIONS.computeIfAbsent(listenerDataSource, Session::new);
-            registration = session.register(channel, name, listener, dataSource);
+            session = SESSIONS.computeIfAbsent(listenerDataSource, key -> new Session(key, sessions));
+            registration = session.register(channel, name, listener, notifier);
         }
         try {
             session.listen(registration);
@@ -147,7 +141,7 @@ final class PostgresListener {
      */
     static void observe(DataSource listenerDataSource, @Nullable Consumer<String> observer) {
         OBSERVERS.updateAndGet(current -> {
-            IdentityHashMap<DataSource, Consumer<String>> next = new IdentityHashMap<>(current);
+            IdentityHashMap<Object, Consumer<String>> next = new IdentityHashMap<>(current);
             if (observer == null) {
                 next.remove(listenerDataSource);
             } else {
@@ -175,7 +169,7 @@ final class PostgresListener {
                 return false;
             }
         }
-        return session.probe(dataSource);
+        return session.probe(PostgresDriverSessions.notifier(dataSource));
     }
 
     // kind|hash|version; anything else (garbage on the channel, a payload of an earlier layout) is ignored
@@ -191,46 +185,6 @@ final class PostgresListener {
         }
     }
 
-    // the message and SQL state of an ErrorResponse's body: fields of a type byte and a string each, ended by a zero
-    // byte (pgjdbc sets client_encoding to UTF8)
-    static String error(byte[] body) {
-        String message = "";
-        String state = "";
-        int at = 0;
-        while (at < body.length && body[at] != 0) {
-            byte field = body[at++];
-            int end = at;
-            while (end < body.length && body[end] != 0) {
-                end++;
-            }
-            String value = new String(body, at, end - at, StandardCharsets.UTF_8);
-            if (field == 'M') {
-                message = value;
-            } else if (field == 'C') {
-                state = value;
-            }
-            at = end + 1;
-        }
-        return message + " (SQL state " + state + ")";
-    }
-
-    // InaccessibleObjectException (a module not opening it) and SecurityException are RuntimeExceptions
-    // QueryExecutorBase.pgStream is protected, with no getter: reflection on this one field is what reading pgjdbc's
-    // stream takes. A pgjdbc release could rename or retype it; the first subscription then fails with a clear message
-    @SuppressWarnings("java:S3011")
-    private static @Nullable Field pgStreamField() {
-        try {
-            Field field = QueryExecutorBase.class.getDeclaredField("pgStream");
-            if (field.getType() != PGStream.class) {
-                return null;
-            }
-            field.setAccessible(true);
-            return field;
-        } catch (NoSuchFieldException | RuntimeException e) {
-            return null;
-        }
-    }
-
     private static String listen(String channel) {
         return "LISTEN " + PostgresTable.quote(channel);
     }
@@ -242,19 +196,20 @@ final class PostgresListener {
         // the cache's name, as its log messages begin with it
         private final String name;
         private final ChangeListener listener;
-        private final DataSource dataSource;
+        // notifies through the cache's own data source
+        private final Notifier notifier;
         // guarded by the session (not expressible as @GuardedBy): the session's connection it was last delivered on,
         // and whether it was told that delivery stopped
         private long generation;
         private boolean lost;
         private volatile boolean closed;
 
-        Registration(Session session, String channel, String name, ChangeListener listener, DataSource dataSource) {
+        Registration(Session session, String channel, String name, ChangeListener listener, Notifier notifier) {
             this.session = session;
             this.channel = channel;
             this.name = name;
             this.listener = listener;
-            this.dataSource = dataSource;
+            this.notifier = notifier;
         }
 
         @Override
@@ -277,8 +232,8 @@ final class PostgresListener {
     // only under this object's monitor
     private static final class Held {
 
-        private final Connection connection;
-        private final PGStream stream;
+        private final PostgresSessions sessions;
+        private final Link link;
         // the backend's process id (observe)
         private final int pid;
         // the commands sent and not yet answered, in the order sent: each ReadyForQuery answers the oldest
@@ -286,10 +241,10 @@ final class PostgresListener {
         @GuardedBy("this")
         private boolean ended;
 
-        Held(Connection connection, PGStream stream, int pid) {
-            this.connection = connection;
-            this.stream = stream;
-            this.pid = pid;
+        Held(PostgresSessions sessions, Link link) {
+            this.sessions = sessions;
+            this.link = link;
+            this.pid = link.pid();
         }
 
         // a simple query ('Q'), waiting for its ReadyForQuery; an error ends the session (see read)
@@ -301,19 +256,14 @@ final class PostgresListener {
                 }
                 commands.add(answered);
                 try {
-                    byte[] text = stream.getEncoding().encode(sql);
-                    stream.sendChar('Q');
-                    stream.sendInteger4(4 + text.length + 1);
-                    stream.send(text);
-                    stream.sendChar(0);
-                    stream.flush();
+                    link.send(sql);
                 } catch (IOException e) {
                     throw new StoreException("Listening on PostgreSQL failed (" + sql + "): " + e.getMessage(), e,
                             false);
                 }
             }
             try {
-                answered.get(COMMAND_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                sessions.await(answered, COMMAND_TIMEOUT);
             } catch (ExecutionException e) {
                 Throwable cause = e.getCause() != null ? e.getCause() : e;
                 throw new StoreException("Listening on PostgreSQL failed (" + sql + "): " + cause.getMessage(), cause,
@@ -348,7 +298,8 @@ final class PostgresListener {
     // one listening session; its state is guarded by the session's monitor, dispatch reads concurrent structures
     private static final class Session {
 
-        private final DataSource listenerDataSource;
+        private final Object listenerDataSource;
+        private final PostgresSessions sessions;
         private final Map<String, List<Registration>> channels = new ConcurrentHashMap<>();
         private final Map<String, CompletableFuture<@Nullable Void>> probes = new ConcurrentHashMap<>();
         private final String probeChannel = "dc_probe_" + UUID.randomUUID().toString().replace("-", "");
@@ -360,12 +311,13 @@ final class PostgresListener {
         @GuardedBy("this")
         private boolean closed;
 
-        Session(DataSource listenerDataSource) {
+        Session(Object listenerDataSource, PostgresSessions sessions) {
             this.listenerDataSource = listenerDataSource;
+            this.sessions = sessions;
         }
 
-        Registration register(String channel, String name, ChangeListener listener, DataSource dataSource) {
-            Registration registration = new Registration(this, channel, name, listener, dataSource);
+        Registration register(String channel, String name, ChangeListener listener, Notifier notifier) {
+            Registration registration = new Registration(this, channel, name, listener, notifier);
             channels.computeIfAbsent(channel, ignored -> new CopyOnWriteArrayList<>()).add(registration);
             return registration;
         }
@@ -387,7 +339,7 @@ final class PostgresListener {
                 }
                 if (held == null) {
                     try {
-                        connect(registration.dataSource);
+                        connect(registration.notifier);
                         delivering = replaced(registration);
                     } catch (StoreException e) {
                         failure = e;
@@ -444,7 +396,7 @@ final class PostgresListener {
                         discard(held);
                     }
                     try {
-                        connect(registration.dataSource);
+                        connect(registration.notifier);
                         LOGGER.log(Level.INFO, "{0}: The listener reconnected", serving());
                         delivering = replaced(registration);
                     } catch (StoreException e) {
@@ -486,20 +438,10 @@ final class PostgresListener {
         // notifying transactions commit one after another, under a lock each takes before it queues its entry: sent
         // after the LISTENs, it waits for the ones queued before them, and what is queued later is delivered. A round
         // trip per connection, none per write
-        private void awaitCommitting(DataSource dataSource) {
-            try (Connection jdbc = dataSource.getConnection()) {
-                PostgresStore.requireNoTransaction(jdbc, "The PostgreSQL listener");
-                int previousTimeout = PostgresStore.bound(jdbc, COMMAND_TIMEOUT);
-                try (PreparedStatement statement = jdbc.prepareStatement("SELECT pg_notify(?, '')")) {
-                    statement.setString(1, probeChannel);
-                    statement.executeQuery().close();
-                    if (!jdbc.getAutoCommit()) {
-                        jdbc.commit(); // the lock is taken there
-                    }
-                } finally {
-                    PostgresStore.unbound(jdbc, previousTimeout);
-                }
-            } catch (SQLException | RuntimeException e) {
+        private void awaitCommitting(Notifier notifier) {
+            try {
+                notifier.notify(probeChannel, "", COMMAND_TIMEOUT);
+            } catch (RuntimeException e) {
                 throw new StoreException("The PostgreSQL listener connected, but the writes committing meanwhile could "
                         + "not be waited for: " + e.getMessage(), e, false);
             }
@@ -513,7 +455,7 @@ final class PostgresListener {
                 synchronized (this) {
                     probed = generation;
                 }
-                if (probe(registration.dataSource)) {
+                if (probe(registration.notifier)) {
                     return;
                 }
                 boolean reconnected;
@@ -529,104 +471,57 @@ final class PostgresListener {
             }
         }
 
-        // takes a connection of the listener's data source over, listens on every channel, and waits for the writes
-        // committing meanwhile, through the given data source, the cache's own. Fails with a StoreException
+        // takes a connection of the listener's data source over, listening on every channel, and waits for the writes
+        // committing meanwhile, through the given notifier, the cache's own. Fails with a StoreException
         @GuardedBy("this")
-        // the connection is held until the session lets go of it (release); LISTEN one channel at a time, so that a
-        // failure is the channel's own, not a batch's
-        @SuppressWarnings({"java:S2095", "java:S6912"})
-        private void connect(DataSource dataSource) {
-            Connection connection;
+        private void connect(Notifier notifier) {
+            List<String> listened = new ArrayList<>();
+            listened.add(probeChannel);
+            listened.addAll(channels.keySet());
+            Link link = sessions.connect(listened);
             try {
-                connection = listenerDataSource.getConnection();
-            } catch (SQLException | RuntimeException e) {
-                throw new StoreException("Connecting the PostgreSQL listener failed: " + e.getMessage(), e, false);
-            }
-            try {
-                if (!connection.isWrapperFor(BaseConnection.class)) {
-                    throw new StoreException("The listener's data source must hand out pgjdbc connections "
-                            + "(org.postgresql), not " + connection.getClass().getName(), false);
-                }
-                // LISTEN takes effect at its commit
-                connection.setAutoCommit(true);
-                PostgresStore.bound(connection, COMMAND_TIMEOUT);
-                try (Statement statement = connection.createStatement()) {
-                    statement.execute(PostgresListener.listen(probeChannel));
-                    for (String channel : channels.keySet()) {
-                        statement.execute(PostgresListener.listen(channel));
-                    }
-                }
-                // what pgjdbc received meanwhile, read without waiting; then nothing is left in its hands
-                PGNotification[] early = connection.unwrap(PGConnection.class).getNotifications();
-                // the session idles between notifications: no read timeout (a silent one is the core's heartbeat's
-                // to find)
-                connection.setNetworkTimeout(Runnable::run, 0);
-                PGStream stream = (PGStream) streamField().get(
-                        connection.unwrap(BaseConnection.class).getQueryExecutor());
-                Held taken = new Held(connection, stream, connection.unwrap(PGConnection.class).getBackendPID());
+                Held taken = new Held(sessions, link);
                 held = taken;
                 generation++;
                 observed("LISTENING pid " + taken.pid + " on " + channels.size() + " channels");
-                if (early != null) {
-                    for (PGNotification notification : early) {
-                        dispatch(taken, notification.getPID(), notification.getName(), notification.getParameter());
-                    }
+                for (Notification notification : link.early()) {
+                    dispatch(taken, notification.sender(), notification.channel(), notification.payload());
                 }
-                Thread reader = new Thread(() -> read(taken), "distributed-caffeine-postgresql-listener");
-                reader.setDaemon(true);
-                reader.start();
-                awaitCommitting(dataSource);
-            } catch (SQLException | ReflectiveOperationException | RuntimeException e) {
-                // the reader, if started, ends with the connection; its loss is ignored, as it is not the current one
+                sessions.start("distributed-caffeine-postgresql-listener", () -> round(taken));
+                awaitCommitting(notifier);
+            } catch (RuntimeException e) {
+                // the reading loop, if started, ends with the connection; its loss is ignored, as it is not the
+                // current one
                 held = null;
-                release(connection);
+                link.release();
                 throw e instanceof StoreException storeException ? storeException
                         : new StoreException("Listening on PostgreSQL failed: " + e.getMessage(), e, false);
             }
         }
 
-        private static Field streamField() {
-            Field field = PG_STREAM;
-            if (field == null) {
-                throw new IllegalStateException("checked when subscribing");
-            }
-            return field;
-        }
-
-        // the session's thread: the backend's messages, by their type byte and length (which counts itself).
-        // NotificationResponse ('A') is dispatched, ReadyForQuery ('Z') answers a command, an ErrorResponse ('E')
-        // ends the session (a LISTEN refused, the backend terminated); everything else is skipped
+        // a round of the session's loop: the backend's next message. A notification is dispatched, ReadyForQuery
+        // answers a command, an ErrorResponse ends the session (a LISTEN refused, the backend terminated), as does
+        // a failure to read (the connection let go of, or broken)
         @SuppressWarnings("java:S1181") // whatever ends the session, it is reported as lost
-        private void read(Held taken) {
-            PGStream stream = taken.stream;
-            Throwable failure;
+        private Round round(Held taken) {
             try {
-                for (; ; ) {
-                    int type = stream.receiveChar();
-                    int length = stream.receiveInteger4();
-                    if (length < 4) {
-                        throw new IOException("a backend message of type " + type + " with length " + length);
-                    }
-                    switch (type) {
-                        case 'A' -> {
-                            int sender = stream.receiveInteger4(); // the notifying backend's process id
-                            String channel = stream.receiveCanonicalString();
-                            dispatch(taken, sender, channel, stream.receiveString());
-                        }
-                        case 'Z' -> {
-                            stream.skip(length - 4);
-                            taken.answered();
-                        }
-                        case 'E' -> throw new StoreException("The PostgreSQL listener's session failed: "
-                                + error(stream.receive(length - 4)), false);
-                        default -> stream.skip(length - 4);
-                    }
+                Message message = taken.link.receive();
+                if (message == null) {
+                    return Round.IDLE;
                 }
+                if (message instanceof Notification notification) {
+                    dispatch(taken, notification.sender(), notification.channel(), notification.payload());
+                } else if (message instanceof Failure failure) {
+                    throw new StoreException("The PostgreSQL listener's session failed: " + failure.error(), false);
+                } else {
+                    taken.answered();
+                }
+                return Round.READ;
             } catch (IOException | RuntimeException | Error e) {
-                failure = e;
+                taken.end(e);
+                lost(taken, e);
+                return Round.STOP;
             }
-            taken.end(failure);
-            lost(taken, failure);
         }
 
         private void dispatch(Held receiving, int sender, String channel, @Nullable String payload) {
@@ -654,29 +549,18 @@ final class PostgresListener {
 
         // a notification sent through JDBC must arrive on this session; false if it does not within the timeout.
         // A failure to send (the store down) proves nothing about the session and counts as arrived
-        private boolean probe(DataSource dataSource) {
+        private boolean probe(Notifier notifier) {
             String token = UUID.randomUUID().toString();
             CompletableFuture<@Nullable Void> arrived = new CompletableFuture<>();
             probes.put(token, arrived);
-            try (Connection jdbc = dataSource.getConnection()) {
-                PostgresStore.requireNoTransaction(jdbc, "The PostgreSQL listener");
-                int previousTimeout = PostgresStore.bound(jdbc, Duration.ofSeconds(PROBE_TIMEOUT_SECONDS));
-                try (PreparedStatement statement = jdbc.prepareStatement("SELECT pg_notify(?, ?)")) {
-                    statement.setString(1, probeChannel);
-                    statement.setString(2, token);
-                    statement.executeQuery().close();
-                    if (!jdbc.getAutoCommit()) {
-                        jdbc.commit(); // sent at the commit, which a pool without auto-commit leaves to its user
-                    }
-                } finally {
-                    PostgresStore.unbound(jdbc, previousTimeout);
-                }
-            } catch (SQLException | RuntimeException e) {
+            try {
+                notifier.notify(probeChannel, token, Duration.ofSeconds(PROBE_TIMEOUT_SECONDS));
+            } catch (RuntimeException e) {
                 probes.remove(token);
                 return true;
             }
             try {
-                arrived.get(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                sessions.await(arrived, Duration.ofSeconds(PROBE_TIMEOUT_SECONDS));
                 return true;
             } catch (TimeoutException e) {
                 return false;
@@ -713,7 +597,7 @@ final class PostgresListener {
         private void discard(Held broken) {
             observed("LISTENING ENDED pid " + broken.pid);
             held = null;
-            release(broken.connection);
+            broken.link.release();
         }
 
         // reported to the observer of this session's data source, if any (observe)
@@ -774,31 +658,9 @@ final class PostgresListener {
         private void close() {
             closed = true;
             if (held != null) {
-                release(held.connection);
+                held.link.release();
                 held = null;
             }
-        }
-
-        // aborted, not closed: the stream was taken over, so the connection must never be used again, and a pool must
-        // not hand it out again. Closed after that, which hands it back to a pool as broken (HikariCP evicts it,
-        // failing to reset its state). On a thread of its own: a broken connection must hold nothing up, and is
-        // released under the session's lock
-        @SuppressWarnings("java:S1166") // a connection being let go of fails as it pleases
-        private static void release(Connection connection) {
-            Thread closer = new Thread(() -> {
-                try {
-                    connection.abort(Runnable::run);
-                } catch (SQLException | RuntimeException ignored) {
-                    // closed already
-                }
-                try {
-                    connection.close();
-                } catch (SQLException | RuntimeException ignored) {
-                    // a pool finding it broken
-                }
-            }, "distributed-caffeine-postgresql-release");
-            closer.setDaemon(true);
-            closer.start();
         }
     }
 }
