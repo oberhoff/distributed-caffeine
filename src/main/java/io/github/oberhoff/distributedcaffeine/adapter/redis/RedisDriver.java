@@ -16,6 +16,7 @@
 package io.github.oberhoff.distributedcaffeine.adapter.redis;
 
 import java.time.Duration;
+import java.util.concurrent.Executor;
 
 /**
  * An application's Redis client, wrapped for the cache by its library's entry class ({@link LettuceRedis},
@@ -47,4 +48,10 @@ public abstract class RedisDriver {
      * @return the session
      */
     abstract RedisSession open(Duration timeout);
+
+    // where the change feed handles its reads' answers (RedisFeed): threads of the feed's own, never the library's I/O
+    // threads. A test's driver runs them itself, one at a time in the order it chooses (RedisFeedExplorationTest)
+    Executor handling() {
+        return RedisFeed.HANDLING;
+    }
 }

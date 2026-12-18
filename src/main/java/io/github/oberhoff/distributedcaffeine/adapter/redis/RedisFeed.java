@@ -18,6 +18,7 @@ package io.github.oberhoff.distributedcaffeine.adapter.redis;
 import io.github.oberhoff.distributedcaffeine.spi.Change;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
+import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import org.jspecify.annotations.Nullable;
 
 import java.lang.System.Logger;
@@ -64,7 +65,8 @@ import static java.util.Objects.requireNonNull;
  * asks which server the writes go to ({@link RedisScripts#SERVER}): another one than before took over, which a reader
  * need not notice, no number skipped where the lost writes never reached it, and its connection unbroken on the replica
  * that took over (Redisson's default) or healed by the library, which sends the waiting read again (Lettuce; both found
- * 2026-12-11); a gap then, so that what was read or written before is checked.
+ * 2026-12-11); a gap then, so that what was read or written before is checked, and the position set back to the
+ * stream's on the new server where it is ahead, as a later entry may take a lost one's very ID there.
  * In a
  * cluster, a slot moving to another node fails the read the same way, and the new connection reads from the slot's
  * new owner, as the client library routes it.
@@ -95,7 +97,7 @@ final class RedisFeed {
     // the route of every stream of a driver on a single server or behind Sentinel: one reader for all
     static final String ALL = "";
     // where answers are handled, on threads of the feed's own, never a client library's I/O threads
-    private static final Executor HANDLING = daemons("distributed-caffeine-redis-feed");
+    static final Executor HANDLING = daemons("distributed-caffeine-redis-feed");
     // where a client library that reads only blocking (Jedis) waits, a thread per read in flight
     static final Executor BLOCKING_READS = daemons("distributed-caffeine-redis-read");
     private static final IdentityHashMap<RedisDriver, Map<String, Reader>> READERS = new IdentityHashMap<>();
@@ -220,6 +222,10 @@ final class RedisFeed {
         private volatile @Nullable String server;
         // a gap to report at the reader's next round, in order with its losses (check, simulateGap)
         private volatile boolean gapPending;
+        // where the stream stood on the server a check found, set before gapPending: the position goes back to it
+        // with the gap where it is ahead (check)
+        @SuppressWarnings("java:S3077") // a Position is an immutable record: the volatile reference is all it needs
+        private volatile @Nullable Position repositionTo;
         // guarded by the reader
         private boolean lost;
         private long generation;
@@ -288,16 +294,25 @@ final class RedisFeed {
         }
 
         // after each heartbeat, never two at once. Another server than before: the gap comes with the next round, not
-        // from here, as a loss reported in between would be taken for over
+        // from here, as a loss reported in between would be taken for over. With it the position goes back to the
+        // stream's on that server where it is ahead: a failover that lost the stream's tail onto a server whose clock
+        // is behind gives a later entry a lost one's very ID and number, which a read after the old position passes
+        // over, the entry after it following its number (found 2026-12-18 by RedisFeedExplorationTest). A store not
+        // answering leaves the server unseen, so that the next check looks again
         @Override
         public void check() {
             String now = store.server();
             String before = server;
             if (now != null) {
-                server = now;
                 if (before != null && !RedisStore.sameServer(before, now)) {
+                    try {
+                        repositionTo = store.position();
+                    } catch (StoreException e) {
+                        return;
+                    }
                     gapPending = true;
                 }
+                server = now;
             }
         }
 
@@ -520,7 +535,7 @@ final class RedisFeed {
                 answer = CompletableFuture.failedFuture(e);
             }
             answer.whenCompleteAsync((entries, failure) -> answered(used, current, delivering, entries, failure),
-                    HANDLING);
+                    driver.handling());
         }
 
         private void answered(RedisStreamReader used, long current, List<Registration> delivering,
@@ -551,6 +566,17 @@ final class RedisFeed {
                 if (registration.gapPending) {
                     registration.gapPending = false;
                     registration.listener.onGap();
+                    Position to = registration.repositionTo;
+                    if (to != null) {
+                        // another server (check): this read's entries may be the old one's, the tail it lost among
+                        // them, so none of them is taken; the next read goes on from the stream's position on the new
+                        // one where this position is ahead of it, from this position otherwise
+                        registration.repositionTo = null;
+                        if (after(registration.position.id(), to.id())) {
+                            registration.position = to;
+                        }
+                        continue;
+                    }
                 }
                 List<RedisStreamReader.Entry> of = entries.get(registration.stream);
                 if (of != null) {
