@@ -45,17 +45,21 @@ import static org.assertj.core.api.Assertions.assertThat;
  * keyspace's stream with its counter and the server's identity; a read waits until the run answers it (the entries
  * after its positions, or none as a block time ending), fails it (the connection lost), or the server refuses it (a
  * read across hash slots, as a managed service sharding behind one endpoint); the answers are handled by the feed's
- * tasks, which the run starts one at a time. Faults: a read failing, the store down for a while (its commands and reads
- * failing), and a failover losing the streams' tails onto another server, its clock behind or not, the connection
- * broken or kept (Redisson's default, Lettuce healing it), the change of server told or hidden (as behind a proxy).
+ * tasks, which the run starts one at a time. Faults: a read failing, the connections silent (a network that stopped
+ * carrying: no answer, no failure, which only the core's heartbeat notices), the store down for a while (its commands
+ * and reads failing), and a failover losing the streams' tails onto another server (its run ID another), its clock
+ * where it was or back where the lost tail began, the connection broken or kept (Redisson's default, Lettuce healing
+ * it).
  * Meanwhile writes to two keyspaces sharing one reader, subscriptions opened and closed, and the core's part: the
  * heartbeat's check after each beat, a resume after a loss, and a resume of a subscription that seems silent.
  * <p>
  * Checked by the contract of the change feed (ChangeListener, ChangeSubscription): per key no version older than one
  * delivered since the subscription's last marker (a gap, a loss, a resume, after which the core checks what it holds),
  * nothing delivered that was never written or after closing; at rest every entry still in the stream delivered or
- * followed by a marker, every entry delivered and then lost in a failover followed by one, and a write after the core's
- * resumes delivered to every subscription; once every subscription is closed, no reader, connection or session left.
+ * followed by a marker, every entry delivered and then lost in a failover followed by one, and, after one resume of
+ * each subscription lost and then one of each that seems silent, a write delivered to every subscription, as a resume
+ * returns once every later write is delivered; once every subscription is closed, no reader, connection or session
+ * left.
  *
  * @author Andreas Oberhoff
  */
@@ -305,7 +309,11 @@ class RedisFeedExplorationTest {
 
         void fault() {
             faults++;
-            switch (random.nextInt(3)) {
+            switch (random.nextInt(4)) {
+                case 3 -> {
+                    step("the connections silent");
+                    fake.connections.forEach(Fake.Connection::silence);
+                }
                 case 0 -> {
                     if (fake.pending.isEmpty()) {
                         return;
@@ -335,25 +343,23 @@ class RedisFeedExplorationTest {
             return options.get(random.nextInt(options.size()));
         }
 
-        // the faults over: the core's heartbeat checks, resumes what is lost, and resumes what seems silent until a
-        // write after its resumes reaches every subscription
+        // the faults over: the core's heartbeat checks, resumes what is lost once, then what seems silent (a write not
+        // delivered) once, after which a write reaches every subscription, as a resume returns once every later write
+        // is delivered
         void rest() {
             step("rest");
             fake.down = false;
             open().forEach(Subscriber::checkSubscription);
             drain();
-            for (int round = 0; round < 3; round++) {
-                Map<String, Stored> beats = new HashMap<>();
-                KEYSPACES.forEach(keyspace -> beats.put(keyspace, write(keyspace, "beat")));
-                drain();
-                List<Subscriber> silent = open().stream().filter(subscriber -> subscriber.lost
-                        || !subscriber.delivered.contains(beats.get(subscriber.keyspace).serial())).toList();
-                if (silent.isEmpty()) {
-                    break;
-                }
-                silent.forEach(this::resume);
-                drain();
-            }
+            open().stream().filter(subscriber -> subscriber.lost).toList().forEach(this::resume);
+            drain();
+            Map<String, Stored> beats = new HashMap<>();
+            KEYSPACES.forEach(keyspace -> beats.put(keyspace, write(keyspace, "beat")));
+            drain();
+            open().stream().filter(subscriber -> subscriber.lost
+                    || !subscriber.delivered.contains(beats.get(subscriber.keyspace).serial())).toList()
+                    .forEach(this::resume);
+            drain();
             Map<String, Stored> last = new HashMap<>();
             KEYSPACES.forEach(keyspace -> last.put(keyspace, write(keyspace, "last")));
             drain();
@@ -662,6 +668,17 @@ class RedisFeedExplorationTest {
 
             private final int number = ++connectionsOpened;
             private boolean closed;
+            // a connection the network stopped carrying: its reads never answered, never failing, until it is closed
+            private boolean silent;
+            private final List<Read> held = new ArrayList<>();
+
+            void silence() {
+                silent = true;
+                List.copyOf(pending).stream().filter(read -> read.connection() == number).forEach(read -> {
+                    pending.remove(read);
+                    held.add(read);
+                });
+            }
 
             @Override
             public Map<String, List<Entry>> read(Map<String, String> afterIds, Duration block, int count) {
@@ -683,6 +700,10 @@ class RedisFeedExplorationTest {
                             new IllegalStateException("CROSSSLOT")));
                 }
                 Read read = new Read(number, Map.copyOf(afterIds), new CompletableFuture<>());
+                if (silent) {
+                    held.add(read);
+                    return read.future();
+                }
                 pending.add(read);
                 return read.future();
             }
@@ -698,6 +719,8 @@ class RedisFeedExplorationTest {
                         pending.remove(read);
                         read.fail("the connection closed");
                     });
+                    held.forEach(read -> read.fail("the connection closed"));
+                    held.clear();
                 }
             }
         }
