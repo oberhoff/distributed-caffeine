@@ -683,6 +683,25 @@ catalog's fault) and its exploration runs again, and a check that fails brings b
    check it on every adapter.
 2. *The core explorer's faults:* every `Fault` of the catalog as each store produces it, at the seams it names (a
    reopen refused right after a truncation, a history lost, a row lost, a message lost silently).
+   **Done 2026-12-19, driven by the catalog:** a store dimension (`catalog.RealStore`: Redis, MongoDB, PostgreSQL,
+   MariaDB/MySQL) and `@Produces` on the real-server tests that make a store produce a fault. The faults a store can
+   produce (`RealStore#faults`: 15, those at the store's call, its messages, its feed, its state and its clock) must
+   be produced on each real store by such a test or excluded for it with a reason (`Exclusions.NOT_PRODUCED`), which
+   `CatalogTest` checks and reports (`target/catalog/produced.md`). Of the 60 pairs, 38 are produced (Redis 13,
+   MongoDB 9, PostgreSQL 8, MariaDB/MySQL 8) and 22 excluded, each for a reason the store gives: no history to lose
+   (PostgreSQL's `NOTIFY`), events in cluster-time or commit order, a resume after the last event delivered, no
+   failover of its own. Three reasons rest on a limit of the topologies rather than of the stores: a failover onto a
+   clock behind, and so a version reused, needs a clock of its own, and a topology's servers share the host's. Redis
+   shows both (its write script's floor can be set), on the core path every store shares; for the others they stay
+   explored only. Two are left to item 6: a MariaDB/MySQL poll missing a row silently, or reporting it after a later
+   one, both needing a commit to lag its write time. The explorer's shapes held. A reopen refused right after a
+   truncation (MongoDB) is its interruption: lost, resumes refused as retryable, then resumed without what was
+   missed. Two tests were new: a write answered later than its timeout
+   (`AdapterConformanceTest#a_write_answered_later_than_its_timeout…`). Its outcome is unknown on Redis, MongoDB and
+   PostgreSQL. On MariaDB and MySQL it is certainly not applied, as the write waits for the pool's one connection,
+   which a delayed poll holds. The second is a later write at the very version of one the failover lost
+   (`RedisFailoverTests#a_later_write_at_the_very_version…`). No Redis test had asserted an unknown outcome, and none
+   had produced a reused version.
 3. *What the Redis feed's fake assumes:* a blocking read answers with entries or ends by its block time; a read across
    hash slots is refused; a failover loses the stream's tail, its connections broken or kept on the replica
    (Redisson's default); the new server's clock where it was or back where the lost tail began, so that IDs recur;
