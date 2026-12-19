@@ -15,6 +15,9 @@
  */
 package io.github.oberhoff.distributedcaffeine.spi;
 
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
+import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -145,6 +148,7 @@ public abstract class ChangeFeedContractTest extends AbstractContractTest {
     }
 
     @Test
+    @Produces(stores = {RealStore.REDIS, RealStore.MONGODB, RealStore.POSTGRESQL}, faults = Fault.ROW_LOST)
     void contract1_pruning_deletes_silently() {
         Store writer = open();
         for (int i = 0; i < 10; i++) {
@@ -319,6 +323,7 @@ public abstract class ChangeFeedContractTest extends AbstractContractTest {
     }
 
     @Test
+    @Produces(stores = {RealStore.REDIS, RealStore.MONGODB, RealStore.POSTGRESQL}, faults = Fault.GAP)
     void contract3_lost_continuity_is_reported_as_a_gap() {
         RecordingListener observer = new RecordingListener();
         subscribe(open(), observer);
@@ -398,6 +403,7 @@ public abstract class ChangeFeedContractTest extends AbstractContractTest {
     }
 
     @Test
+    @Produces(stores = {RealStore.REDIS, RealStore.MONGODB, RealStore.POSTGRESQL}, faults = Fault.LOSS)
     void contract5_a_lost_delivery_is_reported_and_resume_restores_it() {
         Store writer = open();
         RecordingListener observer = new RecordingListener();

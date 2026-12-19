@@ -18,6 +18,9 @@ package io.github.oberhoff.distributedcaffeine.adapter.jdbc;
 import com.zaxxer.hikari.HikariDataSource;
 import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
+import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
@@ -198,6 +201,7 @@ abstract class JdbcRetryTest {
     // the store: one attempt, classified
 
     @Test
+    @Produces(stores = RealStore.JDBC, faults = Fault.FAILS)
     void a_rejected_statement_is_retryable_and_certainly_not_applied() {
         try (Store store = store()) {
             failingStatements.set(1);
@@ -231,6 +235,7 @@ abstract class JdbcRetryTest {
     }
 
     @Test
+    @Produces(stores = RealStore.JDBC, faults = Fault.OUTCOME_UNKNOWN)
     void a_broken_connection_is_retryable_with_a_writes_outcome_unknown() {
         try (Store store = store()) {
             injected = linkFailure();
@@ -416,6 +421,7 @@ abstract class JdbcRetryTest {
     // the server's own failures, through the driver under test
 
     @Test
+    @Produces(stores = RealStore.JDBC, faults = Fault.FAILS)
     void a_real_deadlock_is_retryable_and_certainly_not_applied() throws Exception {
         String table = JdbcTestDatabase.freshTable() + "_deadlock";
         try (Connection setup = JdbcTestDatabase.dataSource().getConnection();
@@ -514,6 +520,7 @@ abstract class JdbcRetryTest {
     // the session of a write waiting for a lock killed (as a server restarting, or an administrator, does it): the
     // connection breaks mid-statement, and whether the write applied is unknown to the store
     @Test
+    @Produces(stores = RealStore.JDBC, faults = Fault.OUTCOME_UNKNOWN)
     void a_write_whose_session_is_killed_has_its_outcome_unknown() throws Exception {
         String table = JdbcTestDatabase.freshTable();
         // one connection: the store's session is the one whose id is read here

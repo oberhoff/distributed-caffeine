@@ -22,6 +22,9 @@ import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
 import io.github.oberhoff.distributedcaffeine.DistributedPolicy;
 import io.github.oberhoff.distributedcaffeine.DistributionMode;
 import io.github.oberhoff.distributedcaffeine.SynchronizationState;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
+import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
@@ -145,6 +148,7 @@ abstract class PostgresFailoverTest {
     }
 
     @Test
+    @Produces(stores = RealStore.POSTGRESQL, faults = Fault.FAILOVER_LOSING_WRITES)
     void a_confirmed_write_the_failover_loses_is_held_by_no_cache() throws Exception {
         HikariDataSource pool = pool();
         DistributedCache<String, String> writer = cache(pool, DistributionMode.INVALIDATE);
@@ -264,6 +268,7 @@ abstract class PostgresFailoverTest {
     // where the promoted standby's sequence gives its control row a version a cache saw already (the lost write's
     // nextval may be lost with it)
     @Test
+    @Produces(stores = RealStore.POSTGRESQL, faults = Fault.FAILOVER_LOSING_WRITES)
     void a_backdated_invalidation_the_failover_lost_hides_nothing_and_a_later_one_takes_effect() throws Exception {
         HikariDataSource pool = pool();
         DistributedCache<String, String> writer = cache(pool, DistributionMode.INVALIDATE);

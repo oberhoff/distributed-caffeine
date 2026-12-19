@@ -20,6 +20,9 @@ import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
 import io.github.oberhoff.distributedcaffeine.DistributionMode;
 import io.github.oberhoff.distributedcaffeine.SynchronizationState;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
+import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
@@ -249,6 +252,7 @@ abstract class JdbcAdapterTest {
     // missed for good (JdbcStore#requireWritable): the cache is degraded instead, and back in step once the polls reach
     // the primary again
     @Test
+    @Produces(stores = RealStore.JDBC, faults = {Fault.GAP, Fault.LOSS})
     void polls_reaching_a_read_only_server_degrade_the_cache_until_they_reach_the_primary() {
         AtomicBoolean replica = new AtomicBoolean();
         DistributedCache<String, String> cache = DistributedCaffeine.<String, String>newBuilder(
@@ -426,6 +430,7 @@ abstract class JdbcAdapterTest {
     // driver enforces it in the database (max_statement_time), which never receives the statement
 
     @Test
+    @Produces(stores = RealStore.JDBC, faults = Fault.SLOWER_THAN_WINDOW)
     void an_operation_on_a_silent_connection_fails_within_the_timeout_instead_of_hanging() throws Exception {
         SilencingProxy proxy = new SilencingProxy(JdbcTestDatabase.host(), JdbcTestDatabase.port());
         closeables.add(proxy);

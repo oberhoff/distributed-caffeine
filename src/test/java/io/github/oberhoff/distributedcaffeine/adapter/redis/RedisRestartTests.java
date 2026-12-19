@@ -21,6 +21,9 @@ import io.github.oberhoff.distributedcaffeine.AdapterConformanceTest;
 import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
 import io.github.oberhoff.distributedcaffeine.SynchronizationState;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
+import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.testing.Ports;
@@ -181,6 +184,7 @@ abstract class RedisRestartTests {
     }
 
     @Test
+    @Produces(stores = RealStore.REDIS, faults = Fault.LOSS)
     void a_restart_with_persistence_keeps_every_value_and_the_caches_go_on() {
         start(true);
         DistributedCache<String, String> writer = cache();
@@ -197,6 +201,7 @@ abstract class RedisRestartTests {
     }
 
     @Test
+    @Produces(stores = RealStore.REDIS, faults = {Fault.ROW_LOST, Fault.LOSS})
     void a_restart_without_persistence_loses_every_value_and_the_caches_drop_what_they_hold() {
         start(false);
         DistributedCache<String, String> writer = cache();

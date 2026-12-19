@@ -25,6 +25,9 @@ import io.github.oberhoff.distributedcaffeine.DistributedPolicy;
 import io.github.oberhoff.distributedcaffeine.DistributedStats;
 import io.github.oberhoff.distributedcaffeine.StoredValue;
 import io.github.oberhoff.distributedcaffeine.SynchronizationState;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
+import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Change;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeFeed;
@@ -167,6 +170,7 @@ abstract class MongoFailoverTest {
     }
 
     @Test
+    @Produces(stores = RealStore.MONGODB, faults = Fault.FAILS)
     void a_write_a_step_down_makes_fail_leaves_both_caches_consistent() throws Exception {
         // on the client's defaults the driver retries an interrupted write only once, which may still land inside
         // the stepping down: whatever became of such a write, kept or lost, both caches have to agree with the store
@@ -224,6 +228,7 @@ abstract class MongoFailoverTest {
     }
 
     @Test
+    @Produces(stores = RealStore.MONGODB, faults = Fault.OUTCOME_UNKNOWN)
     void a_put_interrupted_by_a_step_down_has_its_outcome_unknown() {
         MongoClient client = track(MongoClients.create(replicaSet.settings().retryWrites(false).build()));
         DistributedCache<String, String> cache = cache(client);
@@ -434,6 +439,7 @@ abstract class MongoFailoverTest {
     }
 
     @Test
+    @Produces(stores = RealStore.MONGODB, faults = {Fault.FAILS, Fault.SLOWER_THAN_WINDOW})
     void without_a_majority_writes_fail_within_the_timeout_and_resume_once_it_is_back() {
         MongoClient client = client(Duration.ofSeconds(3));
         DistributedCache<String, String> writer = cache(client);
@@ -530,6 +536,7 @@ abstract class MongoFailoverTest {
     }
 
     @Test
+    @Produces(stores = RealStore.MONGODB, faults = Fault.FAILOVER_LOSING_WRITES)
     void a_write_a_rollback_undoes_is_held_by_no_cache() {
         Assumptions.assumeTrue(replicaSet.resumesReplication(),
                 "MongoDB 4.4.0's secondaries may not resume replicating after the fail point (MongoReplicaSet)");

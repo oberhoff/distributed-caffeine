@@ -89,6 +89,60 @@ class CatalogTest {
                 .isEmpty();
     }
 
+    // every fault a store can produce, made so by a test on each real store, or excluded for it with a reason
+    // (VISION.md, "Phase 4, the work list", item 2): what the explorer injects held to what the stores do
+    @Test
+    void every_fault_a_store_can_produce_is_produced_on_each_real_store_or_excluded_with_a_reason() throws Exception {
+        Map<Exclusions.Produced, Set<String>> produced = new TreeMap<>();
+        List<String> foreign = new ArrayList<>();
+        for (Class<?> type : testClasses()) {
+            for (Method method : type.getDeclaredMethods()) {
+                for (Produces produces : method.getAnnotationsByType(Produces.class)) {
+                    for (RealStore store : produces.stores()) {
+                        for (Fault fault : produces.faults()) {
+                            String test = type.getSimpleName() + "#" + method.getName();
+                            if (!RealStore.faults().contains(fault)) {
+                                foreign.add(test + ": " + fault);
+                            }
+                            produced.computeIfAbsent(new Exclusions.Produced(store, fault), ignored -> new TreeSet<>())
+                                    .add(test);
+                        }
+                    }
+                }
+            }
+        }
+        Set<Exclusions.Produced> missing = new TreeSet<>();
+        StringBuilder report = new StringBuilder("""
+                # Faults as the real stores produce them
+
+                | Store | Fault | Produced by |
+                |---|---|---|
+                """);
+        for (RealStore store : RealStore.values()) {
+            for (Fault fault : RealStore.faults()) {
+                Exclusions.Produced pair = new Exclusions.Produced(store, fault);
+                String reason = Exclusions.NOT_PRODUCED.get(pair);
+                String by = produced.containsKey(pair) ? String.join(", ", produced.get(pair))
+                        : reason != null ? "not produced: " + reason : "**missing**";
+                report.append("| ").append(store).append(" | ").append(fault).append(" | ").append(by).append(" |\n");
+                if (!produced.containsKey(pair) && reason == null) {
+                    missing.add(pair);
+                }
+            }
+        }
+        Path target = Path.of("target", "catalog", "produced.md");
+        Files.createDirectories(target.getParent());
+        Files.writeString(target, report.toString(), StandardCharsets.UTF_8);
+
+        assertThat(foreign).as("faults no store produces, declared as produced").isEmpty();
+        assertThat(Exclusions.NOT_PRODUCED.values()).as("exclusions without a reason").noneMatch(String::isBlank);
+        Set<Exclusions.Produced> both = new TreeSet<>(Exclusions.NOT_PRODUCED.keySet());
+        both.retainAll(produced.keySet());
+        assertThat(both).as("excluded, yet produced by a test (drop the exclusion)").isEmpty();
+        assertThat(missing).as("faults a store can produce, neither produced on it by a test nor excluded with a "
+                + "reason").isEmpty();
+    }
+
     // the cells of one declaration, each noted as covered by the test named
     private static void note(Covers covers, String test, Map<Cell, Set<String>> covered, List<String> empty) {
         int cells = 0;

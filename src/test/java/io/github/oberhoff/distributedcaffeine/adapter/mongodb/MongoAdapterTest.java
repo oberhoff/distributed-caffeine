@@ -23,6 +23,9 @@ import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
 import io.github.oberhoff.distributedcaffeine.DistributionMode;
 import io.github.oberhoff.distributedcaffeine.SynchronizationState;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
+import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.serializer.JacksonSerializer;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeFeed;
@@ -228,6 +231,7 @@ abstract class MongoAdapterTest {
     // recovery
 
     @Test
+    @Produces(stores = RealStore.MONGODB, faults = {Fault.HISTORY_LOST, Fault.GAP})
     void a_lost_history_is_a_gap_after_which_held_values_are_checked() {
         DistributedCache<String, String> writer = cache(builder -> builder
                 .withCaffeine(CaffeineConfigurer::recordStats));
@@ -247,6 +251,7 @@ abstract class MongoAdapterTest {
     }
 
     @Test
+    @Produces(stores = RealStore.MONGODB, faults = Fault.LOSS)
     void writes_during_an_interruption_arrive_when_the_stream_resumes() {
         DistributedCache<String, String> writer = cache(builder -> builder.withDistributionMode(DistributionMode.NONE));
         DistributedCache<String, String> holder =
@@ -293,6 +298,7 @@ abstract class MongoAdapterTest {
     }
 
     @Test
+    @Produces(stores = RealStore.MONGODB, faults = Fault.SLOWER_THAN_WINDOW)
     void a_slow_database_is_waited_for_and_not_taken_for_a_broken_one() throws Exception {
         SilencingProxy proxy = track(new SilencingProxy(database.host(),
                 database.port()));
@@ -319,6 +325,7 @@ abstract class MongoAdapterTest {
     }
 
     @Test
+    @Produces(stores = RealStore.MONGODB, faults = {Fault.GAP, Fault.ROW_LOST})
     void a_collection_dropped_under_the_caches_is_a_gap_and_watching_goes_on() {
         DistributedCache<String, String> writer = cache(builder -> builder.withDistributionMode(DistributionMode.NONE));
         DistributedCache<String, String> holder = cache(Function.identity());
@@ -388,6 +395,7 @@ abstract class MongoAdapterTest {
     }
 
     @Test
+    @Produces(stores = RealStore.MONGODB, faults = {Fault.LOST, Fault.LOSS})
     void a_change_stream_the_network_silently_stopped_carrying_is_resumed() throws Exception {
         SilencingProxy proxy = track(new SilencingProxy(database.host(),
                 database.port()));
@@ -524,6 +532,7 @@ abstract class MongoAdapterTest {
     }
 
     @Test
+    @Produces(stores = RealStore.MONGODB, faults = Fault.LOST)
     void a_change_stream_that_stops_delivering_without_an_error_is_noticed_by_the_heartbeat() {
         DistributedCache<String, String> writer = cache(builder -> builder.withDistributionMode(DistributionMode.NONE));
         DistributedCache<String, String> holder = track(DistributedCaffeine.<String, String>newBuilder(
@@ -631,6 +640,7 @@ abstract class MongoAdapterTest {
     }
 
     @Test
+    @Produces(stores = RealStore.MONGODB, faults = Fault.ROW_LOST)
     void a_bulk_write_reports_each_writes_outcome_and_a_write_on_a_pruned_version_leaves_no_value() {
         try (var store = adapter().build().createStore(TestStoreSettings.of(Format.TEXT, Format.TEXT))) {
             byte[] bytes = "x".getBytes(StandardCharsets.UTF_8);

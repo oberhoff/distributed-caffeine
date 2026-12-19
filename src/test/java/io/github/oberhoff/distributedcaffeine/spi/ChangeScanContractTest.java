@@ -15,6 +15,9 @@
  */
 package io.github.oberhoff.distributedcaffeine.spi;
 
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
+import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 
@@ -62,6 +65,7 @@ public abstract class ChangeScanContractTest extends AbstractContractTest {
     // contract point 1: every row written within the window, with its latest state and version
 
     @Test
+    @Produces(stores = RealStore.JDBC, faults = Fault.DUPLICATED)
     void contract1_every_row_written_within_the_window_is_reported_with_its_latest_state_and_version() {
         Store writer = open();
         ChangeScan scan = scanning(open());

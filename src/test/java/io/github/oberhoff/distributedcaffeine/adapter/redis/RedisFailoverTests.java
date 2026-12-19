@@ -23,6 +23,9 @@ import io.github.oberhoff.distributedcaffeine.DistributedPolicy;
 import io.github.oberhoff.distributedcaffeine.DistributedStats;
 import io.github.oberhoff.distributedcaffeine.StoreConfigurer;
 import io.github.oberhoff.distributedcaffeine.StoredValue;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
+import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
@@ -47,6 +50,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.UnaryOperator;
 
@@ -418,6 +422,7 @@ abstract class RedisFailoverTests {
     // the reader's connection may never break, so nothing in the feed tells of the failover
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    @Produces(stores = RealStore.REDIS, faults = {Fault.LOST, Fault.FAILOVER_LOSING_WRITES})
     void a_write_the_failover_lost_unheard_is_dropped_by_the_instance_holding_it(boolean killed) {
         Assumptions.assumeTrue(topology.losesWritesOnDemand(), "no redis.set_repl to keep a write from the replica");
         DistributedCache<String, String> holder = cache();
@@ -448,6 +453,7 @@ abstract class RedisFailoverTests {
     }
 
     @Test
+    @Produces(stores = RealStore.REDIS, faults = Fault.FAILOVER_LOSING_WRITES)
     void a_write_the_failover_lost_is_dropped_by_every_cache_and_never_shadows_a_later_one() {
         Assumptions.assumeTrue(topology.losesWritesOnDemand(), "no redis.set_repl to keep a write from the replica");
         DistributedCache<String, String> writer = cache();
@@ -487,6 +493,7 @@ abstract class RedisFailoverTests {
     // those of a write the failover lost. Every cache must still drop the lost value (it held it at a version the
     // store no longer has) and take the later writes, whose versions are lower than the one it dropped
     @Test
+    @Produces(stores = RealStore.REDIS, faults = {Fault.STORE_CLOCK_BEHIND, Fault.FAILOVER_LOSING_WRITES})
     void a_write_lost_with_a_clock_ahead_never_shadows_the_later_ones_below_it() {
         Assumptions.assumeTrue(topology.losesWritesOnDemand(), "no redis.set_repl to keep a write from the replica");
         assertThat(UNREPLICATED_AHEAD.source()).as("the write script's floor found and raised").contains(FLOOR + " + ");
@@ -516,5 +523,51 @@ abstract class RedisFailoverTests {
                 .isLessThan(lost);
         converges(holder, "latest");
         converges(writer, "latest");
+    }
+
+    // a version reused for another value (Fault.VERSION_REUSED): a write the failover lost and a later one at its very
+    // version, as a new primary whose clock stands where the old one's stood issues it (found 2026-11-10 on Valkey, a
+    // virtual machine resumed). Both writes' floor fixed an hour ahead, so that each is assigned exactly that version,
+    // the later one right after the failover, as the explorer's model has it (InMemoryDatabase#reuseVersion: the gap,
+    // then the later write). Every cache ends with the later value, told apart from the lost one by its content alone
+    // (VISION.md, "Phase 4, the work list", item 2)
+    @Test
+    @Produces(stores = RealStore.REDIS, faults = {Fault.VERSION_REUSED, Fault.FAILOVER_LOSING_WRITES})
+    void a_later_write_at_the_very_version_of_a_write_the_failover_lost_replaces_it_everywhere() {
+        Assumptions.assumeTrue(topology.losesWritesOnDemand(), "no redis.set_repl to keep a write from the replica");
+        DistributedCache<String, String> writer = cache();
+        DistributedCache<String, String> holder = cache();
+        put(writer, "kept");
+        converges(holder, "kept");
+        RedisStore store = (RedisStore) track(adapter().createStore(TestStoreSettings.of(Format.TEXT, Format.TEXT)));
+        topology.awaitInSync(row);
+        String fixed = "local floor = " + (System.currentTimeMillis() - RedisStore.CORE_EPOCH_MILLIS + 3_600_000);
+        assertThat(UNREPLICATED.source()).as("the write script's floor found").contains(FLOOR);
+        RedisScript lostAt = RedisScript.of("unreplicated-at", RedisScript.Reply.ARRAY,
+                UNREPLICATED.source().replace(FLOOR, fixed));
+        RedisScript laterAt = RedisScript.of("at", RedisScript.Reply.ARRAY,
+                RedisScripts.WRITE.source().replace(FLOOR, fixed));
+
+        byte[] lostValue = "lost".getBytes(StandardCharsets.UTF_8);
+        Write lostWrite = Write.value(HASH, lostValue, lostValue, 1);
+        long lost = store.write(List.of(lostWrite), "unreplicated-at", lostAt).version(lostWrite);
+        converges(writer, "lost");
+        converges(holder, "lost");
+        topology.failover(row);
+
+        byte[] laterValue = "later".getBytes(StandardCharsets.UTF_8);
+        Write laterWrite = Write.value(HASH, laterValue, laterValue, 1);
+        AtomicLong later = new AtomicLong();
+        assertThat(awaitUpTo(() -> {
+            try {
+                later.set(store.write(List.of(laterWrite), "at", laterAt).version(laterWrite));
+                return true;
+            } catch (StoreException e) {
+                return false; // the new primary not taking writes yet
+            }
+        }, Duration.ofMinutes(1), Duration.ofMillis(100))).as("written on the new primary").isTrue();
+        assertThat(later.get()).as("the lost write's very version").isEqualTo(lost);
+        converges(writer, "later");
+        converges(holder, "later");
     }
 }

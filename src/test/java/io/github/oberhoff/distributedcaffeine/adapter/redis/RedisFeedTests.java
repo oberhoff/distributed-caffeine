@@ -20,6 +20,9 @@ import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
 import io.github.oberhoff.distributedcaffeine.DistributionMode;
 import io.github.oberhoff.distributedcaffeine.SynchronizationState;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
+import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Change;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeFeed;
@@ -117,6 +120,7 @@ abstract class RedisFeedTests {
     // the stream trimmed (MINID) past a cache's position, as by age while the cache fell behind
 
     @Test
+    @Produces(stores = RealStore.REDIS, faults = Fault.HISTORY_LOST)
     void the_stream_trimmed_past_a_caches_position_is_a_gap_after_which_what_changed_is_found() throws Exception {
         CountDownLatch stalled = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
@@ -179,6 +183,7 @@ abstract class RedisFeedTests {
     // only the heartbeat notices; its resume goes on from the stream's position, with a gap, and the cache hears the
     // later writes again instead of staying degraded until the server's clock passes the position
     @Test
+    @Produces(stores = RealStore.REDIS, faults = {Fault.LOST, Fault.GAP})
     void a_stream_gone_back_behind_a_caches_position_is_a_gap_once_the_heartbeat_finds_the_silence() {
         DistributedCache<String, String> holder = track(DistributedCaffeine.<String, String>newBuilder(
                         RedisAdapter.newBuilder(shared, name).build())
@@ -217,6 +222,7 @@ abstract class RedisFeedTests {
     // keyspaces use it (CROSSSLOT): the reader splits by keyspace, and caches of both keyspaces go on hearing each
     // other, nothing lost, nothing reported
     @Test
+    @Produces(stores = RealStore.REDIS, faults = Fault.REORDERED)
     void a_server_refusing_reads_across_slots_gets_a_reader_per_keyspace_and_nothing_is_missed() {
         RedisSlotEnforcingDriver enforcing = new RedisSlotEnforcingDriver(driver());
         String other = RedisTestServer.freshName();
@@ -266,6 +272,7 @@ abstract class RedisFeedTests {
     // position stayed before it, so every read returned it again, a gap each round and nothing after it delivered
     // (found 2026-12-14 by the review of state changed before a call that fails)
     @Test
+    @Produces(stores = RealStore.REDIS, faults = Fault.GAP)
     void an_entry_the_reader_cannot_read_is_one_gap_and_what_follows_arrives() {
         DistributedCache<String, String> holder = track(DistributedCaffeine.<String, String>newBuilder(
                         RedisAdapter.newBuilder(shared, name).build())

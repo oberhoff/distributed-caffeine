@@ -19,6 +19,9 @@ import io.github.oberhoff.distributedcaffeine.CaffeineConfigurer;
 import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
 import io.github.oberhoff.distributedcaffeine.StoredValue;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
+import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
@@ -63,6 +66,7 @@ abstract class RedisSplitTests {
     // primary, and serves what the old one has until then
     @ParameterizedTest
     @EnumSource(RedisOutage.Library.class)
+    @Produces(stores = RealStore.REDIS, faults = Fault.SPLIT)
     void with_two_primaries_every_copy_follows_the_server_its_instance_reaches(RedisOutage.Library library)
             throws Exception {
         assumeFalse(image().contains("kvrocks") || image().contains("dragonfly"), "they follow by address");

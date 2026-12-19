@@ -17,6 +17,9 @@ package io.github.oberhoff.distributedcaffeine.adapter.postgresql;
 
 import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
+import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
@@ -146,6 +149,7 @@ abstract class PostgresRetryTest {
     // the store: one attempt, classified
 
     @Test
+    @Produces(stores = RealStore.POSTGRESQL, faults = Fault.FAILS)
     void a_rejected_statement_is_retryable_and_certainly_not_applied() {
         try (Store store = store()) {
             failingStatements.set(1);
@@ -179,6 +183,7 @@ abstract class PostgresRetryTest {
     }
 
     @Test
+    @Produces(stores = RealStore.POSTGRESQL, faults = Fault.OUTCOME_UNKNOWN)
     void a_broken_connection_is_retryable_with_a_writes_outcome_unknown() {
         try (Store store = store()) {
             sqlState = "08006";
@@ -200,6 +205,7 @@ abstract class PostgresRetryTest {
     }
 
     @Test
+    @Produces(stores = RealStore.POSTGRESQL, faults = Fault.OUTCOME_UNKNOWN)
     void a_batch_failing_after_a_part_of_it_was_written_has_its_outcome_unknown() {
         try (Store store = store()) {
             List<Write> writes = new ArrayList<>();

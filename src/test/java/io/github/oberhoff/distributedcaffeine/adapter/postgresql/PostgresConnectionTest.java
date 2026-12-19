@@ -23,6 +23,9 @@ import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
 import io.github.oberhoff.distributedcaffeine.DistributionMode;
 import io.github.oberhoff.distributedcaffeine.StoreConfigurer;
 import io.github.oberhoff.distributedcaffeine.SynchronizationState;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
+import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Change;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeFeed;
@@ -168,6 +171,7 @@ abstract class PostgresConnectionTest {
     // a listening session the network silently stops carrying
 
     @Test
+    @Produces(stores = RealStore.POSTGRESQL, faults = {Fault.LOST, Fault.LOSS})
     void a_listening_session_that_went_silent_is_replaced_and_what_it_missed_is_revalidated() throws Exception {
         SilencingProxy proxy = track(new SilencingProxy(PostgresTestDatabase.HOST,
                 database.port()));
@@ -188,6 +192,7 @@ abstract class PostgresConnectionTest {
     // the beat sent with the reconnect may commit before the new session listens, and is lost then. Another instance's
     // beat ends the silence meanwhile, so the lost one counted as a new silence, and so on at every beat
     @Test
+    @Produces(stores = RealStore.POSTGRESQL, faults = Fault.GAP)
     void a_listening_session_that_went_silent_is_replaced_once_also_with_other_instances() throws Exception {
         SilencingProxy proxy = track(new SilencingProxy(PostgresTestDatabase.HOST, database.port()));
         DistributedCache<String, String> holder = recordingCache(listener("127.0.0.1", proxy.port(),
@@ -256,6 +261,7 @@ abstract class PostgresConnectionTest {
     // a slow database: slow, but not broken
 
     @Test
+    @Produces(stores = RealStore.POSTGRESQL, faults = Fault.SLOWER_THAN_WINDOW)
     void a_slow_database_is_waited_for_and_not_taken_for_a_broken_one() throws Exception {
         SilencingProxy proxy = track(new SilencingProxy(PostgresTestDatabase.HOST,
                 database.port()));
@@ -291,6 +297,7 @@ abstract class PostgresConnectionTest {
     }
 
     @Test
+    @Produces(stores = RealStore.POSTGRESQL, faults = {Fault.SLOWER_THAN_WINDOW, Fault.LOSS})
     void a_listening_session_slower_than_the_probe_timeout_is_taken_for_a_broken_one_until_it_is_fast_again()
             throws Exception {
         SilencingProxy proxy = track(new SilencingProxy(PostgresTestDatabase.HOST,

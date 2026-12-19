@@ -18,6 +18,7 @@ package io.github.oberhoff.distributedcaffeine;
 import io.github.oberhoff.distributedcaffeine.catalog.Covers;
 import io.github.oberhoff.distributedcaffeine.catalog.Fault;
 import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
 import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
@@ -258,6 +259,7 @@ public abstract class AdapterOutageTest {
     @Covers(operations = {Operation.READ, Operation.LOAD, Operation.WRITE, Operation.RESUME, Operation.HEARTBEAT},
             seams = Seam.STORE_CALL, faults = Fault.SLOWER_THAN_WINDOW)
     @Covers(operations = {Operation.RESUME, Operation.HEARTBEAT}, seams = Seam.FEED, faults = Fault.LOSS)
+    @Produces(faults = {Fault.FAILS, Fault.LOSS})
     void instances_running_through_a_pause_are_calm_afterwards() {
         calmAfter(outage -> {
             PausedContainers paused = outage.pause();
@@ -280,6 +282,7 @@ public abstract class AdapterOutageTest {
     @Covers(operations = {Operation.READ, Operation.LOAD, Operation.WRITE, Operation.RESUME, Operation.HEARTBEAT},
             seams = Seam.STORE_CALL, faults = Fault.FAILS)
     @Covers(operations = {Operation.RESUME, Operation.HEARTBEAT}, seams = Seam.FEED, faults = Fault.LOSS)
+    @Produces(faults = {Fault.FAILS, Fault.LOSS})
     void instances_running_through_the_loss_of_the_primary_are_calm_afterwards() {
         calmAfter(outage -> {
             assumeTrue(outage.losesPrimary(), "the topology has no primary to lose");

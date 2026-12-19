@@ -19,6 +19,9 @@ import io.github.oberhoff.distributedcaffeine.CaffeineConfigurer;
 import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
 import io.github.oberhoff.distributedcaffeine.DistributedPolicy;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
+import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
@@ -187,6 +190,7 @@ abstract class JdbcFailoverTest {
     }
 
     @Test
+    @Produces(stores = RealStore.JDBC, faults = Fault.FAILOVER_LOSING_WRITES)
     void a_write_the_failover_lost_is_held_by_no_cache() throws IOException {
         JdbcReplication topology = replication();
         String table = "failover_" + TABLES.incrementAndGet();
@@ -218,6 +222,7 @@ abstract class JdbcFailoverTest {
     // a key the lost write created: the new primary has no row of it, so no scan can report it; what the caches hold
     // is checked against the store after the failover (another server answering), and the store has none
     @Test
+    @Produces(stores = RealStore.JDBC, faults = Fault.FAILOVER_LOSING_WRITES)
     void a_key_the_failover_lost_with_its_first_write_is_held_by_no_cache() throws IOException {
         JdbcReplication topology = replication();
         String table = "failover_" + TABLES.incrementAndGet();
@@ -275,6 +280,7 @@ abstract class JdbcFailoverTest {
     // the failover takes effect on every cache, also though the new primary may give its control row a version a
     // cache saw already (a cache applies each version of the control row once)
     @Test
+    @Produces(stores = RealStore.JDBC, faults = Fault.FAILOVER_LOSING_WRITES)
     void a_backdated_invalidation_the_failover_lost_hides_nothing_and_a_later_one_takes_effect() throws IOException {
         JdbcReplication topology = replication();
         String table = "failover_" + TABLES.incrementAndGet();

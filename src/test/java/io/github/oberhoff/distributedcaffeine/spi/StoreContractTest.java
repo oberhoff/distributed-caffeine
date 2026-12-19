@@ -15,6 +15,8 @@
  */
 package io.github.oberhoff.distributedcaffeine.spi;
 
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
@@ -911,6 +913,7 @@ public abstract class StoreContractTest extends AbstractContractTest {
     }
 
     @Test
+    @Produces(faults = Fault.ROW_LOST)
     void contract7_pruneToSize_deletes_the_oldest_values() {
         Store writer = open();
         for (int i = 0; i < 5; i++) {

@@ -23,6 +23,9 @@ import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
 import io.github.oberhoff.distributedcaffeine.DistributionMode;
 import io.github.oberhoff.distributedcaffeine.SynchronizationState;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
+import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.serializer.JacksonSerializer;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeFeed;
@@ -241,6 +244,7 @@ abstract class PostgresAdapterTest {
 
     // the rows to prune are chosen first and deleted then: one written in between is the newest, whatever it was before
     @Test
+    @Produces(stores = RealStore.POSTGRESQL, faults = Fault.ROW_LOST)
     void a_value_written_while_it_is_being_pruned_stays() throws Exception {
         Store store = track(adapter().build().createStore(TestStoreSettings.of(Format.TEXT, Format.TEXT)));
         for (String hash : List.of("a", "b", "c")) {
@@ -473,6 +477,7 @@ abstract class PostgresAdapterTest {
     // recovery
 
     @Test
+    @Produces(stores = RealStore.POSTGRESQL, faults = Fault.LOSS)
     void a_broken_listening_session_degrades_reconnects_and_revalidates() {
         DistributedCache<String, String> writer = cache(builder -> builder.withDistributionMode(DistributionMode.NONE));
         DistributedCache<String, String> holder =
@@ -526,6 +531,7 @@ abstract class PostgresAdapterTest {
     // its copy for good (found 2026-12-10 on GitHub, whose commits are slow). The commit held up here by waiting for a
     // synchronous standby that does not exist
     @Test
+    @Produces(stores = RealStore.POSTGRESQL, faults = Fault.LOST)
     void a_write_still_committing_while_the_session_reconnects_reaches_every_instance() throws Exception {
         DistributedCache<String, String> writer = cache(builder -> builder.withDistributionMode(DistributionMode.NONE));
         DistributedCache<String, String> holder = cache(Function.identity());

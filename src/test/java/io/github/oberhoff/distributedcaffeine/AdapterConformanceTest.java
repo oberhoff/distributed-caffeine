@@ -18,6 +18,8 @@ package io.github.oberhoff.distributedcaffeine;
 import io.github.oberhoff.distributedcaffeine.catalog.Covers;
 import io.github.oberhoff.distributedcaffeine.catalog.Fault;
 import io.github.oberhoff.distributedcaffeine.catalog.Operation;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
+import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
@@ -41,6 +43,7 @@ import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
@@ -403,6 +406,7 @@ public abstract class AdapterConformanceTest {
     // calling it for the other keys (VISION.md, the plan's hunt area 4)
     @Test
     @Covers(operations = Operation.WRITE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
+    @Produces(faults = Fault.FAILS)
     void a_value_the_store_refuses_does_not_shut_the_store_for_the_other_keys() {
         AdapterConformance store = track(conformance());
         DistributedCache<String, String> cache = build(store.refusing());
@@ -459,6 +463,8 @@ public abstract class AdapterConformanceTest {
     @Test
     @Covers(operations = {Operation.HEARTBEAT, Operation.RESUME}, seams = Seam.FEED, faults = Fault.LOSS)
     @Covers(operations = Operation.HEARTBEAT, seams = Seam.MESSAGE, faults = Fault.LOST)
+    @Produces(faults = Fault.LOSS)
+    @Produces(stores = {RealStore.REDIS, RealStore.MONGODB, RealStore.POSTGRESQL}, faults = Fault.LOST)
     void an_instance_whose_connections_went_silent_is_calm_once_it_is_back() throws IOException {
         AdapterConformance store = track(conformance());
         SilencingProxy silenced = proxy(store);
@@ -482,6 +488,44 @@ public abstract class AdapterConformanceTest {
         put(caches.get(1), "held", "new", CONNECT);
         assertThat(Awaiting.awaitUpTo(() -> "new".equals(caches.get(0).getIfPresent("held")), CONNECT,
                 Duration.ofMillis(50))).as("a change reaches it again").isTrue();
+    }
+
+    // a write answered later than its timeout (a network or a server slow for a moment), its request reaching the
+    // server after the timeout too: its outcome unknown, as the explorer's write applied and its answer lost (VISION.md,
+    // "Phase 4, the work list", item 2), and once the delay is over every cache agrees with the store, whichever value
+    // it holds. Or certainly not applied, where the write waited for a connection held by the delayed calls (a pool of
+    // one connection, as MariaDB's and MySQL's here, a poll holding it; not retryable, as a pool that waited in vain
+    // is: JdbcRetryTest): then the store keeps the value before
+    @Test
+    @Covers(operations = Operation.WRITE, seams = Seam.STORE_CALL,
+            faults = {Fault.OUTCOME_UNKNOWN, Fault.SLOWER_THAN_WINDOW})
+    @Produces(faults = Fault.SLOWER_THAN_WINDOW)
+    @Produces(stores = {RealStore.REDIS, RealStore.MONGODB, RealStore.POSTGRESQL}, faults = Fault.OUTCOME_UNKNOWN)
+    void a_write_answered_later_than_its_timeout_has_its_outcome_unknown_and_the_caches_agree_once_it_is_over()
+            throws IOException {
+        AdapterConformance store = track(conformance());
+        SilencingProxy proxy = proxy(store);
+        DistributedCache<String, String> other = other(store);
+        DistributedCache<String, String> writer = build(store.running("127.0.0.1", proxy.port()));
+        put(writer, "held", "before", CONNECT);
+        assertThat(Awaiting.awaitUpTo(() -> "before".equals(other.getIfPresent("held")), CONNECT,
+                Duration.ofMillis(50))).as("held by the other").isTrue();
+
+        proxy.delay(SHORT.multipliedBy(2));
+        StoreException failure = catchThrowableOfType(StoreException.class, () -> writer.put("held", "late"));
+        proxy.delay(Duration.ZERO);
+        assertThat(failure).as("the write failed").isNotNull();
+        boolean waitedForAConnection = !failure.isOutcomeUnknown();
+
+        assertThat(Awaiting.awaitUpTo(() -> {
+            StoredValue<String> row = other.distributedPolicy().store().get("held");
+            String stored = row == null ? null : row.value();
+            return stored != null && stored.equals(other.getIfPresent("held"))
+                    && stored.equals(writer.getIfPresent("held"));
+        }, CONNECT, Duration.ofMillis(100))).as("both caches as the store").isTrue();
+        if (waitedForAConnection) {
+            assertThat(other.getIfPresent("held")).as("not applied: " + failure).isEqualTo("before");
+        }
     }
 
     @Test

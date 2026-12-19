@@ -16,6 +16,9 @@
 package io.github.oberhoff.distributedcaffeine.adapter.redis;
 
 import com.github.dockerjava.api.model.Ulimit;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
+import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.RecordingListener;
 import io.github.oberhoff.distributedcaffeine.spi.State;
@@ -111,6 +114,7 @@ abstract class RedisStoreTests {
     // a write request sent again
 
     @Test
+    @Produces(stores = RealStore.REDIS, faults = Fault.OUTCOME_UNKNOWN)
     void an_advance_sent_again_is_answered_from_its_result_and_applied_once() {
         RedisStore store = open();
         Write write = value("v");

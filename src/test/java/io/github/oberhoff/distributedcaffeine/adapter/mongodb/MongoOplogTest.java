@@ -22,6 +22,9 @@ import io.github.oberhoff.distributedcaffeine.CaffeineConfigurer;
 import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
 import io.github.oberhoff.distributedcaffeine.DistributionMode;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
+import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeFeed;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
@@ -91,6 +94,7 @@ abstract class MongoOplogTest {
     }
 
     @Test
+    @Produces(stores = RealStore.MONGODB, faults = Fault.HISTORY_LOST)
     void an_oplog_rolled_over_behind_the_stream_is_a_gap_after_which_what_changed_is_found() {
         DistributedCache<String, String> writer = cache(DistributionMode.NONE);
         DistributedCache<String, String> holder = cache(DistributionMode.INVALIDATE);
@@ -122,6 +126,7 @@ abstract class MongoOplogTest {
     // something: of the gap, or of the stream's loss where the stream failed on its own first, which the core resumes
     // and counts as a gap too
     @Test
+    @Produces(stores = RealStore.MONGODB, faults = {Fault.HISTORY_LOST, Fault.LOSS})
     void an_oplog_rolled_over_found_by_one_caches_resume_is_a_gap_for_the_others_on_the_stream() {
         RecordingListener other = new RecordingListener();
         ChangeSubscription suspecting = subscribe(new RecordingListener());

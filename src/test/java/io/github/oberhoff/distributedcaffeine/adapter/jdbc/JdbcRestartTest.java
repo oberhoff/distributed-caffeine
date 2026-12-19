@@ -20,6 +20,9 @@ import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
 import io.github.oberhoff.distributedcaffeine.DistributionMode;
 import io.github.oberhoff.distributedcaffeine.SynchronizationState;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
+import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import org.junit.jupiter.api.AfterEach;
@@ -85,6 +88,7 @@ abstract class JdbcRestartTest {
     }
 
     @Test
+    @Produces(stores = RealStore.JDBC, faults = {Fault.FAILS, Fault.LOSS})
     void a_restart_of_the_server_is_ridden_out_once_it_is_back() {
         HikariDataSource pool = track(JdbcTestDatabase.pool(4, null));
         String table = JdbcTestDatabase.freshTable();

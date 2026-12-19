@@ -17,6 +17,9 @@ package io.github.oberhoff.distributedcaffeine.adapter.postgresql;
 
 import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
+import io.github.oberhoff.distributedcaffeine.catalog.Fault;
+import io.github.oberhoff.distributedcaffeine.catalog.Produces;
+import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import org.junit.jupiter.api.Test;
@@ -49,6 +52,7 @@ abstract class PostgresNotifyQueueTest {
     private final PostgresTestDatabase database = PostgresTestDatabase.get();
 
     @Test
+    @Produces(stores = RealStore.POSTGRESQL, faults = Fault.FAILS)
     void a_write_that_cannot_be_announced_is_refused_as_certainly_not_written() throws Exception {
         try (DistributedCache<String, String> cache = DistributedCaffeine.<String, String>newBuilder(
                         PostgresAdapter.newBuilder(database.dataSource, "queue", "cache")
