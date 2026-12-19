@@ -664,6 +664,23 @@ catalog's fault) and its exploration runs again, and a check that fails brings b
    strict; none showing it keeps them excluded, the reason then checked on every adapter. Until fixed they are
    bounded, not strict: the holder stale at most until the maximum age (`InternalMessageFaultTest`), which a store
    misconfigured against the README still gets.
+   **Checked 2026-12-18, none shows it; the cells stay excluded**, their reason now the tests': the feed's contract
+   (`contract6_a_read_at_once_on_other_connections_reflects_the_announced_write`: two writers, 600 writes over values,
+   tombstones and the control row, every `WRITTEN` read at once by four readers on the store's other connections), the
+   scan's (`contract1_a_reported_row_is_visible_at_once_on_other_connections`), each on every topology of the matrix,
+   and each adapter's failover test (`a_message_is_visible_at_once_on_other_connections_across_a_failover`, JDBC's
+   `a_reported_row_…`; `testing.VisibilityAcrossFailover`: a miss counts only if the failover kept the write and no
+   marker followed). They sample timing, they do not explore it. One finding on the way: through *another*
+   instance's store, MongoDB 4.4 and 5.0 three-node replica sets missed 1–2 writes in 2,000–3,300 messages around a
+   failover, never through the store whose feed delivered them. The causal session follows the cluster time its own
+   feed delivered (`MongoClusterTime`), which the core relies on: it reads through its own store. The check found a
+   bug elsewhere (below, in the store's writes): on every MongoDB 4.x topology an advance whose insert lost the race
+   to create its document was refused, whatever the winner's version (1 to 4 of 8 racers per round). MongoDB 5.0 and
+   later retry such an upsert themselves; 4.4 does not, and no server retries a batch's. The core healed it (a refused
+   advance reads the row and writes above it), so it cost round trips and the store's contract, no data.
+   `MongoStore` now writes such an advance again, up to three times, single and in batches; the store contract's
+   `contract4_concurrent_advances_creating_one_row_…` and `contract4_concurrent_batches_creating_the_same_rows_…`
+   check it on every adapter.
 2. *The core explorer's faults:* every `Fault` of the catalog as each store produces it, at the seams it names (a
    reopen refused right after a truncation, a history lost, a row lost, a message lost silently).
 3. *What the Redis feed's fake assumes:* a blocking read answers with entries or ends by its block time; a read across
@@ -2215,7 +2232,9 @@ versions and stores that cannot; stores with a global counter and stores without
    - PostgreSQL: always assigning, single and bulk (`ON CONFLICT … SET version = GREATEST(r.version + 1,
      excluded.version) … RETURNING`);
    - MongoDB: assigning for a single write (`findOneAndUpdate` with a pipeline: `$max` of version + 1 and the
-     proposal), conditional for `putAll` (the bulk write of step 5, one round trip);
+     proposal), conditional for `putAll` (the bulk write of step 5, one round trip); an advance whose upsert lost the
+     race to insert the document (a duplicate key on `_id`) is written again, up to three times, as 4.4 does not
+     retry it and no server retries a batch's (found 2026-12-18, phase 4);
    - Redis / Valkey (a candidate): assigning in bulk (one Lua script, the server's `TIME`);
    - MariaDB and MySQL: assigning for advances since 2026-12-12 (`LAST_INSERT_ID(expression)` for a single write, a
      read in the batch's transaction for several), conditional for the conditional writes;
