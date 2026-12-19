@@ -19,11 +19,19 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -187,6 +195,57 @@ public abstract class ChangeScanContractTest extends AbstractContractTest {
         assertThat(writer.pruneTombstones(Duration.ZERO, ALL)).isEqualTo(1);
 
         assertThat(byHash(scan.changedWithin(Duration.ofSeconds(10)))).containsOnlyKeys("kept");
+    }
+
+    // a reported row visible at once on other connections (VISION.md, "Phase 4, the work list", item 1): each row a
+    // scan reports as written read at once through the scanning store, as the core reads it, under concurrent writes
+    // to the same rows. A store reporting a row before such a read shows it fails it; the cells catalog.Exclusions
+    // holds for that stay excluded only while no adapter does
+    @Test
+    void contract1_a_reported_row_is_visible_at_once_on_other_connections() throws Exception {
+        Store scanning = open();
+        ChangeScan scan = scanning(scanning);
+        List<Store> writers = List.of(open(), open());
+        List<String> hashes = List.of("v0", "v1", "v2", "v3", Store.CONTROL_HASH);
+        Queue<String> violations = new ConcurrentLinkedQueue<>();
+        AtomicInteger checked = new AtomicInteger();
+        boolean writing = true;
+        ExecutorService pool = Executors.newFixedThreadPool(writers.size());
+        try {
+            List<Future<?>> writes = new ArrayList<>();
+            for (Store writer : writers) {
+                writes.add(pool.submit(() -> {
+                    ThreadLocalRandom random = ThreadLocalRandom.current();
+                    for (int i = 0; i < 300; i++) {
+                        String hash = hashes.get(random.nextInt(hashes.size()));
+                        writer.write(List.of(hash.equals(Store.CONTROL_HASH) ? control() : entry(hash, "w" + i)));
+                    }
+                    return null;
+                }));
+            }
+            while (writing) {
+                writing = writes.stream().anyMatch(write -> !write.isDone());
+                for (Change change : scan.changedWithin(Duration.ofSeconds(2))) {
+                    if (change.kind() != Change.Kind.WRITTEN) {
+                        continue;
+                    }
+                    Row row = scanning.read(List.of(change.hash()), LONG).get(change.hash());
+                    long seen = row == null ? -1 : row.version();
+                    if (seen < change.version()) {
+                        violations.add(change + " reported, a read saw " + seen);
+                    }
+                    checked.incrementAndGet();
+                }
+            }
+            for (Future<?> write : writes) {
+                write.get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertThat(checked.get()).as("rows read at once").isGreaterThan(hashes.size());
+        assertThat(violations).as("reported rows a read at once did not show (" + checked + " checked)").isEmpty();
     }
 
     // contract point 5: the own cache's rows only

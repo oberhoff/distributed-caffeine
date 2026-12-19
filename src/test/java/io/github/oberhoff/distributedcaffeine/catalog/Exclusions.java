@@ -30,15 +30,20 @@ final class Exclusions {
     private Exclusions() {
     }
 
-    // a message before its write is visible to a read on another connection: the adapters read the primary's latest
-    // committed state (VISION.md, area 2 of the assumption hunt), so it takes a store misconfigured against the
-    // README. Its effect measured (InternalMessageFaultTest: the holder stale at most until the maximum age): bounded,
-    // not strict, unlike a covered cell. Phase 4 decides (decided with the user 2026-12-18): its conformance tests
-    // check each adapter on the real servers; an adapter showing it brings back the fix weighed, and the cells become
-    // covered
-    private static final String BEFORE_VISIBLE = "the adapters read the primary's latest committed state (VISION.md, "
-            + "area 2); bounded, not strict: the holder stale at most until the maximum age "
-            + "(InternalMessageFaultTest); phase 4 checks each adapter, and one showing it brings back the fix";
+    // a message before its write is visible to a read on another connection: no adapter shows it on the real servers
+    // (phase 4, checked 2026-12-18 on every topology of the matrix): a message received, its row read at once on the
+    // store's other connections, by ChangeFeedContractTest#contract6_a_read_at_once_on_other_connections_reflects_the_
+    // announced_write and ChangeScanContractTest#contract1_a_reported_row_is_visible_at_once_on_other_connections, and
+    // across a failover by each adapter's failover test (a_message_is_visible_at_once_on_other_connections_across_a_
+    // failover, JDBC's a_reported_row_is_visible_…). The core reads through the store whose feed delivered the
+    // message, which MongoDB needs: its causal session follows the cluster time its feed delivered, and another
+    // instance's store may still miss the write (VisibilityAcrossFailover). Only a store misconfigured against the
+    // README shows it, and then bounded, not strict: the holder stale at most until the maximum age
+    // (InternalMessageFaultTest)
+    private static final String BEFORE_VISIBLE = "no adapter shows it on the real servers (phase 4: the feed's and "
+            + "the scan's contracts and every adapter's failover test read a message's row at once); on a store "
+            + "misconfigured against the README it is bounded, not strict: the holder stale at most until the maximum "
+            + "age (InternalMessageFaultTest)";
 
     static final Map<Cell, String> CELLS = Stream.of(Operation.READ, Operation.LOAD, Operation.BULK_LOAD,
                     Operation.REFRESH, Operation.WRITE, Operation.ATOMIC, Operation.INVALIDATE, Operation.INVALIDATE_ALL,

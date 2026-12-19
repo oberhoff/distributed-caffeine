@@ -23,7 +23,20 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.assumeWithin;
@@ -327,6 +340,32 @@ public abstract class ChangeFeedContractTest extends AbstractContractTest {
                 .anyMatch(x -> x.version() == version);
     }
 
+    // the same at its edge, again and again: a write the instance makes the moment subscribe returns, on a store of
+    // its own and on another, each round on a subscription of its own (found 2026-12-18 by the read at once of contract
+    // point 6: a write right after subscribing missed now and then on MongoDB)
+    @Test
+    void contract4_a_write_right_after_subscribing_is_delivered_every_time() {
+        Store writer = open();
+        Store subscribed = open();
+        List<String> missed = new ArrayList<>();
+        for (int round = 0; round < 50; round++) {
+            RecordingListener observer = new RecordingListener();
+            ChangeSubscription subscription = subscribe(subscribed, observer);
+            long own = written(subscribed, entry("own" + round, "v"));
+            long other = written(writer, entry("other" + round, "v"));
+            long marker = written(writer, entry("marker" + round, "v"));
+            List<Change> messages = observer.await(m -> m.stream().anyMatch(x -> x.version() == marker), TIMEOUT);
+            if (messages.stream().noneMatch(x -> x.version() == own)) {
+                missed.add("own" + round);
+            }
+            if (messages.stream().noneMatch(x -> x.version() == other)) {
+                missed.add("other" + round);
+            }
+            subscription.close();
+        }
+        assertThat(missed).as("writes right after subscribing never delivered, of 50 rounds").isEmpty();
+    }
+
     @Test
     void contract4_a_closed_subscription_receives_nothing() {
         Store writer = open();
@@ -427,6 +466,138 @@ public abstract class ChangeFeedContractTest extends AbstractContractTest {
 
             assertThat(subscribed.read(List.of(hash), LONG).get(hash).version()).isEqualTo(version);
         }
+    }
+
+    // contract point 6 held to the real server (VISION.md, "Phase 4, the work list", item 1): a message read at once
+    // through the store it came from, as the core reads it, on the store's connections rather than the feed's, under
+    // concurrent writes to the same keys. A store delivering a message before its write is visible to such a read
+    // fails it; the cells catalog.Exclusions holds for that stay excluded only while no adapter does. Not through a
+    // store of another instance: one that never received the message holds nothing newer than what it reads, and a
+    // store may order its reads after the messages its own cache received only (MongoDB's causal sessions)
+    @Test
+    void contract6_a_read_at_once_on_other_connections_reflects_the_announced_write() throws Exception {
+        Store subscribed = open();
+        List<Store> writers = List.of(open(), open());
+        BlockingQueue<Change> received = new LinkedBlockingQueue<>();
+        // every value written and every message, by hash and version, so that the readers stop only once all arrived
+        // (a sharded cluster's stream delivers a second or more after the write). Of any kind: a write leaving the
+        // value as it was may be announced as invalidated (MongoDB's, without a value among the changed fields), which
+        // the holder drops rather than reads, and the core takes any message of the control row for invalidateAll
+        Map<String, String> announced = new ConcurrentHashMap<>(); // how each was written, for a failure
+        Set<String> delivered = ConcurrentHashMap.newKeySet();
+        AtomicInteger toRead = new AtomicInteger();
+        AtomicInteger markers = new AtomicInteger();
+        subscribe(subscribed, new ChangeListener() {
+            @Override
+            public void onChanges(List<Change> changes) {
+                for (Change change : changes) {
+                    delivered.add(change.hash() + "@" + change.version());
+                    if (change.kind() == Change.Kind.WRITTEN) {
+                        toRead.incrementAndGet();
+                        received.add(change);
+                    }
+                }
+            }
+
+            @Override
+            public void onGap() {
+                markers.incrementAndGet();
+            }
+
+            @Override
+            public void onLost(Throwable cause) {
+                markers.incrementAndGet();
+            }
+        });
+        // values only on "v…", so that readVersions (value rows only) must show them; tombstones too on "t…"
+        long subscribedAt = System.nanoTime();
+        List<String> hashes = List.of("v0", "v1", "v2", "v3", "t0", "t1", Store.CONTROL_HASH);
+        int writesEach = 300;
+        Queue<String> violations = new ConcurrentLinkedQueue<>();
+        AtomicInteger checked = new AtomicInteger();
+        AtomicBoolean writing = new AtomicBoolean(true);
+        ExecutorService pool = Executors.newFixedThreadPool(writers.size() + 4);
+        try {
+            List<Future<?>> readers = new ArrayList<>();
+            for (int r = 0; r < 4; r++) {
+                int reader = r;
+                readers.add(pool.submit(() -> {
+                    long n = 0;
+                    while (writing.get() || !received.isEmpty()) {
+                        Change change = received.poll(10, TimeUnit.MILLISECONDS);
+                        if (change == null) {
+                            continue;
+                        }
+                        String hash = change.hash();
+                        long seen;
+                        String how;
+                        if (hash.startsWith("v") && (reader + n) % 3 == 0) {
+                            Long version = subscribed.readVersions(List.of(hash), LONG).versions().get(hash);
+                            seen = version == null ? -1 : version;
+                            how = "readVersions";
+                        } else {
+                            Row row = subscribed.read(List.of(hash), LONG).get(hash);
+                            seen = row == null ? -1 : row.version();
+                            how = "read";
+                        }
+                        if (seen < change.version()) {
+                            violations.add(change + " delivered, " + how + " saw " + seen);
+                        }
+                        checked.incrementAndGet();
+                        n++;
+                    }
+                    return null;
+                }));
+            }
+            List<Future<?>> writes = new ArrayList<>();
+            for (int w = 0; w < writers.size(); w++) {
+                Store writer = writers.get(w);
+                int writerIndex = w;
+                writes.add(pool.submit(() -> {
+                    ThreadLocalRandom random = ThreadLocalRandom.current();
+                    for (int i = 0; i < writesEach; i++) {
+                        String hash = hashes.get(random.nextInt(hashes.size()));
+                        Write write = hash.equals(Store.CONTROL_HASH) ? control()
+                                : hash.startsWith("t") && random.nextBoolean() ? tombstone(hash)
+                                : entry(hash, "w" + i);
+                        long start = System.nanoTime() - subscribedAt;
+                        WriteResult result = writer.write(List.of(write));
+                        // a refused write announces nothing (an assigning store refuses no advance: the store
+                        // contract's point 4 checks that)
+                        if (!write.isTombstone() && !result.isRefused(write)) {
+                            announced.put(hash + "@" + result.version(write), "writer " + writerIndex + "'s write "
+                                    + i + ", from " + start / 1_000_000 + " ms after subscribing to "
+                                    + (System.nanoTime() - subscribedAt) / 1_000_000 + " ms");
+                        }
+                    }
+                    return null;
+                }));
+            }
+            for (Future<?> write : writes) {
+                write.get(2, TimeUnit.MINUTES);
+            }
+            // the messages still arriving read too
+            long deadline = System.nanoTime() + Duration.ofMinutes(1).toNanos();
+            while (System.nanoTime() < deadline && !delivered.containsAll(announced.keySet())) {
+                pause(10);
+            }
+            writing.set(false);
+            for (Future<?> reader : readers) {
+                reader.get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+            }
+        } finally {
+            writing.set(false);
+            pool.shutdownNow();
+        }
+
+        Map<String, String> missing = new TreeMap<>(announced);
+        missing.keySet().removeAll(delivered);
+        assertThat(missing).as("values written but not delivered, of " + announced.size() + " (" + markers
+                + " gaps or losses)").isEmpty();
+        assertThat(checked.get()).as("every message of a written row read at once").isEqualTo(toRead.get())
+                .isPositive();
+        assertThat(violations).as("messages whose write a read at once did not show (" + checked + " checked, "
+                + markers + " gaps or losses)").isEmpty();
     }
 
     // contract point 7: the writes of its own cache only

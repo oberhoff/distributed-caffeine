@@ -21,8 +21,11 @@ import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
 import io.github.oberhoff.distributedcaffeine.DistributedPolicy;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.testing.FailoverLoad;
 import io.github.oberhoff.distributedcaffeine.testing.TestHashes;
+import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
+import io.github.oberhoff.distributedcaffeine.testing.VisibilityAcrossFailover;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -165,6 +168,22 @@ abstract class JdbcFailoverTest {
                     pause(Duration.ofMillis(500)); // written meanwhile on the old primary alone, so lost
                     topology.failover();
                 });
+    }
+
+    // a row a scan reports read at once on other connections while the primary goes, writes lost with it (VISION.md,
+    // "Phase 4, the work list", item 1; VisibilityAcrossFailover)
+    @Test
+    @SuppressWarnings("java:S2699") // VisibilityAcrossFailover asserts
+    void a_reported_row_is_visible_at_once_on_other_connections_across_a_failover() throws Throwable {
+        //noinspection resource: the test's replication, closed after it (replication())
+        JdbcReplication topology = replication();
+        String table = "failover_" + TABLES.incrementAndGet();
+        VisibilityAcrossFailover.across(() -> topology.<String, String>adapter(table)
+                .createStore(TestStoreSettings.of(Format.BINARY, Format.BINARY)), () -> {
+            topology.stopReplication();
+            pause(Duration.ofMillis(500)); // written meanwhile on the old primary alone, so lost
+            topology.failover();
+        });
     }
 
     @Test

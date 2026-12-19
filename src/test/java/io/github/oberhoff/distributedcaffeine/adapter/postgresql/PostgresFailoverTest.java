@@ -24,8 +24,11 @@ import io.github.oberhoff.distributedcaffeine.DistributionMode;
 import io.github.oberhoff.distributedcaffeine.SynchronizationState;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.testing.FailoverLoad;
 import io.github.oberhoff.distributedcaffeine.testing.TestPools;
+import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
+import io.github.oberhoff.distributedcaffeine.testing.VisibilityAcrossFailover;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -197,6 +200,20 @@ abstract class PostgresFailoverTest {
         HikariDataSource pool = pool();
         FailoverLoad.across(List.of(cache(pool, DistributionMode.INVALIDATE), cache(pool, DistributionMode.INVALIDATE),
                 cache(pool(), DistributionMode.INVALIDATE)), () -> {
+            database.killPrimary();
+            database.promoteStandby();
+        });
+    }
+
+    // a message read at once on other connections while the primary goes (VISION.md, "Phase 4, the work list",
+    // item 1; VisibilityAcrossFailover): the listening session's notifications against the pool's reads
+    @Test
+    @SuppressWarnings("java:S2699") // VisibilityAcrossFailover asserts
+    void a_message_is_visible_at_once_on_other_connections_across_a_failover() throws Throwable {
+        //noinspection resource: tracked, closed after the test (pool())
+        HikariDataSource pool = pool();
+        VisibilityAcrossFailover.across(() -> PostgresAdapter.newBuilder(pool, "failover", "cache")
+                .build().createStore(TestStoreSettings.of(Format.BINARY, Format.BINARY)), () -> {
             database.killPrimary();
             database.promoteStandby();
         });

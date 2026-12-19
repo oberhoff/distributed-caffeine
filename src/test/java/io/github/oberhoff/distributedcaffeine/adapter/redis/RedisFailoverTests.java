@@ -30,6 +30,7 @@ import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.testing.FailoverLoad;
 import io.github.oberhoff.distributedcaffeine.testing.TestHashes;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
+import io.github.oberhoff.distributedcaffeine.testing.VisibilityAcrossFailover;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
@@ -276,6 +277,20 @@ abstract class RedisFailoverTests {
         Assumptions.assumeTrue(topology.revives(), "a killed node does not return as a replica here");
         try {
             FailoverLoad.across(List.of(cache(), cache(), cache()), () -> topology.kill(row));
+        } finally {
+            topology.revive();
+        }
+    }
+
+    // a message read at once on other connections while the primary goes (VISION.md, "Phase 4, the work list",
+    // item 1; VisibilityAcrossFailover)
+    @Test
+    @SuppressWarnings("java:S2699") // VisibilityAcrossFailover asserts
+    void a_message_is_visible_at_once_on_other_connections_across_a_failover() throws Throwable {
+        Assumptions.assumeTrue(topology.revives(), "a killed node does not return as a replica here");
+        try {
+            VisibilityAcrossFailover.across(() -> adapter().createStore(TestStoreSettings.of(Format.BINARY,
+                    Format.BINARY)), () -> topology.kill(row));
         } finally {
             topology.revive();
         }

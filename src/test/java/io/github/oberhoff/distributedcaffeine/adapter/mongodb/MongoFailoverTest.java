@@ -34,6 +34,7 @@ import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.testing.FailoverLoad;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
+import io.github.oberhoff.distributedcaffeine.testing.VisibilityAcrossFailover;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
@@ -251,6 +252,20 @@ abstract class MongoFailoverTest {
     void every_cache_agrees_with_the_store_after_a_failover_under_load() throws Throwable {
         MongoClient client = client(Duration.ofSeconds(10));
         checkThenHandBack(() -> FailoverLoad.across(List.of(cache(client), cache(client), cache(client)), () -> {
+            replicaSet.killPreferred();
+            replicaSet.awaitFailover();
+            replicaSet.start(0);
+        }));
+    }
+
+    // a message read at once on other connections while the primary goes (VISION.md, "Phase 4, the work list",
+    // item 1; VisibilityAcrossFailover)
+    @Test
+    @SuppressWarnings({"java:S2699", "resource"}) // VisibilityAcrossFailover asserts; the client is closed after the test
+    void a_message_is_visible_at_once_on_other_connections_across_a_failover() throws Throwable {
+        MongoClient client = client(Duration.ofSeconds(10));
+        checkThenHandBack(() -> VisibilityAcrossFailover.across(() -> MongoAdapter.newBuilder(client,
+                "failover", collection).build().createStore(TestStoreSettings.of(Format.BINARY, Format.BINARY)), () -> {
             replicaSet.killPreferred();
             replicaSet.awaitFailover();
             replicaSet.start(0);

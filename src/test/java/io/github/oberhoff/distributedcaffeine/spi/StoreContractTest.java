@@ -285,6 +285,73 @@ public abstract class StoreContractTest extends AbstractContractTest {
         assertThat(winners).isEqualTo(1);
     }
 
+    // advances racing to create one row, on a store that assigns: none refused, each told a version of its own, the
+    // row at the largest (found 2026-12-18 by the read at once of the change feed contract, point 6: on MongoDB 4.4 an
+    // advance losing the race to insert was refused)
+    @Test
+    void contract4_concurrent_advances_creating_one_row_on_an_assigning_store_are_all_applied() throws Exception {
+        assumeTrue(fixture.assigns(1), "a store applying advances conditionally refuses those below the stored one");
+        for (int round = 0; round < 10; round++) {
+            String hash = "h" + round;
+            Set<Long> versions = java.util.concurrent.ConcurrentHashMap.newKeySet();
+            int refused = race(8, store -> {
+                Write write = entry(hash, "racer");
+                WriteResult result = store.write(List.of(write));
+                if (result.isRefused(write)) {
+                    return 1;
+                }
+                versions.add(result.version(write));
+                return 0;
+            });
+            assertThat(refused).as(hash + ": advances refused").isZero();
+            assertThat(versions).as(hash + ": a version each").hasSize(8);
+            assertThat(open().read(List.of(hash), LONG).get(hash).version()).as(hash + ": the largest")
+                    .isEqualTo(java.util.Collections.max(versions));
+        }
+    }
+
+    // batches of advances racing to create the same rows: an advance is refused only below the stored version, so
+    // each row ends at the largest version written, and the batch that wrote it was told so (found 2026-12-18 with
+    // the test above: MongoDB's batch refused an advance whose insert lost the race, whatever the winner's version).
+    // On a store assigning batches' versions nothing is refused, and the row holds the last version assigned
+    @Test
+    void contract4_concurrent_batches_creating_the_same_rows_refuse_only_below_the_stored_version() throws Exception {
+        for (int round = 0; round < 10; round++) {
+            List<String> hashes = List.of("a" + round, "b" + round);
+            Map<String, Long> largest = new java.util.concurrent.ConcurrentHashMap<>();
+            Map<String, Long> confirmed = new java.util.concurrent.ConcurrentHashMap<>();
+            java.util.concurrent.atomic.AtomicInteger refusals = new java.util.concurrent.atomic.AtomicInteger();
+            race(8, store -> {
+                List<Write> batch = new ArrayList<>();
+                for (String hash : hashes) {
+                    long version = nextVersion();
+                    largest.merge(hash, version, Math::max);
+                    batch.add(Write.value(hash, bytes("k-" + hash), bytes(Long.toString(version)), version));
+                }
+                WriteResult result = resultRetrying(store, batch);
+                for (Write write : batch) {
+                    if (result.isRefused(write)) {
+                        refusals.incrementAndGet();
+                    } else {
+                        confirmed.merge(write.hash(), result.version(write), Math::max);
+                    }
+                }
+                return 0;
+            });
+            Map<String, Row> rows = open().read(hashes, LONG);
+            for (String hash : hashes) {
+                long stored = rows.get(hash).version();
+                if (fixture.assigns(hashes.size())) {
+                    assertThat(refusals.get()).as(hash + ": advances refused").isZero();
+                } else {
+                    assertThat(stored).as(hash + ": at least the largest version proposed")
+                            .isGreaterThanOrEqualTo(largest.get(hash));
+                }
+                assertThat(confirmed).as(hash + ": its writer told so").containsEntry(hash, stored);
+            }
+        }
+    }
+
     @Test
     void contract4_concurrent_conditional_tombstones_on_one_version_have_one_winner() throws Exception {
         Store writer = open();
@@ -334,9 +401,14 @@ public abstract class StoreContractTest extends AbstractContractTest {
     }
 
     private static Set<String> writeRetrying(Store store, List<Write> batch) {
+        return resultRetrying(store, batch).refused();
+    }
+
+    // a batch written, a rejection as a whole tried again, as the core does
+    private static WriteResult resultRetrying(Store store, List<Write> batch) {
         for (int attempt = 1; ; attempt++) {
             try {
-                return store.write(batch).refused();
+                return store.write(batch);
             } catch (StoreException e) {
                 if (!e.isRetryable() || e.isOutcomeUnknown() || attempt == 20) {
                     throw e;
