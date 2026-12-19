@@ -144,6 +144,8 @@ final class MongoStore implements Store, ChangeFeed {
     private static final String FIELD_DISCRIMINATOR = "_id.d";
     private static final int CHUNK = 1_000;
     private static final int DUPLICATE_KEY = 11000;
+    // how often an advance is made again after losing the race to insert its document (writeOne, bulkWrite)
+    private static final int RACED_ATTEMPTS = 3;
     private static final Set<Integer> REFUSED_ALONE = Set.of(10334, 17419, 121, 112, 14031);
     private static final UpdateOptions BY_ID = new UpdateOptions().hint(new BsonDocument("_id", new BsonInt64(1)));
     // the core's version format (InternalVersion): milliseconds since 2020 above 20 bits of counter and node
@@ -387,8 +389,10 @@ final class MongoStore implements Store, ChangeFeed {
      * that a document created anew, its tombstone deleted, starts above every version the server issued while its
      * clock went forward) and the proposal, bounded to a minute ahead of that time. Its filter is its condition:
      * <ul>
-     *     <li>advancing: the id alone, so it always applies (a concurrent insert of the same id is retried by the
-     *     server, the filter being the id's equality);</li>
+     *     <li>advancing: the id alone, so it always applies; an insert losing the race to create the document fails on
+     *     the duplicate key, and the write is made again, now that the document exists (MongoDB 5.0 and later retry
+     *     such an insert themselves, 4.4 does not: an advance losing the race was refused, found 2026-12-18 by the
+     *     store contract's racing creations);</li>
      *     <li>on "missing": the id and a missing version; an existing document makes the insert fail on the duplicate
      *     key, the conflict;</li>
      *     <li>on a version: the id and that version, without an upsert, so that a document with another one, or none
@@ -401,37 +405,57 @@ final class MongoStore implements Store, ChangeFeed {
 
     // the write time an expression: the server's $$NOW, or the control row's backdated one (writeControl)
     private WriteResult writeOne(ClientSession session, Write write, BsonValue writeTime) {
-        Bson id = Filters.eq("_id", location.id(write.hash()));
         boolean onVersion = !write.isAdvance() && !write.expectsMissing();
-        Bson filter = id;
-        if (!write.isAdvance()) {
-            filter = Filters.and(id, write.expectsMissing() ? Filters.exists(FIELD_VERSION, false)
-                    : Filters.eq(FIELD_VERSION, write.expected()));
-        }
+        Bson filter = filter(write);
         BsonValue version = assigned(write.version());
         List<Bson> pipeline = write.isTombstone() ? tombstonePipeline(version)
                 : valuePipeline(write, version, false, writeTime);
-        try {
-            BsonDocument written = collection.findOneAndUpdate(session, filter, pipeline,
-                    new FindOneAndUpdateOptions().upsert(!onVersion).returnDocument(ReturnDocument.AFTER)
-                            .projection(Projections.include(FIELD_VERSION)));
-            if (written == null) {
-                return WriteResult.refused(Set.of(write.hash()));
+        for (int attempt = 1; ; attempt++) {
+            try {
+                BsonDocument written = collection.findOneAndUpdate(session, filter, pipeline,
+                        new FindOneAndUpdateOptions().upsert(!onVersion).returnDocument(ReturnDocument.AFTER)
+                                .projection(Projections.include(FIELD_VERSION)));
+                return result(write, written);
+            } catch (MongoCommandException | MongoWriteException e) {
+                if (!isDuplicateKey(e)) {
+                    throw e;
+                }
+                if (!write.isAdvance()) {
+                    return WriteResult.refused(Set.of(write.hash())); // on "missing": the document exists
+                }
+                // an advance that lost the race to insert the document: made again, now that it exists; again and
+                // again only where the document is deleted in between each time (pruned), never in practice
+                if (attempt == RACED_ATTEMPTS) {
+                    throw new StoreException("Writing to " + location + " lost the race to create the document "
+                            + RACED_ATTEMPTS + " times, nothing written", e, false, true);
+                }
             }
-            long applied = written.getInt64(FIELD_VERSION).getValue();
-            return applied == write.version() ? WriteResult.allApplied()
-                    : new WriteResult(Set.of(), Map.of(write.hash(), applied));
-        } catch (MongoCommandException e) {
-            if (isDuplicateKey(e.getErrorCode())) {
-                return WriteResult.refused(Set.of(write.hash()));
-            }
-            throw e;
-        } catch (MongoWriteException e) {
-            if (isDuplicateKey(e.getError().getCode())) {
-                return WriteResult.refused(Set.of(write.hash()));
-            }
-            throw e;
         }
+    }
+
+    // a single write's filter: the id, and for a conditional write its condition (writeOne)
+    private Bson filter(Write write) {
+        Bson id = Filters.eq("_id", location.id(write.hash()));
+        if (write.isAdvance()) {
+            return id;
+        }
+        return Filters.and(id, write.expectsMissing() ? Filters.exists(FIELD_VERSION, false)
+                : Filters.eq(FIELD_VERSION, write.expected()));
+    }
+
+    // a single write's result from the document it left, none where its condition missed (writeOne)
+    private static WriteResult result(Write write, @Nullable BsonDocument written) {
+        if (written == null) {
+            return WriteResult.refused(Set.of(write.hash()));
+        }
+        long applied = written.getInt64(FIELD_VERSION).getValue();
+        return applied == write.version() ? WriteResult.allApplied()
+                : new WriteResult(Set.of(), Map.of(write.hash(), applied));
+    }
+
+    // a single write's duplicate key, reported by the command or as its write error, as the driver chooses
+    private static boolean isDuplicateKey(MongoException e) {
+        return isDuplicateKey(e instanceof MongoWriteException written ? written.getError().getCode() : e.getCode());
     }
 
     // the control row backdated (Store#writeControl): a single write as any, its write time the last millisecond (a
@@ -489,7 +513,10 @@ final class MongoStore implements Store, ChangeFeed {
      * MongoDB reports per write by its index, so that no conflict needs a read (VISION.md, build plan, step 5):
      * <ul>
      *     <li>advancing: an upsert filtered on the id and a smaller version; a document of a larger or equal one makes
-     *     the insert fail on the duplicate key, the refusal (the version only grows);</li>
+     *     the insert fail on the duplicate key, the refusal (the version only grows). So does an insert losing the
+     *     race to create the document, whatever the winner's version, which no server retries (the filter is more
+     *     than the id's equality): those advances are written again, now that the document exists, until a duplicate
+     *     key means a larger or equal version (found 2026-12-18 by the store contract's racing creations);</li>
      *     <li>on "missing": an upsert filtered on the id and a missing version; an existing document has a version, so
      *     the filter misses it and the insert fails on the duplicate key, the conflict;</li>
      *     <li>on a version: an upsert filtered on the id and that version; a document with another one makes the
@@ -501,6 +528,47 @@ final class MongoStore implements Store, ChangeFeed {
      * batch's outcome unknown if another write of it applied.
      */
     private Outcome bulkWrite(ClientSession session, List<Write> sorted, List<UpdateOneModel<BsonDocument>> models) {
+        Outcome outcome = bulkWriteOnce(session, sorted, models);
+        for (int attempt = 1; attempt < RACED_ATTEMPTS; attempt++) {
+            List<Integer> raced = outcome.duplicates().stream().filter(index -> sorted.get(index).isAdvance())
+                    .sorted().toList();
+            if (raced.isEmpty()) {
+                return outcome;
+            }
+            Outcome again;
+            try {
+                again = bulkWriteOnce(session, raced.stream().map(sorted::get).toList(),
+                        raced.stream().map(models::get).toList());
+            } catch (StoreException e) {
+                // the writes not raced applied, or conflicted, in the first round
+                throw raced.size() < sorted.size() ? e.afterPartlyApplied() : e;
+            }
+            outcome = merged(outcome, raced, again);
+        }
+        // a duplicate key of the last round: a document of a larger or equal version, or one deleted and created
+        // again between each round (pruned), never in practice
+        return outcome;
+    }
+
+    // a round's outcome over the writes raced, by their indexes in it, merged into the batch's (bulkWrite)
+    private static Outcome merged(Outcome outcome, List<Integer> raced, Outcome again) {
+        Set<Integer> duplicates = new HashSet<>(outcome.duplicates());
+        Set<Integer> upserted = new HashSet<>(outcome.upserted());
+        raced.forEach(duplicates::remove);
+        for (int index = 0; index < raced.size(); index++) {
+            if (again.duplicates().contains(index)) {
+                duplicates.add(raced.get(index));
+            }
+            if (again.upserted().contains(index)) {
+                upserted.add(raced.get(index));
+            }
+        }
+        return new Outcome(duplicates, upserted);
+    }
+
+    // one bulk write, its duplicate keys reported, whatever their cause (bulkWrite)
+    private Outcome bulkWriteOnce(ClientSession session, List<Write> sorted,
+                                  List<UpdateOneModel<BsonDocument>> models) {
         try {
             BulkWriteResult result = collection.bulkWrite(session, models, new BulkWriteOptions().ordered(false));
             return new Outcome(Set.of(), upserted(result));
