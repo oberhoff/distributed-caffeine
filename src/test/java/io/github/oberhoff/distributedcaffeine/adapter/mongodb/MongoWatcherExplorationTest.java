@@ -47,6 +47,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -55,10 +56,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * MongoDB's change stream watcher (MongoWatcher) run on one thread against a fake of the driver behind MongoStreams,
  * every step chosen by a seeded random (VISION.md, phase 3, step 5): each seed one run, replayed by its seed. The fake
  * holds the database's oplog, each event with its cluster time and resume token; a cursor returns the events of its
- * collections one at a time and moves its token past the others, as a post-batch resume token does. The watcher's
+ * collections one at a time and moves its token past the others, as a post-batch resume token does, at once or only
+ * later, as the run chooses (the real one, at a later answer: MongoStreamsTest). The watcher's
  * rounds, which its thread runs on the driver, run when the run chooses, and a cache joining with a collection not
  * covered yet waits by running them. Faults: the cursors broken (a network failure, a failover) or silent (a network
- * that stopped carrying, which only the core's heartbeat notices), the store down for a while (opens and reads
+ * that stopped carrying, which only the core's heartbeat notices, or the read's timeout as it ends), the store down for a while (opens and reads
  * failing, no majority time), the oplog truncated behind a cursor (error 286 on its next read and on a resume from a
  * token behind it), and a collection dropped. Meanwhile writes as inserts and as updates of two
  * collections and two discriminators each, subscriptions opened and closed (a collection joining and leaving reopens
@@ -87,8 +89,15 @@ class MongoWatcherExplorationTest {
     private static final List<String> DISCRIMINATORS = List.of("d1", "d2");
     private static final List<String> HASHES = List.of("h1", "h2");
 
+    // across the runs: the silent reads that failed by their timeout, and the streams reopened from a token behind
+    // events the cursor had passed over
+    private static final AtomicInteger SILENT_TIMEOUTS = new AtomicInteger();
+    private static final AtomicInteger LAGGING_REOPENS = new AtomicInteger();
+
     @Test
     void every_change_reaches_every_subscription_or_a_marker_follows_it() {
+        SILENT_TIMEOUTS.set(0);
+        LAGGING_REOPENS.set(0);
         for (long seed = 0; seed < SEEDS; seed++) {
             Run run = new Run(seed);
             try {
@@ -99,6 +108,8 @@ class MongoWatcherExplorationTest {
                 throw new AssertionError("seed " + seed + ", the last steps:\n" + String.join("\n", run.trace), e);
             }
         }
+        assertThat(SILENT_TIMEOUTS.get()).as("silent reads failed by their timeout").isPositive();
+        assertThat(LAGGING_REOPENS.get()).as("streams reopened from a lagging token").isPositive();
     }
 
     // an event of the oplog: its place (from 1), time, collection, and for a write its discriminator, key and version
@@ -533,6 +544,10 @@ class MongoWatcherExplorationTest {
             long position;
             if (resumeAfter != null) {
                 position = resumeAfter.getInt64("_data").getValue();
+                long resumed = position;
+                if (cursors.stream().anyMatch(cursor -> cursor.position > resumed && cursor.reported == resumed)) {
+                    LAGGING_REOPENS.incrementAndGet();
+                }
                 if (position + 1 < historyStart) {
                     throw historyLost();
                 }
@@ -581,6 +596,10 @@ class MongoWatcherExplorationTest {
             final Set<String> collections;
             // the place of the last event it passed
             long position;
+            // the place its token reports: that of the last event it returned, or past the other collections' events
+            // it passed over since, once a later answer of the server told it (the post-batch resume token, at a time
+            // after theirs: MongoStreamsTest), which the run chooses
+            long reported;
             boolean broken;
             // a connection the network stopped carrying: no event, no failure, its position standing still
             boolean silent;
@@ -589,6 +608,7 @@ class MongoWatcherExplorationTest {
             FakeCursor(Set<String> collections, long position) {
                 this.collections = collections;
                 this.position = position;
+                this.reported = position;
             }
 
             @Override
@@ -600,6 +620,11 @@ class MongoWatcherExplorationTest {
                     throw new MongoException("the connection lost");
                 }
                 if (silent) {
+                    // its read waits, and fails once its timeout ends (MongoStreamsTest), or still waits
+                    if (run.random.nextInt(4) == 0) {
+                        SILENT_TIMEOUTS.incrementAndGet();
+                        throw new MongoException("the read timed out");
+                    }
                     return null;
                 }
                 if (position + 1 < historyStart) {
@@ -609,6 +634,7 @@ class MongoWatcherExplorationTest {
                     Event event = oplog.get((int) position);
                     position++;
                     if (collections.contains(event.collection())) {
+                        reported = position;
                         return document(event);
                     }
                 }
@@ -617,7 +643,10 @@ class MongoWatcherExplorationTest {
 
             @Override
             public BsonDocument resumeToken() {
-                return token(position);
+                if (run.random.nextBoolean()) {
+                    reported = position;
+                }
+                return token(reported);
             }
 
             @Override

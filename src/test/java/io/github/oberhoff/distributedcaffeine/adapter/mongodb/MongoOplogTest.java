@@ -15,6 +15,7 @@
  */
 package io.github.oberhoff.distributedcaffeine.adapter.mongodb;
 
+import com.mongodb.MongoCommandException;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.model.Filters;
@@ -33,6 +34,9 @@ import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
+import org.bson.BsonArray;
+import org.bson.BsonDocument;
+import org.bson.BsonString;
 import org.bson.Document;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -45,6 +49,7 @@ import java.util.List;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * The MongoDB adapter when the oplog rolls over behind the change stream, for real: on a single-member replica set
@@ -165,6 +170,39 @@ abstract class MongoOplogTest {
     }
 
     // many times the oplog's size, in another collection, until the oplog is truncated past the stream's position
+    // what the watcher's fake assumes (MongoWatcherExplorationTest; VISION.md, phase 4, item 4): a history truncated
+    // behind an open cursor fails its next read, and a resume from a token behind it, as a history lost
+    @Test
+    void a_history_truncated_behind_a_cursor_fails_its_next_read_and_a_resume_from_its_token() {
+        MongoDriverStreams streams = new MongoDriverStreams(client, new MongoLocation("oplog", collection, "d",
+                Format.BINARY, Format.BINARY));
+        List<BsonDocument> stages = List.of(new BsonDocument("$match", new BsonDocument("ns.coll",
+                new BsonDocument("$in", new BsonArray(List.of(new BsonString(collection)))))));
+        MongoCollection<Document> written = client.getDatabase("oplog").getCollection(collection);
+        MongoStreams.Cursor cursor = streams.open(stages, null, streams.majorityTime(collection));
+        closeables.add(cursor::close);
+        written.insertOne(new Document("value", "read"));
+        assertThat(awaitUpTo(() -> cursor.tryNext() != null, Duration.ofSeconds(30), Duration.ofMillis(10)))
+                .as("the first write read").isTrue();
+        BsonDocument token = cursor.resumeToken();
+        written.insertOne(new Document("value", "not read"));
+
+        rollOver();
+
+        Throwable read = catchThrowable(() -> {
+            for (int attempt = 0; attempt < 100; attempt++) {
+                cursor.tryNext();
+            }
+        });
+        assertThat(read).as("the next read").isInstanceOf(MongoCommandException.class);
+        Throwable resume = catchThrowable(() -> streams.open(stages, token, null).close());
+        assertThat(resume).as("a resume from the token").isInstanceOf(MongoCommandException.class);
+        assertThat(List.of(((MongoCommandException) read).getErrorCode(),
+                ((MongoCommandException) resume).getErrorCode()))
+                .as("as a history lost (CappedPositionLost or ChangeStreamHistoryLost)")
+                .allMatch(code -> code == 136 || code == 286 || code == 280);
+    }
+
     private void rollOver() {
         MongoCollection<Document> filler = client.getDatabase("oplog").getCollection("filler");
         String payload = "x".repeat(1_000_000);

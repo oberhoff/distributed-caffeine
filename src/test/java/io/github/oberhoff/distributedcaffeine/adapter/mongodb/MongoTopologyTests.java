@@ -95,6 +95,12 @@ abstract class MongoTopologyTests implements Topology.Tests {
     class ChangeFeedContract extends MongoChangeFeedContractTest {
     }
 
+    // what the watcher's fake assumes of the change streams, wherever the change feed contract runs
+    @Nested
+    @Suite(Kind.CHANGE_FEED_CONTRACT)
+    class Streams extends MongoStreamsTest {
+    }
+
     @Nested
     @Suite(Kind.CORE)
     class Core extends InternalCoreTest {
