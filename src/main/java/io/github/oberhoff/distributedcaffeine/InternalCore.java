@@ -830,6 +830,10 @@ final class InternalCore<K, V> {
                 InternalValue<V> value = completedValue(held);
                 if (value != null) {
                     result.put(internalKey.key(), value.value());
+                } else if (!held.isCompletedExceptionally()) {
+                    // a load that found nothing, still held until Caffeine's callback removes it (see
+                    // getOrLoadAsync): read as a load in flight is, as getIfPresent reads it
+                    inFlight.add(internalKey);
                 }
             }
         }
@@ -2169,7 +2173,9 @@ final class InternalCore<K, V> {
             }
             InternalValue<V> value = joinHeld(future);
             if (value == null) {
-                return null;
+                // a load that found nothing, still held until Caffeine's callback removes it (see getOrLoadAsync)
+                l1.asMap().remove(internalKey, future);
+                return getOrLoad(internalKey, singleLoader);
             }
             InternalValue<V> confirmed = confirmOrDrop(internalKey, future);
             return confirmed != null ? confirmed : getOrLoad(internalKey, singleLoader);
@@ -2332,8 +2338,15 @@ final class InternalCore<K, V> {
             return future;
         }
         InternalValue<V> value = completedValue(future);
+        if (value == null) {
+            // a load that found nothing, still held: Caffeine removes its future only after it completed, in a
+            // callback on the completing thread, so a read in between would take it for an answer and skip the store.
+            // Gone already for Caffeine, as for every other path, so removed here and loaded anew
+            l1.asMap().remove(internalKey, future);
+            return getOrLoadAsync(internalKey, singleLoader);
+        }
         // checked also while the guard is open, as its probe (see confirmOrDrop)
-        if (value == null || isTrusted(value)) {
+        if (isTrusted(value)) {
             return future;
         }
         return this.<@Nullable InternalValue<V>>supply(() -> confirmOrDrop(internalKey, future))
