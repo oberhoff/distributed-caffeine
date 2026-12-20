@@ -93,6 +93,13 @@ crashed host, a cut network), waits until the operating system gives up (about 1
 `net.ipv4.tcp_retries2`) and fails only then. To shorten it, lower `net.ipv4.tcp_retries2` on the application's hosts
 (8, the lowest value RFC 1122 allows, gives about 100 seconds), or keep batches small.
 
+A write whose call failed by its timeout may still run on the server, for example while it waits for a row lock, since
+the driver's cancel needs the network as well. So that it never commits later than the other caches' polls can report
+it, each single write statement refuses itself on the server once it has run for one and a half operation timeouts.
+That check reads `SYSDATE()`, so it needs a server whose binary log is row-based or mixed (the defaults) and that does
+not run with `--sysdate-is-now`; otherwise the cache warns at start, and such a write may go unseen by the other caches
+until their copies expire.
+
 ## Failovers
 
 A failover that promotes an asynchronous replica, the default replication of both databases, may lose writes the primary

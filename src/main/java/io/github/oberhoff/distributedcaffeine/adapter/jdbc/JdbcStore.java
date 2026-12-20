@@ -122,6 +122,18 @@ final class JdbcStore extends PrimitiveStore {
     private final String discriminator;
     private final Duration timeout;
     private final int timeoutSeconds;
+    // true while a single statement has run for less than one and a half timeouts, read when it reaches its row (after
+    // any lock wait); null where the server cannot tell (Server#lateWritesRefusable). A write whose call failed by its
+    // timeout must land within twice the timeout, if at all (StoreSettings), which the core's announcement waits for.
+    // The client's cancel cannot bound that: MySQL times a statement out from the client, cancelling it over a second
+    // connection, which a network cut off stops as well, and a write waiting for a row lock then committed once the
+    // lock was released, three timeouts after its start in the test and up to innodb_lock_wait_timeout (50 s) on a
+    // default server, too late for every poll and for the announcement (found 2026-12-20, phase 4, item 6:
+    // JdbcRetryTest). MariaDB Connector/J times it out on the server, but this does not rely on the driver. Half a
+    // timeout beyond the client's own: the client has given up before the server refuses, and the write still lands
+    // within twice the timeout. A transaction (a batch's chunk) commits only by the client's COMMIT, so it cannot land
+    // late
+    private final @Nullable String fresh;
 
     // server: the identity the schema's check found (ensure)
     @SuppressWarnings("java:S2637")
@@ -136,6 +148,8 @@ final class JdbcStore extends PrimitiveStore {
         this.discriminator = discriminator;
         this.timeout = timeout;
         this.timeoutSeconds = seconds(timeout);
+        this.fresh = server.lateWritesRefusable() ? "TIMESTAMPDIFF(MICROSECOND, NOW(6), SYSDATE(6)) < "
+                + timeout.multipliedBy(3).dividedBy(2).toNanos() / 1_000 : null;
     }
 
     // what SQL leaves to each database: the types of bytes and times, the time now, how a time comes back, and the
@@ -264,8 +278,11 @@ final class JdbcStore extends PrimitiveStore {
         return dialect.product + " " + table + "/" + discriminator;
     }
 
-    // the server the schema's check reached: its identity (Dialect#server) and VERSION()
-    record Server(String id, String version) {
+    // the server the schema's check reached: its identity (Dialect#server), VERSION(), and whether a single statement
+    // can refuse itself once it ran too long (JdbcStore#fresh): SYSDATE() read when evaluated, not fixed with the
+    // statement as with --sysdate-is-now, and no statement-based binary log, which would replicate the statement and
+    // have each replica decide anew
+    record Server(String id, String version, boolean lateWritesRefusable) {
     }
 
     static Server ensure(DataSource dataSource, Dialect dialect, String table, String discriminator, Duration timeout) {
@@ -330,10 +347,11 @@ final class JdbcStore extends PrimitiveStore {
                         true);
             }
         }
+        boolean lateWritesRefusable = lateWritesRefusable(statement, name);
         if (exists(connection, table)) {
             requireMarker(connection, dialect, table);
             checkIndex(connection, table, name);
-            return new Server(server, version);
+            return new Server(server, version, lateWritesRefusable);
         }
         try {
             statement.execute(ddl(dialect, table));
@@ -345,7 +363,27 @@ final class JdbcStore extends PrimitiveStore {
                         + "). Where the user may not create tables, create it with:\n" + ddl(dialect, table), e, false);
             }
         }
-        return new Server(server, version);
+        return new Server(server, version, lateWritesRefusable);
+    }
+
+    // whether a statement can tell how long it has run (Server#lateWritesRefusable): SYSDATE(6) moved on over a sleep
+    // within the statement, and no statement-based binary log (SYSDATE() is unsafe there; row-based, the default, and
+    // mixed log such a statement as its rows). Warned of otherwise: a write whose call failed may then commit later
+    // than every poll could report it
+    private static boolean lateWritesRefusable(Statement statement, String name) throws SQLException {
+        try (ResultSet resultSet = statement.executeQuery("SELECT SLEEP(0.002), TIMESTAMPDIFF(MICROSECOND, NOW(6), "
+                + "SYSDATE(6)), @@binlog_format, @@log_bin")) {
+            resultSet.next();
+            boolean moving = resultSet.getLong(2) > 0;
+            boolean statementLog = "STATEMENT".equalsIgnoreCase(resultSet.getString(3)) && resultSet.getInt(4) == 1;
+            if (!moving || statementLog) {
+                LOGGER.log(System.Logger.Level.WARNING, "{0}: {1}; a write whose call fails by its timeout may "
+                        + "still commit later than the other caches' polls can report it", name, moving
+                        ? "The binary log is statement-based (binlog_format=STATEMENT)"
+                        : "SYSDATE() does not move within a statement (--sysdate-is-now)");
+            }
+            return moving && !statementLog;
+        }
     }
 
     // the table with its index and the schema marker in one statement, so that another instance starting at the same
@@ -1068,7 +1106,7 @@ final class JdbcStore extends PrimitiveStore {
                         @Nullable Instant writeTime, @Nullable Duration expiresAfter) {
         String row = "(?, ?, ?, ?, ?, LAST_INSERT_ID(?), %s, %s, %s)".formatted(writeTime == null ? dialect.now : "?",
                 expiryTime(), dialect.now);
-        String sql = INSERT.formatted(table) + row + onDuplicateKeyUpdate(writeTime == null
+        String sql = INSERT.formatted(table) + row + guardedUpdate(writeTime == null
                         ? proposed(WRITE_TIME_COLUMN)
                         : "GREATEST(%s.%s, %s)".formatted(table, WRITE_TIME_COLUMN, proposed(WRITE_TIME_COLUMN)),
                 "LAST_INSERT_ID(GREATEST(%s.%s + 1, %s))".formatted(table, VERSION_COLUMN, proposed(VERSION_COLUMN)));
@@ -1104,6 +1142,29 @@ final class JdbcStore extends PrimitiveStore {
                         proposed(ANNOUNCE_TIME_COLUMN), version);
     }
 
+    // the update of a single upsert (assign), refused as a whole where the statement ran too long by the time it reached
+    // the row (fresh): decided once, by its first assignment, the announce time, as SYSDATE() is read anew in every
+    // expression, and separate tests could part at the limit and leave half a row. The rest apply where that one did,
+    // the new announce time being the statement's own reading of the clock, which no earlier write of the row has (one
+    // in the very same microsecond aside, which then applies the write as before). Refused, the version stays and
+    // LAST_INSERT_ID is 0, so a caller still waiting gets no version, which fails the write (never expected: the
+    // client gives up half a timeout before)
+    private String guardedUpdate(String writeTime, String version) {
+        String guard = fresh;
+        if (guard == null) {
+            return onDuplicateKeyUpdate(writeTime, version);
+        }
+        String applied = "%s.%s = %s".formatted(table, ANNOUNCE_TIME_COLUMN, proposed(ANNOUNCE_TIME_COLUMN));
+        return (rowAlias ? " AS " + rowAliasName() : "") + (" ON DUPLICATE KEY UPDATE "
+                + "announce_time = IF(%1$s, %2$s, %3$s.announce_time), "
+                + "k = IF(%4$s, COALESCE(%5$s, %3$s.k), %3$s.k), v = IF(%4$s, %6$s, %3$s.v), "
+                + "state = IF(%4$s, %7$s, %3$s.state), write_time = IF(%4$s, %8$s, %3$s.write_time), "
+                + "expire_time = IF(%4$s, %9$s, %3$s.expire_time), "
+                + "version = IF(%4$s, %10$s, LAST_INSERT_ID(0) + %3$s.version)")
+                .formatted(guard, proposed(ANNOUNCE_TIME_COLUMN), table, applied, proposed("k"), proposed("v"),
+                        proposed("state"), writeTime, proposed("expire_time"), version);
+    }
+
     // a column of the row an upsert proposes: by the row alias where the server takes one, else by VALUES(column)
     // (Dialect#rowAlias), so that no server runs a deprecated form
     private String proposed(String column) {
@@ -1122,8 +1183,8 @@ final class JdbcStore extends PrimitiveStore {
     protected boolean replaceRow(String hash, long expected, long version, byte @Nullable [] key,
                                  byte @Nullable [] value, State state, @Nullable Duration expiresAfter) {
         String sql = ("UPDATE %1$s SET k = COALESCE(?, k), v = ?, state = ?, version = ?, write_time = %2$s, "
-                + "expire_time = %3$s, announce_time = %2$s WHERE discriminator = ? AND id = ? AND version = ?")
-                .formatted(table, dialect.now, expiryTime());
+                + "expire_time = %3$s, announce_time = %2$s WHERE discriminator = ? AND id = ? AND version = ?%4$s")
+                .formatted(table, dialect.now, expiryTime(), freshOnly());
         return run(Kind.WRITE, connection -> {
             try (PreparedStatement statement = prepare(connection, sql)) {
                 bind(statement, 1, key, value, state);
@@ -1166,8 +1227,8 @@ final class JdbcStore extends PrimitiveStore {
         List<String> all = new ArrayList<>(hashes);
         for (int from = 0; from < all.size(); from += CHUNK) {
             List<String> chunk = all.subList(from, Math.min(all.size(), from + CHUNK));
-            String sql = "UPDATE %s SET announce_time = %s WHERE discriminator = ? AND id IN (%s)".formatted(table,
-                    dialect.now, String.join(", ", Collections.nCopies(chunk.size(), "?")));
+            String sql = "UPDATE %s SET announce_time = %s WHERE discriminator = ? AND id IN (%s)%s".formatted(table,
+                    dialect.now, String.join(", ", Collections.nCopies(chunk.size(), "?")), freshOnly());
             run(Kind.WRITE, connection -> {
                 try (PreparedStatement statement = prepare(connection, sql)) {
                     statement.setString(1, discriminator);
@@ -1176,6 +1237,11 @@ final class JdbcStore extends PrimitiveStore {
                 }
             });
         }
+    }
+
+    // a single statement's condition that it has not run too long by the time it reaches a row (fresh), or none
+    private String freshOnly() {
+        return fresh == null ? "" : " AND " + fresh;
     }
 
     @Override
