@@ -336,7 +336,20 @@ final class JedisSession implements RedisSession {
                     release(held);
                 }
             }
+            if (isClosed()) {
+                // closed before the command went out: Jedis connects a disconnected connection again for the next
+                // command, so the read ran on a new socket the pool no longer knows of. It is disconnected, and the
+                // read fails as a read on a closed reader does (a loss missed by the change feed contract on Dragonfly
+                // 2, once in 8,786 tests, found 2026-12-19, phase 4)
+                held.disconnect();
+                throw new RedisCommandException(Kind.CONNECTION, "XREAD ended: the reader was closed",
+                        new IllegalStateException("The reader was closed"));
+            }
             return entries(read);
+        }
+
+        private synchronized boolean isClosed() {
+            return closed;
         }
 
         // the entries of each stream read; none where the reply is nil
@@ -377,12 +390,22 @@ final class JedisSession implements RedisSession {
             }
         }
 
-        // closing the socket fails a read waiting on it, which the feed then takes for no loss (another generation)
+        // disconnects the connection, which fails a read waiting on it at once (the feed then takes it for no loss:
+        // another generation), and gives it back broken. Given back alone, the pool kept its socket open: the read went
+        // on until its block time, and the connection stayed open after it, one more with every reader closed while
+        // reading, as the feed's resume does (found 2026-12-19, phase 4: RedisBindingTests)
         @Override
         public synchronized void close() {
             closed = true;
             Lease current = lease;
             if (current != null) {
+                try {
+                    // the lease's connection, given back by it right after
+                    //noinspection resource
+                    current.connection().disconnect();
+                } catch (RuntimeException ignored) {
+                    // the connection is given back broken either way
+                }
                 current.giveBackBroken();
             }
             lease = null;
