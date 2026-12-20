@@ -31,6 +31,8 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -54,6 +56,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
@@ -393,6 +396,53 @@ class InternalAsyncTest {
 
         assertThat(get(second.getIfPresent("k"))).isNull();
         assertThat(get(second.get("k", key -> "loaded"))).isEqualTo("loaded");
+    }
+
+    // a load that finds nothing completes its future in L1 with null, and Caffeine removes that future only after it
+    // completed, in a callback on the completing thread; a read in between took it for an answer and skipped the
+    // store, so a value written elsewhere while no change arrives went unseen (CI, 2026-12-20, InternalPathParityTest
+    // #a_remembered_absence_is_checked_against_the_store_while_changes_stop_arriving). The read here runs in a
+    // callback registered after Caffeine's, which a future completing runs before it; the synchronous load and
+    // getAllPresent read L1's futures alike
+    @ParameterizedTest
+    @ValueSource(strings = {"get(key, function)", "synchronous get(key, function)", "synchronous getAllPresent"})
+    void a_read_while_a_load_that_found_nothing_is_still_held_reads_the_store(String read) throws Exception {
+        DistributedAsyncCache<String, String> reader = cache();
+        DistributedAsyncCache<String, String> writer = cache();
+        if (database.profile().changes() == StoreProfile.Changes.FEED) {
+            database.interruptSubscriptions();
+        } else {
+            database.setPollsFailing(true);
+        }
+        await(() -> reader.distributedPolicy().synchronizationState() == SynchronizationState.DEGRADED);
+        CompletableFuture<String> nothing = new CompletableFuture<>();
+        CompletableFuture<@Nullable String> first = reader.get("k", (key, executor) -> nothing);
+        InternalCore<String, String> core = core(reader);
+        await(() -> core.l1().asMap().get(core.wrap("k")) != null);
+        AtomicReference<CompletableFuture<@Nullable String>> second = new AtomicReference<>();
+        CompletableFuture<Void> inWindow = requireNonNull(core.l1().asMap().get(core.wrap("k"))).thenRun(() -> {
+            writer.synchronous().put("k", "new");
+            second.set(switch (read) {
+                case "get(key, function)" -> reader.get("k", key -> null);
+                case "synchronous get(key, function)" ->
+                        CompletableFuture.completedFuture(reader.synchronous().get("k", key -> null));
+                case "synchronous getAllPresent" ->
+                        CompletableFuture.completedFuture(reader.synchronous().getAllPresent(List.of("k")).get("k"));
+                default -> throw new IllegalArgumentException(read);
+            });
+        });
+
+        completeWithNull(nothing);
+
+        assertThat(get(first)).isNull();
+        get(inWindow);
+        assertThat(get(requireNonNull(second.get()))).as("read from the store, not from the load just ended")
+                .isEqualTo("new");
+    }
+
+    @SuppressWarnings("NullAway") // a mapping function's future completing with null: nothing found
+    private static void completeWithNull(CompletableFuture<String> future) {
+        future.complete(null);
     }
 
     @Test
