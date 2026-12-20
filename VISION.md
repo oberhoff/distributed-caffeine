@@ -491,8 +491,9 @@ age (the store holding `v2`, the holder `v1`). Decided with the user the same da
 (`catalog.Exclusions`, the first exclusions, 13 cells), as the adapters read the primary's latest committed state
 (area 2 of the assumption hunt: MongoDB pinned to the primary with majority reads, PostgreSQL checking for recovery on
 every operation, MariaDB/MySQL polls failing on a read-only server, Redis reading in scripts on the primary), so it
-takes a store misconfigured against the README. Open for phase 4: its conformance tests check each adapter on the real
-servers, a message received and its row read on another connection, failovers included; an adapter failing it brings
+takes a store misconfigured against the README. Checked in phase 4 (item 1, none failing): conformance tests check
+each adapter on the real servers, a message received and its row read on another connection, failovers included; an
+adapter failing it brings
 back the fix weighed then, the highest version processed remembered per key for a few seconds and no read below it
 trusted (a map entry per message and a check per install), or, free, the control row's alone (`controlVersion` kept
 already: a pass whose read shows an older control row waits and reads again). The test stays, asserting the bound
@@ -653,7 +654,7 @@ announcements of `InternalPollingStore`, none in a dialect (MySQL and MariaDB di
   the store's subscriptions, and an announcement that fails is tried once more at once.
 Step 5 is done: every adapter's concurrent code and the polling explored, seven findings fixed.
 
-**Phase 4, the work list** (kept since 2026-12-18): what phase 3 left to the real servers, each a conformance test per
+**Phase 4, the work list** (kept since 2026-12-18, done 2026-12-20): what phase 3 left to the real servers, each a conformance test per
 adapter, failovers included where they apply; a behavior a server does not show changes the model (the fake or the
 catalog's fault) and its exploration runs again, and a check that fails brings back the fix weighed for it.
 1. *The cells excluded:* a message before its write is visible to a read on another connection (`catalog.Exclusions`,
@@ -766,6 +767,30 @@ catalog's fault) and its exploration runs again, and a check that fails brings b
    overlap, needs such a lag); a write of unknown outcome commits, if at all, within twice the timeout of its start,
    and its failure may come before its timeout; a failover loses the latest commits, and each store's first scan on
    the new server fails (`server_id`), the group's scan included; every scan reports the control row.
+   **Done 2026-12-20, one product bug found and fixed.** A write of unknown outcome landing within twice the timeout
+   did not hold on MySQL: a write cut off from the client while it waited for a row lock (its statement and the
+   driver's cancel alike, as a network failing does) committed once the lock was released three timeouts after its
+   start, on MySQL 5.7, 8, 9 and 26 and through either driver, and could have up to `innodb_lock_wait_timeout` (50 s
+   by default): after the core's announcement, outside every poll's window, so the other caches never learned of it.
+   MySQL Connector/J and MariaDB Connector/J on MySQL cancel a statement over a second connection, which the same
+   network failure stops; MariaDB Connector/J on MariaDB cancels it on the server (`max_statement_time`), and there it
+   held. MySQL's per-statement hint does not take `innodb_lock_wait_timeout`. Weighed against a store stating its
+   own, longer bound to the core (an SPI addition; announcements up to a minute late; no cover of metadata locks),
+   `JdbcStore` now has each single write statement refuse itself once it has run for one and a half timeouts, read
+   by `SYSDATE(6)` against `NOW(6)` when it reaches its row, after any wait (probed on MySQL 5.7, 8.4 and 9.7): the
+   conditional update and the announcement by a condition in the WHERE, the upsert by its first assignment, which
+   the others follow, so that the clock is read once per row and no half row is left; refused, `LAST_INSERT_ID` is
+   0. A batch's chunk needs none (a transaction commits only by the client's COMMIT). At start the store checks that
+   `SYSDATE()` moves within a statement (not `--sysdate-is-now`) and that the binary log is not statement-based,
+   where `SYSDATE()` is unsafe, and warns otherwise (README). Left: a new key whose insert waits for another
+   uncommitted insert of it that rolls back; and a server stalling after the row is reached, which no option bounds.
+   `JdbcRetryTest` checks it on every server (an unconditional and a conditional write cut off do not land after
+   their bound, and one whose lock is released in time does), failing on MySQL without the guard. The rest held as
+   the fake has it: a write held up by a lock is invisible to scans until it commits, dated by its statement's start
+   (`a_write_held_up_by_a_lock_is_visible_once_it_commits…`); after a real failover each store's first scan fails
+   telling of another server, a group's for all its members, and the next goes through
+   (`JdbcFailoverTest#each_stores_first_scan_on_the_new_server_fails…`); the control row is the scan contract's.
+   With item 6, phase 4 is done.
 Decided the same day too: every move
 of the epoch that distrusts the copies (an `invalidateAll` of the instance's own, announced or backdated, a store clock
 behind the cut-off, a gap) goes one path, `distrust(settle)`: the epoch moves at once, and once `settle` has passed a
