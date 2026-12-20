@@ -23,9 +23,17 @@ import io.github.oberhoff.distributedcaffeine.InternalRecoveryTest;
 import io.lettuce.core.cluster.api.sync.RedisClusterCommands;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
 import java.time.Duration;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+
+import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * The suites on a cluster of one Redis, Valkey or Dragonfly image (the subclass names it): both contracts and the
@@ -51,6 +59,49 @@ abstract class RedisClusterTests {
     @AfterAll
     void stopCluster() {
         cluster.close();
+    }
+
+    // a node refusing a read across hash slots, as a managed service sharding behind one endpoint does, which the
+    // feed's fake assumes (RedisFeedExplorationTest; VISION.md, "Phase 4, the work list", item 3): each library,
+    // reaching the node as a single server, reports it as the refusal the feed tells apart (REFUSED, naming CROSSSLOT:
+    // RedisFeed), so that the feed splits its reader by keyspace. A node that answers instead (no slots enforced) is
+    // a single server to the feed, which reads every keyspace at once
+    @Test
+    void a_node_refusing_a_read_across_hash_slots_is_reported_as_the_refusal_the_feed_tells_apart() throws Exception {
+        String url = "redis://127.0.0.1:" + cluster.firstPort();
+        io.lettuce.core.RedisClient lettuce = io.lettuce.core.RedisClient.create(url);
+        redis.clients.jedis.RedisClient jedis = redis.clients.jedis.RedisClient.create("127.0.0.1",
+                cluster.firstPort());
+        org.redisson.config.Config config = new org.redisson.config.Config();
+        config.useSingleServer().setAddress(url);
+        org.redisson.api.RedissonClient redisson = org.redisson.Redisson.create(config);
+        Map<String, String> refused = new TreeMap<>();
+        try {
+            Map<String, RedisDriver> drivers = Map.of("Lettuce", LettuceRedis.of(lettuce), "Jedis",
+                    JedisRedis.of(jedis), "Redisson", RedissonRedis.of(redisson));
+            for (Map.Entry<String, RedisDriver> driver : drivers.entrySet()) {
+                try (RedisSession session = driver.getValue().open(Duration.ofSeconds(5));
+                     RedisStreamReader reader = session.openReader()) {
+                    try {
+                        reader.readAsync(Map.of("{a}:stream", "0-0", "{b}:stream", "0-0"), Duration.ofMillis(100), 10)
+                                .get(30, TimeUnit.SECONDS);
+                        refused.put(driver.getKey(), "answered");
+                    } catch (ExecutionException e) {
+                        refused.put(driver.getKey(), e.getCause() instanceof RedisCommandException failure
+                                && failure.kind() == RedisCommandException.Kind.REFUSED
+                                && String.valueOf(failure.getMessage()).contains("CROSSSLOT") ? "refused"
+                                : "failed otherwise: " + e.getCause());
+                    }
+                }
+            }
+        } finally {
+            redisson.shutdown();
+            jedis.close();
+            lettuce.shutdown();
+        }
+        assertThat(refused.values()).as("refused or answered: " + refused)
+                .allMatch(outcome -> outcome.equals("refused") || outcome.equals("answered"));
+        assertThat(Set.copyOf(refused.values())).as("each library alike: " + refused).hasSize(1);
     }
 
     @Nested

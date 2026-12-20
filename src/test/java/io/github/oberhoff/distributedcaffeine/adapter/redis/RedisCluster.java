@@ -470,6 +470,11 @@ final class RedisCluster implements RedisTopology, AutoCloseable {
         return Objects.requireNonNull(attached.getIpAddress());
     }
 
+    // the port of the first node, reached as a single server
+    int firstPort() {
+        return ports.get(0);
+    }
+
     // a connection to one node directly, whatever its role
     StatefulRedisConnection<String, String> direct(int node) {
         return direct.connect(RedisURI.create("redis://127.0.0.1:" + ports.get(node)));

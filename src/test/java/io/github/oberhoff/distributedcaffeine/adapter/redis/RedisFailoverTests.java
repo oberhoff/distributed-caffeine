@@ -56,6 +56,7 @@ import java.util.function.UnaryOperator;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
+import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -569,5 +570,61 @@ abstract class RedisFailoverTests {
         assertThat(later.get()).as("the lost write's very version").isEqualTo(lost);
         converges(writer, "later");
         converges(holder, "later");
+    }
+
+    // what the feed's fake assumes of a failover (RedisFeedExplorationTest; VISION.md, "Phase 4, the work list", item
+    // 3): the new primary lacks the stream's last entry and the counter's last number alike (a script's effects
+    // replicated together, or not at all), is another server (RedisScripts.SERVER), and numbers the next entry after
+    // the last it has, so that the lost number recurs. Its clock where the old one's stood (a topology's servers share
+    // the host's clock), the next ID is past the lost one's; a clock behind, recurring IDs too, is RedisFeedTests'. No
+    // cache on the store, so that no beat adds an entry between the test's
+    @Test
+    void a_failover_loses_the_streams_last_entry_and_its_counters_number_alike_onto_another_server() {
+        Assumptions.assumeTrue(topology.losesWritesOnDemand(), "no redis.set_repl to keep a write from the replica");
+        RedisKeys keys = new RedisKeys(name, RedisAdapter.DEFAULT_DISCRIMINATOR);
+        RedisStore store = (RedisStore) track(adapter().createStore(TestStoreSettings.of(Format.TEXT, Format.TEXT)));
+        RedisSession session = track(driver().open(Duration.ofSeconds(5)));
+        byte[] keptValue = "kept".getBytes(StandardCharsets.UTF_8);
+        store.write(List.of(Write.value(HASH, keptValue, keptValue, 1)));
+        topology.awaitInSync(row);
+        Position kept = Position.of(session, keys);
+        String before = server(session, keys);
+
+        byte[] lostValue = "lost".getBytes(StandardCharsets.UTF_8);
+        store.write(List.of(Write.value(HASH, lostValue, lostValue, 1)), "unreplicated", UNREPLICATED);
+        Position lost = Position.of(session, keys);
+        assertThat(lost.number()).as("numbered after the kept one").isEqualTo(kept.number() + 1);
+        topology.failover(row);
+
+        assertThat(awaitUpTo(() -> {
+            try {
+                return !before.equals(server(session, keys));
+            } catch (RedisCommandException e) {
+                return false; // the new primary not answering yet
+            }
+        }, CONVERGENCE, Duration.ofMillis(200))).as("another server").isTrue();
+        assertThat(Position.of(session, keys)).as("the last entry and number lost alike").isEqualTo(kept);
+        byte[] laterValue = "later".getBytes(StandardCharsets.UTF_8);
+        store.write(List.of(Write.value(HASH, laterValue, laterValue, 1)));
+        Position later = Position.of(session, keys);
+        assertThat(later.number()).as("the lost number again").isEqualTo(lost.number());
+        assertThat(RedisFeed.after(later.id(), lost.id())).as(later.id() + " past the lost " + lost.id()).isTrue();
+    }
+
+    // which server the writes go to, as the feed asks it
+    private static String server(RedisSession session, RedisKeys keys) {
+        return new String((byte[]) requireNonNull(session.eval(RedisScripts.SERVER, List.of(keys.stream()),
+                List.of())), StandardCharsets.UTF_8);
+    }
+
+    // the stream's last entry and its number, as a subscription takes them (RedisScripts.POSITION)
+    private record Position(String id, long number) {
+
+        static Position of(RedisSession session, RedisKeys keys) {
+            List<?> position = (List<?>) requireNonNull(session.eval(RedisScripts.POSITION,
+                    List.of(keys.stream(), keys.sequence()), List.of()));
+            return new Position(new String((byte[]) position.get(0), StandardCharsets.UTF_8),
+                    ((Number) position.get(1)).longValue());
+        }
     }
 }

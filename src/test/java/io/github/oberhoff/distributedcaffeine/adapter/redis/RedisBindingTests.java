@@ -30,12 +30,15 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
+import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -296,6 +299,132 @@ abstract class RedisBindingTests {
         assertThat(reader.read(key, id, Duration.ofMillis(300), 10)).isEmpty();
         assertThat(Duration.ofNanos(System.nanoTime() - started)).as("waited for the block time")
                 .isGreaterThanOrEqualTo(Duration.ofMillis(250)).isLessThan(Duration.ofSeconds(3));
+    }
+
+    // what the feed's fake assumes of the asynchronous read the feed makes (RedisFeedExplorationTest; VISION.md, "Phase
+    // 4, the work list", item 3): answered with the entries after each stream's position, by stream, only the streams
+    // with entries; or with none once its block time ends, not before
+    @Test
+    void an_asynchronous_read_answers_the_entries_after_each_position_or_none_once_its_block_time_ends()
+            throws Exception {
+        RedisSession session = session();
+        RedisStreamReader reader = track(session.openReader());
+        String first = freshKey();
+        String second = freshKey();
+        String quiet = freshKey();
+        String passed = add(session, first, "passed");
+        String next = add(session, first, "next");
+        String only = add(session, second, "only");
+
+        Map<String, List<RedisStreamReader.Entry>> answered = reader.readAsync(
+                Map.of(first, passed, second, "0-0", quiet, "0-0"), Duration.ofSeconds(5), 10).get(15, TimeUnit.SECONDS);
+        assertThat(answered).containsOnlyKeys(first, second);
+        assertThat(answered.get(first)).extracting(RedisStreamReader.Entry::id).containsExactly(next);
+        assertThat(answered.get(second)).extracting(RedisStreamReader.Entry::id).containsExactly(only);
+
+        long started = System.nanoTime();
+        assertThat(reader.readAsync(Map.of(first, next, second, only), Duration.ofMillis(300), 10)
+                .get(15, TimeUnit.SECONDS)).isEmpty();
+        assertThat(Duration.ofNanos(System.nanoTime() - started)).as("waited for the block time")
+                .isGreaterThanOrEqualTo(Duration.ofMillis(250)).isLessThan(Duration.ofSeconds(3));
+    }
+
+    // a read waiting when its reader is closed fails at once, as the fake's does (the feed closes the reader it
+    // replaces in a resume, or as its last subscription closes). Jedis's had gone on, answering by its block time
+    // with none or with entries written after the close, until its reader disconnected the connection (found
+    // 2026-12-19, phase 4, item 3)
+    @Test
+    void an_asynchronous_read_waiting_fails_once_its_reader_is_closed() throws Exception {
+        RedisSession session = session();
+        RedisStreamReader reader = track(session.openReader());
+        String key = freshKey();
+        assertThat(reader.readAsync(Map.of(key, "0-0"), Duration.ofMillis(100), 10).get(15, TimeUnit.SECONDS))
+                .as("connected").isEmpty();
+
+        CompletableFuture<Map<String, List<RedisStreamReader.Entry>>> waiting =
+                reader.readAsync(Map.of(key, "0-0"), Duration.ofSeconds(30), 10);
+        pause(200);
+        reader.close();
+        assertThatThrownBy(() -> waiting.get(5, TimeUnit.SECONDS)).as("failed, not waiting on")
+                .isInstanceOf(ExecutionException.class).cause().isInstanceOf(RedisCommandException.class);
+    }
+
+    // a reader closed while a read waits on it leaves no connection behind, as the fake's (no connection left once
+    // every subscription is closed). Jedis's had stayed open, one more with each reader closed so, as its pool took
+    // the connection back without disconnecting it: one per resume of the feed (found 2026-12-19, phase 4, item 3)
+    @Test
+    void a_reader_closed_while_a_read_waits_leaves_no_connection_behind() throws Exception {
+        RedisSession session = session();
+        session.eval(NOTHING, List.of(), List.of());
+        pause(500);
+        long before = clients();
+        for (int round = 0; round < 3; round++) {
+            RedisStreamReader reader = session.openReader();
+            String key = freshKey();
+            reader.readAsync(Map.of(key, "0-0"), Duration.ofMillis(100), 10).get(15, TimeUnit.SECONDS);
+            CompletableFuture<Map<String, List<RedisStreamReader.Entry>>> waiting =
+                    reader.readAsync(Map.of(key, "0-0"), Duration.ofSeconds(2), 10);
+            pause(200);
+            reader.close();
+            try {
+                waiting.get(20, TimeUnit.SECONDS);
+            } catch (ExecutionException e) {
+                // ended, as it should
+            }
+        }
+        assertThat(awaitUpTo(() -> clients() <= before, Duration.ofSeconds(5), Duration.ofMillis(100)))
+                .as("the server's clients back to " + before + ", now " + clients()).isTrue();
+    }
+
+    // the clients connected to the server, as it counts them
+    private long clients() {
+        return admin.sync().info("clients").lines().filter(line -> line.startsWith("connected_clients:"))
+                .mapToLong(line -> Long.parseLong(line.substring("connected_clients:".length()).trim()))
+                .findFirst().orElse(-1);
+    }
+
+    // an asynchronous read on a connection the network stopped carrying (the fake's silence): never answered with
+    // entries or with none; it fails as a timeout once its block time and the session's timeout are over, as the
+    // synchronous read does (below)
+    @Test
+    void an_asynchronous_read_on_a_silent_connection_fails_within_its_block_time_and_the_timeout() throws Exception {
+        SilencingProxy proxy = proxy();
+        RedisSession session = session(throughProxy(proxy), Duration.ofSeconds(1));
+        RedisStreamReader reader = track(session.openReader());
+        String key = freshKey();
+        assertThat(reader.readAsync(Map.of(key, "0-0"), Duration.ofMillis(100), 10).get(15, TimeUnit.SECONDS))
+                .as("connected").isEmpty();
+
+        proxy.silenceOpenConnections();
+        long started = System.nanoTime();
+        CompletableFuture<Map<String, List<RedisStreamReader.Entry>>> waiting =
+                reader.readAsync(Map.of(key, "0-0"), Duration.ofMillis(500), 10);
+        assertThatThrownBy(() -> waiting.get(10, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class).cause()
+                .isInstanceOfSatisfying(RedisCommandException.class, e -> assertThat(e.kind()).isEqualTo(Kind.TIMEOUT));
+        assertThat(Duration.ofNanos(System.nanoTime() - started)).as("block time plus timeout, not hanging")
+                .isGreaterThanOrEqualTo(Duration.ofMillis(1_400)).isLessThan(Duration.ofSeconds(5));
+    }
+
+    // a reader opens without a round trip, as the fake's: on a server that cannot be reached its opening succeeds, and
+    // its first read fails
+    @Test
+    void a_reader_opens_without_a_round_trip_and_its_first_read_fails_where_the_server_cannot_be_reached()
+            throws Exception {
+        SilencingProxy proxy = proxy();
+        RedisSession session = session(throughProxy(proxy), Duration.ofSeconds(1));
+        session.eval(NOTHING, List.of(), List.of());
+        proxy.close();
+
+        RedisStreamReader reader = track(session.openReader());
+        assertThatThrownBy(() -> reader.readAsync(Map.of(freshKey(), "0-0"), Duration.ofMillis(100), 10)
+                .get(30, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class).cause().isInstanceOf(RedisCommandException.class);
+    }
+
+    private static String add(RedisSession session, String key, String value) {
+        return new String((byte[]) requireNonNull(session.eval(ADD, List.of(key), List.of(bytes(value)))),
+                StandardCharsets.UTF_8);
     }
 
     // timeouts and broken connections
