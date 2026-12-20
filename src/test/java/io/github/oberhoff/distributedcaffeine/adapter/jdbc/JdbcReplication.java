@@ -136,7 +136,13 @@ final class JdbcReplication implements AutoCloseable {
 
     // the adapter of the topology's product
     <K, V> Adapter<K, V> adapter(String table) {
-        return JdbcTestDatabase.adapter(!mariadb, dataSource, table, JdbcTestDatabase.DEFAULT_DISCRIMINATOR);
+        return adapter(table, JdbcTestDatabase.DEFAULT_DISCRIMINATOR);
+    }
+
+    // the same for a discriminator: every adapter of the topology on its one data source, so that the stores of a
+    // table are scanned as a group
+    <K, V> Adapter<K, V> adapter(String table, String discriminator) {
+        return JdbcTestDatabase.adapter(!mariadb, dataSource, table, discriminator);
     }
 
     // whether the replica replicates and has applied everything the primary executed

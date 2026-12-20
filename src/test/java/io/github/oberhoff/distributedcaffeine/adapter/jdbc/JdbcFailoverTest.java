@@ -23,6 +23,8 @@ import io.github.oberhoff.distributedcaffeine.catalog.Fault;
 import io.github.oberhoff.distributedcaffeine.catalog.Produces;
 import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeScan;
+import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.testing.FailoverLoad;
@@ -38,11 +40,13 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 
 /**
  * The JDBC adapters on a MySQL or MariaDB primary (the image of the subclass, {@link JdbcIntegrationTest}) with an
@@ -140,6 +144,59 @@ abstract class JdbcFailoverTest {
 
     private static boolean converges(DistributedCache<String, String> cache, String value) {
         return awaitUpTo(() -> value.equals(quietly(cache)), CONVERGENCE, Duration.ofMillis(200));
+    }
+
+    // what the polling's fake assumes (InternalPollingExplorationTest; VISION.md, phase 4, item 6): once another server
+    // answers, each store's first scan there fails, telling of changes that may have been missed, a group's scan
+    // for all its members at once, and the next one goes through
+    @Test
+    void each_stores_first_scan_on_the_new_server_fails_the_groups_for_all_its_members() throws Exception {
+        JdbcReplication topology = replication();
+        String table = "failover_" + TABLES.incrementAndGet();
+        ChangeScan alone = scan(topology, table, "alone");
+        ChangeScan first = scan(topology, table, "first");
+        ChangeScan second = scan(topology, table, "second");
+        Map<ChangeScan, Duration> group = Map.of(first, Duration.ofSeconds(1), second, Duration.ofSeconds(1));
+        assertThat(first.scanGroup()).as("one group").isEqualTo(second.scanGroup());
+        alone.changedWithin(Duration.ofSeconds(1));
+        first.changedWithin(group);
+        topology.awaitInSync();
+
+        topology.failover();
+
+        assertThat(outcomesUntilAnswered(() -> alone.changedWithin(Duration.ofSeconds(1))))
+                .as("a store scanned alone").contains(ANOTHER_SERVER);
+        assertThat(outcomesUntilAnswered(() -> first.changedWithin(group))).as("a group")
+                .contains(ANOTHER_SERVER);
+        assertThatCode(() -> second.changedWithin(Duration.ofSeconds(1))).as("a member, after its group's")
+                .doesNotThrowAnyException();
+    }
+
+    private static final String ANOTHER_SERVER = "Another server answers";
+
+    private ChangeScan scan(JdbcReplication topology, String table, String discriminator) {
+        Store store = topology.adapter(table, discriminator).createStore(TestStoreSettings.of(Format.TEXT,
+                Format.TEXT));
+        closeables.add(store);
+        return (ChangeScan) store;
+    }
+
+    // what each attempt failed with (another server answering, as such; whatever else as "other"), until one went
+    // through: a failover refuses calls for a moment
+    private static List<String> outcomesUntilAnswered(Runnable scan) {
+        List<String> outcomes = new ArrayList<>();
+        long end = System.nanoTime() + CONVERGENCE.toNanos();
+        while (System.nanoTime() < end) {
+            try {
+                scan.run();
+                return outcomes;
+            } catch (StoreException e) {
+                String message = String.valueOf(e.getMessage());
+                outcomes.add(message.contains(ANOTHER_SERVER) ? ANOTHER_SERVER : "other: " + message);
+                pause(Duration.ofMillis(200));
+            }
+        }
+        throw new AssertionError("no scan went through within " + CONVERGENCE + ": " + outcomes);
     }
 
     @Test

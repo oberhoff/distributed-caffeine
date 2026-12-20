@@ -22,12 +22,16 @@ import io.github.oberhoff.distributedcaffeine.catalog.Fault;
 import io.github.oberhoff.distributedcaffeine.catalog.Produces;
 import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
+import io.github.oberhoff.distributedcaffeine.spi.Change;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeScan;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
+import io.github.oberhoff.distributedcaffeine.testing.SilencingProxy;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
@@ -79,6 +83,8 @@ abstract class JdbcRetryTest {
     private static final Duration LONG = Duration.ofHours(1);
     // an unconditional write; versions are the core's, any positive one does here
     private static final Write WRITE = write("h", "v", 1);
+    // the operation timeout of the writes cut off from the client
+    private static final Duration CUT_OFF_TIMEOUT = Duration.ofSeconds(2);
 
     private final AtomicInteger passingStatements = new AtomicInteger();
     private final AtomicInteger failingStatements = new AtomicInteger();
@@ -551,6 +557,113 @@ abstract class JdbcRetryTest {
                     locker.setAutoCommit(true);
                 }
             }
+        }
+    }
+
+    // a write whose call failed by its timeout lands within twice the timeout, if at all, as the store settings require
+    // and the core's announcement waits for. Cut off from the client while it waits for a row lock, its statement and
+    // the client's cancel alike, as a network failing does, it must not commit once the lock is released after three
+    // timeouts. It did on every MySQL version and through either driver, where the client cancels a statement over a
+    // second connection, as found in phase 4, item 6; MariaDB Connector/J cancels it on the server
+    @Test
+    void an_unconditional_write_cut_off_while_waiting_for_a_lock_does_not_land_after_its_bound() throws Exception {
+        assertThat(versionAfterCutOff(write("h", "w", 2), CUT_OFF_TIMEOUT.multipliedBy(3))).as("not applied")
+                .isEqualTo(1);
+    }
+
+    @Test
+    void a_conditional_write_cut_off_while_waiting_for_a_lock_does_not_land_after_its_bound() throws Exception {
+        assertThat(versionAfterCutOff(write("h", "w", 2).ifVersion(1), CUT_OFF_TIMEOUT.multipliedBy(3)))
+                .as("not applied").isEqualTo(1);
+    }
+
+    // the same lock released within the timeout: the write lands, although its call fails, the client cut off
+    @Test
+    void a_write_cut_off_while_waiting_for_a_lock_released_in_time_lands() throws Exception {
+        assertThat(versionAfterCutOff(write("h", "w", 2), CUT_OFF_TIMEOUT.dividedBy(2))).as("applied")
+                .isEqualTo(2);
+    }
+
+    // what the polling's fake assumes (InternalPollingExplorationTest; VISION.md, phase 4, item 6): a write becomes
+    // visible to scans when it commits, not before, dated by its statement's start, so a write held up longer than a
+    // scan's window commits after every window that could report it (which the core's announcement covers)
+    @Test
+    void a_write_held_up_by_a_lock_is_visible_once_it_commits_dated_by_its_start() throws Exception {
+        String table = JdbcTestDatabase.freshTable();
+        try (Store store = store(JdbcTestDatabase.dataSource(), table)) {
+            ChangeScan scan = (ChangeScan) store;
+            store.write(List.of(WRITE));
+            pauseUntil(System.nanoTime() + Duration.ofSeconds(2).toNanos());
+            long held;
+            try (Connection locker = JdbcTestDatabase.dataSource().getConnection()) {
+                lock(locker, table);
+                long start = System.nanoTime();
+                CompletableFuture<WriteResult> writing = CompletableFuture.supplyAsync(
+                        () -> store.write(List.of(write("h", "w", 2))));
+                pauseUntil(start + Duration.ofSeconds(1).toNanos());
+                assertThat(scan.changedWithin(Duration.ofMinutes(1))).as("not visible before it commits")
+                        .extracting(Change::version).containsExactly(1L);
+                pauseUntil(start + Duration.ofSeconds(3).toNanos());
+                locker.commit();
+                locker.setAutoCommit(true);
+                writing.get(30, TimeUnit.SECONDS);
+                held = System.nanoTime() - start;
+            }
+            assertThat(scan.changedWithin(Duration.ofSeconds(1))).as("dated by its start, " + held / 1_000_000
+                    + " ms before its commit: outside a shorter window").isEmpty();
+            assertThat(scan.changedWithin(Duration.ofNanos(held).plusSeconds(1))).as("inside a longer one")
+                    .extracting(Change::version).containsExactly(2L);
+        }
+    }
+
+    // the row's version once a write through a proxy, waiting for the row's lock, was cut off there, its call failed
+    // with its outcome unknown, and the lock released the given time after the write began
+    private static long versionAfterCutOff(Write write, Duration releaseAfter) throws Exception {
+        String table = JdbcTestDatabase.freshTable();
+        try (SilencingProxy proxy = new SilencingProxy(JdbcTestDatabase.host(), JdbcTestDatabase.port());
+             HikariDataSource pool = JdbcTestDatabase.through(proxy.port());
+             Store store = JdbcTestDatabase.adapter(pool, table, JdbcTestDatabase.DEFAULT_DISCRIMINATOR)
+                     .createStore(new StoreSettings(Format.TEXT, Format.TEXT, CUT_OFF_TIMEOUT));
+             Store direct = store(JdbcTestDatabase.dataSource(), table)) {
+            store.write(List.of(WRITE));
+            long session;
+            try (Connection connection = pool.getConnection()) {
+                session = id(connection);
+            }
+            try (Connection locker = JdbcTestDatabase.dataSource().getConnection()) {
+                lock(locker, table);
+                long start = System.nanoTime();
+                try {
+                    CompletableFuture<WriteResult> writing = CompletableFuture.supplyAsync(
+                            () -> store.write(List.of(write)));
+                    assertThat(awaitUpTo(() -> busy(session), Duration.ofSeconds(10), Duration.ofMillis(10)))
+                            .as("the write waiting").isTrue();
+                    proxy.silenceOpenConnections();
+                    proxy.silenceNewConnections(true);
+                    if (releaseAfter.compareTo(CUT_OFF_TIMEOUT) < 0) {
+                        pauseUntil(start + releaseAfter.toNanos());
+                        locker.commit();
+                    }
+                    assertThatThrownBy(() -> writing.get(30, TimeUnit.SECONDS)).cause()
+                            .isInstanceOfSatisfying(StoreException.class, e -> assertThat(e.isOutcomeUnknown())
+                                    .as("outcome unknown: " + e.getMessage()).isTrue());
+                    pauseUntil(start + releaseAfter.toNanos());
+                } finally {
+                    locker.rollback();
+                    locker.setAutoCommit(true);
+                }
+            }
+            // whatever was still waiting has run by then
+            pauseUntil(System.nanoTime() + Duration.ofSeconds(1).toNanos());
+            return requireNonNull(direct.read(List.of("h"), LONG).get("h")).version();
+        }
+    }
+
+    @SuppressWarnings("java:S2925") // time passing is the point, there is nothing to poll
+    private static void pauseUntil(long nanoTime) throws InterruptedException {
+        long left = nanoTime - System.nanoTime();
+        if (left > 0) {
+            TimeUnit.NANOSECONDS.sleep(left);
         }
     }
 
