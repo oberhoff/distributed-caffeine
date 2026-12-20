@@ -733,6 +733,19 @@ catalog's fault) and its exploration runs again, and a check that fails brings b
 4. *What MongoDB's watcher's fake assumes:* a cursor returns its collections' events in cluster-time order, its resume
    token moving past the others' events; a truncated oplog fails the next read and a resume from a token behind it
    (error 286); a collection dropped; a cursor silent without an error; the majority time not behind an event read.
+   **Done 2026-12-20, no product bug.** The watcher's real tests had been the caches' (`MongoAdapterTest`,
+   `MongoOplogTest`); the fake's assumptions are now checked at its own seam, `MongoDriverStreams`, wherever the
+   change feed contract runs, from 4.4.0 to 9, single node to sharded cluster (`MongoStreamsTest`): a cursor returns
+   only its collections' events, in cluster-time order; a collection dropped is one drop event, and the stream goes
+   on; the majority time is never behind an event read. In the oplog suite, on each small oplog, a history truncated
+   behind a cursor fails its next read and a resume from its token as a history lost (136, 280 or 286, all taken as
+   one). Two differed from the fake. The resume token moves past the other collections' events only at a later
+   answer of the server, not at once: a token at a write's very time is a high-water mark before it, past it only
+   once a later write or the periodic no-op moved the time on. And a silent cursor's read fails once its timeout
+   ends, where the fake's stayed silent. The fake now has both, as the run chooses, each counted as reached: a
+   stream widened from a lagging token gets the other collections' recent events again, which the watcher passes
+   over as committed before their subscriptions began (each from the majority time at its start); 100,000 seeds
+   held.
 5. *What PostgreSQL's listener's fake assumes:* notifications in commit order, to the connections listening since
    before the notification was queued; a connection listening while a notifying transaction commits misses it (up to
    PostgreSQL 12, at least); a backend terminated sends an ErrorResponse; notifications that arrive while connecting
