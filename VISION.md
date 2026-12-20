@@ -706,6 +706,30 @@ catalog's fault) and its exploration runs again, and a check that fails brings b
    hash slots is refused; a failover loses the stream's tail, its connections broken or kept on the replica
    (Redisson's default); the new server's clock where it was or back where the lost tail began, so that IDs recur;
    a connection that goes silent without an error.
+   **Done 2026-12-19, one product bug found and fixed.** The binding tests had checked the drivers' synchronous read,
+   and the feed makes only the asynchronous one (Lettuce and Redisson their own, Jedis a blocking read on a thread).
+   It is now checked on every server and driver (`RedisBindingTests`): answered with the entries after each
+   stream's position, or with none once its block time ends; on a silent connection it fails as a timeout once
+   the block time and the session's timeout are over; a reader opens without a round trip, its first read failing
+   where the server cannot be reached; and a read waiting when its reader is closed fails at once. That last check
+   failed on Jedis, every server. The read went on, answering by its block time with none or with entries written
+   after the close, and its connection stayed open after it: one connection more with every reader closed while
+   reading, which each resume of the feed does (`a_reader_closed_while_a_read_waits_leaves_no_connection_behind`: 28
+   clients before, 31 after three). Its pool took the connection back as broken without disconnecting it;
+   `JedisSession`'s reader now disconnects it, as its timeout's watchdog already did. Disconnecting alone left a
+   window: closed before its XREAD went out, the read ran on a new socket, as Jedis connects a disconnected
+   connection again, and answered as if nothing had happened (one loss unreported by the change feed contract on
+   Dragonfly 2, in 8,786 tests); a read whose reader was closed while it ran now fails and disconnects that socket. Before the fix, the fake was
+   given Jedis's behavior (closing leaving the read to be answered later, as the run chooses). 200,000 seeds held:
+   the feed keeps one read in flight per reader, so a stale answer is the next one it handles, and the check of
+   the server's identity guards it. The variant went again once every driver failed such a read. The rest held as
+   the fake has it. A real cluster node refuses a read across hash slots, and each library reports that as the
+   refusal the feed tells apart (`RedisClusterTests`: every real cluster of Redis, Valkey, Kvrocks and Dragonfly
+   refused, with all three libraries alike; Dragonfly's emulated cluster, one node, answered); the existing test had faked the refusal by a wrapper. A
+   failover loses the stream's last entry and the counter's last number together, onto another server, and the
+   next entry takes the lost number again, at an ID past the lost one where the clock stood where the old one's
+   did (`RedisFailoverTests#a_failover_loses_the_streams_last_entry…`). A clock behind, IDs recurring too, stays
+   the proxy's (`RedisFeedTests`).
 4. *What MongoDB's watcher's fake assumes:* a cursor returns its collections' events in cluster-time order, its resume
    token moving past the others' events; a truncated oplog fails the next read and a resume from a token behind it
    (error 286); a collection dropped; a cursor silent without an error; the majority time not behind an event read.
