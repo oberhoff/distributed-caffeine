@@ -750,6 +750,17 @@ catalog's fault) and its exploration runs again, and a check that fails brings b
    before the notification was queued; a connection listening while a notifying transaction commits misses it (up to
    PostgreSQL 12, at least); a backend terminated sends an ErrorResponse; notifications that arrive while connecting
    are pgjdbc's early ones; a connection silent without an error.
+   **Done 2026-12-20, no product bug, and no difference from the fake.** The listener's real tests had been the
+   caches' (`PostgresConnectionTest`, `PostgresAdapterTest`); the fake's assumptions are now checked at its own seam,
+   `PostgresDriverSessions`, on every image's single server, 9.6.5 to 19 (`PostgresSessionsTest`): notifications in
+   commit order (the transaction notifying first and committing last delivered last), none committed before the
+   LISTEN; a backend terminated sends an ErrorResponse (57P01), then the connection closes; a notification committed
+   between two LISTENs is one of pgjdbc's early ones, not read from the stream again; a connection the network
+   stopped carrying neither receives nor fails until it is let go of (the session has no read timeout, the core's
+   heartbeat finds it), as the fake's. The miss while listening cannot be provoked on demand: the race experiment
+   (`PostgresListenRaceExperimentTest`, a listener terminated and replaced 300 times under a stream of notifications)
+   missed no notification whose statement started after the LISTEN returned, on PostgreSQL 12 and 17 alike, which
+   the fake always delivers too; the miss it allows, of a write queued before the LISTEN, is the cautious side.
 6. *What the polling's fake assumes (MariaDB, MySQL):* a write is visible to scans once its call ends and not before,
    on the primary with no lag beyond that (the one mutation the exploration missed, an expiry window without the
    overlap, needs such a lag); a write of unknown outcome commits, if at all, within twice the timeout of its start,
