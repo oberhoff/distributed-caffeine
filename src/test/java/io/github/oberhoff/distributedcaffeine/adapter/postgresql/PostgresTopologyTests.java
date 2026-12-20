@@ -175,6 +175,12 @@ abstract class PostgresTopologyTests implements Topology.Tests {
     class Connection extends PostgresConnectionTest {
     }
 
+    // what the listener's fake assumes of pgjdbc and the server
+    @Nested
+    @Suite(Kind.ADAPTER)
+    class Sessions extends PostgresSessionsTest {
+    }
+
     @Nested
     @Suite(Kind.ADAPTER)
     class Restart extends PostgresRestartTest {
