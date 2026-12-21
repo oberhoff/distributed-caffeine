@@ -853,10 +853,25 @@ shown by a failing test, then fixed, or weighed and deferred):
   during construction: now a volatile flag, fixed 12-21, a window of nanoseconds that no test shows).
 - Redis and MongoDB (D): ✔ Redis: the next read starts before the last answer was delivered (concurrent listener
   calls, an older version after a newer one); ✔ Redis: a cache subscribing while the reader is lost is never told;
-  MongoDB: the watching thread ends for good on an `Error`; MongoDB: `subscribe` waits without a bound on a server
-  that stopped answering; MongoDB: the watcher's lock held across network calls under the global lock; MongoDB: a
-  single write refused after a broken first attempt counted as not applied; listener exceptions leave others untold;
-  the listener called from two threads; a join waiting its timeout after a failed widening.
+  ✔ MongoDB: the watching thread ends for good on an `Error` (fixed 12-21: an `Error` out of a listener told of a
+  loss escaped the round, and the caches resumed a stream nobody read; the loop now goes on whatever a round throws,
+  and a listener's `Error` is logged like any failure, `MongoWatcherThreadsTest` on a threaded fake of the driver's
+  streams); MongoDB: `subscribe` waits without a bound on a server that stopped answering (not a gap 12-21: every
+  call on the watcher's database carries its operation timeout, ten seconds, and a join waits at most as long); ✔
+  MongoDB: the watcher's lock held across network calls under the global lock (fixed 12-21, as PostgreSQL's
+  listener: a reopen on a server not answering held up subscribing on every other database; a cache registers and
+  leaves under its watcher's lock alone, a watcher closed meanwhile taken out and another made); MongoDB: a single
+  write refused after a broken first attempt counted as not applied (not a gap 12-21: the driver's own retry is
+  deduplicated by the server, which answers with the first attempt's result, and the core's repetition of a write
+  of unknown outcome reads the row before it takes a refusal, `decide`, or decides again on its own row); ✔ listener
+  exceptions leave others untold (fixed 12-21: the others were told, but a listener failing on a change missed it
+  silently; it is told of a gap now); the listener called from two threads (not a gap 12-21: a resume tells the
+  others on a shared stream of a gap on its own thread, while the watching thread delivers; the core's delivery takes
+  every call under its lock, and `ChangeListener` says so now, instead of one thread at a time); ✔ a join waiting
+  its timeout after a failed widening (fixed 12-21: it waited ten seconds while the watching thread tried the open
+  again in every round without a pause, telling every cache of a loss each time; a loss fails the join at once, and a
+  lost stream is reopened by a cache's resume or join only). The watcher's explorer's fake reported a failed join
+  as the driver's wait does (`ExecutionException`), which no run had needed before.
 - Found by the explorers on their own (2026-12-21, each fix taken back alone; the explorers extended for it, as
   none found them at first): A1 by asynchronous puts, a future completed by a pending task, and the last word at rest
   (one instance writing: the store holds what its last call said); A2 by asynchronous loads whose source answers as a
@@ -871,7 +886,8 @@ shown by a failing test, then fixed, or weighed and deferred):
   scenarios within four deviations from the default order unless `-Dmodelchecking=true`; the polling and the
   PostgreSQL listener explorers draw seeded runs, exhaustive by their number of seeds only.
 - Left for after the PIT run (decided with the user 2026-12-21, the machine busy with it): the tests needing a server
-  (every candidate of group D, read and weighed before); the PostgreSQL server tests over the listener's lock fix; then the fresh audit
+  (the MongoDB server suites over the watcher's fixes of group D); the PostgreSQL server tests over the listener's
+  lock fix; then the fresh audit
   by context-free reviewers, once C and D are closed and the PIT survivors triaged (agents only on the user's word).
 
 **Bug classes** (the checklist of step 9b; each a way bugs escaped the tests here, with where it was seen first; a class
