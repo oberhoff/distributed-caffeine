@@ -18,8 +18,10 @@ package io.github.oberhoff.distributedcaffeine.spi;
 import java.util.List;
 
 /**
- * Receives the announcements of a {@link ChangeSubscription}. Called from one thread at a time, in delivery order; the
- * core must not block in it beyond handing the changes on.
+ * Receives the announcements of a {@link ChangeSubscription}. The changes come in delivery order from one thread at a
+ * time; a gap or a loss may come from another thread meanwhile (a cache resuming a stream it shares tells the others
+ * on it of a gap on its own thread), so the core takes every call, whichever thread makes it. The core must not block
+ * in it beyond handing the changes on.
  *
  * @author Andreas Oberhoff
  */
