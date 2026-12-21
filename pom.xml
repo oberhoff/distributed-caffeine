@@ -678,10 +678,14 @@
     <profiles>
         <!-- mutation testing (VISION.md, systematic verification, phase 5): mvn -P mutation test-compile
              org.pitest:pitest-maven:mutationCoverage; the classes and tests narrowed with -DtargetClasses and
-             -DtargetTests. Only tests that need no server, and of those not the three long randomized suites (the
-             property and both parity tests, 24 minutes together) nor the one waiting in real time: every surviving
-             mutant runs each test covering it again. The polling's explorer runs a tenth of its seeds, Lincheck's stress
-             tests a twenty-fifth of their invocations -->
+             -DtargetTests. A one-time sweep for blind spots, triaged for mutants that could give a wrong answer, no score
+             target (VISION). Only tests that need no server, and of those not the property test and the path parity
+             test (long, randomized) nor the one waiting in real time: every surviving mutant runs each test covering
+             it again. Caffeine's parity test runs two seeds, as it sees the extra misses no oracle of correctness does.
+             The polling's explorer runs a tenth of its seeds, Lincheck's stress
+             tests a twenty-fifth of their invocations. With history (a file in java.io.tmpdir, kept across mvn clean),
+             a run repeats only the mutants whose class or covering tests changed since the last: a full run once the
+             history is lost or a class a mutated one calls changed in behavior, which the history does not see -->
         <profile>
             <id>mutation</id>
             <build>
@@ -698,6 +702,7 @@
                             </dependency>
                         </dependencies>
                         <configuration>
+                            <withHistory>true</withHistory>
                             <targetClasses>
                                 <param>io.github.oberhoff.distributedcaffeine.Internal*</param>
                             </targetClasses>
@@ -714,7 +719,6 @@
                                 <param>*BenchmarkTest*</param>
                                 <param>*jmh_generated*</param>
                                 <param>io.github.oberhoff.distributedcaffeine.InternalPropertyTest*</param>
-                                <param>io.github.oberhoff.distributedcaffeine.CaffeineParityTest*</param>
                                 <param>io.github.oberhoff.distributedcaffeine.InternalPathParityTest*</param>
                                 <param>io.github.oberhoff.distributedcaffeine.InternalSlowCallTest*</param>
                             </excludedTestClasses>
@@ -722,6 +726,7 @@
                                 <jvmArg>-Djdk.attach.allowAttachSelf=true</jvmArg>
                                 <jvmArg>-XX:+EnableDynamicAgentLoading</jvmArg>
                                 <jvmArg>-Dexploration.seeds=3000</jvmArg>
+                                <jvmArg>-Dparity.seeds=2</jvmArg>
                                 <jvmArg>-Dlincheck.stress.scenarios=10</jvmArg>
                                 <jvmArg>-Dlincheck.stress.invocations=200</jvmArg>
                             </jvmArgs>
