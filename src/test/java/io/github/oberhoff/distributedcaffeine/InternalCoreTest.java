@@ -381,6 +381,29 @@ public class InternalCoreTest {
         await(() -> sizeIs(second, 0));
     }
 
+    // as above, on an instance holding nothing: its pass after the message has no copy to check, and still tells the
+    // full invalidateAll from the control row; the count from before stayed until the next refresh, a minute later by
+    // default (the audit by bug class, 2026-12-14, candidate B: "the size estimate after another's full
+    // invalidateAll")
+    @Test
+    @Covers(operations = {Operation.READ, Operation.INVALIDATE_ALL})
+    void an_instance_holding_nothing_learns_the_size_after_another_s_full_invalidateAll() {
+        DistributedCache<String, String> first = builder(backend, LONG, 1_000).build();
+        DistributedCache<String, String> second = builder(backend, LONG, 1_000).build();
+        closeables.add(first);
+        closeables.add(second);
+        first.putAll(Map.of("a", "1", "b", "2"));
+        size(first);
+        await(() -> sizeIs(first, 2));
+        size(second);
+        await(() -> sizeIs(second, 2));
+        assertThat(second.estimatedSize()).as("nothing held").isZero();
+
+        first.invalidateAll();
+
+        await(() -> sizeIs(second, 0));
+    }
+
     @Test
     @Covers(operations = Operation.READ)
     void the_estimated_size_now_counts_at_once_and_is_shared() {
@@ -2435,6 +2458,122 @@ public class InternalCoreTest {
         assertThat(reloads).as("refreshed without a read").hasValue(0);
         assertThat(cache.stats().loadFailureCount()).isZero();
         assertThat(cache.stats().loadSuccessCount()).isEqualTo(2);
+    }
+
+    // never late (VISION.md, "Never late before never early"): the copy a refresh leaves held counts its time from
+    // when its write was sent, as every copy of a write here does, since the store starts the row's time when it
+    // applies the write, before its answer; counted from its install, after a slow answer, it would outlive its row by
+    // the answer's way back. The copy held is the one the refresh commits, not the one it hands Caffeine (the audit by
+    // bug class, 2026-12-14, candidate A: "a refresh's copy loses its read time", not shown)
+    @Test
+    @Covers(operations = Operation.REFRESH)
+    void a_refreshed_copy_counts_its_time_from_when_its_write_was_sent() {
+        AtomicBoolean slowAnswer = new AtomicBoolean();
+        AtomicLong sent = new AtomicLong(Long.MAX_VALUE);
+        Adapter<String, String> slow = settings -> new DelegatingStore(backend.open(settings)) {
+            @Override
+            public WriteResult write(Collection<Write> writes) {
+                boolean slowly = slowAnswer.getAndSet(false);
+                if (slowly) {
+                    sent.set(System.nanoTime());
+                }
+                WriteResult result = super.write(writes);
+                if (slowly) {
+                    pause(300); // applied, its answer on its way
+                }
+                return result;
+            }
+        };
+        DistributedLoadingCache<String, String> cache = DistributedCaffeine.newBuilder(offered(slow))
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withCaffeine(caffeine -> caffeine.refreshAfterWrite(Duration.ofMillis(100)))
+                .withStore(store -> store.withPollInterval(Duration.ofMillis(10)).expireEverywhereAfterWrite(LONG))
+                .build(new CacheLoader<>() {
+                    @Override
+                    public String load(String key) {
+                        return "loaded";
+                    }
+
+                    @Override
+                    public String reload(String key, String oldValue) {
+                        return "reloaded";
+                    }
+                });
+        closeables.add(cache);
+        assertThat(cache.get("k")).isEqualTo("loaded");
+        pause(200); // past refreshAfterWrite
+
+        slowAnswer.set(true);
+        assertThat(cache.get("k")).as("served while the refresh runs").isEqualTo("loaded");
+        await(() -> "reloaded".equals(cache.policy().getIfPresentQuietly("k")));
+
+        InternalCore<String, String> core = ((InternalDistributedLoadingCache<String, String>) cache).core;
+        InternalValue<String> copy = core.l1().asMap().get(core.wrap("k")).join();
+        assertThat(copy.installedAt()).as("its time counted from the write's sending, not from its install")
+                .isLessThanOrEqualTo(sent.get());
+    }
+
+    // a synchronous reloader runs on the store executor, outside Caffeine's call into the core: with an executor that
+    // runs tasks in the caller (a direct one, or CallerRunsPolicy when saturated) it ran with the mark of that call
+    // still set, so a read of another cache inside it counted as a store call under Caffeine's lock, which the guard
+    // asserts against (the audit by bug class, 2026-12-14, candidate A: "the thread-locals are static and a
+    // CallerRunsPolicy executor slips past the invariant")
+    @Test
+    @Covers(operations = Operation.REFRESH)
+    void a_reloader_on_an_executor_running_in_the_caller_reads_another_cache() {
+        plain().put("source", "elsewhere");
+        DistributedCache<String, String> other = plain(); // holds nothing: its read goes to the store
+        DistributedLoadingCache<String, String> cache = builder(LONG)
+                .withCaffeine(caffeine -> caffeine.refreshAfterWrite(Duration.ofMillis(100)))
+                .withStore(store -> store.withExecutor(Runnable::run))
+                .build(new CacheLoader<>() {
+                    @Override
+                    public String load(String key) {
+                        return "loaded";
+                    }
+
+                    @Override
+                    public @Nullable String reload(String key, String oldValue) {
+                        return other.getIfPresent("source");
+                    }
+                });
+        closeables.add(cache);
+        assertThat(cache.get("k")).isEqualTo("loaded");
+        pause(200); // past refreshAfterWrite
+
+        cache.get("k"); // refreshed, here in the caller
+        await(() -> "elsewhere".equals(cache.policy().getIfPresentQuietly("k")));
+    }
+
+    // as in Caffeine, getIfPresent leaves a load in flight alone, also where the store holds a removal of the key: it
+    // dropped the load's future, so the next get loaded a second time (the audit by bug class, 2026-12-14, candidate
+    // A: "a getIfPresent finding no value drops another thread's load in flight")
+    @Test
+    @Covers(operations = {Operation.READ, Operation.LOAD})
+    void a_getIfPresent_finding_a_removal_leaves_a_load_in_flight_alone() throws Exception {
+        DistributedCache<String, String> cache = plain();
+        cache.put("k", "v");
+        cache.invalidate("k"); // a tombstone in the store
+        AtomicInteger loads = new AtomicInteger();
+        CountDownLatch loading = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Function<String, String> loader = key -> {
+            loads.incrementAndGet();
+            loading.countDown();
+            await(() -> release.getCount() == 0);
+            return "loaded";
+        };
+        CompletableFuture<String> first = CompletableFuture.supplyAsync(() -> cache.get("k", loader));
+        assertThat(loading.await(20, TimeUnit.SECONDS)).isTrue();
+
+        assertThat(cache.getIfPresent("k")).isNull();
+        CompletableFuture<String> second = CompletableFuture.supplyAsync(() -> cache.get("k", loader));
+        release.countDown();
+
+        assertThat(first.get(20, TimeUnit.SECONDS)).isEqualTo("loaded");
+        assertThat(second.get(20, TimeUnit.SECONDS)).isEqualTo("loaded");
+        assertThat(loads).as("one load, the second get joining it").hasValue(1);
     }
 
     // a refresh whose write a newer one elsewhere refused takes what the store holds now, read again; an invalidation

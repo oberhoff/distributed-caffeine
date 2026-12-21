@@ -34,6 +34,7 @@ import io.github.oberhoff.distributedcaffeine.spec.InstanceHistory;
 import io.github.oberhoff.distributedcaffeine.spec.Truth;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
+import com.github.benmanes.caffeine.cache.AsyncCache;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.RemovalCause;
@@ -44,6 +45,7 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.OutputStream;
 import java.io.PrintStream;
@@ -53,12 +55,15 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
@@ -106,6 +111,10 @@ class InternalExplorationTest {
         // but the store's rows intact, so that no guarantee is relaxed (Fault.HISTORY_LOST); the key's row deleted
         // without a tombstone (an eviction): a holder may keep a value the store forgot (Fault.ROW_LOST)
         HISTORY_LOST, ROW_LOST,
+        // a failover onto a store whose clock is 2 seconds behind, its gap reported while the second instance's guard
+        // is still open from the outage (a probe due, no call having closed it yet): a fault combination of its own,
+        // as two faults per run would multiply every scenario
+        FAILOVER_BEHIND_WHILE_GUARD_OPEN,
         // an Error (the heap full for a moment) where an exception is expected, by either instance, in the foreground
         // or the background: in a call of the store, before it reaches the store or after it returned (a write
         // applied); in the source, called back by Caffeine for a load or a reload; in a hop to the store executor, no
@@ -133,7 +142,7 @@ class InternalExplorationTest {
                 case WRITE_FAILS -> database.failNextWrites(1, false);
                 case WRITE_OF_UNKNOWN_OUTCOME -> database.failNextWrites(1, true);
                 case READ_FAILS -> database.failNextReads(1);
-                case GAP, HISTORY_LOST -> database.gap();
+                case GAP, HISTORY_LOST, FAILOVER_BEHIND_WHILE_GUARD_OPEN -> database.gap();
                 case ROW_LOST -> database.evict(KEY_HASH);
                 case INTERRUPTION -> database.interruptSubscriptions();
                 case STORE_DOWN -> database.setDown(true);
@@ -148,7 +157,7 @@ class InternalExplorationTest {
             switch (this) {
                 case WRITE_FAILS, WRITE_OF_UNKNOWN_OUTCOME -> database.failNextWrites(0, false);
                 case READ_FAILS -> database.failNextReads(0);
-                case GAP, HISTORY_LOST, ROW_LOST -> {
+                case GAP, HISTORY_LOST, ROW_LOST, FAILOVER_BEHIND_WHILE_GUARD_OPEN -> {
                     // over once told, or done
                 }
                 case INTERRUPTION -> database.resumeSubscriptions(false);
@@ -174,6 +183,11 @@ class InternalExplorationTest {
         private @Nullable Choices choices;
         private @Nullable Site armed;
         private boolean thrown;
+        // how many Errors a run meets at the armed site (one, unless a scenario asks for more), and how many are left
+        private int times = 1;
+        private int left;
+        // whether the hops of a run may run in the caller too (SimulatedEnvironment#callerRuns)
+        private boolean callerRuns;
         private boolean plain;
         // the hop that failed with no thread to be started: its fallback's thread fails to start too
         private boolean noThread;
@@ -209,6 +223,45 @@ class InternalExplorationTest {
             this.armed = site;
             this.thrown = false;
             this.noThread = false;
+            this.left = times;
+        }
+
+        // two Errors each run at the armed site, each at a call the choices take
+        void twice() {
+            this.times = 2;
+        }
+
+        // the cache the source reads on every call, null for none (readingSource)
+        private @Nullable DistributedCache<String, String> readBySource;
+
+        // every hop of a run also run at once in the caller, a choice at each
+        void callerRuns() {
+            this.callerRuns = true;
+        }
+
+        // the source reads another cache on every call (of another table, without distribution, on an environment of
+        // its own, so that it adds no choices): a store call of the source's, as a loader reading a second cache makes
+        void readingSource(DistributedCache<String, String> cache) {
+            this.readBySource = cache;
+        }
+
+        // the source's read of the other cache, if it reads one
+        void sourceReads() {
+            if (readBySource != null) {
+                readBySource.getIfPresent(KEY);
+            }
+        }
+
+        // the other cache closed with the run's instances
+        void closeReadBySource() {
+            if (readBySource != null) {
+                readBySource.close();
+                readBySource = null;
+            }
+        }
+
+        boolean hopsInCaller() {
+            return callerRuns;
         }
 
         // an Error at the nth call (from 1) of the site by a caller containing the text (a background task's method)
@@ -298,7 +351,9 @@ class InternalExplorationTest {
             if (site != armed || (unknown && !WRITES.contains(call)) || requireNonNull(choices).next(2) == 0) {
                 return;
             }
-            armed = null;
+            if (--left <= 0) {
+                armed = null;
+            }
             thrown = true;
             hit.add(call + " from " + caller());
             if (action != null) {
@@ -544,6 +599,34 @@ class InternalExplorationTest {
             });
         }
 
+        // by the first instance, an asynchronous put (AsyncCache#put) of "slow", a future its source completes later,
+        // a pending task whose moment the choices take: the put pending meanwhile, overtaken or not by the instance's
+        // next steps. Its value is the instance's word from the call on (lastWordStored); nothing checked as its
+        // write, as no read waits for it
+        static Step putLater() {
+            return new Step(0, "putLater slow", (cache, run) -> {
+                CompletableFuture<String> future = new CompletableFuture<>();
+                run.async().put(KEY, future);
+                run.refreshes.get(0).add(future);
+                run.environment.hop(() -> future.complete("slow"));
+            });
+        }
+
+        // by the first instance, an asynchronous load (AsyncCache#get with an asynchronous source) whose source
+        // answers later, a pending task whose moment the choices take: the load in flight meanwhile, met or not by the
+        // instance's next steps (sourcedOnce)
+        static Step loadLater() {
+            return new Step(0, "loadLater", (cache, run) -> run.refreshes.get(0).add(
+                    run.async().get(KEY, (key, executor) -> {
+                        CompletableFuture<String> future = new CompletableFuture<>();
+                        run.environment.hop(() -> {
+                            run.sourced[0]++;
+                            future.complete(SOURCE_VALUE);
+                        });
+                        return future;
+                    })));
+        }
+
         static Step invalidate(int instance) {
             return new Step(instance, "invalidate", (cache, run) -> {
                 if (run.called(instance, false, plain -> {
@@ -566,6 +649,13 @@ class InternalExplorationTest {
                     run.readNothing(0, "invalidated all");
                 }
             });
+        }
+
+        // by the second instance, the store's size estimated (DistributedPolicy.Store#estimatedSize): known at once or
+        // refreshed in the background, a pending task whose moment the choices take; its answer checked at rest only
+        // (sizeAfterFullInvalidateAll)
+        static Step size() {
+            return new Step(1, "size", (cache, run) -> cache.distributedPolicy().store().estimatedSize());
         }
 
         static Step read(int instance) {
@@ -642,6 +732,28 @@ class InternalExplorationTest {
                 "InternalDistributedCache#invalidateAll", "InternalCore#revalidateInBackground");
     }
 
+    // Two Errors in one run at a delivered message's processing: applying it fails, then the gap that reports this
+    // fails too. The delivery tries the gap once more; before, the second Error left it, the gap lost and the copy of
+    // the message's key trusted (the audit by bug class, 2026-12-14, candidate B: "an Error in a gap of
+    // InternalDelivery"; found by this scenario with the fix taken back). Every run deviating from the default order
+    // at most four times, in every order with the model checking
+    @Test
+    @Covers(operations = Operation.APPLY_MESSAGE, seams = Seam.MESSAGE, faults = Fault.ERROR)
+    void an_invalidation_of_a_value_written_elsewhere_meeting_two_errors_in_processing_its_message() {
+        Errors errors = new Errors();
+        errors.twice();
+        PrintStream original = System.err;
+        System.setErr(new PrintStream(OutputStream.nullOutputStream(), false, StandardCharsets.UTF_8));
+        try {
+            explore(List.of(Step.put(0, "v1"), Step.read(1), Step.invalidate(0), Step.read(1)),
+                    List.of(Injected.ERROR_IN_MESSAGE), Boolean.getBoolean("modelchecking") ? new ExhaustiveChoices()
+                            : ExhaustiveChoices.deviatingAtMost(4), errors);
+        } finally {
+            System.setErr(original);
+        }
+        assertThat(errors.hit()).as("the gap hit").anyMatch(hit -> hit.startsWith("a gap from"));
+    }
+
     // An Error at the other sites (the source, a hop to the store executor with or without a thread of its own, a
     // delivered message's processing), and at the store's calls of the operations the scenarios above leave out, in
     // every call of every run: each scenario with the sites it reaches, and the calls its errors must hit. Every run
@@ -687,7 +799,7 @@ class InternalExplorationTest {
         scenarios.add(Arguments.of("loadAll", loadAll, Injected.ERROR_IN_SOURCE,
                 List.of("source from InternalDistributedCache#getAll")));
         scenarios.add(Arguments.of("refresh", refresh, Injected.ERROR_IN_SOURCE,
-                List.of("source from InternalCore#on via InternalCore$Loader")));
+                List.of("source from InternalCore#outsideCaffeine via InternalCore$Loader")));
         scenarios.add(Arguments.of("refresh", refresh, Injected.ERROR_AT_HOP,
                 List.of("execute from InternalDistributedLoadingCache#refresh")));
         scenarios.add(Arguments.of("refill", refill, Injected.ERROR_AT_HOP,
@@ -774,6 +886,61 @@ class InternalExplorationTest {
                 ExhaustiveChoices.deviatingAtMost(Boolean.getBoolean("modelchecking") ? 5 : 4));
     }
 
+    // an instance that learned the store's size, then another's full invalidateAll: in every order of the count and
+    // the message, the count from before is gone at rest (sizeAfterFullInvalidateAll)
+    @Test
+    @Covers(operations = {Operation.READ, Operation.INVALIDATE_ALL, Operation.APPLY_MESSAGE})
+    void a_size_learned_before_an_invalidate_all_elsewhere_in_every_order() {
+        explore(List.of(Step.put(0, "v1"), Step.size(), Step.invalidateAll()));
+    }
+
+    // a refresh on a store executor that may run each task at once in the caller (CallerRunsPolicy saturated, a direct
+    // executor), at every hop a choice: the synchronous reloader handed over from inside Caffeine's call ran with that
+    // call's mark still set, so the store calls of a source reading another cache counted as calls under Caffeine's
+    // lock, which the guard asserts against (the audit by bug class,
+    // 2026-12-14, candidate A: "a CallerRunsPolicy executor slips past the invariant", found by this scenario with the
+    // fix taken back)
+    @Test
+    @Covers(operations = Operation.REFRESH)
+    void a_refresh_with_hops_that_may_run_in_the_caller_in_every_order() {
+        Errors errors = new Errors();
+        errors.callerRuns();
+        explore(List.of(Step.put(0, "v1"), Step.refresh(), Step.read(0)), List.of(), new ExhaustiveChoices(), errors);
+    }
+
+    // an asynchronous put whose future completes at any point, overtaken here or not by an invalidation, by another
+    // put (lastWordStored), with the other instance reading
+    @ParameterizedTest
+    @ValueSource(strings = {"invalidate", "put"})
+    @Covers(operations = {Operation.ASYNC, Operation.WRITE, Operation.INVALIDATE})
+    void a_pending_put_overtaken_or_not_in_every_order(String overtaking) {
+        explore(List.of(Step.putLater(), overtaking.equals("put") ? Step.put(0, "fast") : Step.invalidate(0),
+                Step.read(1)));
+    }
+
+    // two asynchronous loads of a removed key with a getIfPresent between, the source answering at any point: the
+    // second joins the first (sourcedOnce)
+    @Test
+    @Covers(operations = {Operation.ASYNC, Operation.LOAD, Operation.READ})
+    void asynchronous_loads_with_a_read_between_in_every_order() {
+        explore(List.of(Step.invalidate(0), Step.loadLater(), Step.read(0), Step.loadLater()));
+    }
+
+    // an instance only writing after another's invalidateAll, and a failover at any point onto a store clock behind
+    // the cut-off, its gap told while the writer's guard is open: the gap's pass, stopped at the open guard, runs
+    // again once a probe gets through and reads the control row, which tells the clock behind (aheadOfClock), so the
+    // writer's own copy, stamped before the cut-off and hidden for good, is checked and dropped once the clock has
+    // passed it. Ended for good, the pass left the writer serving its copy, trusted, while the store hides it (the
+    // audit by bug class, 2026-12-14, candidate B: "a gap's pass skips the copies and the control row while the guard
+    // is open, and nothing repeats it", found by this scenario with the fix taken back)
+    @Test
+    @Covers(operations = Operation.REVALIDATION, seams = Seam.CLOCK, faults = Fault.STORE_CLOCK_BEHIND)
+    void a_failover_onto_a_clock_behind_while_the_guard_is_open_in_every_order() {
+        explore(List.of(Step.invalidateAll(), Step.put(1, "v2"), Step.read(1)),
+                List.of(Injected.FAILOVER_BEHIND_WHILE_GUARD_OPEN), Boolean.getBoolean("modelchecking")
+                        ? new ExhaustiveChoices() : ExhaustiveChoices.deviatingAtMost(4));
+    }
+
     @Test
     void two_instances_writing_the_key_in_every_order() {
         explore(List.of(Step.put(0, "v1"), Step.put(1, "v2"), Step.read(0), Step.read(1)));
@@ -850,11 +1017,25 @@ class InternalExplorationTest {
         private final List<String> violations = new ArrayList<>();
         private final List<Injected> faults;
         private final Errors errors;
-        // per instance, its refreshes
+        // per instance, its operations whose futures it did not wait for: refreshes, asynchronous puts and loads
         private final List<List<CompletableFuture<?>>> refreshes = List.of(new ArrayList<>(), new ArrayList<>());
         // the first instance's mark of its refill
         private DistributedPolicy.@Nullable Mark mark;
         private @Nullable Injected fault;
+        // whether the scenario has a backdated invalidateAll (sizeAfterFullInvalidateAll)
+        private boolean refills;
+        // how far the store's clock is behind (FAILOVER_BEHIND_WHILE_GUARD_OPEN)
+        private volatile long storeBehindMillis;
+        // the first instance's asynchronous view on its core, made on first use (putLater, loadLater)
+        private @Nullable AsyncCache<String, String> async;
+        // the scenario's last word on the key, in the order of the calls, while one instance alone writes it with
+        // puts and invalidations (lastWordStored); per instance, the source's answers since the last write anywhere
+        // (sourcedOnce)
+        private @Nullable String lastWord;
+        private final Set<Integer> writers = new HashSet<>();
+        private boolean otherWrites;
+        private boolean later;
+        private final int[] sourced = new int[2];
         // per instance, the highest version delivered to it of each hash, and its removal events
         private final List<Map<String, Long>> announced = List.of(new HashMap<>(), new HashMap<>());
         // the version of the row a lost row fault deleted, null before (ROW_LOST)
@@ -869,17 +1050,29 @@ class InternalExplorationTest {
             faults.stream().map(Injected::site).filter(Objects::nonNull).findFirst()
                     .ifPresent(site -> errors.arm(choices, site));
             this.environment = SimulatedEnvironment.exploring(choices);
+            environment.callerRuns(errors.hopsInCaller());
             environment.inject(errors);
-            this.database = new InMemoryDatabase(() -> environment.currentTimeMillis() * 1_000, 1, StoreProfile.REDIS);
+            this.database = new InMemoryDatabase(() -> (environment.currentTimeMillis() - storeBehindMillis) * 1_000, 1,
+                    StoreProfile.REDIS);
             database.simulate(environment.forDatabase());
             database.observeCommits(truth);
             this.instances = List.of(cache(database, environment, errors, announced.get(0), removals.get(0)),
                     cache(database, environment, errors, announced.get(1), removals.get(1)));
+            if (errors.hopsInCaller()) {
+                errors.readingSource(DistributedCaffeine.<String, String>newBuilder(settings -> database.openStore("read"))
+                        .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                                .withValueSerializer(StringSerializer.ofString()))
+                        .withDistributionMode(DistributionMode.NONE)
+                        .withEnvironment(new SimulatedEnvironment(0)).build());
+            }
         }
 
         // the steps of each instance in their order, interleaved with each other and with the pending work as the
         // choices take them; then the time moved on until everything is done, and the checks at rest
         List<String> go(List<Step> steps) {
+            refills = steps.stream().anyMatch(step -> step.name().equals("invalidateAllBeforeMark"));
+            later = steps.stream().anyMatch(step -> step.name().startsWith("putLater")
+                    || step.name().equals("loadLater"));
             try {
                 List<Deque<Step>> queues = List.of(new ArrayDeque<>(), new ArrayDeque<>());
                 steps.forEach(step -> queues.get(step.instance()).add(step));
@@ -894,11 +1087,20 @@ class InternalExplorationTest {
                         Deque<Step> queue = queues.get(instance);
                         DistributedLoadingCache<String, String> cache = instances.get(instance);
                         if (!queue.isEmpty()) {
-                            options.add(() -> queue.remove().run().accept(cache, this));
+                            options.add(() -> {
+                                Step step = queue.remove();
+                                step.run().accept(cache, this);
+                                spoken(step);
+                            });
                         }
                     }
                     if (fault == null) {
+                        // a clock behind a cut-off only once there is one: stepping back before it, the clock lets
+                        // an earlier write outlive the invalidateAll, a reorder no instance can tell (VISION.md, "The
+                        // clock")
                         faults.stream().filter(injected -> injected.site() == null)
+                                .filter(injected -> injected != Injected.FAILOVER_BEHIND_WHILE_GUARD_OPEN
+                                        || queues.get(0).isEmpty())
                                 .forEach(injected -> options.add(() -> {
                                     fault = injected;
                                     if (injected == Injected.ROW_LOST) {
@@ -906,6 +1108,10 @@ class InternalExplorationTest {
                                         // written before (Fault.ROW_LOST), so they bind no copy any more, also
                                         // those delivered after it (still in flight)
                                         lostUpTo = lostVersion();
+                                    }
+                                    if (injected == Injected.FAILOVER_BEHIND_WHILE_GUARD_OPEN) {
+                                        storeBehindMillis = 2_000;
+                                        core(1).guard().openProbeDue();
                                     }
                                     injected.inject(database);
                                 }));
@@ -946,6 +1152,7 @@ class InternalExplorationTest {
                 atRest();
             } finally {
                 instances.forEach(DistributedCache::close);
+                errors.closeReadBySource();
             }
             if (!violations.isEmpty() && fault != null) {
                 violations.add("with the fault " + fault);
@@ -1068,8 +1275,8 @@ class InternalExplorationTest {
         }
 
         // the internal invariants at every scheduling point (VISION.md, "Specification", part 7): no key reserved
-        // between two points (every operation runs within one, so a reservation left is a leak; a refresh's runs on as
-        // tasks of their own, its release the last of them: checked where none is pending), and no copy trusted
+        // between two points (every operation runs within one, so a reservation left is a leak; a refresh's, an asynchronous put's
+        // or load's runs on as tasks of their own, its release the last of them: checked where none is pending), and no copy trusted
         // below a version delivered to the instance and processed (a delivery is queued and processed by a task of its
         // own on the store executor: checked where nothing delivered is left to process)
         private void invariants() {
@@ -1117,6 +1324,10 @@ class InternalExplorationTest {
         private void atRest() {
             List<AtRest.Instance> resting = resting();
             violations.addAll(AtRest.leaks(resting));
+            sizeAfterFullInvalidateAll();
+            lastWordStored();
+            sourcedOnce();
+            noAssertionFailed();
             Map<String, @Nullable String> stored = new HashMap<>();
             try (DistributedLoadingCache<String, String> fresh = cache(database, environment, errors, new HashMap<>(),
                     new ArrayList<>())) {
@@ -1125,6 +1336,105 @@ class InternalExplorationTest {
             // a lost row relaxes convergence: a holder may keep the value the store forgot, no newer write existing
             violations.addAll(AtRest.divergences(resting, stored, List.of(KEY),
                     (key, answer, inStore) -> fault == Injected.ROW_LOST && inStore == null));
+        }
+
+        // a full invalidateAll after the key's last write, heard of by every instance (no fault in the run, as a gap
+        // may lose its message, and then a count stays until its refresh): no instance knows a count from before it,
+        // so each knows none or 0. Not after a backdated one, which keeps the count from before by design (sizeStep).
+        // An instance holding nothing kept its count from before (found by the audit by bug class, 2026-12-14,
+        // candidate B, then by this check with the fix taken back)
+        private void sizeAfterFullInvalidateAll() {
+            if (fault != null || refills
+                    || truth.latest(TABLE, Store.CONTROL_HASH) <= truth.latest(TABLE, KEY_HASH)) {
+                return;
+            }
+            for (int instance = 0; instance < 2; instance++) {
+                OptionalLong known = core(instance).knownStoreSize();
+                if (known.isPresent() && known.getAsLong() != 0) {
+                    violatedOnce("a size from before the full invalidateAll: instance " + instance + " knows "
+                            + known.getAsLong());
+                }
+            }
+        }
+
+        // an assertion of the code (an invariant it states with assert, such as no store call under Caffeine's lock,
+        // InternalStoreGuard) failing is a violation, wherever it comes to light: here in a refresh, which Caffeine
+        // fails and logs
+        private void noAssertionFailed() {
+            for (int instance = 0; instance < 2; instance++) {
+                for (CompletableFuture<?> refresh : refreshes.get(instance)) {
+                    Throwable failure = refresh.isDone() ? refresh.handle((value, error) -> error).join() : null;
+                    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+                        if (cause instanceof AssertionError) {
+                            violatedOnce("an assertion failed in a refresh of instance " + instance + ": "
+                                    + cause.getMessage());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // the first instance's asynchronous view, made on first use: a view of its core, closed with it
+        AsyncCache<String, String> async() {
+            AsyncCache<String, String> view = async;
+            if (view == null) {
+                view = new InternalDistributedAsyncCache<>(core(0), environment::hop);
+                async = view;
+            }
+            return view;
+        }
+
+        // a step taken: the last word and the source's answers since a write, as lastWord and sourcedOnce see them
+        private void spoken(Step step) {
+            String name = step.name();
+            if (name.startsWith("put ") || name.startsWith("putLater ")) {
+                lastWord = name.substring(name.indexOf(' ') + 1);
+            } else if (name.equals("invalidate") || name.equals("invalidateAll")) {
+                lastWord = null;
+            } else if (!name.equals("read")) {
+                otherWrites = true; // a load, a refresh, a putIfAbsent: the last word not the scenario's alone
+                return;
+            } else {
+                return;
+            }
+            writers.add(step.instance());
+            Arrays.fill(sourced, 0);
+        }
+
+        // with asynchronous puts, one instance alone writing with puts and invalidations, no fault: the store holds
+        // the instance's last word in the order of its calls, as Caffeine keeps the later of two puts whose futures
+        // complete in reverse order, and a put removed or replaced while its future is pending writes nothing (found
+        // by the audit by bug class, 2026-12-14, candidate A: "a pending put overtaken here writes once it completes",
+        // then by this check with the fix taken back)
+        private void lastWordStored() {
+            if (!later || fault != null || otherWrites || writers.size() != 1) {
+                return;
+            }
+            String stored;
+            try (DistributedLoadingCache<String, String> fresh = cache(database, environment, errors, new HashMap<>(),
+                    new ArrayList<>())) {
+                stored = fresh.getIfPresent(KEY);
+            }
+            if (!Objects.equals(stored, lastWord)) {
+                violatedOnce("the last word: the store holds " + stored + ", the last call said " + lastWord);
+            }
+        }
+
+        // with asynchronous loads, no fault: the loads of an instance since the last write anywhere share one answer of
+        // the source, a load in flight joined, as in Caffeine (found by the audit by bug class, 2026-12-14, candidate
+        // A: "a getIfPresent finding no value drops another thread's load in flight", then by this check with the fix
+        // taken back)
+        private void sourcedOnce() {
+            if (!later || fault != null) {
+                return;
+            }
+            for (int instance = 0; instance < 2; instance++) {
+                if (sourced[instance] > 1) {
+                    violatedOnce("loads joined: instance " + instance + "'s source answered " + sourced[instance]
+                            + " times since the last write");
+                }
+            }
         }
 
         // the instances as the checks at rest see them
@@ -1189,12 +1499,13 @@ class InternalExplorationTest {
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
                 .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1)).withMaximumSize(1_000)
-                        .withExecutor(environment::hop))
+                        .withExecutor(environment::hopOrRunHere))
                 .withCaffeine(caffeine -> caffeine.executor(Runnable::run).ticker(environment::nanoTime).recordStats()
                         .removalListener((key, value, cause) -> removals.add(cause + " " + key + "=" + value)))
                 .withEnvironment(environment)
                 .build(key -> {
                     errors.source();
+                    errors.sourceReads(); // a source that may read another cache: a store call of its own
                     return SOURCE_VALUE;
                 });
     }

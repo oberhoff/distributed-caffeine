@@ -15,7 +15,10 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import com.github.benmanes.caffeine.cache.AsyncCache;
 import com.github.benmanes.caffeine.cache.AsyncCacheLoader;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import io.github.oberhoff.distributedcaffeine.InternalCoreTest.DelegatingStore;
 import io.github.oberhoff.distributedcaffeine.catalog.Covers;
 import io.github.oberhoff.distributedcaffeine.catalog.Fault;
@@ -25,6 +28,9 @@ import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
+import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.spi.Write;
+import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
 import org.jspecify.annotations.Nullable;
@@ -45,6 +51,7 @@ import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -170,6 +177,87 @@ class InternalAsyncTest {
         cache.put("k", new CompletableFuture<>());
 
         assertThat(core(cache).reservedKeys()).isZero();
+    }
+
+    // as in Caffeine: a put whose future is pending is undone by a removal before it completes, its value seen only by
+    // a reader that took the future before. Written once it completed, the value came back after the removal, here
+    // and on every instance (the audit by bug class, 2026-12-14, candidate A: "a pending AsyncCache.put writes after a
+    // later local invalidate, invalidateAll or put")
+    @ParameterizedTest
+    @ValueSource(strings = {"invalidate", "invalidateAll", "put"})
+    void a_pending_put_overtaken_here_before_its_future_completes_writes_nothing(String overtaking) throws Exception {
+        DistributedAsyncCache<String, String> cache = cache();
+        DistributedAsyncCache<String, String> other = cache();
+        CompletableFuture<String> pending = new CompletableFuture<>();
+        cache.put("k", pending);
+        CompletableFuture<@Nullable String> reader = cache.getIfPresent("k");
+        switch (overtaking) {
+            case "invalidate" -> cache.synchronous().invalidate("k");
+            case "invalidateAll" -> cache.synchronous().invalidateAll();
+            case "put" -> cache.synchronous().put("k", "later");
+            default -> throw new IllegalArgumentException(overtaking);
+        }
+
+        pending.complete("pending");
+
+        assertThat(get(reader)).as("a reader of the future before gets its value").isEqualTo("pending");
+        await(() -> core(cache).reservedKeys() == 0);
+        String expected = overtaking.equals("put") ? "later" : null;
+        assertThat(stored(cache, "k")).isEqualTo(expected);
+        assertThat(get(cache.getIfPresent("k"))).isEqualTo(expected);
+        assertThat(get(other.getIfPresent("k"))).isEqualTo(expected);
+    }
+
+    // as above for a future completed when put, removed before its write ran: no load counted, as Caffeine counts
+    // none for a future completed when put
+    @Test
+    void a_completed_put_overtaken_before_its_write_counts_no_load() {
+        List<Runnable> held = new CopyOnWriteArrayList<>();
+        AtomicBoolean holding = new AtomicBoolean();
+        Executor storeExecutor = task -> {
+            if (holding.get()) {
+                held.add(task);
+            } else {
+                userExecutor.execute(task);
+            }
+        };
+        DistributedAsyncCache<String, String> cache = track(builder(Function.identity())
+                .withCaffeine(CaffeineConfigurer::recordStats)
+                .withStore(store -> store.withExecutor(storeExecutor)).buildAsync());
+        holding.set(true);
+        cache.put("k", CompletableFuture.completedFuture("v"));
+        cache.synchronous().invalidate("k");
+        holding.set(false);
+        held.forEach(userExecutor::execute);
+
+        await(() -> core(cache).reservedKeys() == 0 && !cache.synchronous().asMap().containsKey("k"));
+        assertThat(stored(cache, "k")).isNull();
+        assertThat(cache.synchronous().stats().loadCount()).isZero();
+    }
+
+    // a put whose write fails counts one load failure and no success, also for a future completed when put, as
+    // Caffeine counts one for a future already failed when put: the value is absent, as everywhere (the audit by bug
+    // class, 2026-12-14, candidate A: "a completed future's failed put records a load failure", not a gap)
+    @Test
+    @Covers(operations = Operation.ASYNC, seams = Seam.STORE_CALL, faults = Fault.FAILS)
+    void a_put_whose_write_fails_counts_one_load_failure_as_caffeine_counts_a_failed_future() {
+        AsyncCache<String, String> plain = Caffeine.newBuilder().executor(Runnable::run).recordStats().buildAsync();
+        plain.put("k", CompletableFuture.failedFuture(new IllegalStateException("failed")));
+        DistributedAsyncCache<String, String> cache = track(builder(store -> new DelegatingStore(store) {
+            @Override
+            public WriteResult write(Collection<Write> writes) {
+                throw new StoreException("the store refuses the write", false);
+            }
+        }).withCaffeine(CaffeineConfigurer::recordStats).buildAsync());
+
+        cache.put("k", CompletableFuture.completedFuture("v"));
+
+        await(() -> core(cache).reservedKeys() == 0 && cache.synchronous().stats().loadFailureCount() > 0);
+        assertThat(cache.synchronous().getIfPresent("k")).isNull();
+        CacheStats expected = plain.synchronous().stats();
+        assertThat(expected.loadFailureCount()).isOne();
+        assertThat(cache.synchronous().stats().loadFailureCount()).isEqualTo(expected.loadFailureCount());
+        assertThat(cache.synchronous().stats().loadSuccessCount()).isEqualTo(expected.loadSuccessCount()).isZero();
     }
 
     @Test
@@ -679,8 +767,11 @@ class InternalAsyncTest {
         await(() -> "mine".equals(other.synchronous().getIfPresent("k")));
     }
 
+    // as in Caffeine, the later put wins on its instance, whichever future completes first: the earlier one, replaced
+    // while pending, writes nothing (decided with the user 2026-12-21; before, the store's order decided, the earlier
+    // put's value written last and kept everywhere). Across instances the store's order decides, as for any writes
     @Test
-    void two_puts_whose_futures_complete_in_reverse_order_follow_the_stores_order() throws Exception {
+    void two_puts_whose_futures_complete_in_reverse_order_keep_the_later_put() throws Exception {
         DistributedAsyncCache<String, String> writer = cache();
         DistributedAsyncCache<String, String> reader = cache();
         CompletableFuture<String> slow = new CompletableFuture<>();
@@ -690,9 +781,10 @@ class InternalAsyncTest {
         await(() -> "fast".equals(stored(writer, "k")));
         slow.complete("slow");
 
-        await(() -> "slow".equals(stored(writer, "k")));
-        await(() -> "slow".equals(writer.synchronous().getIfPresent("k")));
-        assertThat(get(reader.getIfPresent("k"))).isEqualTo("slow");
+        await(() -> core(writer).reservedKeys() == 0);
+        assertThat(stored(writer, "k")).isEqualTo("fast");
+        assertThat(writer.synchronous().getIfPresent("k")).isEqualTo("fast");
+        assertThat(get(reader.getIfPresent("k"))).isEqualTo("fast");
     }
 
     // loading
