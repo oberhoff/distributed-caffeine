@@ -97,6 +97,8 @@ final class MongoWatcher {
     private static final Set<Integer> HISTORY_LOST = Set.of(280, 286, 136);
     // by client (a test's stand-in for one too) and database
     private static final IdentityHashMap<Object, Map<String, Watcher>> WATCHERS = new IdentityHashMap<>();
+    // the lock order's assertion, failing (see register)
+    private static final String NESTED_LOCK = "a watcher's lock taken under the lock of all watchers";
 
     // the clients being watched: none once every cache using them is closed (tests check it, a leak would show)
     static int watchedClients() {
@@ -351,6 +353,11 @@ final class MongoWatcher {
         // a registration, or none where the watcher closed meanwhile, for which subscribe makes another
         synchronized @Nullable Registration register(MongoLocation location, ChangeListener listener,
                                                      @Nullable BsonTimestamp since, MongoClusterTime clusterTime) {
+            // the lock order, checked wherever a watcher's lock is taken for its caches and before every call to the
+            // server: never a watcher's lock under the lock of all watchers, whose holders would wait out a reopen
+            // on a server not answering (subscribe). An assertion, so that the explorers find a nesting coming back
+            // (MongoWatcherExplorationTest)
+            assert !Thread.holdsLock(WATCHERS) : NESTED_LOCK;
             if (closed) {
                 return null;
             }
@@ -403,6 +410,7 @@ final class MongoWatcher {
 
         @GuardedBy("this")
         private void open(Set<String> collections, @Nullable BsonDocument token) {
+            assert !Thread.holdsLock(WATCHERS) : NESTED_LOCK;
             org.bson.BsonArray names = new org.bson.BsonArray();
             collections.forEach(name -> names.add(new org.bson.BsonString(name)));
             // the writes of the subscribed collections, and what removes their documents all at once: dropping or
@@ -833,6 +841,7 @@ final class MongoWatcher {
         void unregister(Registration registration) {
             MongoStreams.Cursor last;
             synchronized (this) {
+                assert !Thread.holdsLock(WATCHERS) : NESTED_LOCK;
                 List<Registration> registrations = scopes.get(registration.scope);
                 if (registrations != null) {
                     registrations.remove(registration);
