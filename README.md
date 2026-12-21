@@ -612,7 +612,9 @@ optional, like the drivers; each integration's details say what it covers and wh
 * **Text values:** stored as UTF-8, so a write of text holding a lone surrogate (half of a character) fails.
 * **Clocks:** keep them synchronized (NTP). Correctness does not depend on the instances' clocks; only with a store
   that takes the versions the instances propose, one running ahead makes other instances' writes of the same keys take
-  one more round trip (`versionRefusalCount`, `clockAheadCount`).
+  one more round trip (`versionRefusalCount`, `clockAheadCount`). The values' times run on the store's clock. After a
+  failover onto a server whose clock is ahead, each instance checks its copies against the new times. If the clock
+  steps forward without a failover (an NTP correction), a copy may be served up to the step past its value's end.
 * **Health checks:** keep the store and the cache's state out of liveness checks. A store outage is what `DEGRADED`
   is for: running instances ride it out, and instances restarted meanwhile start without the store.
   <details><summary>Details</summary>
