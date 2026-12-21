@@ -311,6 +311,24 @@ down, so that what lies outside is a known gap with a reason, not an unknown. Th
 | 4 | **The model held to reality:** every fault the explorer assumes of a store and every behavior seen of a real one (a reopen refused right after a truncation, a message delivered before its write is visible) a conformance test per adapter on the real servers, driven by the same catalog, so that the explorer's model is no guess | about 1 week |
 | 5 | **The gate:** every cell covered or excluded with a reason; the explorers exhaustive within their bounds without a violation (the core explorer's scenarios within the run cap, the larger fault scenarios within four deviations from the default order unless `-Dmodelchecking=true`; a fault combination in a dedicated scenario of its own, never a cross product of faults; the seeded explorers by their number of seeds), the bounds stated; every candidate of the audit below found by an explorer by itself, extended where none could; the mutation score (PIT) of the core and of the adapters' concurrent code at its target, every surviving mutant explained; then a fresh audit by reviewers without the context, as a test of the method (what they find and the explorer did not shows a gap of the catalog: it is extended, and the round repeats); only then nightlies, as a confirmation, not as discovery, and the release | about 1 week |
 
+**Where the gate stands** (kept current; 2026-12-21). Phases 0 to 4 are done. Of the gate:
+- *The catalog:* every cell covered or excluded with a reason; the list of known gaps empty since 2026-12-18.
+- *The explorers:* exhaustive within their bounds, the bounds stated in the gate's row above.
+- *The audit's candidates* (groups A to D, below): each fixed with a test failing first, or not a gap with its reason,
+  or weighed and deferred; every fix, taken back alone, found by an explorer on its own (below, "Found by the
+  explorers on their own"), C7 excepted.
+- *Mutation testing:* the core's run (`Internal*`, the `mutation` profile) on the code of 2026-12-20, its survivors to
+  be triaged (`src/test/scripts/mutation-survivors.py`), the classes changed since run again; the adapters' concurrent
+  code (the MongoDB watcher, PostgreSQL's listener, the Redis readers, `PrimitiveStore`) not yet mutated, a run of its
+  own with their tests on fakes; the score that counts as the target not set yet, the user's decision.
+- *The servers:* the PostgreSQL and MongoDB server suites over the fixes of 2026-12-21, in the next nightly.
+- *The fresh audit:* by reviewers without the context, a brief drafted; started on the user's word, after the
+  mutation triage. What it finds and no explorer did extends the catalog, and the round repeats.
+
+Then step 10, the freeze. Accepted, not blocking: C7 (the memory model, beyond the explorers; jcstress at most); B3 in
+*Weighed and deferred*; the seeded explorers exhaustive by their number of seeds only; the larger fault scenarios
+within four deviations unless `-Dmodelchecking=true`, which has not run over the scenarios added 2026-12-21.
+
 **Phase 1, the catalog** (begun 2026-12-15; decided with the user: coverage declared on the test by annotation;
 operations grouped, about twenty, the methods left to the parity test and the explorer; the store not an axis of
 the cells, its dimension kept by "Which suite where" and phase 4; the core's suites mapped first, the adapters' with
@@ -881,10 +899,18 @@ shown by a failing test, then fixed, or weighed and deferred):
   is open (a dedicated scenario: a fault combination gets one of its own, as two faults per run would multiply every
   scenario); B5 by the size an instance knows at rest after a full `invalidateAll` it heard of; B6 by the gap as an
   error site, met twice; C3 by a statement wait before each scan in the polling explorer; C5 by an expiry through
-  `PrimitiveStore`'s own loop there, the connection lost after the first row. C7 is none of theirs (the memory model,
-  jcstress at most). The bounds: the core explorer's scenarios exhaustive within the run cap, the larger fault
-  scenarios within four deviations from the default order unless `-Dmodelchecking=true`; the polling and the
-  PostgreSQL listener explorers draw seeded runs, exhaustive by their number of seeds only.
+  `PrimitiveStore`'s own loop there, the connection lost after the first row. C4 and group D's lock by the lock order
+  asserted in the code (`PostgresListener`, `MongoWatcher`: never a session's or watcher's lock taken under the lock
+  of all of them, checked inside that lock and before every call to the server), which their explorers trip at once
+  where the nesting comes back. Group D's other three by the MongoDB watcher's explorer, extended by a listener
+  failing (an `Error` out of its next loss, an exception out of its next change), its fake's watching loop ending on
+  whatever a round throws, as the driver's does, and a check that no cache is told of a loss twice without a stream
+  opened in between: the `Error` (a loss told again by the round that rethrew it), the join (a loss told in every
+  round while the store was down), the listener failing on a change (the change neither delivered nor followed by a
+  marker). C7 is none of theirs (the memory model, jcstress at most). The bounds: the core explorer's scenarios
+  exhaustive within the run cap, the larger fault scenarios within four deviations from the default order unless
+  `-Dmodelchecking=true`; the polling, the PostgreSQL listener and the MongoDB watcher explorers draw seeded runs,
+  exhaustive by their number of seeds only.
 - Left for after the PIT run (decided with the user 2026-12-21, the machine busy with it): the tests needing a server
   (the MongoDB server suites over the watcher's fixes of group D); the PostgreSQL server tests over the listener's
   lock fix; then the fresh audit
