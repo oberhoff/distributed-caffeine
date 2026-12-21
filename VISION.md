@@ -309,7 +309,7 @@ down, so that what lies outside is a known gap with a reason, not an unknown. Th
 | 2 | **Simplification against the specification**, on paper, decided with the user: every mechanism justified by a guarantee and a fault of the catalog, or removed (the candidates: the patches around a store's clock behind its cut-off, the polled store's rewrite and undo chain, the peek flags). Verifying first and simplifying after would do the work twice | about 2 days |
 | 3 | **A deterministic scheduler and explorer:** every seam a scheduling point of one scheduler, every order of every scenario within small bounds explored (two instances, one or two keys, up to about four operations, up to one fault: every bug found on 2026-12-14 needed no more), the specification checked after every step and the invariants at every scheduling point (the reservations balanced, no trusted copy below a version announced, never late, no store call inside Caffeine's calls): bounded model checking on the real code, as CHESS or Coyote do. First the core on the in-memory store, then each adapter's concurrent code (Redis's feed, MongoDB's watcher, PostgreSQL's listener, the polling) through a deterministic fake of its driver | 2 to 3 weeks |
 | 4 | **The model held to reality:** every fault the explorer assumes of a store and every behavior seen of a real one (a reopen refused right after a truncation, a message delivered before its write is visible) a conformance test per adapter on the real servers, driven by the same catalog, so that the explorer's model is no guess | about 1 week |
-| 5 | **The gate:** every cell covered or excluded with a reason; the explorers exhaustive within their bounds without a violation (the core explorer's scenarios within the run cap, the larger fault scenarios within four deviations from the default order unless `-Dmodelchecking=true`; a fault combination in a dedicated scenario of its own, never a cross product of faults; the seeded explorers by their number of seeds), the bounds stated; every candidate of the audit below found by an explorer by itself, extended where none could; the mutation score (PIT) of the core and of the adapters' concurrent code at its target, every surviving mutant explained; then a fresh audit by reviewers without the context, as a test of the method (what they find and the explorer did not shows a gap of the catalog: it is extended, and the round repeats); only then nightlies, as a confirmation, not as discovery, and the release | about 1 week |
+| 5 | **The gate:** every cell covered or excluded with a reason; the explorers exhaustive within their bounds without a violation (the core explorer's scenarios within the run cap, the larger fault scenarios within four deviations from the default order unless `-Dmodelchecking=true`; a fault combination in a dedicated scenario of its own, never a cross product of faults; the seeded explorers by their number of seeds), the bounds stated; every candidate of the audit below found by an explorer by itself, extended where none could; a mutation sweep (PIT) once over the core, every mutant that could give a wrong answer killed or explained, no score as a target; then a fresh audit by reviewers without the context, as a test of the method (what they find and the explorer did not shows a gap of the catalog: it is extended, and the round repeats); only then nightlies, as a confirmation, not as discovery, and the release | about 1 week |
 
 **Where the gate stands** (kept current; 2026-12-21). Phases 0 to 4 are done. Of the gate:
 - *The catalog:* every cell covered or excluded with a reason; the list of known gaps empty since 2026-12-18.
@@ -317,20 +317,29 @@ down, so that what lies outside is a known gap with a reason, not an unknown. Th
 - *The audit's candidates* (groups A to D, below): each fixed with a test failing first, or not a gap with its reason,
   or weighed and deferred; every fix, taken back alone, found by an explorer on its own (below, "Found by the
   explorers on their own"), C7 excepted.
-- *Mutation testing:* the core's run (`Internal*`, the `mutation` profile) on the code of 2026-12-20, its survivors to
-  be triaged (`src/test/scripts/mutation-survivors.py`), the classes changed since run again; the adapters' concurrent
-  code (the MongoDB watcher, PostgreSQL's listener, the Redis readers, `PrimitiveStore`) not yet mutated, a run of its
-  own with their tests on fakes; the score that counts as the target not set yet, the user's decision.
+- *Mutation testing, a one-time sweep* (decided with the user 2026-12-21): PIT looks for blind spots, it is not a gate
+  number. Its run over the core (`Internal*`, the `mutation` profile, the code of 2026-12-20, 21 hours): 2,448
+  mutants, 74 % killed, 629 open. Why no score target: the tests that guard the guarantees (the property test, the
+  explorers, Lincheck, the parity test) run reduced under PIT or not at all, timeouts count as kills, and most open
+  mutants change no answer, so a score measures mostly the fast unit tests; tests written to kill counters, logging or
+  extra reads would pin the implementation. The triage: mutants that change no answer (statistics, warnings, size
+  estimates, test accessors) left aside; every other one taken back once more against the guards PIT skipped (the
+  property test at 10 seeds, the parity test at 2, the polling explorer at all its seeds; a script in the scratch
+  space, not kept); what those miss read one by one: a mutant that could serve something stale or late or lose a
+  write gets a test or a reason, one that costs only extra work is left where the parity test does not see it. The
+  profile keeps PIT's history (`withHistory`) and runs the parity test at two seeds, so a later run over a changed
+  class takes minutes. The adapters' concurrent code is not mutated: its explorers and the takebacks of group D cover
+  it.
 - *The servers:* the PostgreSQL and MongoDB server suites over the fixes of 2026-12-21, in the next nightly.
 - *The fresh audit:* by reviewers without the context, a brief drafted; started on the user's word, after the
   mutation triage. What it finds and no explorer did extends the catalog, and the round repeats.
 
 Open besides, from the steps of "Robustness" (checked 2026-12-21; steps 1, 2a, 6 and 9b closed then): step 3, hunt
-area 1, its last point unchecked: a row's end when the store's clock jumps forward (early) or back (late), against
-never late, where the catalog has a store's clock behind, not one ahead; step 5, hunt area 3, done in substance (keys
-hash from the key, text UTF-8 cannot carry fixed, unreadable values a documented miss, a custom serializer not
-reading back weighed, a rolling upgrade from 0.10.0 holding), but without the list of its assumptions, each with its
-triage, that the hunt's method asks of every area; step 8, built, but the Redis clock-ahead item it carries still on
+area 1, closed 2026-12-21 (a step forward of the store's clock, the fault `STORE_CLOCK_AHEAD`: fixed for a failover,
+a stated limit on one server, "Area 1"), once tier 2 has run over the fix; step 5, hunt area 3, its list written 2026-12-21 ("Area 3"), MongoDB's
+native JSON rounding decimals fixed, one candidate open: MariaDB/MySQL comparing discriminators without case (a test
+on the servers after the PIT run);
+step 8, built, but the Redis clock-ahead item it carries still on
 *Watch*; and the three items on *Watch* (MySQL parity, the Redis clock-ahead failover, MongoDB without a majority),
 each read and not reproduced, open by the first criterion of "stable" until explained.
 
@@ -924,6 +933,7 @@ shown by a failing test, then fixed, or weighed and deferred):
   (the MongoDB server suites over the watcher's fixes of group D); the PostgreSQL server tests over the listener's
   lock fix; then the fresh audit
   by context-free reviewers, once C and D are closed and the PIT survivors triaged (agents only on the user's word).
+  The core's run finished 2026-12-21; its triage is the sweep above.
 
 **Bug classes** (the checklist of step 9b; each a way bugs escaped the tests here, with where it was seen first; a class
 that escapes again is added):
@@ -973,7 +983,34 @@ no refactoring that is not a fix.
   server whose clock is behind by more than it (found the divergence, fixed; the miss accepted), commits delayed
   beyond it in the threaded mode (its run still to come; the deterministic mode has no commit delay, *Weighed and
   deferred*);
-- to check: a row's end when the store's clock jumps forward (early) or back (late), against "never late".
+- to check: a row's end when the store's clock jumps forward (early) or back (late), against "never late". Read
+  2026-12-21 and shown the same day by the fault `STORE_CLOCK_AHEAD` (the in-memory store's clock stepped forward
+  beyond the allowance, by up to 200 ms more: on one server, or with a failover; the real stores excluded, as their
+  servers share the host's clock): 512 of 1,050 runs of the property test's three deterministic expiring variants
+  failed, none with the fault off, copies answered up to 158 ms past their row's end, and under an expiry from
+  creation an update stamped Δ beyond the end of the value it replaced (its remaining time anchored on the instance,
+  then added to the store's clock moved on); `InternalClockTest` with the store's clock 5 minutes ahead, a renewal's
+  copy answered while the store held nothing. **Fixed for a failover, a limit without one (2026-12-21, decided with
+  the user):** a check of a copy caps every copy it keeps to its row's end as read now, by its own time and by the
+  maximum age, not only one a renewal extended (`InternalCore#capToRow`: a plain copy given an extension that carries
+  the cap alone, beyond the store's clock allowance only, so that ordinary checks cut nothing), so a failover onto a
+  server ahead, told as a gap, ends every copy with its row once checked. A step on one server without a failover is
+  told by nothing: a copy may be served up to the step past its end (README, Deployment, Clocks), as a clock behind is
+  the stated limit. Weighed and not built: a check of the store's time on every heartbeat, a gap on a step (one call an
+  interval, but a write of a shared document on MongoDB, whose `Store#time` upserts, seen by every change stream; and a
+  mechanism of its own for a rare step, against the complexity budget). Shown by
+  `InternalSimulationTest#a_copy_ends_with_its_row_after_a_failover_onto_a_clock_ahead` (a plain copy under the
+  maximum age) and the property test (strict after a failover once its gap reached the instances, the limit after a
+  step on one server), both failing with the fix taken back; `InternalClockTest` covers renewals and maintenance with
+  a failover ahead. Why: rule 9 measures the end on the store's clock, and an
+  instance anchors a copy's end to its own clock at the read (`age`, `expiresAfter`), so a step of the store's clock
+  after the read is invisible to it until it reads the store's time again. Back by Δ: the copies end Δ early against
+  the row, a read finds it again (a miss, the second rule, no wrong answer), and the gap the check takes it for costs
+  one check of each copy. Forward by Δ: the row ends Δ earlier on the real clock than its copies counted, so they were
+  served up to Δ past its end (the first rule), and a gap did not help, as its check capped only a copy a renewal had
+  extended. Within the allowance (10 ms) a step is the stated limit, as before. The explorer has no expiry, so the
+  property test and the tests above cover it; why a fix for the failover and a limit for the step: the triage (a rare
+  case, consistency: fixed where free in normal operation, else bounded and stated).
 
 *Area 2, isolation and replication lag on reads* (first pass 2026-12-10, from reading the code; assumption: every
 read sees the primary's latest committed state):
@@ -1003,6 +1040,41 @@ read sees the primary's latest committed state):
 1 to 8 s (`InternalScanLagExperimentTest`); fixed: MariaDB/MySQL polls on a read-only server fail (History); weighed:
 Redisson's replica reads (delay only, documented), long transactions against the poll's overlap (covered), the
 routing poolers (documented, test deferred).
+
+*Area 3, serialization and format changes* (its list written 2026-12-21, from the code, the READMEs and two checks
+against the libraries themselves; what it had found 2026-12-10 is in the step's row):
+- holds: keys hash from the key (a provider, `Hashable`, the built-in kinds), never from its serialized bytes, 128
+  bits, collisions treated as impossible (stated); the hash library's runtime version checked once per JVM against the
+  stored format (`InternalHasher#verify`), the format recorded in each store's marker;
+- holds: a store of another version of this library refused by its marker (every adapter), so no two layouts share
+  rows; the rolling upgrade from 0.10.0 holds on one layout (`PreviousReleaseInteropTest`; on MariaDB/MySQL skipped
+  until the next release, the table changed without a migration, release notes);
+- holds: MariaDB/MySQL keep keys and values as `LONGBLOB`, so text values pass no character set; PostgreSQL's `text`
+  and `jsonb` refuse `\0`, a write failing (documented); text UTF-8 cannot carry fails the write (fixed 2026-12-10);
+- holds: a value class changed between deploys: Fory (1.7.8, as built here) reads fields by name, a field added or
+  renamed taking its default, a type changed failing as unreadable (a miss, counted), checked 2026-12-21 with a class
+  written and read in two versions; that both versions' instances then hold different objects is the requirement the
+  README states (after changing the classes, `invalidateAll()` or a new place). Fory is shared across threads as its
+  thread-safe build;
+- weighed before: a custom serializer not reading back what it wrote (*Weighed and deferred*);
+- **candidate, found 2026-12-21:** MongoDB's native JSON (`JacksonSerializer` with `storeAsNativeJson`) parses the
+  JSON through `BsonDocument.parse`, which takes a number with a fraction as a double: a `BigDecimal` with more than 17
+  digits loses them silently (checked against bson 5.16: `12.345678901234567890123` reads back as
+  `12.345678901234567`), so the writer holds the exact value and every other instance a rounded one, for good
+  (consistency, normal operation, for such values); an integer beyond `long` fails the write (loud, fine), and a field
+  named as extended JSON (`$numberLong`, `$date`) is taken as that type. A fix within the adapter: numbers a double
+  does not carry exactly written as `Decimal128` (34 digits, beyond them the write fails), and read back as plain
+  numbers (the JSON writer's converter for `Decimal128`), the `$` names stated; shown 2026-12-21 by
+  `MongoLocationTest#a_decimal_with_more_digits_than_a_double_carries_reads_back_as_written`, failing, no server;
+  **fixed 2026-12-21** (`MongoLocation#exactNumbers`: a number stays a double or a long only where it writes back as
+  the same text, any other one a `Decimal128`, a number beyond 34 digits a refused write; the MongoDB README, Values);
+- **candidate, found 2026-12-21:** MariaDB/MySQL compare the discriminator, a `VARCHAR` in the table's default
+  character set and collation, by that collation, by default without case and accents (MySQL 8's
+  `utf8mb4_0900_ai_ci`, MariaDB's `utf8mb4_general_ci` and `uca1400_ai_ci`, which also pad trailing spaces): two caches
+  in one table with the discriminators `users` and `Users` share their rows (consistency, normal operation, for such
+  names); likewise, on a server with `lower_case_table_names` set, two caches whose table names differ in case only.
+  A fix: the discriminator binary (`utf8mb4_bin`, trailing spaces refused, or `VARBINARY`), the table names checked
+  in lower case; no migration (no JDBC cache in use); to be shown first by a test on MariaDB and MySQL.
 
 *Weighed and deferred* (each gap or fix weighed and not built now: its class by the triage above, why, the cost of
 fixing it; taken up again when its reason changes):
@@ -8690,6 +8762,7 @@ fails there first.
 | A feed's position only moves forward | a stream's tail lost onto a server whose clock is behind | the stream gone back (`RedisFeedTests`) | Redis only |
 | The clocks agree within a bound | skewed instances, a store clock stepping back | the clock faults (`InternalPropertyTest` skews, `stepClockBack`) | yes: a step back within the 10 ms every adapter declares, on every profile (since 2026-12-10; before on `postgresql-stepping` only) |
 | A store's clock steps back at most its allowance | a failover onto a server whose clock is behind (nothing bounds it) | the failover with the new primary's clock behind by more than the allowance (`InternalPropertyTest`) | yes (2026-12-10): no divergence; a write hidden by the cut-off is the accepted miss (*Weighed and deferred*) |
+| A store's clock steps forward at most its allowance | an NTP step forward, a failover onto a server whose clock is ahead (nothing bounds either) | the store's clock stepped forward beyond the allowance, on one server or with a failover (`InternalPropertyTest` `stepAhead`, `InternalClockTest`, `InternalSimulationTest`; Fault `STORE_CLOCK_AHEAD`) | yes (2026-12-21): copies were served past their row's end; fixed for a failover (its gap's checks cap every copy to its row), the step on one server a stated limit, late by up to the step (README, Clocks) |
 | A read sees the commands' latest writes | the feed read from a replica (Redisson's default `ReadMode`), polls sent to a replica by a read/write-splitting proxy | a reader lagging up to 1 s, scans lagging up to 3 s (`InternalPropertyTest`, `InMemoryDatabase#setScanLag`), and a lag of 1 to 8 s measured (`InternalScanLagExperimentTest`) | yes (2026-12-10): the scan lag past the overlap missed changes silently, fixed for MariaDB/MySQL (polls on a read-only server fail); the property test's lag stays within what the heartbeat or the overlap catch |
 | A write's time is close to its commit | a lock wait holding a statement for seconds between its write time and its commit | the commit delay (`InMemoryDatabase#setCommitDelay`): 1 ms, and beyond the allowance in some threaded phases | partly: the deterministic mode parks outside the simulated time, so no time passes between a write's time and its commit there; a commit delay in simulated time is open |
 | Rows stay until removed | eviction, pruning | eviction, pruning (`InternalStoreProfileTest`, the pruning variant) | yes |
