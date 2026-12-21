@@ -4662,30 +4662,41 @@ final class InternalCore<K, V> {
     }
 
     // a copy kept by a check, against the row just read (never late): where the copy counts on a later end than the
-    // row's own, a renewal of its own the store no longer has (a failover lost the touch, and the instance hears of it
-    // as a gap, whose check keeps the copy for its version), it is capped to the row's end, as a failed renewal falls
-    // back. Only a copy a read extended: any other counts from the row it was read or written as. Counted from when
-    // the read was sent, as every copy's time is: from its answer, the copy outlived the row by the read's time
+    // row's own, it is capped to the row's end, as a failed renewal falls back. Either a renewal of its own the store
+    // no longer has (a failover lost the touch, and the instance hears of it as a gap, whose check keeps the copy for
+    // its version), or the store's clock stepped forward since the copy was read (a failover onto a server ahead,
+    // told as a gap: the row ends earlier on the real clock than the copy counted; a step on one server without a
+    // failover is told by nothing, the limit stated in the README, Deployment, Clocks), which any copy may meet: a
+    // copy no read extended gets an extension that carries the cap alone, no renewal (only
+    // InternalRenewals#extended starts one), so that its row's end is lowered wherever it is asked, for serving and
+    // for the time an update keeps (found 2026-12-21 by the fault STORE_CLOCK_AHEAD, InternalPropertyTest: kept
+    // whole, such copies were served up to the step past their row's end, and an update under an expiry from creation
+    // ended the step later than the value it replaced). Counted from when the read was sent, as every copy's time is:
+    // from its answer, the copy outlived the row by the read's time
     private void capToRow(InternalKey<K> internalKey, InternalValue<V> value, @Nullable Row row, long sentAt) {
-        InternalValue.Extension extension = value.extension();
-        if (extension == null || row == null) {
+        if (row == null) {
             return;
         }
+        // what is left of the row by the store's clock: its own time, and the maximum age where it binds the copies,
+        // the earlier; and when the copy counts on it ending, alike
+        long rowAge = InternalExpiry.nanos(row.age().isNegative() ? Duration.ZERO : row.age());
         Duration expiresAfter = row.expiresAfter();
-        if (expiresAfter == null) {
+        long left = expiresAfter == null ? Long.MAX_VALUE : InternalExpiry.nanos(expiresAfter) - rowAge;
+        long copyEnd = InternalExpiry.rowEnd(value);
+        if (ageBounded && !maximumAgeForStoreOnly) {
+            long maximum = InternalExpiry.nanos(maximumAge);
+            left = Math.min(left, maximum - rowAge);
+            copyEnd = Math.min(copyEnd, InternalExpiry.after(value.installedAt(), Math.max(0, maximum - value.age())));
+        }
+        if (left == Long.MAX_VALUE) {
             return;
         }
-        long left = InternalExpiry.nanos(expiresAfter) - InternalExpiry.nanos(row.age().isNegative() ? Duration.ZERO
-                : row.age());
-        long rowEnd;
-        if (left <= 0) {
-            rowEnd = sentAt;
-        } else if (left > Long.MAX_VALUE - Math.max(0, sentAt)) {
-            rowEnd = Long.MAX_VALUE;
-        } else {
-            rowEnd = sentAt + left;
-        }
-        if (rowEnd < extension.rowEnd()) {
+        long rowEnd = left <= 0 ? sentAt : InternalExpiry.after(sentAt, left);
+        // a copy no read extended, capped only where its row ends earlier by more than the store's clock allows: the
+        // two reads' round trips differ, which would cut every copy checked by a moment and give it an extension
+        long margin = value.extension() == null ? InternalExpiry.nanos(store.clockAllowance()) : 0;
+        if (rowEnd < copyEnd - margin) {
+            InternalValue.Extension extension = value.extending();
             extension.cap(rowEnd);
             lowered(internalKey, extension);
         }
