@@ -123,13 +123,24 @@ final class MongoWatcher {
                                         MongoClusterTime clusterTime, MongoStreams streams) {
         // a read, so outside the lock every cache of the JVM takes to subscribe and to leave
         BsonTimestamp since = streams.majorityTime(location.collectionName);
+        // the watcher found or made under the lock every cache of the JVM takes, registered with under its own lock
+        // alone: a watcher's lock is held across a reopen, which on a server not answering takes the operation's
+        // timeout, and waiting for it under the global lock held every other database's caches up too (the audit by
+        // bug class, 2026-12-14, candidate D: "the watcher's lock held across network calls under the global lock").
+        // A watcher closed meanwhile by its last cache leaving takes no registration: it is taken out, and another
+        // made
         Watcher watcher;
         Registration registration;
-        synchronized (WATCHERS) {
-            watcher = WATCHERS.computeIfAbsent(client, ignored -> new java.util.HashMap<>())
-                    .computeIfAbsent(location.databaseName, name -> new Watcher(client, streams, name));
+        do {
+            synchronized (WATCHERS) {
+                watcher = WATCHERS.computeIfAbsent(client, ignored -> new java.util.HashMap<>())
+                        .computeIfAbsent(location.databaseName, name -> new Watcher(client, streams, name));
+            }
             registration = watcher.register(location, listener, since, clusterTime);
-        }
+            if (registration == null) {
+                watcher.forget();
+            }
+        } while (registration == null);
         try {
             watcher.cover(location.collectionName);
         } catch (RuntimeException | Error e) {
@@ -337,8 +348,12 @@ final class MongoWatcher {
             return collection + "\0" + discriminator;
         }
 
-        Registration register(MongoLocation location, ChangeListener listener, @Nullable BsonTimestamp since,
-                              MongoClusterTime clusterTime) {
+        // a registration, or none where the watcher closed meanwhile, for which subscribe makes another
+        synchronized @Nullable Registration register(MongoLocation location, ChangeListener listener,
+                                                     @Nullable BsonTimestamp since, MongoClusterTime clusterTime) {
+            if (closed) {
+                return null;
+            }
             Registration registration = new Registration(this,
                     scope(location.collectionName, location.discriminator), listener, since, clusterTime);
             scopes.computeIfAbsent(registration.scope, ignored -> new CopyOnWriteArrayList<>()).add(registration);
@@ -436,16 +451,19 @@ final class MongoWatcher {
             }
         }
 
-        // a round of the watching loop (MongoStreams#start), whatever fails in it
-        @SuppressWarnings("java:S1181") // whatever fails, the caches are told before it is rethrown
+        // a round of the watching loop (MongoStreams#start), whatever fails in it: the caches told that delivery
+        // stopped, and the loop going on, so that the stream they resume is read again. Rethrown, it ended the
+        // watching thread for good, an Error out of a listener told of a loss (the heap full for a moment) among the
+        // causes: the caches resumed a stream nobody read from then on (the audit by bug class, 2026-12-14, candidate
+        // D: "the watching thread ends for good on an Error")
+        @SuppressWarnings("java:S1181") // whatever fails, the caches are told and the loop goes on
         private MongoStreams.Round guarded() {
             try {
                 return round();
             } catch (RuntimeException | Error e) {
-                // never expected: the caches are told that delivery stopped rather than left trusting a dead stream
                 LOGGER.log(Level.ERROR, name() + ": The change stream stopped", e);
                 lose(null, e);
-                throw e;
+                return MongoStreams.Round.IDLE;
             }
         }
 
@@ -458,6 +476,12 @@ final class MongoWatcher {
             // the cursor being read, whose failure is the one to report
             MongoStreams.Cursor reading = null;
             try {
+                if (currentCursor() == null) {
+                    // lost until a cache resumes the stream, or a join reopens it (cover): not tried again here, round
+                    // after round without a pause, every cache told of a loss each time (the audit by bug class,
+                    // 2026-12-14, candidate D: "a join waiting its timeout after a failed widening")
+                    return MongoStreams.Round.IDLE;
+                }
                 reopenIfAsked();
                 if (historyLost) {
                     historyLost = false;
@@ -607,7 +631,10 @@ final class MongoWatcher {
                 try {
                     registration.listener.onChanges(List.of(message));
                 } catch (RuntimeException e) {
+                    // it missed the change: told of a gap, so that it checks what it holds (the audit by bug class,
+                    // 2026-12-14, candidate D: "listener exceptions leave others untold"; the others are told on)
                     LOGGER.log(Level.WARNING, name() + ": A listener failed on a change event", e);
+                    notify(registration.listener::onGap);
                 }
             }
         }
@@ -644,6 +671,9 @@ final class MongoWatcher {
                     return;
                 }
                 closeCursor();
+                // a join waiting for the stream to take its collection fails at once, rather than after its timeout:
+                // a lost stream takes nothing until it is reopened
+                joined(failure instanceof Exception exception ? exception : new IllegalStateException(failure));
                 forEachRegistration(registration -> {
                     registration.lost = true;
                     told.add(registration);
@@ -751,10 +781,12 @@ final class MongoWatcher {
             return "MongoDB " + databaseName;
         }
 
+        // a listener's failure, an Error too (the heap full for a moment), leaves the others told and the caller going
+        @SuppressWarnings("java:S1181") // a listener's Error stops neither the others nor the watching thread
         private void notify(Runnable call) {
             try {
                 call.run();
-            } catch (RuntimeException e) {
+            } catch (RuntimeException | Error e) {
                 LOGGER.log(Level.WARNING, name() + LISTENER_FAILED, e);
             }
         }
@@ -796,37 +828,45 @@ final class MongoWatcher {
             }
         }
 
+        // under this watcher's lock alone, then taken out of the watchers under the global one, never one under the
+        // other (subscribe): a watcher closed meanwhile takes no registration
         void unregister(Registration registration) {
-            MongoStreams.Cursor last = null;
+            MongoStreams.Cursor last;
+            synchronized (this) {
+                List<Registration> registrations = scopes.get(registration.scope);
+                if (registrations != null) {
+                    registrations.remove(registration);
+                    if (registrations.isEmpty()) {
+                        scopes.remove(registration.scope);
+                    }
+                }
+                String collection = registration.scope.substring(0, registration.scope.indexOf('\0'));
+                if (scopes.keySet().stream().noneMatch(scope -> scope.startsWith(collection + "\0"))
+                        && wanted.size() > 1) {
+                    wanted.remove(collection); // the watching thread narrows the stream
+                }
+                if (!scopes.isEmpty() || closed) {
+                    return;
+                }
+                closed = true;
+                last = cursor;
+                cursor = null;
+            }
+            forget();
+            closeQuietly(last); // a round trip, so outside the locks; the watching thread ends with it
+        }
+
+        // taken out of the watchers, if it is still there: closed, by its last cache leaving
+        void forget() {
             synchronized (WATCHERS) {
-                synchronized (this) {
-                    List<Registration> registrations = scopes.get(registration.scope);
-                    if (registrations != null) {
-                        registrations.remove(registration);
-                        if (registrations.isEmpty()) {
-                            scopes.remove(registration.scope);
-                        }
-                    }
-                    String collection = registration.scope.substring(0, registration.scope.indexOf('\0'));
-                    if (scopes.keySet().stream().noneMatch(scope -> scope.startsWith(collection + "\0"))
-                            && wanted.size() > 1) {
-                        wanted.remove(collection); // the watching thread narrows the stream
-                    }
-                    if (scopes.isEmpty()) {
-                        closed = true;
-                        last = cursor;
-                        cursor = null;
-                        Map<String, Watcher> byDatabase = WATCHERS.get(client);
-                        if (byDatabase != null) {
-                            byDatabase.remove(databaseName, this);
-                            if (byDatabase.isEmpty()) {
-                                WATCHERS.remove(client);
-                            }
-                        }
+                Map<String, Watcher> byDatabase = WATCHERS.get(client);
+                if (byDatabase != null) {
+                    byDatabase.remove(databaseName, this);
+                    if (byDatabase.isEmpty()) {
+                        WATCHERS.remove(client);
                     }
                 }
             }
-            closeQuietly(last); // a round trip, so outside the locks; the watching thread ends with it
         }
 
         // the watching thread's position, read by a reopen on another thread; a cursor replaced meanwhile moves it no
