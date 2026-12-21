@@ -383,12 +383,14 @@ final class InternalPollingStore implements Store, ChangeFeed {
             try {
                 changes = windows.keySet().iterator().next().changedWithin(windows);
             } catch (RuntimeException | Error e) {
-                windows.keySet().forEach(memberScan -> requireNonNull(polling.get(memberScan)).polled(start, null, e));
+                windows.keySet().forEach(memberScan -> requireNonNull(polling.get(memberScan)).polled(start, start, null,
+                        e));
                 return;
             }
+            long end = environment.nanoTime();
             for (ChangeScan memberScan : windows.keySet()) {
                 List<Change> found = changes.get(memberScan);
-                requireNonNull(polling.get(memberScan)).polled(start, found == null ? List.of() : found, null);
+                requireNonNull(polling.get(memberScan)).polled(start, end, found == null ? List.of() : found, null);
             }
         }
 
@@ -540,6 +542,18 @@ final class InternalPollingStore implements Store, ChangeFeed {
         // was reported lost (no further polls until resumed)
         @GuardedBy("lock")
         private long polled;
+        // how much further back than the overlap the next window reaches (nanoseconds): for its statement's wait. A
+        // window is a duration the store counts back from when its statement runs, not from the poll's start, so a
+        // statement waiting (for a connection of a pool, a lock, a slow server) moves it on by the wait, and the
+        // overlap is for commits visible later than their write time. A wait longer than the previous one used the
+        // overlap up, and a change committed late just after the previous poll fell in no window, this one's nor any
+        // later one's (the audit by bug class, 2026-12-14, candidate C: "a poll's window moved on by its statement's
+        // wait"; a growth of the wait by more than the overlap alone, then found by the explorer with a commit late by
+        // less than it). So each window reaches back by this allowance too, twice the previous poll's time and at
+        // least the overlap, and a poll whose time exceeded it, which may have left such a hole, is reported as a gap:
+        // polls taking milliseconds never are, nor a store slow alike at every poll
+        @GuardedBy("lock")
+        private long slack = overlap.toNanos();
         @GuardedBy("lock")
         private boolean lost;
         // whether a poll failed since the last successful one (a gap to report): written under the lock, read without
@@ -576,7 +590,7 @@ final class InternalPollingStore implements Store, ChangeFeed {
         @Nullable Duration window(long start) {
             lock.lock();
             try {
-                return closed || lost ? null : Duration.ofNanos(start - polled).plus(overlap);
+                return closed || lost ? null : Duration.ofNanos(start - polled + slack).plus(overlap);
             } finally {
                 lock.unlock();
             }
@@ -606,7 +620,7 @@ final class InternalPollingStore implements Store, ChangeFeed {
         // poll and each of its versions delivered once. The version found by a subscription's first poll is delivered
         // too, though it may be older than the subscription: nothing tells, and once more is safe (the core applies a
         // version once, and revalidates)
-        void polled(long start, @Nullable List<Change> changes, @Nullable Throwable scanFailure) {
+        void polled(long start, long end, @Nullable List<Change> changes, @Nullable Throwable scanFailure) {
             List<Change> messages = new ArrayList<>();
             Throwable failure = null;
             // the failure that began a run of failed polls, logged once, as the poll succeeding again is
@@ -618,9 +632,12 @@ final class InternalPollingStore implements Store, ChangeFeed {
                     return;
                 }
                 if (scanFailure == null) {
-                    messages.addAll(undelivered(start, requireNonNull(changes)));
+                    long took = end - start;
+                    long next = Math.max(2 * took, overlap.toNanos());
+                    messages.addAll(undelivered(start, requireNonNull(changes), Math.max(slack, next)));
                     polled = start;
-                    gap = failed;
+                    gap = failed || took > slack;
+                    slack = next;
                     failed = false;
                 } else {
                     if (!failed) {
@@ -653,14 +670,15 @@ final class InternalPollingStore implements Store, ChangeFeed {
         }
 
         // the changes not delivered yet, each now remembered as delivered by the poll beginning at start. A change
-        // written before the last poll's start minus the overlap is outside every later window (with twice the overlap
-        // for the clocks: the window is measured by the store's), so forgotten. Not the control row's, which every
+        // written before the last poll's start minus the overlap and the time a window reaches back (slack) is outside
+        // every later window (with twice the overlap for the clocks: the window is measured by the store's), so
+        // forgotten. Not the control row's, which every
         // scan reports: forgotten over a loss (no poll renewed it), its unchanged version came again after the resume,
         // and the core, which a gap makes take the next control row whatever its version, cleared L1 once more (found
         // 2026-12-14 by the review of an instance's own action taken for another's). A new version still comes
         @GuardedBy("lock")
-        private List<Change> undelivered(long start, List<Change> changes) {
-            long reportable = polled - overlap.toNanos() * 2;
+        private List<Change> undelivered(long start, List<Change> changes, long reachingBack) {
+            long reportable = polled - overlap.toNanos() * 2 - reachingBack;
             delivered.entrySet().removeIf(entry -> !Store.CONTROL_HASH.equals(entry.getKey())
                     && entry.getValue().polled() - reportable < 0);
             List<Change> fresh = new ArrayList<>();
