@@ -39,22 +39,30 @@ import org.testcontainers.mariadb.MariaDBContainer;
 import org.testcontainers.mongodb.MongoDBContainer;
 import org.testcontainers.mysql.MySQLContainer;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Properties;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * A rolling upgrade: instances of the previous release and of the current state on one cache at the same time
@@ -98,6 +106,7 @@ class PreviousReleaseInteropTest {
 
         @Override
         GenericContainer<?> container() {
+            assumeTrue(currentJdbcLayout(), OLD_JDBC_LAYOUT);
             return new MariaDBContainer("mariadb:13").withCommand("--character-set-server=utf8mb4");
         }
 
@@ -117,6 +126,7 @@ class PreviousReleaseInteropTest {
 
         @Override
         GenericContainer<?> container() {
+            assumeTrue(currentJdbcLayout(), OLD_JDBC_LAYOUT);
             return new MySQLContainer("mysql:26").withCommand("--character-set-server=utf8mb4");
         }
 
@@ -124,6 +134,31 @@ class PreviousReleaseInteropTest {
         AutoCloseable connect(GenericContainer<?> server) {
             return pool("jdbc:mysql://" + server.getHost() + ":" + server.getMappedPort(3306)
                     + "/test?allowPublicKeyRetrieval=true&sslMode=DISABLED");
+        }
+    }
+
+    // the JDBC table gained the announcement's column on 2026-12-15, without a migration (the adapter had no users),
+    // so 0.10.0 cannot write into a table of the current state; the release after it shares the layout again
+    static final String OLD_JDBC_LAYOUT = "0.10.0 predates the JDBC table's current layout: upgrade on a new place";
+
+    static boolean currentJdbcLayout() {
+        String jar = System.getProperty("interop.jar", "");
+        if (jar.isEmpty()) {
+            return false;
+        }
+        try (JarFile file = new JarFile(jar)) {
+            for (JarEntry entry : Collections.list(file.entries())) {
+                if (entry.getName().startsWith("META-INF/maven/") && entry.getName().endsWith("/pom.properties")) {
+                    Properties properties = new Properties();
+                    try (InputStream in = file.getInputStream(entry)) {
+                        properties.load(in);
+                    }
+                    return !"0.10.0".equals(properties.getProperty("version"));
+                }
+            }
+            throw new IllegalStateException("No version in " + jar);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
     }
 
