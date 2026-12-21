@@ -346,6 +346,13 @@ final class InternalCore<K, V> {
     // null without distribution (DistributionMode.NONE): no subscription at all
     private final @Nullable InternalDelivery delivery;
     private final @Nullable ChangeSubscription subscription;
+    // set once the subscription is assigned, read by a loss told on another thread while it is (superviseResume): the
+    // field above is final, which tells that thread nothing while the constructor runs. The loss counts first and reads
+    // this; the constructor sets this and reads the count (losses): one of them sees the other, as both are volatile.
+    // With the plain field, both could miss (the store of it waiting in the processor's buffer past the read of the
+    // count), and a loss while subscribing was resumed by nobody, the cache degraded for good (the audit by bug class,
+    // 2026-12-14, candidate C: "a registration still subscribing left lost"; a window of nanoseconds, shown by no test)
+    private volatile boolean subscribed;
     private final InternalStatsCounter stats;
     // Caffeine's stats counter of L1, for what Caffeine counts but the core does not run through it
     private final InternalCaffeineStats caffeineStats;
@@ -491,6 +498,7 @@ final class InternalCore<K, V> {
             this.delivery = new InternalDelivery(name, storeExecutor, this::apply, this::feedGap, this::lost,
                     this::resumed);
             this.subscription = feed.subscribe(delivery);
+            subscribed = true;
             if (pending != null) {
                 // started without its store: no delivery before the connect, which the supervision's resume subscribes
                 subscriptionUp = false;
@@ -680,8 +688,11 @@ final class InternalCore<K, V> {
                         if (row != null) {
                             // no value at the row's version: L1 may be behind it (a removal in flight here, or a row
                             // hidden at its value's version by an invalidateAll here not yet applied to L1), and no
-                            // later read here may answer older
-                            dropOlder(internalKey, row.version() + 1);
+                            // later read here may answer older. A load in flight is kept, as Caffeine's getIfPresent
+                            // never removes one: dropped, the next get loaded a second time, the first one's removal
+                            // told as EXPLICIT (the audit by bug class, 2026-12-14, candidate A); what it holds once
+                            // done is still dropped where older (the reservation raised, release)
+                            dropOlder(internalKey, row.version() + 1, false);
                         }
                         continue;
                     }
@@ -1654,6 +1665,18 @@ final class InternalCore<K, V> {
         return gapsTold.get();
     }
 
+    // the store's size known here, read without starting a refresh (tests: no count from before a full invalidateAll
+    // heard of, InternalExplorationTest)
+    OptionalLong knownStoreSize() {
+        KnownSize known = storeSize.get();
+        return known != null && !sizeFailed.get() ? OptionalLong.of(known.count()) : OptionalLong.empty();
+    }
+
+    // the store guard (tests: opened by a scenario, InternalExplorationTest)
+    InternalStoreGuard guard() {
+        return guard;
+    }
+
     // the number of keys reserved: zero whenever no operation runs (tests check it, a leak would show)
     int reservedKeys() {
         return reservations.size();
@@ -2418,7 +2441,8 @@ final class InternalCore<K, V> {
      * load in flight); when it completes, the value is written to L2 unconditionally and the held future completes
      * with its version. A failed future or {@code null} is removed, as in Caffeine, where the put has replaced the
      * previous value at once: so it writes a tombstone, and the previous value is gone everywhere. Two puts whose
-     * futures complete in reverse order behave like two concurrent puts: the store's order decides.
+     * futures complete in reverse order keep the later put, as in Caffeine: a put removed or replaced here while its
+     * future is pending writes nothing once it completes. Across instances the store's order decides.
      */
     // the identical instance is the point (see below); the callback writing the value is attached for its effect,
     // and an error fails the held future too
@@ -2450,8 +2474,11 @@ final class InternalCore<K, V> {
                 onStoreExecutor(() -> {
                     reserve(internalKey);
                     try {
-                        advance(new LinkedHashMap<>(Map.of(internalKey.hash(),
-                                Write.tombstone(internalKey.hash(), clock.fresh()))), false);
+                        // only while the put still stands here (see below)
+                        if (peek(internalKey) == owned) {
+                            advance(new LinkedHashMap<>(Map.of(internalKey.hash(),
+                                    Write.tombstone(internalKey.hash(), clock.fresh()))), false);
+                        }
                     } catch (RuntimeException e) {
                         // the held future is removed anyway; the previous value may survive elsewhere, and here once
                         // the store is read again
@@ -2470,6 +2497,18 @@ final class InternalCore<K, V> {
                     reserve(internalKey);
                     int writeEpoch = epoch.get();
                     try {
+                        if (peek(internalKey) != owned) {
+                            // removed or replaced here while its future was pending (an invalidate, an invalidateAll,
+                            // a later put): in Caffeine the future completing installs nothing then, and a reader that
+                            // took the future before gets its value. Written anyway, the value came back after the
+                            // removal, here and everywhere (the audit by bug class, 2026-12-14, candidate A)
+                            if (completedWhenPut) {
+                                caffeineStats.skipLoadSuccess();
+                            }
+                            owned.complete(new InternalValue<>(value, InternalVersion.UNCONFIRMED, UNCONFIRMED)
+                                    .bind(internalKey));
+                            return;
+                        }
                         long sentAt = currentTime();
                         Write written = requireNonNull(putValues(Map.of(internalKey, value))
                                 .get(internalKey.hash()));
@@ -3348,12 +3387,17 @@ final class InternalCore<K, V> {
     // remove discards it after it completed: its waiters still get its value, and its owner holds it only if the key
     // is still there (see runLoad)
     private void dropOlder(InternalKey<K> internalKey, long version) {
+        dropOlder(internalKey, version, true);
+    }
+
+    // as above, a load in flight dropped only with inFlightToo
+    private void dropOlder(InternalKey<K> internalKey, long version, boolean inFlightToo) {
         reservations.compute(internalKey.hash(), (hash, reservation) -> {
             // the entry kept is not looked up as an access (heldAtLeast); one that is dropped is, which it outlives
             // by nothing
             if (!heldAtLeast(internalKey, version)) {
                 CompletableFuture<InternalValue<V>> current = peek(internalKey);
-                while (current != null && (!current.isDone() || isOlder(current, version))
+                while (current != null && ((inFlightToo && !current.isDone()) || isOlder(current, version))
                         && !l1.asMap().remove(internalKey, current)) {
                     current = peek(internalKey);
                 }
@@ -3421,15 +3465,19 @@ final class InternalCore<K, V> {
     // checked against the store on its next read and by a background pass; every change after the check arrives as a
     // message, unless the subscription is lost, where every read checks its copy anyway
     private void gap() {
-        stats.increment(Counter.GAP);
-        gapsTold.incrementAndGet();
+        // an Error may come here too (the heap full for a moment): the delivery tries the gap again (InternalDelivery)
+        environment.failurePoint("a gap");
         // what was heard of the control row may be gone from the store's history (a failover losing it, another
         // primary): a later invalidateAll may come at a version at or below it (a store's own sequence set back) and
         // must still apply, so the next one is taken whatever its version; at worst an echo clears once more
         controlVersion.set(Long.MIN_VALUE);
-        // the epoch first: a load recording an absence after the set was cleared then sees the new epoch
+        // the epoch before anything that may fail (an Error, the heap full for a moment): the copies are distrusted
+        // then whatever follows, each checked on its read. Before the absences too: a load recording an absence after
+        // the set was cleared then sees the new epoch
         epoch.incrementAndGet();
         clears.incrementAndGet();
+        stats.increment(Counter.GAP);
+        gapsTold.incrementAndGet();
         if (absences != null) {
             absences.invalidateAll();
         }
@@ -3484,7 +3532,7 @@ final class InternalCore<K, V> {
     // may not be delivered, so what is held is checked against the store
     private void superviseResume() {
         losses.incrementAndGet();
-        if (!closed && subscription != null && resuming.compareAndSet(false, true)) {
+        if (!closed && subscribed && resuming.compareAndSet(false, true)) {
             resumeDelayMillis = RESUME_MIN_MILLIS;
             execute(this::attemptResume);
         }
@@ -3767,11 +3815,39 @@ final class InternalCore<K, V> {
     private void revalidateAll(int revalidating, int dropBelow) {
         try {
             if (!revalidateBatches(revalidating, dropBelow) && !closed && !guard.isOpen()) {
-                visible(readWithControl(List.of()));
+                // nothing held to check: the control row alone, still telling a full invalidateAll announced (the
+                // size 0 at once, as where copies are held; it stayed at the count from before until the next
+                // refresh: the audit by bug class, 2026-12-14, candidate B)
+                check(new LinkedHashMap<>(), revalidating, dropBelow, false);
             }
         } catch (RuntimeException | Error e) {
             // e.g. the store closed meanwhile: the next read of each value checks it anyway
         }
+        if (!closed && guard.isOpen() && epoch.get() == revalidating) {
+            // stopped by the guard, tried again once it lets a probe through. Ended for good, the pass's control row
+            // was never read where it is needed most: a failover reports its gap as soon as the feed is back, often
+            // before any call has closed the guard, and may have moved the store onto a clock behind its cut-off,
+            // which an instance only writing never reads otherwise (aheadOfClock; the audit by bug class, 2026-12-14,
+            // candidate B: "a gap's pass skips the copies and the control row while the guard is open")
+            InternalMaintenance.scheduleOnce(environment, () -> onStoreExecutor(() -> revalidateOnceAnswering(
+                    revalidating, dropBelow)), Duration.ofNanos(InternalStoreGuard.SUSPENSION_NANOS));
+        }
+    }
+
+    // the pass the guard stopped, again unless a newer one started meanwhile: the control row read first as the
+    // guard's probe (refused until one is due), so that a store answering again closes the guard for the pass
+    private void revalidateOnceAnswering(int revalidating, int dropBelow) {
+        if (closed || epoch.get() != revalidating) {
+            return;
+        }
+        if (guard.isOpen()) {
+            try {
+                readRows(List.of());
+            } catch (RuntimeException e) {
+                // refused or failed: still open, tried again by revalidateAll
+            }
+        }
+        revalidateAll(revalidating, dropBelow);
     }
 
     // dropBelow until a read has told the kind (check); returns whether a batch was read (with the control row)
@@ -4368,8 +4444,10 @@ final class InternalCore<K, V> {
         CompletableFuture<? extends T> run() throws Exception;
     }
 
+    // work on the store executor, outside Caffeine's calls into the core also where the executor runs it in the caller
+    // (as onStoreExecutor): the synchronous reloader is handed over from inside Caffeine's call (asyncReload)
     <T extends @Nullable Object> CompletableFuture<T> supply(Work<T> work) {
-        return on(storeExecutor, work);
+        return on(task -> storeExecutor.execute(outsideCaffeine(task)), work);
     }
 
     // a step on the executor (INLINE: in the current thread); its exception fails the future

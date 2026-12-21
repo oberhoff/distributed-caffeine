@@ -339,11 +339,7 @@ final class InternalDelivery implements ChangeListener {
             LOGGER.log(System.Logger.Level.WARNING, name + ": The cache fell behind the change feed (more than "
                     + MAXIMUM_PENDING + " keys with changes pending); they are dropped, and what is held is checked "
                     + "against the store");
-            try {
-                onGap.run();
-            } catch (RuntimeException e) {
-                onGap.run();
-            }
+            gap();
             return true;
         }
         Object item = next();
@@ -357,9 +353,21 @@ final class InternalDelivery implements ChangeListener {
             // dropped without a trace before (found by the review of 2026-12-11)
             LOGGER.log(System.Logger.Level.WARNING, name + ": Applying changes failed; what is held is checked against "
                     + "the store", e);
-            onGap.run();
+            gap();
         }
         return true;
+    }
+
+    // a gap told to the core, tried once more where it fails (an Error too, the heap full for a moment): given up, the
+    // copies stayed trusted after changes were lost. Failing again, it ends this drain, which goes on with what is
+    // left (drain)
+    @SuppressWarnings("java:S1181") // an error must not lose the gap
+    private void gap() {
+        try {
+            onGap.run();
+        } catch (RuntimeException | Error e) {
+            onGap.run();
+        }
     }
 
     @SuppressWarnings("unchecked")
