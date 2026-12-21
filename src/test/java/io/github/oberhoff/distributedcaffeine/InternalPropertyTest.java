@@ -235,6 +235,24 @@ public class InternalPropertyTest {
     // them, draw versions at or below the lost ones, which the instances heard. What the store lost is taken as lost:
     // the source follows the store (as for reuseVersion), and the oracles ask the instances to agree with it
     private Random failovers = new Random(0);
+    // the store's clock stepping forward beyond its allowance (Fault.STORE_CLOCK_AHEAD): on one server, as an NTP step
+    // does, or with a failover onto a server ahead. A row then ends earlier on the real clock than the instances
+    // counted when they read it, which never late (VISION.md, rule 9) holds them to: checked by served. A random of its
+    // own, so that the other faults of a seed stay as they were
+    private Random aheads = new Random(0);
+    // the limit stated for a step forward on one server (README, Deployment, Clocks; after a failover onto a server
+    // ahead the copies are checked, InternalCore#capToRow, and held strictly): until when (simulated nanoTime) a copy
+    // may outlive its row's end by the steps since, the rest of the run, and by how much (the steps, in
+    // microseconds); and when the updates under an expiry from creation were last checked (takeLaterEnds): those since
+    // may end that much later too, where the window reaches into their phase
+    private long aheadUntil = Long.MIN_VALUE;
+    private long aheadByMicros;
+    // the same after a failover onto a server ahead, until its gap has reached the instances (a moment of delivery):
+    // until then they cannot know of it
+    private static final Duration FAILOVER_HEARD = Duration.ofMillis(100);
+    private long failoverAheadUntil = Long.MIN_VALUE;
+    private long failoverAheadByMicros;
+    private long laterEndsCheckedAt = Long.MIN_VALUE;
     // until when (simulated nanoTime) the store's clock may stand behind a cut-off written before a failover onto a
     // clock behind (see failover): a write confirmed until then may be stamped before it and hidden for good, and its
     // row purged as any hidden row, the miss accepted
@@ -385,7 +403,7 @@ public class InternalPropertyTest {
             Operation.POLL}, seams = {Seam.MESSAGE, Seam.FEED, Seam.STORE_CALL, Seam.STORE_STATE, Seam.CLOCK},
             faults = {Fault.DUPLICATED, Fault.REORDERED, Fault.GAP, Fault.LOSS, Fault.FAILS, Fault.OUTCOME_UNKNOWN,
             Fault.FAILOVER_LOSING_WRITES, Fault.VERSION_REUSED, Fault.SPLIT, Fault.STORE_CLOCK_BEHIND,
-            Fault.INSTANCE_CLOCK_AHEAD})
+            Fault.STORE_CLOCK_AHEAD, Fault.INSTANCE_CLOCK_AHEAD})
     void deterministically_the_store_stays_fresh_and_every_instance_converges_on_it(String profile, long seed)
             throws Exception {
         assertThat(runDeterministically(seed, StoreProfile.of(profile))).as("phases checked").isEqualTo(PHASES);
@@ -486,6 +504,12 @@ public class InternalPropertyTest {
         // randoms of their own, so that the other choices of a seed stay as they were
         splits = new Random(~seed * 17);
         failovers = new Random(~seed * 23);
+        aheads = new Random(~seed * 29);
+        aheadUntil = Long.MIN_VALUE;
+        aheadByMicros = 0;
+        failoverAheadUntil = Long.MIN_VALUE;
+        failoverAheadByMicros = 0;
+        laterEndsCheckedAt = Long.MIN_VALUE;
         behindUntil = Long.MIN_VALUE;
         confirmedWhileBehind.clear();
         Random skew = new Random(~seed);
@@ -1021,7 +1045,10 @@ public class InternalPropertyTest {
             }
         }
         Long past = database.pastOwnEndMicros("cache", core.hashOf(k), core.serialized(answer));
-        if (past != null && past > LATE_TOLERANCE_MICROS) {
+        // within the bound stated for the store's clock stepping forward, until a heartbeat's check tells it
+        boolean withinStep = past != null && past <= aheadAllowedMicros(aheadUntil, failoverAheadUntil,
+                simulation == null ? Long.MIN_VALUE : simulation.nanoTime()) + LATE_TOLERANCE_MICROS;
+        if (past != null && past > LATE_TOLERANCE_MICROS && !withinStep) {
             // the copy served as this instance counts it, so that a failure shows why it outlived its row
             long now = requireNonNull(simulation).nanoTime();
             lateAnswers.add("never late: an instance answers " + answer + " for " + k + ", " + past
@@ -1210,6 +1237,9 @@ public class InternalPropertyTest {
                 if (backend instanceof InMemoryBackend inMemory && failovers.nextDouble() < 0.2) {
                     failover(inMemory, failovers);
                 }
+                if (backend instanceof InMemoryBackend inMemory && aheads.nextDouble() < 0.1) {
+                    stepAhead(inMemory, "on one server", false);
+                }
             }
             simulated.advance(Duration.ofMillis(order.nextInt(5)));
         }
@@ -1290,7 +1320,10 @@ public class InternalPropertyTest {
         // for "never late"
         InMemoryDatabase judged = servingDatabase;
         if ("creating".equals(deciding) && judged != null) {
-            violations.addAll(judged.takeLaterEnds("cache", LATE_TOLERANCE_MICROS).stream()
+            long tolerance = LATE_TOLERANCE_MICROS + aheadAllowedMicros(aheadUntil, failoverAheadUntil,
+                    laterEndsCheckedAt);
+            laterEndsCheckedAt = simulation != null ? simulation.nanoTime() : Long.MIN_VALUE;
+            violations.addAll(judged.takeLaterEnds("cache", tolerance).stream()
                     .map(found -> "a lifetime from creation extended for " + keysByHash.getOrDefault(
                             found.substring(0, found.indexOf(':')), "?") + " " + found).toList());
         }
@@ -1412,6 +1445,8 @@ public class InternalPropertyTest {
         if (!behind.isZero()) {
             backend.database.stepClockBack(behind);
             behindUntil = requireNonNull(simulation).nanoTime() + behind.plus(profile.clockAllowance()).toNanos();
+        } else if (aheads.nextDouble() < 0.3) {
+            stepAhead(backend, "onto a server ahead", true);
         }
         // a lost key no longer has a confirmed write the store must keep, and a value the store keeps is the source's
         // again (it may still be hidden by an invalidateAll kept, or expired)
@@ -1424,6 +1459,30 @@ public class InternalPropertyTest {
                 }
             }
         });
+    }
+
+    // how far past its end a copy may be served at that time (or an update end later, for the phase from then): the
+    // steps on one server, and those of a failover until its gap reached the instances
+    private long aheadAllowedMicros(long untilOneServer, long untilFailover, long at) {
+        return (at <= untilOneServer ? aheadByMicros : 0) + (at <= untilFailover ? failoverAheadByMicros : 0);
+    }
+
+    // the store's clock stepped forward beyond its allowance, by up to 200 ms more (Fault.STORE_CLOCK_AHEAD), with a
+    // failover (its gap tells it) or without (the limit); no effect on a store whose clock only counts
+    // (StoreProfile.Clock.MONOTONIC)
+    private void stepAhead(InMemoryBackend backend, String how, boolean failover) {
+        StoreProfile profile = backend.database.profile();
+        Duration ahead = profile.clockAllowance().plus(Duration.ofMillis(1L + aheads.nextInt(200)));
+        trace("FAULT clock steps ahead by " + ahead.toMillis() + " ms, " + how);
+        backend.database.stepClockForward(ahead);
+        long now = requireNonNull(simulation).nanoTime();
+        if (failover) {
+            failoverAheadByMicros = (now <= failoverAheadUntil ? failoverAheadByMicros : 0) + ahead.toNanos() / 1_000;
+            failoverAheadUntil = now + FAILOVER_HEARD.toNanos();
+        } else {
+            aheadByMicros += ahead.toNanos() / 1_000;
+            aheadUntil = Long.MAX_VALUE;
+        }
     }
 
     // an instance's environment with its wall clock off the simulated one: versions are proposed from it, while the

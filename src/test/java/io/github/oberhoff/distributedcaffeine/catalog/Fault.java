@@ -101,6 +101,11 @@ public enum Fault {
      */
     STORE_CLOCK_BEHIND,
     /**
+     * The store's clock stepping forward beyond its allowance (an NTP step, or a failover onto a server ahead): a row
+     * ending earlier on the real clock than its instances counted, a miss, never a copy served past its row's end.
+     */
+    STORE_CLOCK_AHEAD,
+    /**
      * An instance's clock ahead of the store's or of the others' (up to a day, beyond the store's lead).
      */
     INSTANCE_CLOCK_AHEAD;
@@ -120,7 +125,7 @@ public enum Fault {
             case LOST, DUPLICATED, REORDERED, BEFORE_VISIBLE -> Set.of(Seam.MESSAGE);
             case GAP, LOSS, HISTORY_LOST -> Set.of(Seam.FEED);
             case ROW_LOST, VERSION_REUSED, FAILOVER_LOSING_WRITES, SPLIT -> Set.of(Seam.STORE_STATE);
-            case STORE_CLOCK_BEHIND, INSTANCE_CLOCK_AHEAD -> Set.of(Seam.CLOCK);
+            case STORE_CLOCK_BEHIND, STORE_CLOCK_AHEAD, INSTANCE_CLOCK_AHEAD -> Set.of(Seam.CLOCK);
         };
     }
 
@@ -139,7 +144,7 @@ public enum Fault {
             case OUTCOME_UNKNOWN, VERSION_REUSED -> Set.of(Guarantee.ATOMIC_DECISION);
             case GAP -> Set.of(Guarantee.READ_YOUR_WRITES, Guarantee.MONOTONIC_READS);
             case ROW_LOST -> Set.of(Guarantee.CONVERGENCE, Guarantee.PRESENCE);
-            case FAILOVER_LOSING_WRITES, STORE_CLOCK_BEHIND -> Set.of(Guarantee.PRESENCE);
+            case FAILOVER_LOSING_WRITES, STORE_CLOCK_BEHIND, STORE_CLOCK_AHEAD -> Set.of(Guarantee.PRESENCE);
             case SPLIT -> EnumSet.of(Guarantee.READ_YOUR_WRITES, Guarantee.MONOTONIC_READS,
                     Guarantee.ATOMIC_DECISION, Guarantee.CONVERGENCE, Guarantee.PRESENCE);
             case NONE, FAILS, SLOWER_THAN_WINDOW, ERROR, REFUSED, LOST, DUPLICATED, REORDERED, BEFORE_VISIBLE, LOSS,

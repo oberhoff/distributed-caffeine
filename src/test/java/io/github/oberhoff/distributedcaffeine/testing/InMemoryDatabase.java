@@ -78,7 +78,8 @@ public final class InMemoryDatabase {
     // the last write time handed out by a monotonic clock (StoreProfile.Clock.MONOTONIC): write times increase
     // strictly, also within a microsecond, so that the ages of one read order the writes as they happened
     private long lastWriteTime;
-    // how far a wall clock was stepped back (stepClockBack), in microseconds
+    // how far a wall clock was stepped back (stepClockBack), in microseconds; negative where it was stepped forward
+    // further (stepClockForward)
     private long stepBackMicros;
     // the stores polled by the core (StoreProfile.Changes.SCAN), with the number of scans each had begun at the last
     // commit: idle once each began two more, the second after everything committed before it
@@ -206,6 +207,17 @@ public final class InMemoryDatabase {
      */
     public synchronized void stepClockBack(Duration amount) {
         stepBackMicros += amount.toNanos() / 1_000;
+    }
+
+    /**
+     * Steps the store's wall clock forward, as NTP may, or a failover onto a server whose clock is ahead: rows end
+     * earlier on the real clock than when they were read. No effect on a monotonic clock
+     * ({@link StoreProfile.Clock#MONOTONIC}).
+     *
+     * @param amount how far
+     */
+    public synchronized void stepClockForward(Duration amount) {
+        stepBackMicros -= amount.toNanos() / 1_000;
     }
 
     /**
