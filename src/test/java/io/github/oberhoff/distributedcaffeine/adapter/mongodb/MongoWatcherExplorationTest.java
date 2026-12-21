@@ -46,6 +46,7 @@ import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -576,9 +577,11 @@ class MongoWatcherExplorationTest {
             loops.add(round);
         }
 
-        // the watching loop's rounds run until the join is done, as its thread would meanwhile
+        // the watching loop's rounds run until the join is done, as its thread would meanwhile; its failure as the
+        // driver's wait reports it (MongoDriverStreams#await)
         @Override
-        public void await(CompletableFuture<?> joined, long seconds) throws TimeoutException {
+        public void await(CompletableFuture<?> joined, long seconds) throws TimeoutException, ExecutionException,
+                InterruptedException {
             for (int rounds = 0; rounds < MOST_AWAIT_ROUNDS && !joined.isDone(); rounds++) {
                 if (loops.isEmpty()) {
                     break;
@@ -588,7 +591,7 @@ class MongoWatcherExplorationTest {
             if (!joined.isDone()) {
                 throw new TimeoutException("not joined within " + MOST_AWAIT_ROUNDS + " rounds");
             }
-            joined.join();
+            joined.get();
         }
 
         final class FakeCursor implements Cursor {
