@@ -87,6 +87,8 @@ final class PostgresListener {
     private static final int PROBE_ATTEMPTS = 3;
     // by listener data source (a test's stand-in for one too)
     private static final IdentityHashMap<Object, Session> SESSIONS = new IdentityHashMap<>();
+    // the lock order's assertion, failing (see register)
+    private static final String NESTED_LOCK = "a session's lock taken under the lock of all sessions";
     // what the sessions of listener data sources do, for a test's trace (observe); empty outside tests, replaced whole
     // on a change (never changed once set) so that a notification looks it up without a lock
     private static final AtomicReference<IdentityHashMap<Object, Consumer<String>>> OBSERVERS =
@@ -329,6 +331,11 @@ final class PostgresListener {
         // null where the session was closed (its last registration gone): the caller takes a new one
         synchronized @Nullable Registration register(String channel, String name, ChangeListener listener,
                                                      Notifier notifier) {
+            // the lock order, checked wherever a session's lock is taken for its caches and before every connect:
+            // never a session's lock under the lock of all sessions, whose holders would wait out a connect on a
+            // server not answering (unregister). An assertion, so that the explorers find a nesting coming back
+            // (PostgresListenerExplorationTest)
+            assert !Thread.holdsLock(SESSIONS) : NESTED_LOCK;
             if (closed) {
                 return null;
             }
@@ -490,6 +497,7 @@ final class PostgresListener {
         // committing meanwhile, through the given notifier, the cache's own. Fails with a StoreException
         @GuardedBy("this")
         private void connect(Notifier notifier) {
+            assert !Thread.holdsLock(SESSIONS) : NESTED_LOCK;
             List<String> listened = new ArrayList<>();
             listened.add(probeChannel);
             listened.addAll(channels.keySet());
@@ -652,6 +660,7 @@ final class PostgresListener {
         void unregister(Registration registration) {
             boolean ended;
             synchronized (this) {
+                assert !Thread.holdsLock(SESSIONS) : NESTED_LOCK;
                 List<Registration> registrations = channels.get(registration.channel);
                 if (registrations != null) {
                     registrations.remove(registration);
