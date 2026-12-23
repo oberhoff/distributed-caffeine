@@ -15,6 +15,7 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.InternalCore.Unchanged;
 import org.jspecify.annotations.Nullable;
 
 import java.util.AbstractCollection;
@@ -148,16 +149,14 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
     public @Nullable CompletableFuture<V> computeIfPresent(K key, BiFunction<? super K, ? super CompletableFuture<V>,
             ? extends @Nullable CompletableFuture<V>> remappingFunction) {
         requireNonNull(remappingFunction, REMAPPING_FUNCTION_CANNOT_BE_NULL);
-        return completed(synchronous.computeIfPresent(key, (k, value) ->
-                joinOrNull(remappingFunction.apply(k, CompletableFuture.completedFuture(value)))));
+        return computeAsCaffeine(key, (k, current) -> current == null ? null : remappingFunction.apply(k, current));
     }
 
     @Override
     public @Nullable CompletableFuture<V> compute(K key, BiFunction<? super K, ? super @Nullable CompletableFuture<V>,
             ? extends @Nullable CompletableFuture<V>> remappingFunction) {
         requireNonNull(remappingFunction, REMAPPING_FUNCTION_CANNOT_BE_NULL);
-        return completed(synchronous.compute(key, (k, value) ->
-                joinOrNull(remappingFunction.apply(k, completed(value)))));
+        return computeAsCaffeine(key, remappingFunction);
     }
 
     @Override
@@ -166,9 +165,35 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
                                                         ? extends @Nullable CompletableFuture<V>> remappingFunction) {
         requireNonNull(valueFuture, VALUE_FUTURE_CANNOT_BE_NULL);
         requireNonNull(remappingFunction, REMAPPING_FUNCTION_CANNOT_BE_NULL);
-        return completed(synchronous.merge(key, InternalCore.join(valueFuture), (current, value) ->
-                joinOrNull(remappingFunction.apply(CompletableFuture.completedFuture(current),
-                        CompletableFuture.completedFuture(value)))));
+        return computeAsCaffeine(key, (k, current) -> current == null ? valueFuture
+                : remappingFunction.apply(current, valueFuture));
+    }
+
+    // compute, computeIfPresent and merge of Caffeine's asynchronous map are one compute (AsyncAsMapView), counted in
+    // its stats as it counts them: not the remapping function's run, as the synchronous map counts it
+    // (InternalCore#countedAsLoad), but the future it returns, once complete: a load succeeded with a value, failed
+    // without one. Nothing is counted where it returns null (a removal), throws, or hands back the future it was given
+    // (found by the mutation sweep's parity operations, 2026-12-22: through the synchronous map, a removal counted as
+    // a failed load and a merge onto an absent key as none)
+    private @Nullable CompletableFuture<V> computeAsCaffeine(K key, BiFunction<? super K,
+            ? super @Nullable CompletableFuture<V>, ? extends @Nullable CompletableFuture<V>> remappingFunction) {
+        return completed(computedAsCaffeine(key, remappingFunction));
+    }
+
+    // the value computeAsCaffeine settles on, without the future of it (replaceAll returns none). The future given is
+    // compared by identity: handed back, the remapping changed nothing
+    @SuppressWarnings("ReferenceEquality")
+    private @Nullable V computedAsCaffeine(K key, BiFunction<? super K,
+            ? super @Nullable CompletableFuture<V>, ? extends @Nullable CompletableFuture<V>> remappingFunction) {
+        return core.update(key, (k, current) -> {
+            CompletableFuture<V> given = completed(current);
+            CompletableFuture<V> computed = remappingFunction.apply(k, given);
+            if (computed == null || computed == given) {
+                return computed == null ? null : current;
+            }
+            return core.<K, @Nullable V>countedAsLoad((ignored, unused) -> InternalCore.join(computed))
+                    .apply(k, current);
+        }, Unchanged.WRITE.always()).newValue();
     }
 
     // the values held, as by the synchronous view; a load in flight is left alone, as it is written when it ends. The
@@ -177,8 +202,12 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
     public void replaceAll(BiFunction<? super K, ? super CompletableFuture<V>,
             ? extends CompletableFuture<V>> function) {
         requireNonNull(function, "function cannot be null");
-        synchronous.replaceAll((key, value) ->
-                InternalCore.join(requireNonNull(function.apply(key, CompletableFuture.completedFuture(value)))));
+        // each key as computeIfPresent, as Caffeine's asynchronous map replaces them, so counted as it counts them
+        // (computeAsCaffeine; found by the parity operations, 2026-12-22: through the synchronous map, nothing)
+        for (K key : synchronous.keySet()) {
+            computedAsCaffeine(key, (k, current) -> current == null ? null
+                    : requireNonNull(function.apply(k, current)));
+        }
     }
 
     @Override
@@ -193,10 +222,6 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
 
     private static <V> @Nullable CompletableFuture<V> completed(@Nullable V value) {
         return value == null ? null : CompletableFuture.completedFuture(value);
-    }
-
-    private static <V> @Nullable V joinOrNull(@Nullable CompletableFuture<V> future) {
-        return future == null ? null : InternalCore.join(future);
     }
 
     private static <V> CompletableFuture<V> unwrap(CompletableFuture<InternalValue<V>> future) {
@@ -264,7 +289,8 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
         return valuesView;
     }
 
-    // iterates what this instance holds; remove() invalidates the last key globally
+    // iterates what this instance holds; remove() invalidates the last key globally. Refused once the cache is closed,
+    // also where taken before (close's contract), as the store's entries are
     private abstract class LocalIterator<T> implements Iterator<T> {
 
         private final Iterator<Map.Entry<InternalKey<K>, CompletableFuture<InternalValue<V>>>> iterator;
@@ -277,11 +303,13 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
 
         @Override
         public boolean hasNext() {
+            core.checkOpen();
             return iterator.hasNext();
         }
 
         @Override
         public T next() {
+            core.checkOpen();
             Map.Entry<InternalKey<K>, CompletableFuture<InternalValue<V>>> next = iterator.next();
             last = next.getKey().key();
             return map(next.getKey().key(), unwrap(next.getValue()));

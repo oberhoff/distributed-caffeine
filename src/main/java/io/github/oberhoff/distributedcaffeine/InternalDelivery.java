@@ -74,6 +74,8 @@ final class InternalDelivery implements ChangeListener {
     private int pending;
     private final AtomicBoolean draining = new AtomicBoolean();
     private final String name;
+    // the bound past which pending messages are compacted, then dropped: MAXIMUM_PENDING but in a simulation
+    private final int maximumPending;
     // whether pending messages were dropped for a gap since the last drain looked
     private final AtomicBoolean overflowed = new AtomicBoolean();
     private volatile boolean closed;
@@ -81,7 +83,13 @@ final class InternalDelivery implements ChangeListener {
     // name: the cache's, for its log messages (Adapter#toString)
     InternalDelivery(String name, Executor executor, Consumer<List<Change>> onMessages, Runnable onGap,
                      Runnable onLost, Runnable onResumed) {
+        this(name, executor, onMessages, onGap, onLost, onResumed, MAXIMUM_PENDING);
+    }
+
+    InternalDelivery(String name, Executor executor, Consumer<List<Change>> onMessages, Runnable onGap,
+                     Runnable onLost, Runnable onResumed, int maximumPending) {
         this.name = name;
+        this.maximumPending = maximumPending;
         this.executor = executor;
         this.onMessages = onMessages;
         this.onGap = onGap;
@@ -98,10 +106,10 @@ final class InternalDelivery implements ChangeListener {
         try {
             queue.add(List.copyOf(messages));
             pending += messages.size();
-            if (pending > MAXIMUM_PENDING) {
+            if (pending > maximumPending) {
                 compact();
             }
-            if (pending > MAXIMUM_PENDING) {
+            if (pending > maximumPending) {
                 dropMessages();
                 overflowed.set(true);
             }
@@ -337,7 +345,7 @@ final class InternalDelivery implements ChangeListener {
     private boolean drainOne() {
         if (overflowed.getAndSet(false)) {
             LOGGER.log(System.Logger.Level.WARNING, name + ": The cache fell behind the change feed (more than "
-                    + MAXIMUM_PENDING + " keys with changes pending); they are dropped, and what is held is checked "
+                    + maximumPending + " keys with changes pending); they are dropped, and what is held is checked "
                     + "against the store");
             gap();
             return true;

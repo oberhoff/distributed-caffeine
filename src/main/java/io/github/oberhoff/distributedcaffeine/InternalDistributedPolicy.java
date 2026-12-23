@@ -45,11 +45,13 @@ final class InternalDistributedPolicy<K, V> implements DistributedPolicy<K, V> {
 
     @Override
     public DistributionMode distributionMode() {
+        core.checkOpen();
         return core.distributionMode();
     }
 
     @Override
     public Optional<Duration> negativeCaching() {
+        core.checkOpen();
         return Optional.ofNullable(core.negativeCaching());
     }
 
@@ -131,15 +133,20 @@ final class InternalDistributedPolicy<K, V> implements DistributedPolicy<K, V> {
         }
     }
 
+    // the settings' views refuse after close as every other method but synchronizationState() (found by
+    // InternalCloseContractTest, 2026-12-22: a view taken before the close answered, and its setters changed the
+    // closed cache's settings)
     private final class FixedExpiryView implements FixedExpiry {
 
         @Override
         public Duration getExpiresAfter() {
+            core.checkOpen();
             return core.maximumAge();
         }
 
         @Override
         public void setExpiresAfter(Duration duration) {
+            core.checkOpen();
             core.maximumAge(duration);
         }
     }
@@ -148,11 +155,13 @@ final class InternalDistributedPolicy<K, V> implements DistributedPolicy<K, V> {
 
         @Override
         public long getMaximumSize() {
+            core.checkOpen();
             return core.maximumSize();
         }
 
         @Override
         public void setMaximumSize(long maximumSize) {
+            core.checkOpen();
             core.maximumSize(maximumSize);
         }
     }

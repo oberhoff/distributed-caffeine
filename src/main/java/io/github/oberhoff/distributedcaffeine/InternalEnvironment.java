@@ -63,6 +63,13 @@ interface InternalEnvironment {
         // the real JVM: an Error comes by itself, if ever
     }
 
+    // the bound of a cache's pending messages (InternalDelivery#MAXIMUM_PENDING): lowered by a simulation, so that the
+    // compaction and the dropping of a cache fallen behind are judged under interleaving, which no run reaches at the
+    // real bound
+    default int maximumPendingMessages() {
+        return InternalDelivery.MAXIMUM_PENDING;
+    }
+
     // the JVM's own: one daemon thread schedules for every cache, each task handed on to a cache's executor
     @SuppressWarnings("java:S9398") // the one real implementation, reached only through REAL
     final class Real implements InternalEnvironment {

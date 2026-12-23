@@ -496,7 +496,7 @@ final class InternalCore<K, V> {
             this.heartbeat = new InternalHeartbeat(clock, this::beat, () -> !isPolled(), this::silenced,
                     this::stillSilent, this::gap);
             this.delivery = new InternalDelivery(name, storeExecutor, this::apply, this::feedGap, this::lost,
-                    this::resumed);
+                    this::resumed, environment.maximumPendingMessages());
             this.subscription = feed.subscribe(delivery);
             subscribed = true;
             if (pending != null) {
@@ -1415,7 +1415,12 @@ final class InternalCore<K, V> {
                 }
                 if (newValue == current.value() && !alwaysWrite) {
                     // nothing to write, but L1 may be behind what the read found (a write in flight here): brought up
-                    // to it, so that no later read here answers older
+                    // to it, so that no later read here answers older. The copy decided on first goes where the read
+                    // found its row missing or below it: it outlived its row (a copy from a clock ahead, its row
+                    // lost), and a removal deciding again on the row missing writes nothing that would replace it,
+                    // so that it was answered after this instance's own compute to nothing (found 2026-12-23 by the
+                    // mutation sweep's triage, InternalCoreTest#an_own_write_below_a_copy_from_a_clock_ahead…)
+                    dropOutlived(internalKey, before, current.version());
                     catchUp(internalKey, current);
                     touch(internalKey, current, unchanged);
                     return new Update<>(current.value(), newValue);
