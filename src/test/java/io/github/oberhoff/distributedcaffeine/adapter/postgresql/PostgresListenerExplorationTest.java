@@ -23,6 +23,9 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -83,15 +86,25 @@ class PostgresListenerExplorationTest {
 
     @Test
     void every_change_reaches_every_subscription_or_a_marker_follows_it() {
-        for (long seed = 0; seed < SEEDS; seed++) {
-            Run run = new Run(seed);
-            try {
-                run.explore();
-                run.rest();
-                run.closeAll();
-            } catch (AssertionError | RuntimeException e) {
-                throw new AssertionError("seed " + seed + ", the last steps:\n" + String.join("\n", run.trace), e);
+        // The core logs what it meets in every run, such as a gap, a store not answering or an error with its stack.
+        // Over tens of thousands of seeds that took the test's time and filled the build's log, so it is dropped
+        // meanwhile: the tests' logging writes to the System.err of the moment. A failure still names its seed and
+        // its last steps.
+        PrintStream original = System.err;
+        System.setErr(new PrintStream(OutputStream.nullOutputStream(), false, StandardCharsets.UTF_8));
+        try {
+            for (long seed = 0; seed < SEEDS; seed++) {
+                Run run = new Run(seed);
+                try {
+                    run.explore();
+                    run.rest();
+                    run.closeAll();
+                } catch (AssertionError | RuntimeException e) {
+                    throw new AssertionError("seed " + seed + ", the last steps:\n" + String.join("\n", run.trace), e);
+                }
             }
+        } finally {
+            System.setErr(original);
         }
     }
 

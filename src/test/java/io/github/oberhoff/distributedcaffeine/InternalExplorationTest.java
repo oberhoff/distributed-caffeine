@@ -742,15 +742,9 @@ class InternalExplorationTest {
     void an_invalidation_of_a_value_written_elsewhere_meeting_two_errors_in_processing_its_message() {
         Errors errors = new Errors();
         errors.twice();
-        PrintStream original = System.err;
-        System.setErr(new PrintStream(OutputStream.nullOutputStream(), false, StandardCharsets.UTF_8));
-        try {
-            explore(List.of(Step.put(0, "v1"), Step.read(1), Step.invalidate(0), Step.read(1)),
-                    List.of(Injected.ERROR_IN_MESSAGE), Boolean.getBoolean("modelchecking") ? new ExhaustiveChoices()
-                            : ExhaustiveChoices.deviatingAtMost(4), errors);
-        } finally {
-            System.setErr(original);
-        }
+        explore(List.of(Step.put(0, "v1"), Step.read(1), Step.invalidate(0), Step.read(1)),
+                List.of(Injected.ERROR_IN_MESSAGE), Boolean.getBoolean("modelchecking") ? new ExhaustiveChoices()
+                        : ExhaustiveChoices.deviatingAtMost(4), errors);
         assertThat(errors.hit()).as("the gap hit").anyMatch(hit -> hit.startsWith("a gap from"));
     }
 
@@ -953,18 +947,13 @@ class InternalExplorationTest {
         explore(List.of(Step.put(0, "v1"), Step.read(1), Step.invalidateAll(), Step.put(1, "v2")));
     }
 
-    // the core logs every error it meets, with its stack, which in hundreds of thousands of runs would take the test's
-    // time: what is logged meanwhile is dropped (the tests' logging writes to the System.err of the moment, LogCapture)
-    // The calls hit are checked against the callers given (the API's methods, or the background work), which the
+    // the calls hit are checked against the callers given (the API's methods, or the background work), which the
     // scenario's @Covers claims: a coverage claimed but not reached fails
     private static void exploreErrors(List<Step> steps, Injected fault, ExhaustiveChoices choices, String... callers) {
         Errors errors = new Errors();
-        PrintStream original = System.err;
-        System.setErr(new PrintStream(OutputStream.nullOutputStream(), false, StandardCharsets.UTF_8));
         try {
             explore(steps, List.of(fault), choices, errors);
         } finally {
-            System.setErr(original);
             System.out.println("the errors hit: " + errors.hit());
         }
         for (String caller : callers) {
@@ -990,14 +979,25 @@ class InternalExplorationTest {
         List<String> violations = new ArrayList<>();
         long started = System.nanoTime();
         long depth = 0;
-        do {
-            assertThat(choices.runs()).as("explored to its end within " + MOST_RUNS + " runs").isLessThan(MOST_RUNS);
-            List<String> found = new Run(choices, faults, errors).go(steps);
-            depth = Math.max(depth, choices.toString().isEmpty() ? 0 : choices.toString().split(" ", -1).length);
-            if (!found.isEmpty()) {
-                violations.add(found + " (replay: " + choices + ")");
-            }
-        } while (choices.nextRun() && violations.size() < 3);
+        // the core logs what it meets (an error with its stack, a gap, a store not answering), which in tens of
+        // thousands of runs would take the test's time and fill the build's log (300 MB on GitHub, 2026-12-23, from the
+        // fault scenarios that kept it): what is logged meanwhile is dropped (the tests' logging writes to the
+        // System.err of the moment, LogCapture). A violation names the choices that replay it
+        PrintStream original = System.err;
+        System.setErr(new PrintStream(OutputStream.nullOutputStream(), false, StandardCharsets.UTF_8));
+        try {
+            do {
+                assertThat(choices.runs()).as("explored to its end within " + MOST_RUNS + " runs")
+                        .isLessThan(MOST_RUNS);
+                List<String> found = new Run(choices, faults, errors).go(steps);
+                depth = Math.max(depth, choices.toString().isEmpty() ? 0 : choices.toString().split(" ", -1).length);
+                if (!found.isEmpty()) {
+                    violations.add(found + " (replay: " + choices + ")");
+                }
+            } while (choices.nextRun() && violations.size() < 3);
+        } finally {
+            System.setErr(original);
+        }
         System.out.printf("%s, faults %s: %,d runs, at most %d choices deep, %d ms%n",
                 steps.stream().map(step -> step.instance() + " " + step.name()).toList(), faults, choices.runs(), depth,
                 (System.nanoTime() - started) / 1_000_000);
