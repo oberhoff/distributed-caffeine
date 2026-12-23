@@ -1847,6 +1847,8 @@ final class InternalCore<K, V> {
             epoch.incrementAndGet();
             l1.synchronous().invalidateAll();
             clearing.unlockExclusive();
+            // a seam for the tests: a write here, right after the clear, is the one the distrust below exists for
+            environment.failurePoint("the clear of an invalidateAll");
             // the writes right after it: a write committed after the control row but within the store clock's
             // allowance of it can carry the same write time (a clock counting in milliseconds) or an earlier one (a
             // clock stepping back), and the store hides it like a row written before the control row, while the
