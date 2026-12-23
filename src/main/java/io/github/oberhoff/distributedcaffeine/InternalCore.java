@@ -3217,7 +3217,8 @@ final class InternalCore<K, V> {
                         requireNonNull(versions.get(hash)), writeEpoch, requireNonNull(byHash.get(hash)), sentAt));
             }
         });
-        return conflicting;
+        // unmodifiable, as the early answers (List.of)
+        return List.copyOf(conflicting);
     }
 
     // messages (ordering rules 2 and 4): applied only to held values older than the announced version; a message
