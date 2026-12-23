@@ -46,6 +46,7 @@ import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -62,15 +63,17 @@ import static org.assertj.core.api.Assertions.assertThat;
  * covered yet waits by running them. Faults: the cursors broken (a network failure, a failover) or silent (a network
  * that stopped carrying, which only the core's heartbeat notices, or the read's timeout as it ends), the store down for a while (opens and reads
  * failing, no majority time), the oplog truncated behind a cursor (error 286 on its next read and on a resume from a
- * token behind it), and a collection dropped. Meanwhile writes as inserts and as updates of two
+ * token behind it), a collection dropped, and a listener failing: an {@code Error} out of its next loss (the heap full
+ * for a moment), an exception out of its next change. Meanwhile writes as inserts and as updates of two
  * collections and two discriminators each, subscriptions opened and closed (a collection joining and leaving reopens
  * the stream from its token), and the core's part: a resume after a loss, and a resume of a subscription that seems
- * silent.
+ * silent. The fake's watching loop ends for good on whatever a round throws, as the driver's does.
  * <p>
  * Checked by the contract of the change feed (ChangeListener, ChangeSubscription): per key no version older than one
  * delivered since the subscription's last marker (a gap, a loss, a resume), nothing delivered that was never written to
  * its collection and discriminator or after closing, the store's cluster time at the event's before its message is
- * handed on; at rest every event after the subscription delivered or followed by a marker, a subscription seeming
+ * handed on, no loss told twice without a stream opened in between (the watching thread retrying the open of a
+ * lost stream by itself, telling every cache each time); at rest every event after the subscription delivered or followed by a marker, a subscription seeming
  * silent (a write not delivered, nothing told) only where a cursor went silent, and, after one resume of each
  * subscription lost (or whose resume failed) and then one of each that seems silent, a write delivered to every
  * subscription, as a resume returns once every later write is delivered; once every subscription is closed, no
@@ -252,7 +255,7 @@ class MongoWatcherExplorationTest {
 
         void fault() {
             faults++;
-            switch (random.nextInt(5)) {
+            switch (random.nextInt(7)) {
                 case 0 -> {
                     step("the cursors broken");
                     fake.breakCursors();
@@ -265,6 +268,20 @@ class MongoWatcherExplorationTest {
                 case 1 -> {
                     fake.down = !fake.down;
                     step(fake.down ? "the store down" : "the store back");
+                }
+                case 5, 6 -> {
+                    List<Subscriber> open = open();
+                    if (open.isEmpty()) {
+                        step("no listener to fail");
+                    } else if (random.nextBoolean()) {
+                        Subscriber subscriber = pick(open);
+                        subscriber.errorsOnLost++;
+                        step("the listener of " + subscriber.index + " to throw an Error on its next loss");
+                    } else {
+                        Subscriber subscriber = pick(open);
+                        subscriber.failuresOnChanges++;
+                        step("the listener of " + subscriber.index + " to fail on its next change");
+                    }
                 }
                 case 2 -> {
                     fake.truncate();
@@ -297,8 +314,10 @@ class MongoWatcherExplorationTest {
             open().forEach(subscriber -> beats.put(subscriber, write(subscriber.collection, subscriber.discriminator,
                     "beat")));
             drain();
+            // missing the write, and told nothing since (a listener failing on it is told of a gap)
             List<Subscriber> silent = open().stream().filter(subscriber -> !subscriber.lost
-                    && !subscriber.delivered.contains(beats.get(subscriber).serial())).toList();
+                    && !subscriber.delivered.contains(beats.get(subscriber).serial())
+                    && !subscriber.markedAfter(writtenAt.get(beats.get(subscriber).serial()))).toList();
             assertThat(silent.isEmpty() || fake.silenced).as("subscriptions %s missing a write, told nothing, with no "
                     + "cursor silent", silent.stream().map(subscriber -> subscriber.index).toList()).isTrue();
             open().stream().filter(subscriber -> subscriber.lost || silent.contains(subscriber)).toList()
@@ -377,6 +396,11 @@ class MongoWatcherExplorationTest {
         final List<Long> markers = new ArrayList<>();
         // per key the newest version delivered since the last marker
         final Map<String, Long> newest = new HashMap<>();
+        // the failures its listener has yet to throw: an Error on a loss, an exception on a change
+        int errorsOnLost;
+        int failuresOnChanges;
+        // the streams the fake had opened when it was last told of a loss, -1 before
+        long opensAtLoss = -1;
 
         Subscriber(Run run, int index, String collection, String discriminator) {
             this.run = run;
@@ -414,6 +438,12 @@ class MongoWatcherExplorationTest {
 
         @Override
         public void onChanges(List<Change> changes) {
+            if (failuresOnChanges > 0) {
+                // failing before it takes them: the changes missed, which a gap must follow
+                failuresOnChanges--;
+                run.step("  failed on " + changes.stream().map(Change::version).toList() + " at " + index);
+                throw new IllegalStateException("simulated: a listener failing");
+            }
             try {
                 changed(changes);
             } catch (AssertionError e) {
@@ -459,8 +489,17 @@ class MongoWatcherExplorationTest {
                 run.broken = new AssertionError("subscription " + index + " told of a loss after closing");
             }
             run.step("  lost to " + index);
+            if (opensAtLoss == run.fake.opens && run.broken == null) {
+                run.broken = new AssertionError("subscription " + index + " told of a loss again, no stream opened "
+                        + "since");
+            }
+            opensAtLoss = run.fake.opens;
             lost = true;
             marker(++run.tick);
+            if (errorsOnLost > 0) {
+                errorsOnLost--;
+                throw new OutOfMemoryError("simulated: a listener's Error");
+            }
         }
     }
 
@@ -472,6 +511,8 @@ class MongoWatcherExplorationTest {
         final List<Event> oplog = new ArrayList<>();
         final List<FakeCursor> cursors = new ArrayList<>();
         final List<Supplier<Round>> loops = new ArrayList<>();
+        // the streams opened
+        long opens;
         int seconds = 1;
         // the first place still in the oplog
         long historyStart = 1;
@@ -509,8 +550,18 @@ class MongoWatcherExplorationTest {
         // runs one round of a watching loop, the last one gone once it stops
         void round() {
             Supplier<Round> loop = loops.get(run.random.nextInt(loops.size()));
-            if (loop.get() == Round.STOP) {
+            try {
+                if (loop.get() == Round.STOP) {
+                    loops.remove(loop);
+                }
+            } catch (RuntimeException | Error e) {
+                // the driver's loop ends its thread on whatever a round throws (MongoDriverStreams#start); a check
+                // failing on the way is raised by the run
                 loops.remove(loop);
+                run.step("the watching thread ended: " + e);
+                if (e instanceof AssertionError failed && run.broken == null) {
+                    run.broken = failed;
+                }
             }
         }
 
@@ -563,6 +614,7 @@ class MongoWatcherExplorationTest {
             }
             FakeCursor cursor = new FakeCursor(collections, position);
             cursors.add(cursor);
+            opens++;
             return cursor;
         }
 
@@ -576,9 +628,11 @@ class MongoWatcherExplorationTest {
             loops.add(round);
         }
 
-        // the watching loop's rounds run until the join is done, as its thread would meanwhile
+        // the watching loop's rounds run until the join is done, as its thread would meanwhile; its failure as the
+        // driver's wait reports it (MongoDriverStreams#await)
         @Override
-        public void await(CompletableFuture<?> joined, long seconds) throws TimeoutException {
+        public void await(CompletableFuture<?> joined, long seconds) throws TimeoutException, ExecutionException,
+                InterruptedException {
             for (int rounds = 0; rounds < MOST_AWAIT_ROUNDS && !joined.isDone(); rounds++) {
                 if (loops.isEmpty()) {
                     break;
@@ -588,7 +642,7 @@ class MongoWatcherExplorationTest {
             if (!joined.isDone()) {
                 throw new TimeoutException("not joined within " + MOST_AWAIT_ROUNDS + " rounds");
             }
-            joined.join();
+            joined.get();
         }
 
         final class FakeCursor implements Cursor {

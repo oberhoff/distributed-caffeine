@@ -1,0 +1,96 @@
+# The core's methods no oracle reaches, each with its reason (VISION.md, "The test model", the code axis).
+# src/test/scripts/oracle-coverage.py check fails on an unreached method not listed here, and on a listed one reached
+# by now or gone; "run" makes the report it reads (the oracles under JaCoCo, about an hour). One method per line:
+# its JVM signature, two spaces, "# ", the reason. A reason starting with GAP is a gap of the oracles still open.
+CaffeineConfigurer.caffeine(Ljava/time/Duration;)Lcom/github/benmanes/caffeine/cache/Caffeine;  # a shorthand read by tests only (CaffeineConfigurerTest): the builder calls caffeine(age, unconfirmed, perEntry), which is reached
+CaffeineConfigurer.duration(Ljava/lang/String;)Ljava/time/Duration;  # a spec applied through the options' own methods (CaffeineConfigurerTest)
+CaffeineConfigurer.expireAfterAccess(JLjava/util/concurrent/TimeUnit;)Lio/github/oberhoff/distributedcaffeine/CaffeineConfigurer;  # the TimeUnit form of an option the oracles set with a Duration: it converts and calls that (CaffeineConfigurerTest)
+CaffeineConfigurer.expireAfterWrite(JLjava/util/concurrent/TimeUnit;)Lio/github/oberhoff/distributedcaffeine/CaffeineConfigurer;  # the TimeUnit form of an option the oracles set with a Duration: it converts and calls that (CaffeineConfigurerTest)
+CaffeineConfigurer.initialCapacity(I)Lio/github/oberhoff/distributedcaffeine/CaffeineConfigurer;  # sizes Caffeine's tables only, nothing observable (CaffeineConfigurerTest)
+CaffeineConfigurer.number(Ljava/lang/String;)Ljava/lang/String;  # a spec applied through the options' own methods (CaffeineConfigurerTest)
+CaffeineConfigurer.recordStats(Ljava/util/function/Supplier;)Lio/github/oberhoff/distributedcaffeine/CaffeineConfigurer;  # a stats counter of the user's: the oracles record with Caffeine's own (CaffeineConfigurerTest)
+CaffeineConfigurer.refreshAfterWrite(JLjava/util/concurrent/TimeUnit;)Lio/github/oberhoff/distributedcaffeine/CaffeineConfigurer;  # the TimeUnit form of an option the oracles set with a Duration: it converts and calls that (CaffeineConfigurerTest)
+CaffeineConfigurer.scheduler(Lcom/github/benmanes/caffeine/cache/Scheduler;)Lio/github/oberhoff/distributedcaffeine/CaffeineConfigurer;  # removes expired copies earlier only; a read checks a copy's time itself (CaffeineConfigurerTest)
+CaffeineConfigurer.softValues()Lio/github/oberhoff/distributedcaffeine/CaffeineConfigurer;  # rejected (CaffeineConfigurerTest): keys matched by hash, values in a wrapper
+CaffeineConfigurer.toString()Ljava/lang/String;  # text for logs and failure messages
+CaffeineConfigurer.weakKeys()Lio/github/oberhoff/distributedcaffeine/CaffeineConfigurer;  # rejected (CaffeineConfigurerTest): keys matched by hash, values in a wrapper
+CaffeineConfigurer.weakValues()Lio/github/oberhoff/distributedcaffeine/CaffeineConfigurer;  # rejected (CaffeineConfigurerTest): keys matched by hash, values in a wrapper
+CaffeineConfigurer.withSpec(Lcom/github/benmanes/caffeine/cache/CaffeineSpec;)Lio/github/oberhoff/distributedcaffeine/CaffeineConfigurer;  # a spec applied through the options' own methods (CaffeineConfigurerTest)
+CaffeineConfigurer.withSpec(Ljava/lang/String;)Lio/github/oberhoff/distributedcaffeine/CaffeineConfigurer;  # a spec applied through the options' own methods (CaffeineConfigurerTest)
+DistributedCaffeine.caffeine()Lio/github/oberhoff/distributedcaffeine/CaffeineConfigurer;  # read by tests only (DistributedCaffeineTest), no path of the cache
+DistributedCaffeine.hashProvider()Lio/github/oberhoff/distributedcaffeine/hasher/HashProvider;  # read by tests only (DistributedCaffeineTest), no path of the cache
+DistributedCaffeine.negativeCachingExpiry()Ljava/time/Duration;  # read by tests only (DistributedCaffeineTest), no path of the cache
+DistributedStats.clockAheadCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.conflictCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.equals(Ljava/lang/Object;)Z  # text for logs and failure messages
+DistributedStats.expiredCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.expiryReadCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.hashCode()I  # text for logs and failure messages
+DistributedStats.ignoredMessageCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.invalidatedCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.invalidatedMessageCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.maintenanceExpiredCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.maintenancePrunedCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.minus(Lio/github/oberhoff/distributedcaffeine/DistributedStats;)Lio/github/oberhoff/distributedcaffeine/DistributedStats;  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.plus(Lio/github/oberhoff/distributedcaffeine/DistributedStats;)Lio/github/oberhoff/distributedcaffeine/DistributedStats;  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.populationReadCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.putCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.refusedCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.replacedCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.revalidationDroppedCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.revalidationKeptCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.sourceReloadCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.storeFailureCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.storeReadCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.storeWriteCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.totalStoreReadTime()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.totalStoreWriteTime()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.unknownOutcomeCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.unreadableRowCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.versionRefusalCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+DistributedStats.writtenMessageCount()J  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+InternalCaffeineStats.skipLoadFailure()V  # statistics: no answer depends on them (InternalStatsTest; the sweep's rule)
+InternalCaffeineStats.toString()Ljava/lang/String;  # text for logs and failure messages
+InternalClaims.isClaimed(Ljava/lang/Object;)Z  # read by tests only (DistributedCaffeineTest), no path of the cache
+InternalCore$SharedSize.<init>(JLjava/time/Duration;)V  # the shared size row, read at the size count interval (a minute), which no oracle's run lasts; pruning itself is judged (property test, pruning); InternalCoreTest
+InternalCore.distributionMode()Lio/github/oberhoff/distributedcaffeine/DistributionMode;  # the distributed policy's settings: reports or changes a setting, no answer is judged through it; the setting's effect is judged (property test: ageing, pruning); InternalPolicyTest, InternalCoreTest
+InternalCore.estimatedStoreSizeNow()J  # the store's size, counted now: a number, no answer (InternalCoreTest)
+InternalCore.failedCheck(Ljava/lang/Throwable;)V  # a store that refuses the configuration at the start: DEGRADED, misses loaded from the source, no store answer to judge (InternalCoreTest)
+InternalCore.maximumAge()Ljava/time/Duration;  # the distributed policy's settings: reports or changes a setting, no answer is judged through it; the setting's effect is judged (property test: ageing, pruning); InternalPolicyTest, InternalCoreTest
+InternalCore.maximumSize()J  # the distributed policy's settings: reports or changes a setting, no answer is judged through it; the setting's effect is judged (property test: ageing, pruning); InternalPolicyTest, InternalCoreTest
+InternalCore.maximumSize(J)V  # the distributed policy's settings: reports or changes a setting, no answer is judged through it; the setting's effect is judged (property test: ageing, pruning); InternalPolicyTest, InternalCoreTest
+InternalCore.negativeCaching()Ljava/time/Duration;  # the distributed policy's settings: reports or changes a setting, no answer is judged through it; the setting's effect is judged (property test: ageing, pruning); InternalPolicyTest, InternalCoreTest
+InternalCore.refreshAfterWrite()Ljava/time/Duration;  # the distributed policy's settings: reports or changes a setting, no answer is judged through it; the setting's effect is judged (property test: ageing, pruning); InternalPolicyTest, InternalCoreTest
+InternalCore.remembersAbsence(Ljava/lang/Object;)Z  # read in the property test's failure message only
+InternalCore.sizeOf(Lio/github/oberhoff/distributedcaffeine/spi/Row;)Lio/github/oberhoff/distributedcaffeine/InternalCore$SharedSize;  # the shared size row, read at the size count interval (a minute), which no oracle's run lasts; pruning itself is judged (property test, pruning); InternalCoreTest
+InternalCore.warnSize(Ljava/lang/String;Lio/github/oberhoff/distributedcaffeine/spi/StoreException;)V  # the shared size row, read at the size count interval (a minute), which no oracle's run lasts; pruning itself is judged (property test, pruning); InternalCoreTest
+InternalDelivery.<init>(Ljava/lang/String;Ljava/util/concurrent/Executor;Ljava/util/function/Consumer;Ljava/lang/Runnable;Ljava/lang/Runnable;Ljava/lang/Runnable;)V  # a constructor for tests (InternalDeliveryTest, InternalBackgroundFailureTest): the core passes its environment's bound
+InternalDistributedPolicy$FixedExpiryView.getExpiresAfter()Ljava/time/Duration;  # the distributed policy's settings: reports or changes a setting, no answer is judged through it; the setting's effect is judged (property test: ageing, pruning); InternalPolicyTest, InternalCoreTest
+InternalDistributedPolicy$MaximumSizeView.getMaximumSize()J  # the distributed policy's settings: reports or changes a setting, no answer is judged through it; the setting's effect is judged (property test: ageing, pruning); InternalPolicyTest, InternalCoreTest
+InternalDistributedPolicy$MaximumSizeView.setMaximumSize(J)V  # the distributed policy's settings: reports or changes a setting, no answer is judged through it; the setting's effect is judged (property test: ageing, pruning); InternalPolicyTest, InternalCoreTest
+InternalDistributedPolicy$StoreView.estimatedSizeNow()J  # the store's size, counted now: a number, no answer (InternalCoreTest)
+InternalDistributedPolicy$StoreView.invalidateAllOlderThan(Ljava/time/Duration;)V  # a delegate: InternalCore#invalidateAllOlderThan is reached (CaffeineParityTest's revalidation); InternalPolicyTest
+InternalDistributedPolicy.distributionMode()Lio/github/oberhoff/distributedcaffeine/DistributionMode;  # the distributed policy's settings: reports or changes a setting, no answer is judged through it; the setting's effect is judged (property test: ageing, pruning); InternalPolicyTest, InternalCoreTest
+InternalDistributedPolicy.negativeCaching()Ljava/util/Optional;  # the distributed policy's settings: reports or changes a setting, no answer is judged through it; the setting's effect is judged (property test: ageing, pruning); InternalPolicyTest, InternalCoreTest
+InternalEnvironment.refusedOnOwnThread(Ljava/lang/Runnable;)Z  # the real environment's executor fallback: the oracles run the simulated one (accepting with an environment is reached); InternalExecutorsTest
+InternalExecutors.accepting(Ljava/util/concurrent/Executor;)Ljava/util/concurrent/Executor;  # the real environment's executor fallback: the oracles run the simulated one (accepting with an environment is reached); InternalExecutorsTest
+InternalExecutors.runOnOwnThread(Ljava/lang/Runnable;)Ljava/lang/Thread;  # the real environment's executor fallback: the oracles run the simulated one (accepting with an environment is reached); InternalExecutorsTest
+InternalExpiry.unconfirmedMaximumAge(J)V  # the store-only maximum age changed while running: the ageing variant changes the age everywhere; InternalPolicyTest
+InternalHasher.hash4jLocation()Ljava/lang/String;  # failures: hash4j missing, a hash provider answering null; rejected before any answer (InternalHasherTest)
+InternalHasher.requireHash(Lio/github/oberhoff/distributedcaffeine/hasher/Hash;Ljava/lang/Object;)Lio/github/oberhoff/distributedcaffeine/hasher/Hash;  # failures: hash4j missing, a hash provider answering null; rejected before any answer (InternalHasherTest)
+InternalKey.isCompact()Z  # read by tests only (InternalKeyTest), no path of the cache
+InternalKey.toString()Ljava/lang/String;  # text for logs and failure messages
+InternalPendingStore.scan(Ljava/lang/String;ILjava/time/Duration;)Lio/github/oberhoff/distributedcaffeine/spi/ScanPage;  # the pending store's delegation of a scan and a touch once the store is reached: the restarting variant neither populates nor renews
+InternalPendingStore.touch(Ljava/util/Collection;)I  # the pending store's delegation of a scan and a touch once the store is reached: the restarting variant neither populates nor renews
+InternalPolicy$Entry.toString()Ljava/lang/String;  # text for logs and failure messages
+InternalPollingStore$PollGroup.end()V  # polling stopped when a group's last cache closes: close, no answer (InternalPollingTest)
+InternalPollingStore$Poller.stop()V  # polling stopped when a group's last cache closes: close, no answer (InternalPollingTest)
+InternalValue$Extension.renewedUntil()J  # read by tests only (InternalRenewalsTest), no path of the cache
+InternalValue.renewedUntil()J  # read by tests only (InternalRenewalsTest), no path of the cache
+InternalValue.toString()Ljava/lang/String;  # text for logs and failure messages
+InternalVersion.<init>(Ljava/util/function/LongConsumer;)V  # a constructor for tests (InternalVersionTest): the core passes its environment
+InternalVersion.above(J)J  # read by tests only (InternalVersionTest), no path of the cache
+StoreConfigurer.withFailFast()Lio/github/oberhoff/distributedcaffeine/StoreConfigurer;  # set by the adapter oracles on the servers (AdapterConformanceTest, AdapterOutageTest), outside this run; the in-memory oracles keep the defaults
+StoreConfigurer.withHeartbeatInterval(Ljava/time/Duration;)Lio/github/oberhoff/distributedcaffeine/StoreConfigurer;  # set by the adapter oracles on the servers (AdapterConformanceTest, AdapterOutageTest), outside this run; the in-memory oracles keep the defaults
+StoreConfigurer.withOperationTimeout(Ljava/time/Duration;)Lio/github/oberhoff/distributedcaffeine/StoreConfigurer;  # set by the adapter oracles on the servers (AdapterConformanceTest, AdapterOutageTest), outside this run; the in-memory oracles keep the defaults
+StoreConfigurer.withSizeCountInterval(Ljava/time/Duration;)Lio/github/oberhoff/distributedcaffeine/StoreConfigurer;  # how often the store's size is counted; the property test prunes at the default (InternalCoreTest)

@@ -426,6 +426,69 @@ class InternalSimulationTest {
         assertThat(holder.distributedStats().expiredMessageCount()).as("expired by maintenance").isPositive();
     }
 
+    // a failover onto a server whose clock is ahead while a copy is held: its row then ends earlier on the real clock
+    // than the copy counts. The failover is told as a gap, and the read checking the copy caps it to its row's end as
+    // read now, so that it ends with its row, before the maintenance has expired and announced it (never late). Found
+    // 2026-12-21 with the fault STORE_CLOCK_AHEAD: the copy, kept whole for its version, was served for half an hour
+    // past its row's end. Real time: half an hour
+    @Test
+    @SuppressWarnings("resource") // the caches closed after the test
+    @Covers(operations = {Operation.REVALIDATION, Operation.READ}, seams = Seam.CLOCK,
+            faults = Fault.STORE_CLOCK_AHEAD)
+    void a_copy_ends_with_its_row_after_a_failover_onto_a_clock_ahead() {
+        SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
+        InMemoryDatabase database = database(environment, StoreProfile.REDIS, SEED);
+        DistributedCache<String, String> writer = cache(database, environment);
+        DistributedCache<String, String> holder = cache(database, environment);
+        writer.put("k", "v");
+        environment.advance(Duration.ofSeconds(1));
+        assertThat(holder.getIfPresent("k")).isEqualTo("v");
+        environment.advance(Duration.ofMinutes(10));
+
+        // the row's end, an hour after its write by the store's clock, now 30 minutes after it by the real one
+        database.stepClockForward(Duration.ofMinutes(30));
+        database.failover(Duration.ofMillis(1));
+        environment.advance(Duration.ofMinutes(1));
+        assertThat(holder.distributedStats().gapCount()).as("the failover told").isPositive();
+        assertThat(holder.getIfPresent("k")).as("the row still live, the copy checked").isEqualTo("v");
+        // the row ends at minute 30 of the real clock (written at 0, an hour by the store's, 30 minutes ahead); the
+        // copy, kept whole, at minute 60
+        environment.advance(Duration.ofMinutes(20));
+
+        assertThat(holder.policy().getIfPresentQuietly("k")).as("held past its row's end").isNull();
+        assertThat(holder.getIfPresent("k")).isNull();
+    }
+
+    // the same, the copy checked by the read itself: the gap's batch check failing (two reads refused, the batch's and
+    // its retry's), the copy is still unchecked when the holder reads it, and the read's own check caps it
+    // (InternalCore#confirmOrDrop). Real time: half an hour
+    @Test
+    @SuppressWarnings("resource") // the caches closed after the test
+    @Covers(operations = {Operation.REVALIDATION, Operation.READ}, seams = Seam.CLOCK,
+            faults = Fault.STORE_CLOCK_AHEAD)
+    void a_copy_checked_by_a_read_ends_with_its_row_after_a_failover_onto_a_clock_ahead() {
+        SimulatedEnvironment environment = new SimulatedEnvironment(SEED);
+        InMemoryDatabase database = database(environment, StoreProfile.REDIS, SEED);
+        DistributedCache<String, String> writer = cache(database, environment);
+        DistributedCache<String, String> holder = cache(database, environment);
+        writer.put("k", "v");
+        environment.advance(Duration.ofSeconds(1));
+        assertThat(holder.getIfPresent("k")).isEqualTo("v");
+        environment.advance(Duration.ofMinutes(10));
+
+        database.stepClockForward(Duration.ofMinutes(30));
+        database.failover(Duration.ofMillis(1));
+        database.failNextReads(2);
+        environment.advance(Duration.ofMillis(1));
+        assertThat(holder.distributedStats().gapCount()).as("the failover told").isPositive();
+        assertThat(holder.distributedStats().revalidatedCount()).as("the gap's check failed").isZero();
+        assertThat(holder.getIfPresent("k")).as("the row still live, the copy checked").isEqualTo("v");
+        environment.advance(Duration.ofMinutes(20));
+
+        assertThat(holder.policy().getIfPresentQuietly("k")).as("held past its row's end").isNull();
+        assertThat(holder.getIfPresent("k")).isNull();
+    }
+
     // the clock's random node and the wall clock from the environment: the same seed proposes the same versions
     @Test
     void the_same_seed_proposes_the_same_versions() {

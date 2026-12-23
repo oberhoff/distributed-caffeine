@@ -16,6 +16,8 @@
 package io.github.oberhoff.distributedcaffeine;
 
 import com.github.benmanes.caffeine.cache.CacheLoader;
+import com.github.benmanes.caffeine.cache.RemovalCause;
+import com.github.benmanes.caffeine.cache.RemovalListener;
 import io.github.oberhoff.distributedcaffeine.catalog.Covers;
 import io.github.oberhoff.distributedcaffeine.catalog.Fault;
 import io.github.oberhoff.distributedcaffeine.catalog.Guarantee;
@@ -158,6 +160,24 @@ public class InternalPropertyTest {
     // older than its grace (4 s here), so that no poll misses a write and no load's write on "missing" applies over a
     // newer row pruned meanwhile
     private boolean pruning;
+    // the local expiries variant: Caffeine's own expireAfterAccess on the populated instance and expireAfterWrite on
+    // the asynchronous one, shorter than the store's, so that copies expire locally while the instances work
+    private boolean localExpiring;
+    // the retrying variant: store calls failing with retryable failures, before the store (refused) or after a write
+    // landed (its answer lost), so that the core's retries run under interleaving (found missing by the oracles'
+    // coverage, 2026-12-22: no oracle had a store call retried); its own random, so that the other choices of a seed
+    // stay as they were
+    private boolean retrying;
+    private Random failures = new Random(0);
+    // whether the operations of a phase run: only their store calls fail, not the checks' (a check's read refused is
+    // a miss by design, and would be taken for an instance not converged)
+    private volatile boolean operating;
+    // the backlog variant: each instance's bound of pending messages lowered from 100,000 to a few, so that its
+    // delivery compacts what is pending (the newest message per key and kind) and drops it for a gap where that is
+    // still too many, under interleaving (found unreached by the oracles' coverage, 2026-12-22)
+    private boolean backlogged;
+    // the copies expired locally in that variant, by the eviction listener: proof that the variant expires any
+    private final java.util.concurrent.atomic.AtomicInteger expiredLocally = new java.util.concurrent.atomic.AtomicInteger();
     // the ageing variant: a few times per phase, one instance's maximum age set anew (as a configuration service
     // changes it on the instances one after another), so that the instances disagree while they work and expiry
     // removes rows with maintenance every few milliseconds; all at LONG again before the check, the change complete.
@@ -189,6 +209,13 @@ public class InternalPropertyTest {
     private static final Duration[] RENEWABLE_DURATIONS = {Duration.ofMillis(30), Duration.ofMillis(100),
             Duration.ofSeconds(3), LONG};
     private static final Duration SHORTEST_PASSED = Duration.ofMillis(150);
+    // the local expiries variant's: within a phase's time, so that copies expire locally while it runs
+    private static final Duration LOCAL_ACCESS_EXPIRY = Duration.ofMillis(40);
+    // the retrying variant's share of store calls failing, before the store and again after a write landed
+    private static final double RETRYABLE_FAILURES = 0.1;
+    // the backlog variant's bound of pending messages
+    private static final int BACKLOG = 2;
+    private static final Duration LOCAL_WRITE_EXPIRY = Duration.ofMillis(70);
     // the restarting variant (VISION.md, "Starting without the store"): in some phases the plain instance is closed and
     // built again while it cannot reach the store (a pod restarted during a partial partition), so it starts without
     // it, loading from the source, while the others write; it reaches the store again within the phase or before the
@@ -235,6 +262,24 @@ public class InternalPropertyTest {
     // them, draw versions at or below the lost ones, which the instances heard. What the store lost is taken as lost:
     // the source follows the store (as for reuseVersion), and the oracles ask the instances to agree with it
     private Random failovers = new Random(0);
+    // the store's clock stepping forward beyond its allowance (Fault.STORE_CLOCK_AHEAD): on one server, as an NTP step
+    // does, or with a failover onto a server ahead. A row then ends earlier on the real clock than the instances
+    // counted when they read it, which never late (VISION.md, rule 9) holds them to: checked by served. A random of its
+    // own, so that the other faults of a seed stay as they were
+    private Random aheads = new Random(0);
+    // the limit stated for a step forward on one server (README, Deployment, Clocks; after a failover onto a server
+    // ahead the copies are checked, InternalCore#capToRow, and held strictly): until when (simulated nanoTime) a copy
+    // may outlive its row's end by the steps since, the rest of the run, and by how much (the steps, in
+    // microseconds); and when the updates under an expiry from creation were last checked (takeLaterEnds): those since
+    // may end that much later too, where the window reaches into their phase
+    private long aheadUntil = Long.MIN_VALUE;
+    private long aheadByMicros;
+    // the same after a failover onto a server ahead, until its gap has reached the instances (a moment of delivery):
+    // until then they cannot know of it
+    private static final Duration FAILOVER_HEARD = Duration.ofMillis(100);
+    private long failoverAheadUntil = Long.MIN_VALUE;
+    private long failoverAheadByMicros;
+    private long laterEndsCheckedAt = Long.MIN_VALUE;
     // until when (simulated nanoTime) the store's clock may stand behind a cut-off written before a failover onto a
     // clock behind (see failover): a write confirmed until then may be stamped before it and hidden for good, and its
     // row purged as any hidden row, the miss accepted
@@ -385,7 +430,7 @@ public class InternalPropertyTest {
             Operation.POLL}, seams = {Seam.MESSAGE, Seam.FEED, Seam.STORE_CALL, Seam.STORE_STATE, Seam.CLOCK},
             faults = {Fault.DUPLICATED, Fault.REORDERED, Fault.GAP, Fault.LOSS, Fault.FAILS, Fault.OUTCOME_UNKNOWN,
             Fault.FAILOVER_LOSING_WRITES, Fault.VERSION_REUSED, Fault.SPLIT, Fault.STORE_CLOCK_BEHIND,
-            Fault.INSTANCE_CLOCK_AHEAD})
+            Fault.STORE_CLOCK_AHEAD, Fault.INSTANCE_CLOCK_AHEAD})
     void deterministically_the_store_stays_fresh_and_every_instance_converges_on_it(String profile, long seed)
             throws Exception {
         assertThat(runDeterministically(seed, StoreProfile.of(profile))).as("phases checked").isEqualTo(PHASES);
@@ -399,6 +444,45 @@ public class InternalPropertyTest {
     @Covers(sampled = true, operations = Operation.MAINTENANCE)
     void deterministically_with_size_pruning_while_the_instances_work_too(String profile, long seed) throws Exception {
         pruning = true;
+        assertThat(runDeterministically(seed, StoreProfile.of(profile))).as("phases checked").isEqualTo(PHASES);
+    }
+
+    // Caffeine's local expiries under distribution: a copy expired here is read again from the store, never served past
+    // its local time nor taken for another instance's (found missing by the configuration check, 2026-12-22: no
+    // consistency oracle combined them with distribution)
+    @ParameterizedTest(name = "{0}, seed {1}")
+    @MethodSource("profilesAndSeeds")
+    @Covers(sampled = true, operations = {Operation.READ, Operation.LOAD, Operation.WRITE, Operation.ATOMIC,
+            Operation.INVALIDATE, Operation.APPLY_MESSAGE})
+    void deterministically_with_local_expiries_while_the_instances_work_too(String profile, long seed)
+            throws Exception {
+        localExpiring = true;
+        assertThat(runDeterministically(seed, StoreProfile.of(profile))).as("phases checked").isEqualTo(PHASES);
+        assertThat(expiredLocally).as("copies expired locally while the instances worked").hasPositiveValue();
+    }
+
+    // the core's retries under interleaving: a call refused is tried again, a write whose answer was lost is repeated
+    // where that is safe and finds its own row (InternalRetryTest for each rule on its own)
+    @ParameterizedTest(name = "{0}, seed {1}")
+    @MethodSource("profilesAndSeeds")
+    @Covers(sampled = true, operations = {Operation.READ, Operation.LOAD, Operation.WRITE, Operation.ATOMIC,
+            Operation.INVALIDATE}, seams = Seam.STORE_CALL, faults = {Fault.FAILS, Fault.OUTCOME_UNKNOWN})
+    void deterministically_with_store_calls_failing_and_retried_while_the_instances_work_too(String profile, long seed)
+            throws Exception {
+        retrying = true;
+        assertThat(runDeterministically(seed, StoreProfile.of(profile))).as("phases checked").isEqualTo(PHASES);
+        assertThat(trace).as("answers lost while the instances worked").anyMatch(event -> event.contains("ANSWER LOST"));
+    }
+
+    // a cache fallen behind its feed: what is pending compacted to the newest message per key and kind, or dropped for
+    // a gap, never an older message applied after a newer one nor a change lost without a revalidation
+    @ParameterizedTest(name = "{0}, seed {1}")
+    @MethodSource("profilesAndSeeds")
+    @Covers(sampled = true, operations = {Operation.READ, Operation.LOAD, Operation.WRITE, Operation.ATOMIC,
+            Operation.INVALIDATE, Operation.APPLY_MESSAGE})
+    void deterministically_with_a_backlog_of_messages_while_the_instances_work_too(String profile, long seed)
+            throws Exception {
+        backlogged = true;
         assertThat(runDeterministically(seed, StoreProfile.of(profile))).as("phases checked").isEqualTo(PHASES);
     }
 
@@ -486,6 +570,12 @@ public class InternalPropertyTest {
         // randoms of their own, so that the other choices of a seed stay as they were
         splits = new Random(~seed * 17);
         failovers = new Random(~seed * 23);
+        aheads = new Random(~seed * 29);
+        aheadUntil = Long.MIN_VALUE;
+        aheadByMicros = 0;
+        failoverAheadUntil = Long.MIN_VALUE;
+        failoverAheadByMicros = 0;
+        laterEndsCheckedAt = Long.MIN_VALUE;
         behindUntil = Long.MIN_VALUE;
         confirmedWhileBehind.clear();
         Random skew = new Random(~seed);
@@ -538,12 +628,23 @@ public class InternalPropertyTest {
             // per JVM and thread and not settable, so its evictions would differ between two deterministic runs of one
             // seed (found: the replay failed about one run in four); the threaded mode keeps evicting
             DistributedLoadingCache<String, String> plain = plain(backend);
-            DistributedLoadingCache<String, String> populated = builder(backend, "populated")
+            DistributedCaffeine<String, String> populatedBuilder = builder(backend, "populated")
                     .withDistributionMode(DistributionMode.UPDATE)
-                    .withNegativeCaching(Duration.ofMinutes(1))
-                    .build(new SourceLoader());
-            DistributedAsyncLoadingCache<String, String> async = builder(backend, "async")
-                    .buildAsync(new SourceLoader());
+                    .withNegativeCaching(Duration.ofMinutes(1));
+            DistributedCaffeine<String, String> asyncBuilder = builder(backend, "async");
+            if (localExpiring) {
+                RemovalListener<String, String> counting = (key, value, cause) -> {
+                    if (cause == RemovalCause.EXPIRED) {
+                        expiredLocally.incrementAndGet();
+                    }
+                };
+                populatedBuilder.withCaffeine(caffeine -> caffeine.expireAfterAccess(LOCAL_ACCESS_EXPIRY)
+                        .evictionListener(counting));
+                asyncBuilder.withCaffeine(caffeine -> caffeine.expireAfterWrite(LOCAL_WRITE_EXPIRY)
+                        .evictionListener(counting));
+            }
+            DistributedLoadingCache<String, String> populated = populatedBuilder.build(new SourceLoader());
+            DistributedAsyncLoadingCache<String, String> async = asyncBuilder.buildAsync(new SourceLoader());
             closeables.add(plain);
             closeables.add(populated);
             closeables.add(async);
@@ -553,6 +654,7 @@ public class InternalPropertyTest {
             Random random = new Random(seed);
             // a random of its own, so that the other variants' choices of a seed stay as they were
             Random restarts = new Random(~seed * 31);
+            failures = new Random(~seed * 17);
             for (int phase = 0; phase < phases; phase++) {
                 SimulatedEnvironment simulated = simulation;
                 writerless = null;
@@ -711,7 +813,8 @@ public class InternalPropertyTest {
             // 2026-12-14), no message could arrive between two steps of an operation: a refresh completing before
             // Caffeine had put its future into L1, an invalidation meanwhile lost, was out of reach here and found
             // only by nightlies on slow runners
-            builder.withEnvironment(new SkewedEnvironment(simulated, skews.getOrDefault(label, 0L)))
+            builder.withEnvironment(new SkewedEnvironment(simulated, skews.getOrDefault(label, 0L),
+                            backlogged ? BACKLOG : InternalDelivery.MAXIMUM_PENDING))
                     .withStore(store -> store.withExecutor(task -> atOnceOrLater(simulated, task)))
                     .withCaffeine(caffeine -> caffeine.executor(Runnable::run).ticker(simulated::nanoTime));
         }
@@ -1021,7 +1124,10 @@ public class InternalPropertyTest {
             }
         }
         Long past = database.pastOwnEndMicros("cache", core.hashOf(k), core.serialized(answer));
-        if (past != null && past > LATE_TOLERANCE_MICROS) {
+        // within the bound stated for the store's clock stepping forward, until a heartbeat's check tells it
+        boolean withinStep = past != null && past <= aheadAllowedMicros(aheadUntil, failoverAheadUntil,
+                simulation == null ? Long.MIN_VALUE : simulation.nanoTime()) + LATE_TOLERANCE_MICROS;
+        if (past != null && past > LATE_TOLERANCE_MICROS && !withinStep) {
             // the copy served as this instance counts it, so that a failure shows why it outlived its row
             long now = requireNonNull(simulation).nanoTime();
             lateAnswers.add("never late: an instance answers " + answer + " for " + k + ", " + past
@@ -1156,6 +1262,17 @@ public class InternalPropertyTest {
     private void runPhase(Random random, PropertyBackend backend,
                           List<DistributedLoadingCache<String, String>> instances,
                           DistributedAsyncLoadingCache<String, String> async, SimulatedEnvironment simulated) {
+        operating = true;
+        try {
+            runSteps(random, backend, instances, async, simulated);
+        } finally {
+            operating = false;
+        }
+    }
+
+    private void runSteps(Random random, PropertyBackend backend,
+                          List<DistributedLoadingCache<String, String>> instances,
+                          DistributedAsyncLoadingCache<String, String> async, SimulatedEnvironment simulated) {
         List<Runnable> steps = new ArrayList<>();
         List<Integer> remaining = new ArrayList<>();
         for (DistributedLoadingCache<String, String> cache : instances) {
@@ -1209,6 +1326,9 @@ public class InternalPropertyTest {
                 }
                 if (backend instanceof InMemoryBackend inMemory && failovers.nextDouble() < 0.2) {
                     failover(inMemory, failovers);
+                }
+                if (backend instanceof InMemoryBackend inMemory && aheads.nextDouble() < 0.1) {
+                    stepAhead(inMemory, "on one server", false);
                 }
             }
             simulated.advance(Duration.ofMillis(order.nextInt(5)));
@@ -1290,7 +1410,10 @@ public class InternalPropertyTest {
         // for "never late"
         InMemoryDatabase judged = servingDatabase;
         if ("creating".equals(deciding) && judged != null) {
-            violations.addAll(judged.takeLaterEnds("cache", LATE_TOLERANCE_MICROS).stream()
+            long tolerance = LATE_TOLERANCE_MICROS + aheadAllowedMicros(aheadUntil, failoverAheadUntil,
+                    laterEndsCheckedAt);
+            laterEndsCheckedAt = simulation != null ? simulation.nanoTime() : Long.MIN_VALUE;
+            violations.addAll(judged.takeLaterEnds("cache", tolerance).stream()
                     .map(found -> "a lifetime from creation extended for " + keysByHash.getOrDefault(
                             found.substring(0, found.indexOf(':')), "?") + " " + found).toList());
         }
@@ -1412,6 +1535,8 @@ public class InternalPropertyTest {
         if (!behind.isZero()) {
             backend.database.stepClockBack(behind);
             behindUntil = requireNonNull(simulation).nanoTime() + behind.plus(profile.clockAllowance()).toNanos();
+        } else if (aheads.nextDouble() < 0.3) {
+            stepAhead(backend, "onto a server ahead", true);
         }
         // a lost key no longer has a confirmed write the store must keep, and a value the store keeps is the source's
         // again (it may still be hidden by an invalidateAll kept, or expired)
@@ -1426,9 +1551,39 @@ public class InternalPropertyTest {
         });
     }
 
+    // how far past its end a copy may be served at that time (or an update end later, for the phase from then): the
+    // steps on one server, and those of a failover until its gap reached the instances
+    private long aheadAllowedMicros(long untilOneServer, long untilFailover, long at) {
+        return (at <= untilOneServer ? aheadByMicros : 0) + (at <= untilFailover ? failoverAheadByMicros : 0);
+    }
+
+    // the store's clock stepped forward beyond its allowance, by up to 200 ms more (Fault.STORE_CLOCK_AHEAD), with a
+    // failover (its gap tells it) or without (the limit); no effect on a store whose clock only counts
+    // (StoreProfile.Clock.MONOTONIC)
+    private void stepAhead(InMemoryBackend backend, String how, boolean failover) {
+        StoreProfile profile = backend.database.profile();
+        Duration ahead = profile.clockAllowance().plus(Duration.ofMillis(1L + aheads.nextInt(200)));
+        trace("FAULT clock steps ahead by " + ahead.toMillis() + " ms, " + how);
+        backend.database.stepClockForward(ahead);
+        long now = requireNonNull(simulation).nanoTime();
+        if (failover) {
+            failoverAheadByMicros = (now <= failoverAheadUntil ? failoverAheadByMicros : 0) + ahead.toNanos() / 1_000;
+            failoverAheadUntil = now + FAILOVER_HEARD.toNanos();
+        } else {
+            aheadByMicros += ahead.toNanos() / 1_000;
+            aheadUntil = Long.MAX_VALUE;
+        }
+    }
+
     // an instance's environment with its wall clock off the simulated one: versions are proposed from it, while the
     // store stamps and assigns by its own clock
-    private record SkewedEnvironment(SimulatedEnvironment simulated, long skewMillis) implements InternalEnvironment {
+    private record SkewedEnvironment(SimulatedEnvironment simulated, long skewMillis, int maximumPending)
+            implements InternalEnvironment {
+
+        @Override
+        public int maximumPendingMessages() {
+            return maximumPending;
+        }
 
         @Override
         public long nanoTime() {
@@ -1821,6 +1976,10 @@ public class InternalPropertyTest {
 
         private <T> T slow(String call, Supplier<T> action) {
             latency(STORE_LATENCY_NANOS);
+            if (retrying && operating && failures.nextDouble() < RETRYABLE_FAILURES) {
+                trace(label + " " + call + " REFUSED, retryable");
+                throw new StoreException(label + ": " + call + " refused, retryable", null, false, true);
+            }
             T result;
             try {
                 result = action.get();
@@ -1830,6 +1989,10 @@ public class InternalPropertyTest {
             }
             trace(label + " " + call + " -> " + describe(result));
             latency(STORE_LATENCY_NANOS);
+            if (retrying && operating && call.startsWith("write") && failures.nextDouble() < RETRYABLE_FAILURES) {
+                trace(label + " " + call + " ANSWER LOST, outcome unknown, retryable");
+                throw new StoreException(label + ": " + call + " answer lost", null, true, true);
+            }
             return result;
         }
 

@@ -15,6 +15,8 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.oberhoff.distributedcaffeine.catalog.Covers;
 import io.github.oberhoff.distributedcaffeine.catalog.Operation;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
@@ -32,6 +34,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.time.Duration;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
@@ -116,6 +119,25 @@ class InternalMapTest {
     }
 
     // one key, through L2
+
+    // an atomic operation run by a remapping function on another key, as Caffeine allows: the clear lock is reentrant
+    // per thread, and the inner operation's release leaves the outer one holding it (with the count lost, the outer
+    // release failed, and an invalidateAll could run inside the outer operation)
+    @Test
+    void an_atomic_operation_inside_a_remapping_function_on_another_key() {
+        DistributedCache<String, String> cache = cache();
+
+        String outer = cache.asMap().compute("a", (key, current) -> {
+            cache.asMap().compute("b", (inner, held) -> "inner");
+            cache.asMap().merge("c", "merged", (held, value) -> value);
+            return "outer";
+        });
+
+        assertThat(outer).isEqualTo("outer");
+        assertThat(cache.asMap()).containsEntry("a", "outer").containsEntry("b", "inner").containsEntry("c", "merged");
+        cache.invalidateAll();
+        assertThat(cache.estimatedSize()).isZero();
+    }
 
     @Test
     void get_and_getOrDefault_read_through_the_store() {
@@ -646,5 +668,26 @@ class InternalMapTest {
 
         assertThat(computed.join()).as("decided again after the conflict").isEqualTo("elsewhere+");
         assertThat(writer.getIfPresent("k")).isEqualTo("elsewhere+");
+    }
+
+    // the argument edge cases of the map and its entry set, answered as Caffeine answers them: a removal conditioned on
+    // no value removes nothing, and the entry set holds no other objects and no entry without a value
+    @Test
+    // the objects of other types are the point; the views' own contains is the method under test, which AssertJ's
+    // doesNotContain would bypass by iterating (java:S5838)
+    @SuppressWarnings({"SuspiciousMethodCalls", "CollectionIncompatibleType", "java:S5838"})
+    void the_map_answers_its_edge_cases_as_caffeine() {
+        Cache<String, String> caffeine = Caffeine.newBuilder().build();
+        DistributedCache<String, String> cache = cache();
+        for (Cache<String, String> side : List.of(caffeine, cache)) {
+            side.put("k", "v");
+            ConcurrentMap<String, String> map = side.asMap();
+
+            assertThat(map.remove("k", null)).isFalse();
+            assertThat(map.entrySet().contains("k")).isFalse();
+            assertThat(map.entrySet().contains(new AbstractMap.SimpleEntry<>("k", null))).isFalse();
+            assertThat(map.entrySet().remove("k")).isFalse();
+            assertThat(map).containsEntry("k", "v");
+        }
     }
 }

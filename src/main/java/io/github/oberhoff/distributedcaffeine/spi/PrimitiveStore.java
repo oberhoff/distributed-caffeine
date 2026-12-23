@@ -381,19 +381,26 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
     // maintenance: one scan each, so that every age compares with the control row's; every change conditional on the
     // version scanned, so instances running it at once change each row once. Reserved rows are never touched. The
     // limit is not kept: every change here is a primitive of its own already (no statement grows with the cache), and
-    // stopping at it would scan every row again for each batch
+    // stopping at it would scan every row again for each batch. A primitive failing after others changed rows fails
+    // the call with its outcome unknown, as write does: reported as not applied, the rows expired before were
+    // announced by nobody where their commit came late (the audit by bug class, 2026-12-14, candidate C: "a rewrite of
+    // unknown outcome reported as none")
 
     @Override
     public int expire(Duration maxAge, long version, int limit) {
         List<Head> heads = scanRows();
         Duration cutoff = cutoff(heads);
         int expired = 0;
-        for (Head head : heads) {
-            if (head.state() == State.VALUE && maintained(head) && !hidden(head, cutoff)
-                    && !live(head.age(), head.expiresAfter(), maxAge) && head.version() < version
-                    && replaceRow(head.hash(), head.version(), version, null, null, State.EXPIRED, null)) {
-                expired++;
+        try {
+            for (Head head : heads) {
+                if (head.state() == State.VALUE && maintained(head) && !hidden(head, cutoff)
+                        && !live(head.age(), head.expiresAfter(), maxAge) && head.version() < version
+                        && replaceRow(head.hash(), head.version(), version, null, null, State.EXPIRED, null)) {
+                    expired++;
+                }
             }
+        } catch (StoreException e) {
+            throw expired == 0 ? e : e.afterPartlyApplied();
         }
         return expired;
     }
@@ -408,13 +415,17 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
                 .filter(head -> head.state() == State.VALUE && maintained(head) && !hidden(head, cutoff))
                 .sorted(Comparator.comparing(Head::age).thenComparing(Head::hash)).toList();
         int pruned = 0;
-        for (int i = (int) Math.min(Integer.MAX_VALUE, maxSize); i < values.size(); i++) {
-            if (younger(values.get(i).age(), minAge)) {
-                continue;
+        try {
+            for (int i = (int) Math.min(Integer.MAX_VALUE, maxSize); i < values.size(); i++) {
+                if (younger(values.get(i).age(), minAge)) {
+                    continue;
+                }
+                if (deleteRow(values.get(i).hash(), values.get(i).version())) {
+                    pruned++;
+                }
             }
-            if (deleteRow(values.get(i).hash(), values.get(i).version())) {
-                pruned++;
-            }
+        } catch (StoreException e) {
+            throw pruned == 0 ? e : e.afterPartlyApplied();
         }
         return pruned;
     }
@@ -425,11 +436,16 @@ public abstract class PrimitiveStore implements Store, ChangeScan {
         List<Head> heads = scanRows();
         Duration cutoff = cutoff(heads);
         int pruned = 0;
-        for (Head head : heads) {
-            boolean doomed = hidden(head, cutoff) || (head.state() != State.VALUE && !younger(head.age(), retention));
-            if (maintained(head) && doomed && deleteRow(head.hash(), head.version())) {
-                pruned++;
+        try {
+            for (Head head : heads) {
+                boolean doomed = hidden(head, cutoff)
+                        || (head.state() != State.VALUE && !younger(head.age(), retention));
+                if (maintained(head) && doomed && deleteRow(head.hash(), head.version())) {
+                    pruned++;
+                }
             }
+        } catch (StoreException e) {
+            throw pruned == 0 ? e : e.afterPartlyApplied();
         }
         return pruned;
     }

@@ -278,19 +278,19 @@ The steps, in order, each ending with a commit:
 
 | # | Step | Status |
 |---|---|---|
-| 1 | The test suites aligned over every adapter (Testing, "Which suite where"); the two failures it found on first releases (Valkey 7.2.5 `Feed`, Dragonfly 1.4.0 parity) fixed | built 2026-12-10, verifying |
+| 1 | The test suites aligned over every adapter (Testing, "Which suite where"); the two failures it found on first releases (Valkey 7.2.5 `Feed`, Dragonfly 1.4.0 parity) fixed | done 2026-12-10, verified by the nightlies on the aligned matrix since (step 2, the ledger) |
 | 2 | The first nightly on the aligned matrix: each new failure into the ledger and fixed | run 2026-12-10 (the ledger): MongoDB batches, the sharded pauses and the parity deadlock fixed; Valkey 7.2.5 `Feed` fixed (a race in the Redis reader's resume); the PostgreSQL reconnect (seed 4 of the *Watch* list) explained and fixed. Second run 48571785358 on 16f23b8: 22 of 112 jobs failed, all explained and fixed (the ledger). A threaded property failure in CI (2026-12-10, size pruning, seed 3, phase 10: `k1#203` served while the store held `k1#206`) was the test's: scans made under the injected scan lag counted toward the in-memory store being idle, so the check ran 4 ms before that instance polled the write; now two scans after the lag are asked for. A second one found locally with the maximum age changing was the test's for seed 3: rows written under a short age expired while the check read; the check now waits them out, 4 rounds green. Seed 2 (`k2#192` held while its row had expired) fits the same cause, not shown |
-| 2a | **Backfill of *Weighed and deferred*** (about 2 hours): every earlier accepted gap, limit or postponed fix from this document and the READMEs (residuals, caveats, parked, on demand, untested), deduplicated, each weighed again by kind and by when it happens (the triage above) | |
+| 2a | **Backfill of *Weighed and deferred*** (about 2 hours): every earlier accepted gap, limit or postponed fix from this document and the READMEs (residuals, caveats, parked, on demand, untested), deduplicated, each weighed again by kind and by when it happens (the triage above) | done 2026-12-10 (*Weighed and deferred*, the rows "Backfilled 2026-12-10 from this document and the READMEs") |
 | 2b | The two items of normal operation in *Weighed and deferred*: Redisson reading the stream from a replica, MariaDB/MySQL behind a read/write-splitting proxy; weighed by measurement | MariaDB/MySQL fixed 2026-12-10 (polls on a read-only server fail); long transactions weighed again, covered; Redisson weighed (delay only, documented); the PostgreSQL routing poolers documented, their test deferred; the `invalidateAll` race weighed again (A kept, B and C for Redis on demand) |
 | 3 | Hunt area 1, expiry and the store's time (below); the PostgreSQL seed-4 *Watch* item belongs here | faults built 2026-12-10; the failover onto a clock behind fixed (no divergence, the miss accepted) |
 | 4 | Hunt area 2, JDBC isolation and replication lag on reads | done 2026-12-10 (below): one gap fixed (MariaDB/MySQL polls on a replica), the rest holding, documented or weighed |
 | 5 | Hunt area 3, serialization and format changes (a rolling upgrade, instances of two versions) | started 2026-12-10: keys hash from the key, never the bytes (holds); text that UTF-8 cannot carry fixed; a rolling upgrade from 0.10.0 holds (`PreviousReleaseInteropTest`, 2026-12-10: the released jar and the current state on one cache, on PostgreSQL, MariaDB, MySQL, MongoDB and Redis: each reads, replaces and removes what the other wrote, atomic updates lose none, instances of both converge, no false silence, the shared size survives the old maintenance; in the nightly). On MariaDB and MySQL its heartbeat check is weaker, as any later beat counts there |
-| 6 | Hunt area 4, the store guard and timeouts | two candidates from reading the guard, both shown by a test 2026-12-10 and fixed 2026-12-11 ("Store guard"; `InternalStoreGuardTest`, and on every adapter `AdapterConformanceTest`). The timeouts, read through 2026-12-11, two faults shown by a test and fixed: (c) PostgreSQL behind a pool with auto-commit off (HikariCP's `auto-commit=false`), used for listening too: the listener's check that its messages arrive never committed its notification, so no cache could be built, the message blaming a pooler (availability, normal operation; `PostgresAdapterTest#a_pool_without_auto_commit…`); (d) MariaDB and MySQL: a pool's vain wait for a connection counted as retryable, so a call waited three times the pool's timeout (90 s with HikariCP's default), as PostgreSQL's adapter already avoided (availability, outages and exhausted pools; `JdbcRetryTest#a_pool_that_waited…`). Jedis's pool waits without a limit by default: documented (*Weighed and deferred*). The first two: (a) every failure counts toward opening it, also one the store answered for good (a value too large): three in a row on one bad value refuse every call of the cache for a second, again and again (availability, normal operation); (b) a probe ending in an `Error` leaves the guard probing, so it refuses every call until the maintenance reaches the store (availability, rare) |
+| 6 | Hunt area 4, the store guard and timeouts | done 2026-12-11: two candidates from reading the guard, both shown by a test 2026-12-10 and fixed 2026-12-11 ("Store guard"; `InternalStoreGuardTest`, and on every adapter `AdapterConformanceTest`). The timeouts, read through 2026-12-11, two faults shown by a test and fixed: (c) PostgreSQL behind a pool with auto-commit off (HikariCP's `auto-commit=false`), used for listening too: the listener's check that its messages arrive never committed its notification, so no cache could be built, the message blaming a pooler (availability, normal operation; `PostgresAdapterTest#a_pool_without_auto_commit…`); (d) MariaDB and MySQL: a pool's vain wait for a connection counted as retryable, so a call waited three times the pool's timeout (90 s with HikariCP's default), as PostgreSQL's adapter already avoided (availability, outages and exhausted pools; `JdbcRetryTest#a_pool_that_waited…`). Jedis's pool waits without a limit by default: documented (*Weighed and deferred*). The first two: (a) every failure counts toward opening it, also one the store answered for good (a value too large): three in a row on one bad value refuse every call of the cache for a second, again and again (availability, normal operation); (b) a probe ending in an `Error` leaves the guard probing, so it refuses every call until the maintenance reaches the store (availability, rare) |
 | 7 | Hunt area 5, limited to the Spring integration (decided with the user 2026-12-11): the Hibernate and JCache integrations are designs only, so nothing released can break there; their semantics are checked when one is built | done 2026-12-11, from reading the manager: one race, plain `@Cacheable` putting a result read before an eviction (*Weighed and deferred*), documented with Spring's own remedy, `sync = true`, which holds (`DistributedCaffeineCacheManagerTest#an_eviction_during_a_cached_method…`) |
 | 8 | Real-failover tests: Redis Sentinel and Cluster splitting with the heartbeat checked (Fault catalog), MongoDB and PostgreSQL failovers with writes in flight; the Redis clock-ahead *Watch* item belongs here | built 2026-12-11: a failover under load on every store (`FailoverLoad`: three instances reading, loading, writing and removing 40 keys while the primary goes, some keys only read from then on, as a later write would cover up one the failover lost; afterwards every cache agrees with the store on every key; checked to fail with the gap or the changed server ignored) and two writable primaries behind Sentinel (`RedisSplitTests`). It found one product bug, fixed: with Redisson, whose reader reads from a replica, that replica taking over breaks no connection, and a write the old primary confirmed and never replicated stayed held by the instance that made it, with no gap and no silence ("Heartbeat", "Which server the writes go to") |
 | 9 | The independent review, then its fixes | done 2026-12-11: an agent without this document's context read the core, the delivery, the polling and the four feeds against the fault catalog. Seven findings, each shown by a test failing before its fix (`InternalBackgroundFailureTest`, and two on a server): (1) a store executor refusing a task left its key hanging and ended the heartbeat and the polls, an old value served as `SYNCHRONIZED`: refused tasks now run on a thread of their own; (2) an `Error` while a batch of changes was applied lost the rest of it: now a gap; (3) a polled cache started without its store kept the exact heartbeat rule of a feed (30 false silences in 30 simulated minutes); (4) a loss during a resume was covered up by that resume's gap ("Supervision"); (5) PostgreSQL: a session let go of and not replaced was told to the resuming cache only (`PostgresAdapterTest#a_session_let_go_of_and_not_replaced…`); (6) MongoDB: a history rolled over, found by one cache's resume, was told to that one only (`MongoOplogTest#an_oplog_rolled_over_found_by_one_caches_resume…`); (7) an `Error` (the heap full for a moment) ended maintenance, polls, resumes, connects and the readers for good. What it named beyond them is in *Weighed and deferred*. **A second review the same day** read what the first had not: the MongoDB store's write logic, pruning and expiry, the policy and map views, the integrations, the READMEs against the code. Eight findings, each shown by a failing test and fixed: (1) MariaDB/MySQL: a read of more than 1,000 rows measured each statement's ages at its own time, so a value removed by `invalidateAll` could come back (`JdbcRetryTest#the_ages_of_a_read_in_several_statements…`); (2) Spring's `putIfAbsent` told every instance missing the key at once that it stored its value, and said so in an outage too; (3) `asMap().keySet().removeAll(keys)` (and `entrySet()`'s) left keys not held here in the store where this instance held fewer than the collection; (4) PostgreSQL: size pruning deleted a value written while its statement ran (`PostgresAdapterTest#a_value_written_while_it_is_being_pruned_stays`); (5) MongoDB: a batch the server gave up on in a step-down counted as not applied, though a part of it may be (`MongoFailoverTest#a_put_interrupted_by_a_step_down…`); for a single write, as the review had it, this does not happen: its step-down comes as a write concern's error, unknown already; (6) MariaDB/MySQL: a batch took another instance's row at the same version for its own (`JdbcRetryTest#a_batch_at_the_versions_of_another…`); (7) the asynchronous `asMap()`: `replaceAll` called the function again and again while a load ran, and the views of values and entries found no future they had handed out; (8) `policy().expireVariably()` checked its arguments after the write. And six statements in the READMEs and the Javadoc put right. **The third and last review** (agreed beforehand with the user: only what is wrong in normal operation, hangs or stays broken is fixed before the release) followed six paths from end to end through the core and every adapter, and read the day's fixes. (1) PostgreSQL: the beat sent with a reconnect is lost where it commits before the new session listens; another instance's beat ended the silence meanwhile, so the lost one counted as a new silence, and the healthy session was replaced at every beat, for minutes to hours (`PostgresConnectionTest#a_listening_session_that_went_silent_is_replaced_once…`: 8 to 9 silences instead of one; since the exact versions of 2026-12-09); (2) a feed silent again before anything arrived on it was never resumed again (`InternalBackgroundFailureTest#a_feed_silent_again…`); (3) `asMap().replaceAll` never ended for values without an `equals` where the store is read for the decision (`InternalMapTest#replaceAll_ends…`); (4) a regression of the day, which the store contract found at the same time: the checksum of finding (6) above took every tombstone of a batch for refused. All fixed; two more, rare and free to fix, were fixed too on the user's word the next day, each shown by a test first: a `putAll` applied for some keys and failing at its next attempt reported "not applied", so this instance kept its old copies of the keys applied (without distribution until they expired; now applied in part, the keys dropped: `InternalRetryTest#a_putAll_failing_after_a_part…`); and a copy capped to its row's end after a lost renewal counted that end from the read's answer instead of its sending, outliving the row by the read's time (`InternalBackgroundFailureTest#a_copy_capped_to_its_row…`). Instead of a fourth review (decided with the user), what the third one found became a check on every store: `Calm`, three instances running through an outage (paused, stopped, without a primary: `AdapterOutageTest`) or one of them cut off silently (`AdapterConformanceTest`), then several heartbeats in which nothing may happen any more. The tests before it checked that the caches are right again, not that they stay at rest, and the silent-session tests had one distributing instance only. In the README since the same day: no local copies by Caffeine's `expireAfterWrite(Duration.ZERO)` with `maximumSize(0)` (`InternalDistributionModeTest`); for synchronous caches only exactly so, as an asynchronous cache sets a value's expiry in the callback of its future, so a read right after a read may still get its result (plain Caffeine in 3,591 of 20,000 reads, ours in 65; the test failed so on GitHub on 2c024c4) |
 | 9a | The sibling hunt after the nightly of 2026-12-14 (rule 7): a review per class of its three product bugs | done 2026-12-14. *State changed before a call that fails* and *an instance's own action taken for another's* and *work run in the caller or under Caffeine's lock*: each finding shown by a test failing before its fix, then fixed: (1) a polled store's rewrite of a late write whose check of the cut-off failed, or whose own outcome was unknown, skipped its undo, so a row from before an `invalidateAll` came back (`InternalPollingTest#a_rewrite_overtaken_by_an_invalidate_all…`); (2) the rewrite re-announced rows the write had not applied (refused by a newer row, or written again since), whose writers dropped their own copies (`#a_late_write_refused_by_a_newer_row…`); (3) after a loss and resume the poller delivered the control row's unchanged version again, which the core took for a new `invalidateAll` and cleared L1 (`#the_control_row_is_not_delivered_again…`); (4) the core's own lookups of L1 started Caffeine's refresh past `refreshAfterWrite`, the source asked for every write and message, the reloader under the core's locks (`InternalCoreTest#the_cores_own_lookups_start_no_refresh`); (5) a store executor shut down by its owner during a load threw its refused hop into the thread completing the source's future, and the load never completed (`InternalAsyncTest#a_load_whose_store_executor…`); (6) a refresh's store steps after an asynchronous loader ran on the loader's thread, Caffeine's common pool by default (`#a_refresh_writes_on_the_store_executor…`); (7) Redis: a stream entry the reader could not read (a later version's kind of change) was read again and again, a gap each round and nothing after it delivered (`RedisFeedTests#an_entry_the_reader_cannot_read…`). Not shown by a test, so not fixed, in *Weighed and deferred*: the remaining window of the refresh's insertion, a rewritten expiry announced as an invalidation, and four of lower weight. **The deterministic simulation reaches the class** of the refresh: its store executor ran every task at once, so no message could arrive between two steps of the core's work; now it runs each at once or after up to 2 ms, from the seed. With the refresh's old code put back, all 350 runs of one variant fail in seconds, on the invariant every test now checks (no store call inside one of Caffeine's calls into the core). The new mode found one more at once: (8) a gap's pass over the copies took the gap's epoch, so a copy installed between the gap and the pass counted as confirmed; after a failover onto a store's clock behind its cut-off, the writer of a value stamped behind it served its own copy while every other instance found nothing (seed 46 of the MongoDB profile; the divergence the fix of 2026-12-10 had closed only where a read came while the clock still stood behind). The pass now moves the epoch when it starts |
-| 9b | **The audit by bug class** (decided with the user 2026-12-14, before the freeze): every mechanism read against the whole list of bug classes below by a reviewer without its author's assumptions; each candidate shown by a test failing before its fix, or weighed and deferred; for each one shown, the simulation or an invariant extended so that its class fails locally (rule 7) | started 2026-12-14 |
+| 9b | **The audit by bug class** (decided with the user 2026-12-14, before the freeze): every mechanism read against the whole list of bug classes below by a reviewer without its author's assumptions; each candidate shown by a test failing before its fix, or weighed and deferred; for each one shown, the simulation or an invariant extended so that its class fails locally (rule 7) | done 2026-12-21: every candidate (groups A to D, "The audit's candidates") fixed with a test failing first, not a gap with its reason, or weighed and deferred; every fix, taken back alone, found by an explorer on its own, C7 excepted (the memory model); rule 7's extension carried on as step 9c's gate |
 | 9c | **Systematic verification** (decided with the user 2026-12-14, see below): the specification as an executable model, the catalog of seams, faults and operations in code, the core simplified against both, a deterministic explorer over the core and the adapters' concurrent code, the model held to the real servers, a gate of coverage, exhaustiveness, mutation score and a fresh audit | started 2026-12-14, about 6 to 8 weeks; replaces "three nightlies, then freeze" as the way to the release, which follows once its gate holds. Phase 0 begun the same day: the text ("Specification"), the package `spec` (`Truth`, the store's commits in order; `InstanceHistory`), checking every answer of the deterministic property test for read your writes and monotonic reads, and the atomic methods against the commit before their own; the faults' relaxations it needed were the two documented ones (a split, a version reused). Its first finding, a product bug: an instance's own write applied below a copy held from a clock ahead by more than the store's lead, once the copy's row was lost, left the old value served after its own `put`, `invalidate` or `compute` (`InternalCoreTest#an_own_write_below_a_copy_from_a_clock_ahead…`, fixed: the copy held before the write is dropped where the write applied below it). The second, found 2026-12-15 by the convergence check once the quiet window changed a run's timing: a message below the held version, whose check decides, left the copy trusted for good where that check was not answered (a read failing, the guard open), served until its expiry while the store held the newer value (`InternalCoreTest#a_copy_a_message_below_it_announced_as_changed…`, fixed: the copy goes) |
 | 10 | Freeze: fixes only until three green nightlies in a row, then the release. They count only on one unchanged commit, each green in its first attempt (a rerun of failed jobs does not count), and are started by hand: a scheduled nightly skips a commit tested or passed before, one started by hand never does. Nothing is pushed to `develop` meanwhile, not even this document, as the release checks the passed marker of exactly the commit it releases; their ledger rows follow after the release | |
 
@@ -309,7 +309,127 @@ down, so that what lies outside is a known gap with a reason, not an unknown. Th
 | 2 | **Simplification against the specification**, on paper, decided with the user: every mechanism justified by a guarantee and a fault of the catalog, or removed (the candidates: the patches around a store's clock behind its cut-off, the polled store's rewrite and undo chain, the peek flags). Verifying first and simplifying after would do the work twice | about 2 days |
 | 3 | **A deterministic scheduler and explorer:** every seam a scheduling point of one scheduler, every order of every scenario within small bounds explored (two instances, one or two keys, up to about four operations, up to one fault: every bug found on 2026-12-14 needed no more), the specification checked after every step and the invariants at every scheduling point (the reservations balanced, no trusted copy below a version announced, never late, no store call inside Caffeine's calls): bounded model checking on the real code, as CHESS or Coyote do. First the core on the in-memory store, then each adapter's concurrent code (Redis's feed, MongoDB's watcher, PostgreSQL's listener, the polling) through a deterministic fake of its driver | 2 to 3 weeks |
 | 4 | **The model held to reality:** every fault the explorer assumes of a store and every behavior seen of a real one (a reopen refused right after a truncation, a message delivered before its write is visible) a conformance test per adapter on the real servers, driven by the same catalog, so that the explorer's model is no guess | about 1 week |
-| 5 | **The gate:** every cell covered or excluded with a reason; the explorer exhaustive within its bounds without a violation; every candidate of the audit below found by the explorer by itself; the mutation score (PIT) of the core and of the adapters' concurrent code at its target, every surviving mutant explained; then a fresh audit by reviewers without the context, as a test of the method (what they find and the explorer did not shows a gap of the catalog: it is extended, and the round repeats); only then nightlies, as a confirmation, not as discovery, and the release | about 1 week |
+| 5 | **The gate:** every cell covered or excluded with a reason; the explorers exhaustive within their bounds without a violation (the core explorer's scenarios within the run cap, the larger fault scenarios within four deviations from the default order unless `-Dmodelchecking=true`; a fault combination in a dedicated scenario of its own, never a cross product of faults; the seeded explorers by their number of seeds), the bounds stated; every candidate of the audit below found by an explorer by itself, extended where none could; a mutation sweep (PIT) once over the core, every mutant that could give a wrong answer killed or explained, no score as a target; then a fresh audit by reviewers without the context, as a test of the method (what they find and the explorer did not shows a gap of the catalog: it is extended, and the round repeats); only then nightlies, as a confirmation, not as discovery, and the release | about 1 week |
+
+**Where the gate stands** (kept current; 2026-12-23). Phases 0 to 4 are done. Of the gate:
+- *The catalog:* every cell covered or excluded with a reason; the list of known gaps empty since 2026-12-18.
+- *The explorers:* exhaustive within their bounds, the bounds stated in the gate's row above.
+- *The audit's candidates* (groups A to D, below): each fixed with a test failing first, or not a gap with its reason,
+  or weighed and deferred; every fix, taken back alone, found by an explorer on its own (below, "Found by the
+  explorers on their own"), C7 excepted.
+- *Mutation testing, a one-time sweep* (decided with the user 2026-12-21): PIT looks for blind spots, it is not a gate
+  number. Its run over the core (`Internal*`, the `mutation` profile, the code of 2026-12-20, 21 hours): 2,448
+  mutants, 74 % killed, 629 open. Why no score target: the tests that guard the guarantees (the property test, the
+  explorers, Lincheck, the parity test) run reduced under PIT or not at all, timeouts count as kills, and most open
+  mutants change no answer, so a score measures mostly the fast unit tests; tests written to kill counters, logging or
+  extra reads would pin the implementation. The triage: mutants that change no answer (statistics, warnings, size
+  estimates, test accessors) left aside; every other one taken back once more against the guards PIT skipped (the
+  property test at 10 seeds, the parity test at 2, the polling explorer at all its seeds; a script in the scratch
+  space, not kept); what those miss read one by one: a mutant that could serve something stale or late or lose a
+  write gets a test or a reason, one that costs only extra work is left where the parity test does not see it. The
+  profile keeps PIT's history (`withHistory`) and runs the parity test at two seeds, so a later run over a changed
+  class takes minutes. The adapters' concurrent code is not mutated: its explorers and the takebacks of group D cover
+  it. **Found so far (2026-12-21 and 22)**, no consistency bug in the core: (1) `readThrough`'s drop of an older copy
+  had no test: a load that read a key before another instance removed it, completing after a `getIfPresent` here had
+  read the removal, was held and served, older than that answer, until the removal's message came
+  (`InternalStoreProfileTest#a_load_completing_after_a_read_saw_its_key_removed_is_not_held`, on MongoDB's reads and on
+  PostgreSQL's versions, where the removal is one above the copy); (2) forty methods of the maps and their views
+  (`entrySet`, `keySet`, `values`, the asynchronous map) could answer wrongly or do nothing with no test failing, as
+  no parity operation called them. Covering them showed three behaviors not Caffeine's, fixed: `entrySet().contains`
+  counted as an access (expiry after access or read, eviction order); the asynchronous map's `compute`,
+  `computeIfPresent` and `merge` counted their loads as the synchronous map does (a removal as a failed load, a merge
+  onto an absent key as none) where Caffeine counts the future each returns once it completes; and one weighed (the
+  removal cause of a future of `null`, *Weighed and deferred*). (3) The `capToRow` read path's test did not fail with
+  the cap taken out; now it does (`InternalSimulationTest`). The runner itself erred twice (mutants put on another
+  copy of a repeated line in code changed since PIT's run, run again; hung mutants' test JVMs left running), both
+  fixed. *The systematic follow-up*, so that this class of gap needs no mutants: (a) **every method the instance
+  implements is called by an operation** (`CaffeineParityTest#every_method_the_instance_implements_is_called_by_an_operation`,
+  in under a second): one instance behind recording proxies runs every parity operation and each step's comparison,
+  and every method that a class of this library declares for Caffeine's interfaces (the caches, `asMap()`, its views,
+  iterators and entries, the policy and its views) must have been called, or be named with a reason; what a view
+  inherits from the JDK is built on these. It fails where an operation is removed or a method added. Its first run
+  named 35 more (the policy's `TimeUnit` forms and stream snapshots, `VarExpiration`'s writes, the asynchronous map's
+  `putAll`, `replaceAll`, `remove(key, value)` and iterators, `getAll` with a function), each now an operation, and
+  their operations two more behaviors not Caffeine's, fixed: the asynchronous map's `replaceAll` counted no loads
+  (Caffeine's is a `computeIfPresent` per key), and `expireVariably().putIfAbsent` counted a present value as a read,
+  setting its time anew: Caffeine's asks the duration given for that read, which leaves the time as it was, and its
+  asynchronous cache looks quietly; now decided as the map's `putIfAbsent`, on the store, with the held copy left
+  untouched (a first fix answered from the copy, a write lost where another instance had removed the key unseen:
+  `InternalPolicyTest#an_asynchronous_putIfAbsent_with_a_duration_decides_on_the_store`, and the failover decision of
+  `InternalPathParityTest`). Each fix was put back once on its own: the parity test failed again at the same seeds.
+  The check itself had a blind spot, closed: it required the methods of the classes it saw, so a policy view built
+  only under a setting no pair used went unseen; it now finds every implementing class among the compiled ones and
+  fails for one no operation was handed (`NEVER_HANDED_OUT` names the store's page iterator). That named the eviction
+  view, the refresh view, the fixed expiry without a maximum age and the policy's entry, now each behind a policy
+  variant: a weight bound nothing reaches (which entry goes is Caffeine's random admission over other keys' hashes,
+  so a bound reached would compare chance), a refresh after write shorter than a run, the maximum age for the store
+  only, and no maximum age; all as Caffeine's. With a variable expiry the comparison orders the keys by the times
+  they show, not by `oldest()`, which reads Caffeine's timer wheel in the order of the last scheduling within a
+  bucket. (b) **Oracle coverage**: the lines and branches of the core the oracle tests (the property
+  test, the parity test) never reach, from one JaCoCo run; a mutant surviving there is a gap of those tests by
+  definition, so only the survivors in code they do reach (executed, but no seed made a difference: `readThrough`'s
+  drop was one) are read one by one. (c) **What the consistency oracles reach**: the same measure for the six tests
+  that check answers across instances (the property test, the explorers, `InternalPathParityTest`,
+  `InternalInvalidateAllRaceTest`, `InternalSimulationTest`), on the default profile. They reach every cache method,
+  but no oracle wrote through `replaceAll`, the views' `removeAll`, `retainAll` and `clear`, the iterators' `remove`,
+  the asynchronous map's conditional writes or `expireVariably().putIfAbsent` (the lost write above sat there): each
+  is now a path of `InternalPathParityTest`, through its writes, removals, refusals and failover decisions (880
+  cases more). Still unreached by any oracle, to be weighed with (b): bulk reads from the store, negative caching and
+  refresh after write in the oracles' configurations, and the delivery's backlog paths (`compact`,
+  `dropMessages`); the feed-only paths need the run on a feed profile. (d) **close()'s contract by reflection**
+  (`InternalCloseContractTest`): every public method of every cache type and of everything it hands out, found by
+  following what each method without arguments returns (maps, views, iterators and entries taken before the close,
+  the policy and its views, the distributed policy, the store and its views, over 300 methods), throws once the
+  cache is closed, but the reads named with their reason (metrics, `synchronizationState`, an entry's snapshot). It
+  found every method without a key of the five policy views (durations, bounds, snapshots, their setters), the
+  store's setting views and `distributionMode`/`negativeCaching` answering after close: each now checks. (e) **Every
+  option of the builder in its oracles** (`OracleConfigurationTest`): it found Caffeine's local expiries combined with
+  distribution in no consistency oracle (now a variant of the property test, `…with_local_expiries…`, copies expiring
+  locally in every run, no violation) and the unweighted size bound in no parity pair (now a policy variant). The
+  model behind (a) to (e): *The test model* under Testing.
+  **The triage (2026-12-23).** Of the 629 open mutants, 380 were still in the code; the day's fast core tests killed
+  78 of them, and the parity test at two seeds 12 of the 298 left. (b) split the 298 into 219 in code an oracle
+  reaches and 79 it does not; every one was read. It found one bug: an atomic method deciding to write nothing
+  (`computeIfPresent` returning the value it was given, a `compute` to nothing on an absent key) brought L1 up to what
+  its read found, but left a copy from a clock ahead in place where the read found its row missing or below it: after
+  this instance's own compute to nothing, that outlived copy was still answered (`InternalCore#update` drops it as
+  the writes do; `InternalCoreTest#an_own_write_below_a_copy_from_a_clock_ahead_still_replaces_it`, now through every
+  write and removal, and `#an_atomic_method_writing_nothing_brings_the_copy_up_to_what_it_read`). The rest that could
+  answer wrongly got a test each, compared with Caffeine side by side where Caffeine defines the answer, each taken
+  back once against it: the maps' argument edge cases (`remove(key, null)`, an entry set asked for other objects, a
+  future not completed, `putIfAbsent` over a load in flight), the asynchronous `put` as an update to the user's
+  `Expiry` and an identical value put again as no replacement, a zero duration and one too long for nanoseconds as
+  Caffeine takes them, an atomic operation inside another's remapping function, the load that closes a cycle of
+  waiting loads answering its value, a `putAll` applied in part whose later attempts are all refused, the pending
+  store's clock allowance once connected, `negativeCaching()` and the minimum maximum age for the store only. The
+  others have their reason, by group: statistics, logging and the warnings' wording; extra work only (polls,
+  announcements, store reads instead of a copy, extra loads); availability only (the guard, the supervision of the
+  feed and the connect, a check not retried: the gap's distrust stays, misses load from the source); races bounded by
+  what follows (a lost wakeup until the next message or the heartbeat, a missed renewal expiring a row early, never
+  late); and equivalents (a store raises a version and never lowers it; L1 holds only its own keys). The last one
+  read, the distrust after this instance's own `invalidateAll` taken out (a store whose clock counts in units), failed
+  no test: a write committed right after the control row, within the clock's unit, carries its write time, the store
+  hides it, and only that distrust keeps the copy installed here from being answered for good. A latch in the store
+  raced the own echo; the test now writes at a seam right after the clear of L1 (`InternalEnvironment#failurePoint`,
+  "the clear of an invalidateAll"), the store's clock standing still until then
+  (`InternalCoreTest#a_write_the_control_row_of_an_own_invalidateAll_hides_is_not_held_here`): it fails with the
+  distrust taken out, and passed five runs in five with it.
+- *The servers:* the PostgreSQL and MongoDB server suites over the fixes of 2026-12-21, in the next nightly.
+- *The fresh audit:* by reviewers without the context, a brief drafted; started on the user's word, now that the
+  mutation triage is done. What it finds and no explorer did extends the catalog, and the round repeats.
+
+Open besides, from the steps of "Robustness" (checked 2026-12-21; steps 1, 2a, 6 and 9b closed then): step 3, hunt
+area 1, closed 2026-12-21 (a step forward of the store's clock, the fault `STORE_CLOCK_AHEAD`: fixed for a failover,
+a stated limit on one server, "Area 1"), once tier 2 has run over the fix; step 5, hunt area 3, its list written 2026-12-21 ("Area 3"), MongoDB's
+native JSON rounding decimals fixed, one candidate open: MariaDB/MySQL comparing discriminators without case (a test
+on the servers after the PIT run);
+step 8, built, but the Redis clock-ahead item it carries still on
+*Watch*; and the three items on *Watch* (MySQL parity, the Redis clock-ahead failover, MongoDB without a majority),
+each read and not reproduced, open by the first criterion of "stable" until explained.
+
+Then step 10, the freeze. Accepted, not blocking: C7 (the memory model, beyond the explorers; jcstress at most); B3 in
+*Weighed and deferred*; the seeded explorers exhaustive by their number of seeds only; the larger fault scenarios
+within four deviations unless `-Dmodelchecking=true`, which has not run over the scenarios added 2026-12-21.
 
 **Phase 1, the catalog** (begun 2026-12-15; decided with the user: coverage declared on the test by annotation;
 operations grouped, about twenty, the methods left to the parity test and the explorer; the store not an axis of
@@ -814,25 +934,90 @@ acceptance list below.
 *The audit's candidates* (2026-12-14; ✔ checked against the code, the rest as the reviewers reported them; each to be
 shown by a failing test, then fixed, or weighed and deferred):
 - Core, loads and writes (A): ✔ a pending `AsyncCache.put` writes after a later local invalidate, `invalidateAll` or
-  put; ✔ a `getIfPresent` finding no value drops another thread's load in flight (a second load, an EXPLICIT event);
-  a refresh's copy for Caffeine loses its read time, and `touch` restarts it (never late); a completed future's
-  failed put records a load failure; the thread-locals are static and a `CallerRunsPolicy` executor slips past the
-  invariant; the skip counters of the stats are cache-wide.
+  put (fixed 12-21, a future completed when put counting no load then either, `InternalAsyncTest`); ✔ a `getIfPresent` finding no value drops another thread's load in flight
+  (a second load, an EXPLICIT event; fixed 12-21: a tombstone read leaves a load in flight alone, `InternalCoreTest`); a refresh's copy for Caffeine loses its read time, and `touch` restarts it
+  (never late; not shown 12-21: the copy held is the one the refresh commits, which keeps it, `InternalCoreTest`
+  guards it); a completed future's failed put records a load failure (not a gap 12-21: Caffeine records one too for a
+  future already failed when put, `InternalAsyncTest` against plain Caffeine); the thread-locals are static and a `CallerRunsPolicy` executor slips past the
+  invariant (fixed 12-21: a synchronous reloader handed to the store executor kept the mark of Caffeine's call where
+  the executor ran it in the caller, `InternalCoreTest`); the skip counters of the stats are cache-wide (weighed 12-21:
+  the counts stay exact, each skip registered just before the record it stands for; a record of another key at the
+  same moment may take it instead, which moves only the total load time, by the two loads' difference).
 - Core, distribution and recovery (B): ✔ a gap's pass skips the copies and the control row while the guard is open,
-  and nothing repeats it; ✔ an instance's own `invalidateAll` swallows another's earlier one arriving later; own writes
-  trusted while `aheadOfClock` waits out the clock behind; the window left between the gap pass's new epoch and its
-  first read; the size estimate after another's full `invalidateAll`; an `Error` in a gap of `InternalDelivery`.
+  and nothing repeats it (fixed 12-21: a failover reports its gap before any call closed the guard; the pass is tried
+  again once the guard lets a probe through, `InternalBackgroundFailureTest`); ✔ an instance's own `invalidateAll`
+  swallows another's earlier one arriving later (not a gap 12-21: the store moves the cut-off only forward, so the
+  later one keeps the earlier one's in force, and its clear or pass is at least as strong); own writes trusted while
+  `aheadOfClock` waits out the clock behind (weighed 12-21, *Weighed and deferred*, the clock behind a cut-off); the
+  window left between the gap pass's new epoch and its first read (not a gap 12-21: reads, loads and writes take
+  their epoch before their store call, so a copy installed meanwhile is either read after the gap or checked on its
+  read); the size estimate after another's full `invalidateAll` (fixed 12-21: an instance holding nothing kept the
+  count from before until the next refresh, `InternalCoreTest`); an `Error` in a gap of `InternalDelivery` (fixed
+  12-21: a gap failing once is tried again, and the core's gap moves the epoch before anything that may fail,
+  `InternalBackgroundFailureTest`).
 - Polling, MariaDB/MySQL, PostgreSQL (C): ✔ the expiry rewrite's scan takes the failover signal from the polls; the
-  window of that rewrite measured from when it runs, not from the `expire`; a poll's window moved on by its statement's
-  wait; ✔ PostgreSQL's 57P01 to 57P03 classified as not applied and not retryable; PostgreSQL's listener blocking
-  under the global session lock; a rewrite of unknown outcome reported as none; a registration still subscribing left
-  lost.
+  window of that rewrite measured from when it runs, not from the `expire` (fixed 12-18, found by the explorer: the
+  window counts back to the call's start); a poll's window moved on by its statement's wait (fixed 12-21: a wait
+  longer than the previous poll's used the overlap up, and a write committing late just after the previous poll fell
+  in no window, told by nothing; each window now reaches back by an allowance for the wait too, twice the previous
+  poll's time and at least the overlap, and a poll taking longer than its allowance is a gap, `InternalPollingTest`;
+  the first form, an allowance of the previous poll's time, the explorer's statement wait found wanting); ✔ PostgreSQL's 57P01 to 57P03 classified as not applied and not retryable; PostgreSQL's
+  listener blocking under the global session lock (fixed 12-21, the user's decision: closing a cache held the lock of
+  every listener session while it waited for one reconnecting, up to its connect timeout, so building and closing
+  caches on other databases waited too; now no session's lock is taken under it, `PostgresListenerLockTest` on a
+  threaded fake of pgjdbc, no server needed; the server tests in the next nightly); a rewrite of unknown outcome reported as none (fixed
+  12-21: `PrimitiveStore`'s maintenance loops, the JDBC adapter's, reported a failure after changed rows as not
+  applied, so the polling store announced none of them; now unknown, as the write loop's, `PrimitiveStoreTest`); a
+  registration still subscribing left lost (not a gap in the listener, the core resumes a loss while subscribing; but
+  the core's own check could miss it by the memory model, the subscription a final field read by another thread
+  during construction: now a volatile flag, fixed 12-21, a window of nanoseconds that no test shows).
 - Redis and MongoDB (D): ✔ Redis: the next read starts before the last answer was delivered (concurrent listener
   calls, an older version after a newer one); ✔ Redis: a cache subscribing while the reader is lost is never told;
-  MongoDB: the watching thread ends for good on an `Error`; MongoDB: `subscribe` waits without a bound on a server
-  that stopped answering; MongoDB: the watcher's lock held across network calls under the global lock; MongoDB: a
-  single write refused after a broken first attempt counted as not applied; listener exceptions leave others untold;
-  the listener called from two threads; a join waiting its timeout after a failed widening.
+  ✔ MongoDB: the watching thread ends for good on an `Error` (fixed 12-21: an `Error` out of a listener told of a
+  loss escaped the round, and the caches resumed a stream nobody read; the loop now goes on whatever a round throws,
+  and a listener's `Error` is logged like any failure, `MongoWatcherThreadsTest` on a threaded fake of the driver's
+  streams); MongoDB: `subscribe` waits without a bound on a server that stopped answering (not a gap 12-21: every
+  call on the watcher's database carries its operation timeout, ten seconds, and a join waits at most as long); ✔
+  MongoDB: the watcher's lock held across network calls under the global lock (fixed 12-21, as PostgreSQL's
+  listener: a reopen on a server not answering held up subscribing on every other database; a cache registers and
+  leaves under its watcher's lock alone, a watcher closed meanwhile taken out and another made); MongoDB: a single
+  write refused after a broken first attempt counted as not applied (not a gap 12-21: the driver's own retry is
+  deduplicated by the server, which answers with the first attempt's result, and the core's repetition of a write
+  of unknown outcome reads the row before it takes a refusal, `decide`, or decides again on its own row); ✔ listener
+  exceptions leave others untold (fixed 12-21: the others were told, but a listener failing on a change missed it
+  silently; it is told of a gap now); the listener called from two threads (not a gap 12-21: a resume tells the
+  others on a shared stream of a gap on its own thread, while the watching thread delivers; the core's delivery takes
+  every call under its lock, and `ChangeListener` says so now, instead of one thread at a time); ✔ a join waiting
+  its timeout after a failed widening (fixed 12-21: it waited ten seconds while the watching thread tried the open
+  again in every round without a pause, telling every cache of a loss each time; a loss fails the join at once, and a
+  lost stream is reopened by a cache's resume or join only). The watcher's explorer's fake reported a failed join
+  as the driver's wait does (`ExecutionException`), which no run had needed before.
+- Found by the explorers on their own (2026-12-21, each fix taken back alone; the explorers extended for it, as
+  none found them at first): A1 by asynchronous puts, a future completed by a pending task, and the last word at rest
+  (one instance writing: the store holds what its last call said); A2 by asynchronous loads whose source answers as a
+  pending task, and the loads of an instance since a write sharing one answer; A5 by hops that may run in the caller,
+  a choice at each, with a source reading another cache, and an assertion failing in a refresh counted as a
+  violation; B1 by a failover onto a store clock 2 seconds behind the cut-off, its gap told while the writer's guard
+  is open (a dedicated scenario: a fault combination gets one of its own, as two faults per run would multiply every
+  scenario); B5 by the size an instance knows at rest after a full `invalidateAll` it heard of; B6 by the gap as an
+  error site, met twice; C3 by a statement wait before each scan in the polling explorer; C5 by an expiry through
+  `PrimitiveStore`'s own loop there, the connection lost after the first row. C4 and group D's lock by the lock order
+  asserted in the code (`PostgresListener`, `MongoWatcher`: never a session's or watcher's lock taken under the lock
+  of all of them, checked inside that lock and before every call to the server), which their explorers trip at once
+  where the nesting comes back. Group D's other three by the MongoDB watcher's explorer, extended by a listener
+  failing (an `Error` out of its next loss, an exception out of its next change), its fake's watching loop ending on
+  whatever a round throws, as the driver's does, and a check that no cache is told of a loss twice without a stream
+  opened in between: the `Error` (a loss told again by the round that rethrew it), the join (a loss told in every
+  round while the store was down), the listener failing on a change (the change neither delivered nor followed by a
+  marker). C7 is none of theirs (the memory model, jcstress at most). The bounds: the core explorer's scenarios
+  exhaustive within the run cap, the larger fault scenarios within four deviations from the default order unless
+  `-Dmodelchecking=true`; the polling, the PostgreSQL listener and the MongoDB watcher explorers draw seeded runs,
+  exhaustive by their number of seeds only.
+- Left for after the PIT run (decided with the user 2026-12-21, the machine busy with it): the tests needing a server
+  (the MongoDB server suites over the watcher's fixes of group D); the PostgreSQL server tests over the listener's
+  lock fix; then the fresh audit
+  by context-free reviewers, once C and D are closed and the PIT survivors triaged (agents only on the user's word).
+  The core's run finished 2026-12-21; its triage is the sweep above.
 
 **Bug classes** (the checklist of step 9b; each a way bugs escaped the tests here, with where it was seen first; a class
 that escapes again is added):
@@ -882,7 +1067,34 @@ no refactoring that is not a fix.
   server whose clock is behind by more than it (found the divergence, fixed; the miss accepted), commits delayed
   beyond it in the threaded mode (its run still to come; the deterministic mode has no commit delay, *Weighed and
   deferred*);
-- to check: a row's end when the store's clock jumps forward (early) or back (late), against "never late".
+- to check: a row's end when the store's clock jumps forward (early) or back (late), against "never late". Read
+  2026-12-21 and shown the same day by the fault `STORE_CLOCK_AHEAD` (the in-memory store's clock stepped forward
+  beyond the allowance, by up to 200 ms more: on one server, or with a failover; the real stores excluded, as their
+  servers share the host's clock): 512 of 1,050 runs of the property test's three deterministic expiring variants
+  failed, none with the fault off, copies answered up to 158 ms past their row's end, and under an expiry from
+  creation an update stamped Δ beyond the end of the value it replaced (its remaining time anchored on the instance,
+  then added to the store's clock moved on); `InternalClockTest` with the store's clock 5 minutes ahead, a renewal's
+  copy answered while the store held nothing. **Fixed for a failover, a limit without one (2026-12-21, decided with
+  the user):** a check of a copy caps every copy it keeps to its row's end as read now, by its own time and by the
+  maximum age, not only one a renewal extended (`InternalCore#capToRow`: a plain copy given an extension that carries
+  the cap alone, beyond the store's clock allowance only, so that ordinary checks cut nothing), so a failover onto a
+  server ahead, told as a gap, ends every copy with its row once checked. A step on one server without a failover is
+  told by nothing: a copy may be served up to the step past its end (README, Deployment, Clocks), as a clock behind is
+  the stated limit. Weighed and not built: a check of the store's time on every heartbeat, a gap on a step (one call an
+  interval, but a write of a shared document on MongoDB, whose `Store#time` upserts, seen by every change stream; and a
+  mechanism of its own for a rare step, against the complexity budget). Shown by
+  `InternalSimulationTest#a_copy_ends_with_its_row_after_a_failover_onto_a_clock_ahead` (a plain copy under the
+  maximum age) and the property test (strict after a failover once its gap reached the instances, the limit after a
+  step on one server), both failing with the fix taken back; `InternalClockTest` covers renewals and maintenance with
+  a failover ahead. Why: rule 9 measures the end on the store's clock, and an
+  instance anchors a copy's end to its own clock at the read (`age`, `expiresAfter`), so a step of the store's clock
+  after the read is invisible to it until it reads the store's time again. Back by Δ: the copies end Δ early against
+  the row, a read finds it again (a miss, the second rule, no wrong answer), and the gap the check takes it for costs
+  one check of each copy. Forward by Δ: the row ends Δ earlier on the real clock than its copies counted, so they were
+  served up to Δ past its end (the first rule), and a gap did not help, as its check capped only a copy a renewal had
+  extended. Within the allowance (10 ms) a step is the stated limit, as before. The explorer has no expiry, so the
+  property test and the tests above cover it; why a fix for the failover and a limit for the step: the triage (a rare
+  case, consistency: fixed where free in normal operation, else bounded and stated).
 
 *Area 2, isolation and replication lag on reads* (first pass 2026-12-10, from reading the code; assumption: every
 read sees the primary's latest committed state):
@@ -913,18 +1125,54 @@ read sees the primary's latest committed state):
 Redisson's replica reads (delay only, documented), long transactions against the poll's overlap (covered), the
 routing poolers (documented, test deferred).
 
+*Area 3, serialization and format changes* (its list written 2026-12-21, from the code, the READMEs and two checks
+against the libraries themselves; what it had found 2026-12-10 is in the step's row):
+- holds: keys hash from the key (a provider, `Hashable`, the built-in kinds), never from its serialized bytes, 128
+  bits, collisions treated as impossible (stated); the hash library's runtime version checked once per JVM against the
+  stored format (`InternalHasher#verify`), the format recorded in each store's marker;
+- holds: a store of another version of this library refused by its marker (every adapter), so no two layouts share
+  rows; the rolling upgrade from 0.10.0 holds on one layout (`PreviousReleaseInteropTest`; on MariaDB/MySQL skipped
+  until the next release, the table changed without a migration, release notes);
+- holds: MariaDB/MySQL keep keys and values as `LONGBLOB`, so text values pass no character set; PostgreSQL's `text`
+  and `jsonb` refuse `\0`, a write failing (documented); text UTF-8 cannot carry fails the write (fixed 2026-12-10);
+- holds: a value class changed between deploys: Fory (1.7.8, as built here) reads fields by name, a field added or
+  renamed taking its default, a type changed failing as unreadable (a miss, counted), checked 2026-12-21 with a class
+  written and read in two versions; that both versions' instances then hold different objects is the requirement the
+  README states (after changing the classes, `invalidateAll()` or a new place). Fory is shared across threads as its
+  thread-safe build;
+- weighed before: a custom serializer not reading back what it wrote (*Weighed and deferred*);
+- **candidate, found 2026-12-21:** MongoDB's native JSON (`JacksonSerializer` with `storeAsNativeJson`) parses the
+  JSON through `BsonDocument.parse`, which takes a number with a fraction as a double: a `BigDecimal` with more than 17
+  digits loses them silently (checked against bson 5.16: `12.345678901234567890123` reads back as
+  `12.345678901234567`), so the writer holds the exact value and every other instance a rounded one, for good
+  (consistency, normal operation, for such values); an integer beyond `long` fails the write (loud, fine), and a field
+  named as extended JSON (`$numberLong`, `$date`) is taken as that type. A fix within the adapter: numbers a double
+  does not carry exactly written as `Decimal128` (34 digits, beyond them the write fails), and read back as plain
+  numbers (the JSON writer's converter for `Decimal128`), the `$` names stated; shown 2026-12-21 by
+  `MongoLocationTest#a_decimal_with_more_digits_than_a_double_carries_reads_back_as_written`, failing, no server;
+  **fixed 2026-12-21** (`MongoLocation#exactNumbers`: a number stays a double or a long only where it writes back as
+  the same text, any other one a `Decimal128`, a number beyond 34 digits a refused write; the MongoDB README, Values);
+- **candidate, found 2026-12-21:** MariaDB/MySQL compare the discriminator, a `VARCHAR` in the table's default
+  character set and collation, by that collation, by default without case and accents (MySQL 8's
+  `utf8mb4_0900_ai_ci`, MariaDB's `utf8mb4_general_ci` and `uca1400_ai_ci`, which also pad trailing spaces): two caches
+  in one table with the discriminators `users` and `Users` share their rows (consistency, normal operation, for such
+  names); likewise, on a server with `lower_case_table_names` set, two caches whose table names differ in case only.
+  A fix: the discriminator binary (`utf8mb4_bin`, trailing spaces refused, or `VARBINARY`), the table names checked
+  in lower case; no migration (no JDBC cache in use); to be shown first by a test on MariaDB and MySQL.
+
 *Weighed and deferred* (each gap or fix weighed and not built now: its class by the triage above, why, the cost of
 fixing it; taken up again when its reason changes):
 
 | Item | When | Class | Decision and why | What fixing it would cost |
 |---|---|---|---|---|
-| A write stamped before a cut-off the store's clock stands behind (a failover onto a clock behind by more than the allowance) is hidden for good (2026-12-10) | rare: a failover onto a clock behind | miss | accepted, as every cache accepts a write racing an invalidation; the divergence it caused (the writer serving its own copy) is fixed (`InternalCore#aheadOfClock`, and since 2026-12-14 the gap's pass checking the copies written before it began) | stamping no write before the control row: a read of the control row in every write (PostgreSQL, MariaDB/MySQL, Redis), impossible atomically on MongoDB; rejected for its cost on every write |
+| A write stamped before a cut-off the store's clock stands behind (a failover onto a clock behind by more than the allowance) is hidden for good (2026-12-10) | rare: a failover onto a clock behind | miss | accepted, as every cache accepts a write racing an invalidation; the divergence it caused (the writer serving its own copy) is fixed (`InternalCore#aheadOfClock`, and since 2026-12-14 the gap's pass checking the copies written before it began), once the wait for the store's clock has passed: during it (as far as the clock stands behind, plus the allowance) the writer still serves its own copies of writes made meanwhile (weighed 2026-12-21, the audit's candidate B; distrusting them during the wait would cost a comparison on every hit, and the window comes with the failover only) | stamping no write before the control row: a read of the control row in every write (PostgreSQL, MariaDB/MySQL, Redis), impossible atomically on MongoDB; rejected for its cost on every write |
 | The deterministic property mode opens no time between a write's time and its commit (`setCommitDelay` parks outside the simulated time) (2026-12-10) | test model | test model | the threaded mode covers it, up to beyond the allowance since 2026-12-10 | a commit delay in simulated time: the in-memory store applying a write in a later simulation step |
 | Redisson reads the stream from a replica by default (`ReadMode.SLAVE`), the commands writing on the primary (2026-12-10) | normal operation (Redisson behind Sentinel or in a cluster) | delay | **weighed 2026-12-10, documented**: a replica follows the primary's history, so messages come later by the replication lag; one that stops following is a silent feed (the own beats stop), `DEGRADED`, every read checked; a reader behind the stream never triggers the stream-gone-back repositioning (only a position ahead does); every Redisson Sentinel and cluster suite has run so in every nightly, failovers included. README: `ReadMode.MASTER` for no lag. Lettuce with `ReadFrom.REPLICA` set by the user alike | reading the stream from the primary in the binding (Redisson offers no routing per stream read) |
 | MariaDB/MySQL behind a read/write-splitting proxy: polls on a replica, a change lagging past the poll's overlap missed (2026-12-10) | normal operation, for whoever runs such a proxy | consistency | **fixed 2026-12-10** (History): measured first (`InternalScanLagExperimentTest`: a lag of 2.5 to 8 s kept the old copy for good, no silence, no gap, as the beats lag alike and the heartbeat notices only a lag past its 10 s); every poll reads `@@read_only` with `@@server_id` in its one statement, a read-only answer a failed poll (`DEGRADED`, warned of). Left: a replica running without `read_only` is not recognized (README) | — |
 | MongoDB sharded clusters before 9: a change stream through `mongos` releases a change only once every shard has reported a later time, an idle shard by its no-op, every 10 s by default (2026-12-10) | normal operation, for whoever runs such a cluster on the defaults | consistency, bounded by the delay | **documented, decided with the user 2026-12-10** (the MongoDB README: `periodicNoopIntervalSecs=1`). Hidden until then, as the test clusters always set 1 s; found through the store-only tests, whose 1 s heartbeat took the feed for silent. Measured (`MongoShardedDelayExperimentTest`, two shards, one idle): MongoDB 4.4, 5, 6, 7 and 8 on the default kept an old copy 8.3 to 8.5 s (median), 14.2 to 15.4 s (longest), with up to 4 false silences in about 260 s; with 1 s (MongoDB 5) 0.9 to 1.0 s and 1.2 to 1.7 s, none; MongoDB 9 on the default 15 and 18 ms, none | the library waking the idle shards itself (`appendOplogNote`): writes all the time and a privilege more |
 | PostgreSQL behind a routing pooler: Datadog's PG Proxy (open-sourced 2026-12) with read routing, Pgpool-II with statement-level load balancing (2026-12-10) | normal operation, for whoever turns routing on | consistency, to weigh | README: routing stays off for the caches' database (the per-operation `pg_is_in_recovery()` check and the read may reach different servers); PG Proxy named in the README, untested | a topology "single server behind PG Proxy" (our own image built from source: no release yet, Go 1.26), with routing on against a standby for step 2b's reads lagging the commands; then deeper research |
 | A value that does not read back as written: the instance that writes it holds the object, every other one the bytes read back (hunt area 3, 2026-12-10) | normal operation, for such values | consistency | **fixed for text**: `String#getBytes` replaced a lone surrogate with `?` silently, so the copies differed for good; a text format's write of one now fails (`InternalSerializer#loneSurrogate`, a pass over the chars; `InternalSerializerTest`, red before). decided with the user 2026-12-10: fail, not normalize (as Jackson fails on a split surrogate; normalizing would change the user's data silently), stated in a line of the README's Remarks (Deployment) and in `StringSerializer`'s Javadoc. **The rest stays a requirement unstated:** a custom serializer that does not read back what it wrote leaves the copies differing | holding the read-back value on the writer too: a deserialization per write |
+| The asynchronous `asMap()`'s `compute`, `computeIfPresent` or `merge` returning a future that completes with `null`: Caffeine replaces the value with the future (the listener told `REPLACED`) and removes it once it completes, the instance removes the value (`EXPLICIT`) (found by the mutation sweep's parity operations, 2026-12-22) | normal operation, for such a remapping function | listener only | **weighed 2026-12-22, decided with the user**: the store, the answers and the stats are Caffeine's (the key gone, a failed load counted); only the cause a removal listener is told differs. Not in the parity operations (`CaffeineParityTest`, `async.map.compute`) | a path through L1 that first installs the future, telling `REPLACED`, then removes it silently once it completes with nothing, while the store's write stays one removal |
 | *Backfilled 2026-12-10 from this document and the READMEs (details stay in the sections named):* | | | | |
 | A load, refresh or atomic map method racing another instance's `invalidateAll` whose message is still on its way writes a value read before it, which outlives it ("`invalidateAll` by the store's time", *Parked* above) | normal operation (an `invalidateAll` under traffic) | consistency, bounded by the delivery delay since 2026-12-05 | **weighed again 2026-12-10 with the user: accepted (A).** No regression: the race is the design's since 2026-10-28, narrowed 2026-12-05 to a write already on its way when another instance's `invalidateAll` happens (milliseconds on a feed store, about a poll interval on MariaDB/MySQL); the full fixes cost every write on three of four stores (a shared lock on the control row in SQL, a transaction on MongoDB) for that window, and no comparable library offers distributed atomic operations with it closed across store types. README caveat. **On demand:** B and C for Redis (see the last column) | B: every atomic method and refresh reads first (a read each) plus a log of decisions for the window between read and write (the complexity reverted 2026-11-05); C for Redis: the control row checked inside the conditional write's script, free there, an SPI capability and the guarantee then differing by store, about a day with its property-test oracle |
 | A load racing a refill's mark keeps a value written before it ("Refill while serving", windows left open) | normal operation, during a refill | consistency, until the next write or expiry | accepted as for `invalidateAll`; the property test allows it | as above |
@@ -983,15 +1231,16 @@ HikariCP had broken for good, and one Dragonfly server gone; the one on cae96ad 
 the scheduled one of 2026-12-14 (49251448209, still 45d3997) 2 of 115, the parity watch item on MySQL 8 with a store
 not slow, and the Redis Cluster watch item on Valkey 7.2; the one on d79349d (2026-12-14 by hand, 49310323216) 3 of
 117, each a product bug, fixed the same day, and a hunt for their siblings after them (Robustness, step 9a); the
-scheduled one of 2026-12-20 (50697113423, a549f66, the first over phases 1 to 4) 2 of 118, neither the product's:
+scheduled one of 2026-12-20 (50697113423, a549f66, the first over phases 1 to 4) 2 of 118, neither the product's; the
+scheduled one of 2026-12-21 (50953765002, cfa3a0e, 22 commits behind the day's state) 2 of 118, both known:
 
 | Since 2026-11-17 | Seen | Last | Kind | Status |
 |---|---|---|---|---|
 | Nightly, `PreviousReleaseInteropTest` on MariaDB and MySQL, every test: "Unknown column 'announce_time'" | 1 | 12-20 | test model | fixed 2026-12-20: the JDBC table gained the announcement's column on 2026-12-15 without a migration (the adapter had no users), so 0.10.0 cannot share a table with the current state; both classes are skipped while the released jar is 0.10.0 (read from its `pom.properties`), and come back with the next release. Release notes: on MariaDB/MySQL, 0.10.0 is upgraded on a new place or with every instance stopped |
-| Nightly, "Redis 6, other topologies": canceled at its 45 minutes in its fourth topology (`Redis_6_2_latest__Cluster`, 18 minutes in, the last 10 without output) | 1 | 12-20 | infrastructure | fixed 2026-12-20: the job had grown (phase 4's Redis tests), the topology alone 11 minutes locally, all 482 tests green, so about 22 on GitHub. The Cluster topology of Redis 6, 7, 8 and Valkey 7, 8, 9 now has a job of its own (those "other topologies" jobs took 37 to 45 minutes); 121 jobs |
+| Nightly, "Redis 6, other topologies": canceled at its 45 minutes in its fourth topology (`Redis_6_2_latest__Cluster`, 18 minutes in, the last 10 without output) | 2 | 12-21 | infrastructure | fixed 2026-12-20 on develop: the job had grown (phase 4's Redis tests), the topology alone 11 minutes locally, all 482 tests green, so about 22 on GitHub. The Cluster topology of Redis 6, 7, 8 and Valkey 7, 8, 9 now has a job of its own (those "other topologies" jobs took 37 to 45 minutes); 121 jobs. A scheduled run takes its workflow from main (still 45d3997, 115 test jobs), develop's tests in main's jobs: canceled again on 12-21, and each night until main has the workflow |
 | CI (in-memory B, postgresql), `InternalPathParityTest.a_remembered_absence_is_checked_against_the_store_while_changes_stop_arriving` [UPDATE, async `asMap().computeIfAbsent`]: null read where "new" was expected | 1 | 12-20 | product | fixed 2026-12-20: a load that found nothing completes its future in L1 with null, which Caffeine removes only in a callback after it; a read in between (another thread on a slow runner) took it for an answer and skipped the store, so a value written elsewhere went unseen while degraded. The asynchronous load, the synchronous load and `getAllPresent` now read the store for such a future (`InternalAsyncTest#a_read_while_a_load_that_found_nothing_is_still_held_reads_the_store`, the window held open by a callback; fails without the fix on every path). Not reproduced in 200 local rounds |
 | MySQL 26 latest (Connector/J), local, `an_instance_whose_connections_went_silent_is_calm_once_it_is_back`: the silenced instance still DEGRADED after a minute (its silence found once, one interruption) | 1 | 12-18 | ? | watch: 5 of 5 reruns green; the polling's fixes of 12-18 can only mark a subscription failed until its next successful poll, so a lasting DEGRADED needs polls failing, as on pooled connections still silenced |
-| Tier 2, local, `InternalRefillTest.another_instance_keeps_its_rewritten_copies_hot_and_drops_the_hidden_ones[1]` (INVALIDATE): "old" read where "new" was expected | 1 | 12-18 | ? | watch: 8 of 8 reruns green; possibly a race in the core, to be explained before the gate |
+| Tier 2, local, `InternalRefillTest.another_instance_keeps_its_rewritten_copies_hot_and_drops_the_hidden_ones[1]` (INVALIDATE): "old" read where "new" was expected | 2 | 12-21 | test model | fixed 12-21: the holder had never held "gone" (a poll during its load leaves the loaded copy uninstalled, rightly), so the wait for it to go passed at once; the tests now wait until every key is held. Shown under CPU load (failing within 14 to 128 rounds before, 250 green after). Seen again in the nightly of 12-21 ("in-memory, proposing"), which tested cfa3a0e, before the fix (da5f89f); on the current state 41 green under "proposing" |
 | MySQL 26.7.0 (Connector/J), "Applying changes failed": `A lookup key holds no user key` in the user's expiry | 1 | 12-13 | product | fixed 12-14: with `UPDATE`, a message replaces a held copy under its hash alone, and Caffeine's `replace` hands the user's `Expiry` and `Weigher` that key, not the entry's; every such message became a gap (all copies checked, no wrong value). The user's key now comes from the held value (`InternalKey#userKey`); `InternalDistributionTest.with_population_a_users_expiry_and_weigher…` |
 | MySQL 8 latest (Connector/J), `CaffeineParity` "sync INVALIDATE VARIABLE", seed 7: `b` lost after `invalidateAll()`, a revalidation and `refresh(b)` | 1 | 12-14 | product? | fixed 12-14, most likely the cause: a write slower than the poll overlap was rewritten at a version above the copy its writer held, and the rewrite's message dropped that copy (`INVALIDATE`) or read it again (`UPDATE`, an extra `REPLACED`); a write now reports its own rewrite's version (`InternalPollingStore`, "The overlap"). One write stalling past 2 s is enough, the store otherwise not slow (the job took 13 min, as the green one the day before); the log does not show the write's time, so the cause is inferred: not reproduced in 10 runs of the method, the drop shown by `InternalPollingTest#a_writer_keeps_its_own_copy…`, failing before the fix in both modes |
 | MySQL 26.7.0 (Connector/J), `CaffeineParity` (seeds 2, 5, 6; a key lost after `merge` and `computeIfAbsent`, an extra `REPLACED`), with Core tests timing out on a slow store | 1 | 12-13 | product? | fixed 12-14 (see the MySQL 8 row above: the writer's own copy dropped after a write slower than the overlap, here on a slow store; the extra `REPLACED` its `UPDATE` form); before: watch, in a job whose store was slow (size refreshes timing out at 10 s, a value expiring early in the Core tests). Two local failures on JDK 17 came from the Mac sleeping on battery (Docker's clock jumping ahead, rows looking expired), not evidence; awake, the topology's parity passed 5 of 5 runs (12-14). Candidate mechanism, not shown to be this one: a write and its catch-up rewrite both slower than the poll overlap, so that no poll finds the change and another instance keeps its copy: shown in memory with a 10 ms overlap and fixed 12-14 (a late rewrite repeated up to three times, `InternalPollingTest#a_write_and_its_rewrite_both_committing_late…`). The experiment also showed the in-memory store's commit delay letting a later write of a row apply first, which on the MariaDB/MySQL profile brought removed keys back; a delayed commit now holds its rows as a statement holds its row locks (`InMemoryDatabaseFaultsTest#a_delayed_write_holds_its_row…`). With both, the experiment (parity, overlap 10 ms, 30 % of commits up to 30 ms late) shows no wrong result on the proposing profile and two on the MariaDB/MySQL one, open: a `refreshAll` after `invalidateAll` and `invalidate` returning nothing instead of the loaded value, and a copy on the other instance left stale after a `merge`; read so far: a rewrite gives a row a new version, which operations conditioned on the old one take for another writer's change (only with writes slower than the overlap) |
@@ -4118,9 +4367,11 @@ given, since the condition is decided in the store. `put` (returning the previou
 `computeIfAbsent` do not wait. Views, sizes and iteration show L1 including loads in flight, as in Caffeine. `put(k, future)` writes L2 when the future completes; a failed future
 (or `null`) is removed and writes a tombstone, because in Caffeine the put has replaced the previous value at once,
 so it must be gone everywhere (changed 2026-10-22 after the parity suite; it used to write nothing, leaving the
-previous value readable through L2). Two `put`s whose futures complete in reverse order behave like
-two concurrent `put`s: the store's order decides and L1 follows it through the version comparison; Caffeine's local
-"last call wins" does not hold across instances (documented).
+previous value readable through L2). Two `put`s whose futures complete in reverse order keep the later one, as in
+Caffeine: a `put` removed or replaced here (`invalidate`, `invalidateAll`, a later `put`) while its future is pending
+writes nothing once it completes; a reader that took the future before gets its value (decided with the user
+2026-12-21, the audit's candidate A; before, the store's order decided, so the earlier value, written last, came back
+everywhere). Across instances the store's order decides, as for any writes.
 
 **`policy()`:**
 
@@ -8430,6 +8681,63 @@ deployment with "Could not find a public key by the key fingerprint" means its k
 
 ## Testing
 
+### The test model: three references, inputs from the code
+
+*Decided with the user 2026-12-22, after the mutation sweep showed that the oracles were sound where they looked and
+the gaps were where they did not.* A test judges an answer against a reference. There are three, because no single one
+knows every answer:
+
+| Reference | Judges | Oracles |
+|---|---|---|
+| Caffeine | what an instance does locally: answers, stats, the policy and its views, the removal listener | `CaffeineParityTest` (one and two instances, every distribution mode, the policy variants) |
+| The specification (package `spec`) and the store | what crosses instances: no answer older than the store's commits allow, read your writes, monotonic reads, at rest every instance answering what the store holds | the property test, the explorers, `InternalPathParityTest`, `InternalInvalidateAllRaceTest`, `InternalSimulationTest`, the linearizability tests, `AdapterConformanceTest`, `AdapterOutageTest` |
+| The contracts | what neither covers: `close()`, the arguments' checks, the SPI's contract | `InternalCloseContractTest`, the store contract tests |
+
+Each oracle is only as complete as its inputs. Every gap the sweep and its follow-up found (2026-12-21 and 22) was an
+input no oracle had: a method no operation called, a setting no pair used, a write path no consistency oracle went
+through, a view method no close test listed; none was an answer an oracle looked at and judged wrong. So the inputs
+are not chosen by hand but taken from the code, and one check per axis fails while an input no oracle has stays
+unnamed:
+
+| Axis | Check | Taken from |
+|---|---|---|
+| Surfaces: every method of every type the instance hands out | `CaffeineParityTest#every_method_the_instance_implements_is_called_by_an_operation`, `InternalCloseContractTest` | the compiled classes implementing Caffeine's and the JDK's interfaces; what each method without arguments hands out |
+| Configurations: every option of the builder | `OracleConfigurationTest` | the builder's fluent methods: each Caffeine option in a parity pair, each option in a consistency oracle |
+| Situations: the faults and seams | `CatalogTest` (*Fault catalog* below) | the catalog's cells, each covered or excluded with a reason |
+| Code: every method of the core | `src/test/scripts/oracle-coverage.py run`, then `check` against `oracle-unreached.txt` | the oracles alone under JaCoCo, those reading the in-memory profile once per kind of store (jdbc, proposing, postgresql, mongodb, redis): a method no oracle reaches is listed with its reason, or the check fails |
+
+A name with a reason (`NEEDS_NO_OPERATION`, `NEVER_HANDED_OUT`, `ANSWERING_AFTER_CLOSE`, `PARITY_NOT_NEEDED`,
+`CONSISTENCY_NOT_NEEDED`, the catalog's exclusions, the baseline's reasons) is the only way out of a check, and a reason kept for what an
+oracle covers by now fails too. A method, view, option or fault added later fails its check until an oracle has it,
+which also guards against regressions: an untested addition no longer goes unnoticed. **The gate** is reached when
+every check is green and every line no oracle reaches is weighed; mutation testing was the sweep that found this model,
+not a gate of its own. The code axis counts methods, not lines (a line moves with every change, a method rarely), and
+takes about an hour, so it runs before a release and after a change to the core, not in the build. Its first run
+(2026-12-22, every oracle green on the five kinds) left 102 methods unreached: statistics and text (35), options and
+accessors only tests read (28), the distributed policy's settings views (14), paths out of an oracle's reach with a
+test of their own (18: the delivery's backlog above 100,000 messages, the shared size row at its minute's interval,
+the real environment's executor fallback, the store-only age changed while running, the pending store's scan and
+touch, close and start failures), and three gaps (7 methods), two closed at once: the store's own
+read (`distributedPolicy().store().getAll`, now among path parity's reads), a cache built from an `AsyncCacheLoader`
+(now the policy variants' asynchronous pairs, on both sides). The third, closed the same evening: no oracle had a store call
+retried. Every retry rule had its test (`InternalRetryTest`, lost answers included), but none ran under interleaving;
+now a variant of the property test (`…with_store_calls_failing_and_retried…`) fails one store call in ten during the
+operations, retryable, before the store (refused) or after a write landed (its answer lost), the checks' calls left
+alone (a check's read refused is a miss by design). Green at 10 seeds on every profile; with the own-row check of a
+repeated conditional write taken out (`InternalCore#decide`), it fails in all 70 runs (a remapping applied twice).
+Weighed, not a gap: a put whose answer was lost keeping its old copy (instead of dropping the key) goes unnoticed, as
+the write's own message drops that copy soon after (without messages, the maximum age bounds it, as every copy there)
+and the caller was told the outcome is unknown. Whether the code should keep dropping the key there, or a test
+should pin it, is to be decided with the mutation survivors. The delivery's backlog, out of reach at its real bound (100,000
+pending messages) but a consistency claim of its own (the newest message per key and kind is enough; what is still
+too many is dropped for a gap), is judged too since that evening: `InternalEnvironment#maximumPendingMessages`, a
+seam beside `failurePoint`, lets the property test lower the bound to two (`…with_a_backlog_of_messages…`). Green at
+10 seeds on every profile; compaction keeping the oldest message fails 29 of 70 runs, a drop without its gap all 70. The run after (2026-12-22
+evening, every oracle green on the five kinds) confirmed all four reached: 92 methods unreached, each named in
+`oracle-unreached.txt`, no gap of the oracles open. Limits, stated: the configuration check finds an option's use in the oracles' sources (a call
+in a dead branch would count; the coverage closes that), and a reference is only as right as its reading of Caffeine
+or of the guarantees.
+
 ### Test setup: one store at a time, per image and topology
 
 *Decided 2026-10-23.*
@@ -8597,6 +8905,7 @@ fails there first.
 | A feed's position only moves forward | a stream's tail lost onto a server whose clock is behind | the stream gone back (`RedisFeedTests`) | Redis only |
 | The clocks agree within a bound | skewed instances, a store clock stepping back | the clock faults (`InternalPropertyTest` skews, `stepClockBack`) | yes: a step back within the 10 ms every adapter declares, on every profile (since 2026-12-10; before on `postgresql-stepping` only) |
 | A store's clock steps back at most its allowance | a failover onto a server whose clock is behind (nothing bounds it) | the failover with the new primary's clock behind by more than the allowance (`InternalPropertyTest`) | yes (2026-12-10): no divergence; a write hidden by the cut-off is the accepted miss (*Weighed and deferred*) |
+| A store's clock steps forward at most its allowance | an NTP step forward, a failover onto a server whose clock is ahead (nothing bounds either) | the store's clock stepped forward beyond the allowance, on one server or with a failover (`InternalPropertyTest` `stepAhead`, `InternalClockTest`, `InternalSimulationTest`; Fault `STORE_CLOCK_AHEAD`) | yes (2026-12-21): copies were served past their row's end; fixed for a failover (its gap's checks cap every copy to its row), the step on one server a stated limit, late by up to the step (README, Clocks) |
 | A read sees the commands' latest writes | the feed read from a replica (Redisson's default `ReadMode`), polls sent to a replica by a read/write-splitting proxy | a reader lagging up to 1 s, scans lagging up to 3 s (`InternalPropertyTest`, `InMemoryDatabase#setScanLag`), and a lag of 1 to 8 s measured (`InternalScanLagExperimentTest`) | yes (2026-12-10): the scan lag past the overlap missed changes silently, fixed for MariaDB/MySQL (polls on a read-only server fail); the property test's lag stays within what the heartbeat or the overlap catch |
 | A write's time is close to its commit | a lock wait holding a statement for seconds between its write time and its commit | the commit delay (`InMemoryDatabase#setCommitDelay`): 1 ms, and beyond the allowance in some threaded phases | partly: the deterministic mode parks outside the simulated time, so no time passes between a write's time and its commit there; a commit delay in simulated time is open |
 | Rows stay until removed | eviction, pruning | eviction, pruning (`InternalStoreProfileTest`, the pruning variant) | yes |

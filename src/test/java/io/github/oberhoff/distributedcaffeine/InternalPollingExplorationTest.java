@@ -19,6 +19,7 @@ import io.github.oberhoff.distributedcaffeine.spi.Change;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeScan;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
+import io.github.oberhoff.distributedcaffeine.spi.PrimitiveStore;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
 import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
@@ -77,7 +78,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class InternalPollingExplorationTest {
 
-    private static final int SEEDS = 30_000;
+    // fewer under mutation testing (the pom's profile "mutation"), where every surviving mutant runs it again
+    private static final int SEEDS = Integer.getInteger("exploration.seeds", 30_000);
     private static final int STEPS = 120;
     private static final int MOST_FAULTS = 4;
     private static final Duration INTERVAL = Duration.ofSeconds(1);
@@ -239,8 +241,10 @@ class InternalPollingExplorationTest {
             long version = ++serial;
             Duration maxAge = Duration.ofMillis(random.nextInt(6_000));
             instance.store.unknown = random.nextInt(12) == 0;
+            instance.store.partly = !instance.store.unknown && random.nextInt(6) == 0;
             step("expire " + instance.discriminator + " older than " + maxAge.toMillis() + " ms at v" + version
-                    + " through " + instance.index + (instance.store.unknown ? " (outcome unknown)" : ""));
+                    + " through " + instance.index + (instance.store.unknown ? " (outcome unknown)" : "")
+                    + (instance.store.partly ? " (by the primitives, failing after the first)" : ""));
             try {
                 instance.polling.expire(maxAge, version, 100);
             } catch (StoreException e) {
@@ -312,10 +316,14 @@ class InternalPollingExplorationTest {
                     + (commit.after() == null ? "pruned" : commit.after().kind() + " v" + commit.after().version()));
         }
 
+        // at rest the scans wait no more, as the writes are fast: the store answers again
+        boolean resting;
+
         // the faults over: what is lost (or failed to resume) resumed, the polls catching up, then a write through
         // each instance reaches every subscription of its discriminator
         void rest() {
             step("rest");
+            resting = true;
             table.down = false;
             // resumed as often as lost, as the core does: a loss may still come once the store is back, a poll after
             // the grace failing once more for another server
@@ -619,6 +627,8 @@ class InternalPollingExplorationTest {
         // the next write or expiry: its outcome unknown (committed or not, within twice the timeout), or fast
         boolean unknown;
         boolean fast;
+        // the next expiry: by PrimitiveStore's own loop (primitives)
+        boolean partly;
         // the server its last scan reached: a scan reaching another fails once, as the JDBC store's does (each store
         // on its own), whoever made it, a poll or an announcement
         int server;
@@ -672,6 +682,95 @@ class InternalPollingExplorationTest {
             return WriteResult.allApplied();
         }
 
+        // the table behind PrimitiveStore's primitives, as an adapter built on it (for expiry alone): each row its own
+        // call, taking its time and committing at its end with the write time of its start, the connection lost
+        // after the first row, the failure's outcome known. PrimitiveStore's loop reports such a failure as partly
+        // applied, so that the polling store announces what committed late; reported as applying nothing, a row whose
+        // call took longer than the overlap was never delivered (the audit by bug class, 2026-12-14, candidate C: "a
+        // rewrite of unknown outcome reported as none", then found by this with the fix taken back)
+        private PrimitiveStore primitives(long scanned) {
+            return new PrimitiveStore() {
+
+                private int calls;
+
+                @Override
+                protected List<Head> scanRows() {
+                    List<Head> heads = new ArrayList<>();
+                    table.rows.forEach((key, state) -> {
+                        String[] parts = key.split("/", 2);
+                        if (parts[0].equals(discriminator)) {
+                            heads.add(new Head(parts[1], switch (state.kind()) {
+                                case WRITTEN -> io.github.oberhoff.distributedcaffeine.spi.State.VALUE;
+                                case INVALIDATED -> io.github.oberhoff.distributedcaffeine.spi.State.TOMBSTONE;
+                                case EXPIRED -> io.github.oberhoff.distributedcaffeine.spi.State.EXPIRED;
+                            }, state.version(), Duration.ofNanos(scanned - state.writeTime()), null));
+                        }
+                    });
+                    return heads;
+                }
+
+                @Override
+                protected boolean replaceRow(String hash, long expected, long version, byte @Nullable [] key,
+                                             byte @Nullable [] value, io.github.oberhoff.distributedcaffeine.spi.State state,
+                                             @Nullable Duration expiresAfter) {
+                    if (calls++ > 0) {
+                        throw new StoreException("the connection lost", false);
+                    }
+                    table.requireUp();
+                    long start = table.now();
+                    State now = table.rows.get(Table.key(discriminator, hash));
+                    if (now == null || now.version() != expected) {
+                        return false;
+                    }
+                    taking(run.callNanos());
+                    table.commit(discriminator, hash, new State(Change.Kind.EXPIRED, version, start, Long.MIN_VALUE));
+                    return true;
+                }
+
+                @Override
+                protected Map<String, Row> readRows(Collection<String> hashes) {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                protected boolean insertRow(String hash, long version, byte @Nullable [] key,
+                                            byte @Nullable [] value, io.github.oberhoff.distributedcaffeine.spi.State state,
+                                            @Nullable Duration expiresAfter) {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                protected boolean touchRow(String hash, long version, Duration expiresAfter) {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                protected boolean deleteRow(String hash, long version) {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                protected List<Head> scanRowsChangedWithin(Duration within) {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                protected void announceRow(String hash) {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public Instant time() {
+                    return FakeStore.this.time();
+                }
+
+                @Override
+                public void close() {
+                    // nothing held
+                }
+            };
+        }
+
         // backdated: the write time the last instant before the given time, reported by every scan whatever it is
         @Override
         public WriteResult writeControl(Write control, Instant before) {
@@ -687,6 +786,12 @@ class InternalPollingExplorationTest {
         public int expire(Duration maxAge, long version, int limit) {
             table.requireUp();
             long start = table.now();
+            if (partly) {
+                partly = false;
+                try (PrimitiveStore primitives = primitives(start)) {
+                    return primitives.expire(maxAge, version, limit);
+                }
+            }
             List<String> expiring = table.rows.entrySet().stream().filter(entry -> entry.getKey().startsWith(
                     discriminator + "/") && !entry.getKey().endsWith(Store.CONTROL_HASH)
                     && entry.getValue().kind() == Change.Kind.WRITTEN && entry.getValue().version() < version
@@ -733,6 +838,15 @@ class InternalPollingExplorationTest {
             }
             if (another) {
                 throw new StoreException("another server answers since the last scan", false);
+            }
+            // the statement waiting before it runs (a connection of a pool, a lock, a slow server), the windows
+            // counted back from when it runs: a wait longer than the previous one by more than the overlap left the
+            // changes just after the previous poll in no window, told by nothing (the audit by bug class, 2026-12-14,
+            // candidate C, found by this wait with the fix taken back)
+            if (!run.resting) {
+                long waits = run.callNanos();
+                run.step("  the scan waits " + waits / 1_000_000 + " ms");
+                taking(waits);
             }
             Map<ChangeScan, List<Change>> changes = new HashMap<>();
             scans.forEach((member, within) -> changes.put(member, ((FakeStore) member).changes(within)));

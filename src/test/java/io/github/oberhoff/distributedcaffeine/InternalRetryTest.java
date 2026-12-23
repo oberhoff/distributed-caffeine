@@ -31,6 +31,8 @@ import io.github.oberhoff.distributedcaffeine.testing.TestHashes;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -220,12 +222,14 @@ class InternalRetryTest {
                 .isInstanceOfSatisfying(StoreException.class, e -> assertThat(e.isOutcomeUnknown()).isFalse());
     }
 
-    // a putAll whose first attempt applied one key and found the other's version taken, its second attempt failing:
-    // applied in part, so the keys are dropped here. Taken as not applied, this instance kept serving its old copy of
-    // the key applied, without distribution until that copy expired
-    @Test
+    // a putAll whose first attempt applied one key and found the other's version taken, its later attempts failing
+    // (the read of the refused row, the write after it, or every attempt refused again until none is left): applied in
+    // part, so the keys are dropped here. Taken as not applied, this instance kept serving its old copy of the key
+    // applied, without distribution until that copy expired
+    @ParameterizedTest
+    @ValueSource(strings = {"read", "write", "refusedAgain"})
     @Covers(operations = Operation.WRITE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
-    void a_putAll_failing_after_a_part_of_it_was_applied_drops_its_keys() {
+    void a_putAll_failing_after_a_part_of_it_was_applied_drops_its_keys(String failing) {
         AtomicInteger step = new AtomicInteger();
         Adapter<String, String> adapter = settings -> new InternalCoreTest.DelegatingStore(
                 database.openStore("cache")) {
@@ -238,12 +242,18 @@ class InternalRetryTest {
                     super.write(List.of(applied));
                     return WriteResult.refused(Set.of(TestHashes.of("b").toHex()));
                 }
+                if (step.get() == 2 && failing.equals("write")) {
+                    throw failed;
+                }
+                if (step.get() == 2 && failing.equals("refusedAgain")) {
+                    return WriteResult.refused(Set.of(TestHashes.of("b").toHex()));
+                }
                 return super.write(writes);
             }
 
             @Override
             public Map<String, Row> read(Collection<String> hashes, Duration maxAge) {
-                if (step.get() == 2) {
+                if (step.get() == 2 && failing.equals("read")) {
                     throw failed;
                 }
                 return super.read(hashes, maxAge);

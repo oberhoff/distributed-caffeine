@@ -15,6 +15,7 @@
  */
 package io.github.oberhoff.distributedcaffeine.adapter.mongodb;
 
+import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreMarker;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import org.bson.BsonBinary;
@@ -23,7 +24,9 @@ import org.bson.BsonString;
 import org.bson.BsonValue;
 import org.bson.json.JsonMode;
 import org.bson.json.JsonWriterSettings;
+import org.bson.types.Decimal128;
 
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 
 import static java.util.Objects.requireNonNull;
@@ -42,7 +45,9 @@ final class MongoLocation {
     // the marker document's schema: this version's layout and hash format (StoreMarker)
     static final String MARKER = StoreMarker.CURRENT;
     static final String START = "started";
-    private static final JsonWriterSettings JSON = JsonWriterSettings.builder().outputMode(JsonMode.RELAXED).build();
+    // a Decimal128 written back as the plain number it was parsed from (toBson), not in extended JSON
+    private static final JsonWriterSettings JSON = JsonWriterSettings.builder().outputMode(JsonMode.RELAXED)
+            .decimal128Converter((value, writer) -> writer.writeRaw(value.toString())).build();
 
     final String databaseName;
     final String collectionName;
@@ -71,8 +76,8 @@ final class MongoLocation {
             case BINARY -> new BsonBinary(bytes);
             case TEXT -> new BsonString(new String(bytes, StandardCharsets.UTF_8));
             // the document always has its one field v (or the parse fails)
-            case JSON -> requireNonNull(BsonDocument.parse("{\"v\": " + new String(bytes, StandardCharsets.UTF_8)
-                    + "}").get("v"));
+            case JSON -> requireNonNull(BsonDocument.parse("{\"v\": " + exactNumbers(new String(bytes,
+                    StandardCharsets.UTF_8)) + "}").get("v"));
         };
     }
 
@@ -86,6 +91,81 @@ final class MongoLocation {
                 yield json.substring(json.indexOf(':') + 1, json.length() - 1).trim().getBytes(StandardCharsets.UTF_8);
             }
         };
+    }
+
+    // the JSON with every number a double or a long would not write back as the very same text marked as a Decimal128
+    // ({"$numberDecimal": "..."}, which the parse takes as one): the parse takes a number with a fraction or an
+    // exponent as a double, so a decimal of more digits than a double carries (a BigDecimal, as Jackson writes it) lost
+    // them silently, the writer holding the exact value and every other instance a rounded one, for good (hunt area 3,
+    // VISION.md "Area 3"; MongoLocationTest). Kept as it is where the double writes back the same text, as every double
+    // Jackson writes does, or where the integer fits a long; beyond the 34 digits a Decimal128 carries exactly, the
+    // write fails rather than store another number
+    static String exactNumbers(String json) {
+        StringBuilder exact = null;
+        int copied = 0;
+        int at = 0;
+        while (at < json.length()) {
+            char c = json.charAt(at);
+            if (c == '"') {
+                at = afterString(json, at);
+            } else if (c == '-' || (c >= '0' && c <= '9')) {
+                int end = numberEnd(json, at);
+                String number = json.substring(at, end);
+                if (!keepsItsText(number)) {
+                    if (exact == null) {
+                        exact = new StringBuilder(json.length() + 32);
+                    }
+                    exact.append(json, copied, at).append("{\"$numberDecimal\": \"").append(decimal(number))
+                            .append("\"}");
+                    copied = end;
+                }
+                at = end;
+            } else {
+                at++;
+            }
+        }
+        return exact == null ? json : exact.append(json, copied, json.length()).toString();
+    }
+
+    // the place after the string beginning at the quote, its escapes skipped
+    private static int afterString(String json, int quote) {
+        int at = quote + 1;
+        while (at < json.length() && json.charAt(at) != '"') {
+            at += json.charAt(at) == '\\' ? 2 : 1;
+        }
+        return at + 1;
+    }
+
+    // the place after the number beginning there
+    private static int numberEnd(String json, int start) {
+        int end = start + 1;
+        while (end < json.length() && "0123456789.eE+-".indexOf(json.charAt(end)) >= 0) {
+            end++;
+        }
+        return end;
+    }
+
+    // whether the parse's double or long writes the number back as the same text
+    private static boolean keepsItsText(String number) {
+        try {
+            if (number.indexOf('.') < 0 && number.indexOf('e') < 0 && number.indexOf('E') < 0) {
+                return Long.toString(Long.parseLong(number)).equals(number);
+            }
+            return Double.toString(Double.parseDouble(number)).equals(number);
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    // the number as a Decimal128 carries it exactly, or the write fails: a value the store does not take, refused
+    // alone, as a document too large is (the guard counts no such failure, InternalStoreGuard)
+    private static String decimal(String number) {
+        try {
+            return new Decimal128(new BigDecimal(number)).toString();
+        } catch (NumberFormatException e) {
+            throw StoreException.refusal("The JSON number " + number + " has more digits than MongoDB's "
+                    + "Decimal128 carries exactly (34)", e, false, false);
+        }
     }
 
     // the cache's name, as its log messages begin with it (the adapter's toString)

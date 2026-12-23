@@ -77,6 +77,8 @@ final class SimulatedEnvironment implements InternalEnvironment {
     private @Nullable Map<String, Long> sources;
     // guarded by this: where a test injects errors
     private Faults faults = Faults.NONE;
+    // guarded by this, exploring only: whether a hop may also run at once in the caller (hopOrRunHere)
+    private boolean callerRuns;
 
     SimulatedEnvironment(long seed) {
         this(Choices.seeded(seed));
@@ -99,6 +101,35 @@ final class SimulatedEnvironment implements InternalEnvironment {
      */
     static SimulatedEnvironment exploring(Choices choices) {
         return new SimulatedEnvironment(choices, true);
+    }
+
+    /**
+     * Lets every later hop through {@link #hopOrRunHere} run at once in the caller too, a choice at each (exploring).
+     *
+     * @param enabled whether hops may run in the caller
+     */
+    synchronized void callerRuns(boolean enabled) {
+        this.callerRuns = enabled;
+    }
+
+    /**
+     * A hop as an executor may make it: handed over ({@link #hop}), or, exploring with {@link #callerRuns}, run at once
+     * in the caller, as an executor does that runs a task in the caller where it is saturated
+     * ({@code ThreadPoolExecutor.CallerRunsPolicy}) or always (a direct executor): a choice at each hop, none while
+     * settling.
+     *
+     * @param task the task
+     */
+    void hopOrRunHere(Runnable task) {
+        boolean here;
+        synchronized (this) {
+            here = exploring && callerRuns && !settling && choices.next(2) == 1;
+        }
+        if (here) {
+            task.run();
+        } else {
+            hop(task);
+        }
     }
 
     /**

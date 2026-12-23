@@ -57,6 +57,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -866,7 +867,8 @@ final class RedisCluster implements RedisTopology, AutoCloseable {
             Map<String, String> fields = new LinkedHashMap<>();
             text.lines().filter(line -> line.contains(":")).forEach(line ->
                     fields.put(line.substring(0, line.indexOf(':')), line.substring(line.indexOf(':') + 1).trim()));
-            return fields;
+            // unmodifiable, as the answer where the node does not answer (Map.of)
+            return Collections.unmodifiableMap(fields);
         } catch (RuntimeException e) {
             return Map.of();
         }

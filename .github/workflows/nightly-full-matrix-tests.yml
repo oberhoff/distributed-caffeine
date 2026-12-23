@@ -196,12 +196,14 @@ jobs:
             flags: -Dmodelchecking=true -Dlincheck.shard=3/3
           # the in-memory suites on each store profile (the default is jdbc), the property tests, almost half of them,
           # in a job of their own; the default one also compares Hasher with hash4j on 100,000 random sequences instead
-          # of the 3,000 per build
+          # of the 3,000 per build. The suites without the property tests take about 40 min on GitHub's runners since
+          # the parity operations of 2026-12-22 (the continuous integration's in-memory groups A to C), so 60
           - name: Test in-memory, properties
             tests: "InternalPropertyTest"
           - name: Test in-memory
             tests: "!%regex[.*(IntegrationTest|jmh_generated).*],!InternalPropertyTest"
             flags: -Dhasher.sequences=100000
+            timeout: 60
           - name: Test in-memory, proposing, properties
             tests: "InternalPropertyTest"
             flags: -Dinmemory.profile=proposing
@@ -209,36 +211,42 @@ jobs:
           - name: Test in-memory, proposing
             tests: "!%regex[.*(IntegrationTest|jmh_generated).*],!InternalPropertyTest"
             flags: -Dinmemory.profile=proposing
+            timeout: 60
           - name: Test in-memory, postgresql, properties
             tests: "InternalPropertyTest"
             flags: -Dinmemory.profile=postgresql
           - name: Test in-memory, postgresql
             tests: "!%regex[.*(IntegrationTest|jmh_generated).*],!InternalPropertyTest"
             flags: -Dinmemory.profile=postgresql
+            timeout: 60
           - name: Test in-memory, mongodb, properties
             tests: "InternalPropertyTest"
             flags: -Dinmemory.profile=mongodb
           - name: Test in-memory, mongodb
             tests: "!%regex[.*(IntegrationTest|jmh_generated).*],!InternalPropertyTest"
             flags: -Dinmemory.profile=mongodb
+            timeout: 60
           - name: Test in-memory, redis, properties
             tests: "InternalPropertyTest"
             flags: -Dinmemory.profile=redis
           - name: Test in-memory, redis
             tests: "!%regex[.*(IntegrationTest|jmh_generated).*],!InternalPropertyTest"
             flags: -Dinmemory.profile=redis
+            timeout: 60
           - name: Test in-memory, redis-hostile, properties
             tests: "InternalPropertyTest"
             flags: -Dinmemory.profile=redis-hostile
           - name: Test in-memory, redis-hostile
             tests: "!%regex[.*(IntegrationTest|jmh_generated).*],!InternalPropertyTest"
             flags: -Dinmemory.profile=redis-hostile
+            timeout: 60
           - name: Test in-memory, postgresql-stepping, properties
             tests: "InternalPropertyTest"
             flags: -Dinmemory.profile=postgresql-stepping
           - name: Test in-memory, postgresql-stepping
             tests: "!%regex[.*(IntegrationTest|jmh_generated).*],!InternalPropertyTest"
             flags: -Dinmemory.profile=postgresql-stepping
+            timeout: 60
           # the integrations compiled and tested against the oldest versions their READMEs name, as OpenTelemetry's
           # library guide advises (the build itself uses the latest); the Spring tests but the metrics provider's,
           # which needs Spring Boot 4 and so Spring 7

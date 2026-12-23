@@ -74,6 +74,8 @@ final class InternalDelivery implements ChangeListener {
     private int pending;
     private final AtomicBoolean draining = new AtomicBoolean();
     private final String name;
+    // the bound past which pending messages are compacted, then dropped: MAXIMUM_PENDING but in a simulation
+    private final int maximumPending;
     // whether pending messages were dropped for a gap since the last drain looked
     private final AtomicBoolean overflowed = new AtomicBoolean();
     private volatile boolean closed;
@@ -81,7 +83,13 @@ final class InternalDelivery implements ChangeListener {
     // name: the cache's, for its log messages (Adapter#toString)
     InternalDelivery(String name, Executor executor, Consumer<List<Change>> onMessages, Runnable onGap,
                      Runnable onLost, Runnable onResumed) {
+        this(name, executor, onMessages, onGap, onLost, onResumed, MAXIMUM_PENDING);
+    }
+
+    InternalDelivery(String name, Executor executor, Consumer<List<Change>> onMessages, Runnable onGap,
+                     Runnable onLost, Runnable onResumed, int maximumPending) {
         this.name = name;
+        this.maximumPending = maximumPending;
         this.executor = executor;
         this.onMessages = onMessages;
         this.onGap = onGap;
@@ -98,10 +106,10 @@ final class InternalDelivery implements ChangeListener {
         try {
             queue.add(List.copyOf(messages));
             pending += messages.size();
-            if (pending > MAXIMUM_PENDING) {
+            if (pending > maximumPending) {
                 compact();
             }
-            if (pending > MAXIMUM_PENDING) {
+            if (pending > maximumPending) {
                 dropMessages();
                 overflowed.set(true);
             }
@@ -337,13 +345,9 @@ final class InternalDelivery implements ChangeListener {
     private boolean drainOne() {
         if (overflowed.getAndSet(false)) {
             LOGGER.log(System.Logger.Level.WARNING, name + ": The cache fell behind the change feed (more than "
-                    + MAXIMUM_PENDING + " keys with changes pending); they are dropped, and what is held is checked "
+                    + maximumPending + " keys with changes pending); they are dropped, and what is held is checked "
                     + "against the store");
-            try {
-                onGap.run();
-            } catch (RuntimeException e) {
-                onGap.run();
-            }
+            gap();
             return true;
         }
         Object item = next();
@@ -357,9 +361,21 @@ final class InternalDelivery implements ChangeListener {
             // dropped without a trace before (found by the review of 2026-12-11)
             LOGGER.log(System.Logger.Level.WARNING, name + ": Applying changes failed; what is held is checked against "
                     + "the store", e);
-            onGap.run();
+            gap();
         }
         return true;
+    }
+
+    // a gap told to the core, tried once more where it fails (an Error too, the heap full for a moment): given up, the
+    // copies stayed trusted after changes were lost. Failing again, it ends this drain, which goes on with what is
+    // left (drain)
+    @SuppressWarnings("java:S1181") // an error must not lose the gap
+    private void gap() {
+        try {
+            onGap.run();
+        } catch (RuntimeException | Error e) {
+            onGap.run();
+        }
     }
 
     @SuppressWarnings("unchecked")

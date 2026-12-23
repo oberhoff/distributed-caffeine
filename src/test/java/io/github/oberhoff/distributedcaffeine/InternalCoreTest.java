@@ -44,6 +44,7 @@ import io.github.oberhoff.distributedcaffeine.testing.LogCapture;
 import io.github.oberhoff.distributedcaffeine.testing.ScanOnlyStore;
 import io.github.oberhoff.distributedcaffeine.testing.StorageOnlyStore;
 import org.jspecify.annotations.Nullable;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
@@ -59,6 +60,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -74,6 +76,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -81,6 +84,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
@@ -378,6 +382,29 @@ public class InternalCoreTest {
         first.invalidateAll();
         assertThat(size(first)).as("0 at once where it was called").hasValue(0);
         // on the other instance once it heard of it
+        await(() -> sizeIs(second, 0));
+    }
+
+    // as above, on an instance holding nothing: its pass after the message has no copy to check, and still tells the
+    // full invalidateAll from the control row; the count from before stayed until the next refresh, a minute later by
+    // default (the audit by bug class, 2026-12-14, candidate B: "the size estimate after another's full
+    // invalidateAll")
+    @Test
+    @Covers(operations = {Operation.READ, Operation.INVALIDATE_ALL})
+    void an_instance_holding_nothing_learns_the_size_after_another_s_full_invalidateAll() {
+        DistributedCache<String, String> first = builder(backend, LONG, 1_000).build();
+        DistributedCache<String, String> second = builder(backend, LONG, 1_000).build();
+        closeables.add(first);
+        closeables.add(second);
+        first.putAll(Map.of("a", "1", "b", "2"));
+        size(first);
+        await(() -> sizeIs(first, 2));
+        size(second);
+        await(() -> sizeIs(second, 2));
+        assertThat(second.estimatedSize()).as("nothing held").isZero();
+
+        first.invalidateAll();
+
         await(() -> sizeIs(second, 0));
     }
 
@@ -711,6 +738,86 @@ public class InternalCoreTest {
         assertThatThrownBy(store::estimatedSizeNow).isInstanceOf(IllegalStateException.class);
     }
 
+    // close()'s contract: every operation throws afterwards but the reads metrics use, also through the views and their
+    // iterators (an iterator taken before the close as well); policy() and distributedPolicy() still hand out their
+    // views, for the metrics among their reads. The mutation sweep (2026-12-21) found most of these checks unguarded,
+    // and the iterators answering after a close
+    @Test
+    @Covers(operations = Operation.READ)
+    @SuppressWarnings({"ResultOfMethodCallIgnored", "RedundantCollectionOperation"}) // each method itself is the point
+    void every_operation_of_a_closed_cache_throws_but_the_reads_of_metrics() {
+        DistributedLoadingCache<String, String> cache = loading(key -> "loaded");
+        cache.put("k", "v");
+        Map<String, String> map = cache.asMap();
+        Iterator<String> keysBefore = map.keySet().iterator();
+        Policy<String, String> policy = cache.policy();
+        DistributedPolicy.Store<String, String> store = cache.distributedPolicy().store();
+        DistributedPolicy.Mark mark = store.mark();
+        cache.close();
+
+        Map<String, ThrowingCallable> operations = new LinkedHashMap<>();
+        operations.put("getIfPresent", () -> cache.getIfPresent("k"));
+        operations.put("get", () -> cache.get("k"));
+        operations.put("get with a function", () -> cache.get("k", key -> "v"));
+        operations.put("getAll", () -> cache.getAll(List.of("k")));
+        operations.put("getAllPresent", () -> cache.getAllPresent(List.of("k")));
+        operations.put("put", () -> cache.put("k", "w"));
+        operations.put("putAll", () -> cache.putAll(Map.of("k", "w")));
+        operations.put("invalidate", () -> cache.invalidate("k"));
+        operations.put("invalidateAll of keys", () -> cache.invalidateAll(List.of("k")));
+        operations.put("invalidateAll", cache::invalidateAll);
+        operations.put("refresh", () -> cache.refresh("k"));
+        operations.put("refreshAll", () -> cache.refreshAll(List.of("k")));
+        operations.put("cleanUp", cache::cleanUp);
+        operations.put("asMap", cache::asMap);
+        operations.put("asMap isEmpty", map::isEmpty);
+        operations.put("asMap size", map::size);
+        operations.put("asMap containsKey", () -> map.containsKey("k"));
+        operations.put("asMap containsValue", () -> map.containsValue("v"));
+        operations.put("asMap get", () -> map.get("k"));
+        operations.put("asMap put", () -> map.put("k", "w"));
+        operations.put("asMap putIfAbsent", () -> map.putIfAbsent("k", "w"));
+        operations.put("asMap putAll", () -> map.putAll(Map.of("k", "w")));
+        operations.put("asMap remove", () -> map.remove("k"));
+        operations.put("asMap remove of a value", () -> map.remove("k", "v"));
+        operations.put("asMap replace", () -> map.replace("k", "w"));
+        operations.put("asMap compute", () -> map.compute("k", (key, value) -> "w"));
+        operations.put("asMap merge", () -> map.merge("k", "w", (old, value) -> value));
+        operations.put("asMap clear", map::clear);
+        operations.put("keySet iterator", () -> map.keySet().iterator());
+        operations.put("keySet iterator taken before", keysBefore::hasNext);
+        operations.put("keySet contains", () -> map.keySet().contains("k"));
+        operations.put("keySet remove", () -> map.keySet().remove("k"));
+        operations.put("values iterator", () -> map.values().iterator());
+        operations.put("values contains", () -> map.values().contains("v"));
+        operations.put("entrySet iterator", () -> map.entrySet().iterator());
+        operations.put("entrySet contains", () -> map.entrySet().contains(Map.entry("k", "v")));
+        operations.put("policy getIfPresentQuietly", () -> policy.getIfPresentQuietly("k"));
+        operations.put("policy eviction", policy::eviction);
+        operations.put("policy expireAfterWrite", policy::expireAfterWrite);
+        operations.put("store getAll", () -> store.getAll(List.of("k")));
+        operations.put("store entries", store::entries);
+        operations.put("store estimatedSize", store::estimatedSize);
+        operations.put("store estimatedSizeNow", store::estimatedSizeNow);
+        operations.put("store mark", store::mark);
+        operations.put("store invalidateAllBeforeMark", () -> store.invalidateAllBeforeMark(mark));
+        operations.put("store invalidateAllOlderThan", () -> store.invalidateAllOlderThan(Duration.ofSeconds(1)));
+        List<String> notThrowing = new ArrayList<>();
+        operations.forEach((name, operation) -> {
+            if (!(catchThrowable(operation) instanceof IllegalStateException)) {
+                notThrowing.add(name);
+            }
+        });
+
+        assertThat(notThrowing).as("operations not refused after close").isEmpty();
+        // the reads that metrics use
+        assertThat(cache.stats()).isNotNull();
+        assertThat(cache.estimatedSize()).isZero();
+        assertThat(policy.isRecordingStats()).isFalse();
+        assertThat(cache.distributedPolicy().synchronizationState()).isEqualTo(SynchronizationState.CLOSED);
+        assertThat(cache.distributedStats()).isNotNull();
+    }
+
     // the maximum age for the store only: a value expires in the store after the maximum age (short here), which
     // answers the misses within it; after it, misses call the source, and the copies stay, also for the atomic methods
 
@@ -843,7 +950,8 @@ public class InternalCoreTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("five heartbeat intervals");
         assertThat(age.getExpiresAfter()).isEqualTo(storeAge());
         age.setExpiresAfter(storeAge().multipliedBy(2));
-        assertThat(age.getExpiresAfter()).isEqualTo(storeAge().multipliedBy(2));
+        assertThat(age.getExpiresAfter()).isEqualTo(storeAge().multipliedBy(2));        age.setExpiresAfter(storeAge());
+        assertThat(age.getExpiresAfter()).as("the minimum itself").isEqualTo(storeAge());
     }
 
     // the maximum age set on one instance only, as while a change reaches the instances one after another: its reads
@@ -1756,8 +1864,9 @@ public class InternalCoreTest {
             Future<@Nullable String> a = threads.submit(() -> cache.get("a", askingForTheOther));
             Future<@Nullable String> b = threads.submit(() -> cache.get("b", askingForTheOther));
 
-            assertThat(a.get(10, TimeUnit.SECONDS)).startsWith("outer a");
-            assertThat(b.get(10, TimeUnit.SECONDS)).startsWith("outer b");
+            // the load closing the cycle answers its own value, not nothing
+            assertThat(a.get(10, TimeUnit.SECONDS)).startsWith("outer a").doesNotContain("null");
+            assertThat(b.get(10, TimeUnit.SECONDS)).startsWith("outer b").doesNotContain("null");
             assertThat(cache.getIfPresent("a")).isNotNull();
             assertThat(cache.getIfPresent("b")).isNotNull();
         } finally {
@@ -2281,8 +2390,59 @@ public class InternalCoreTest {
     // instance's own single write then applied below that version (bounded to the lead ahead of the store's time),
     // and the core, keeping the higher version, went on answering the old value after its own put or invalidate
     // (found 2026-12-14 by the specification's checks in the deterministic simulation, MongoDB profile, size pruning)
+    // a write committed right after the control row of this instance's own invalidateAll, within the store clock's
+    // unit, carries the control row's write time: the store hides it like a row written before, so the copy it
+    // installed here is distrusted once the allowance has passed and read again. Without that, this instance answered
+    // the hidden value for good while every other one read nothing (found 2026-12-23 by the mutation sweep's triage:
+    // no test failed with the distrust taken out). The store's clock stands still from before the call until the write
+    // at the seam right after the clear of L1 is done
+    @Test
+    @Covers(operations = {Operation.INVALIDATE_ALL, Operation.WRITE}, seams = Seam.CLOCK,
+            faults = Fault.STORE_CLOCK_BEHIND)
+    void a_write_the_control_row_of_an_own_invalidateAll_hides_is_not_held_here() {
+        AtomicLong standing = new AtomicLong(-1);
+        InMemoryDatabase database = new InMemoryDatabase(() -> {
+            long micros = standing.get();
+            return micros >= 0 ? micros : TimeUnit.MILLISECONDS.toMicros(System.currentTimeMillis());
+        }, 1, StoreProfile.MONGODB);
+        AtomicReference<@Nullable Runnable> afterClear = new AtomicReference<>();
+        InternalEnvironment atTheClear = new TestEnvironment(Duration.ZERO, where -> {
+            Runnable step = where.equals("the clear of an invalidateAll") ? afterClear.getAndSet(null) : null;
+            if (step != null) {
+                step.run();
+            }
+        });
+        DistributedCache<String, String> here = DistributedCaffeine.<String, String>newBuilder(
+                        settings -> database.openStore("cache"))
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG))
+                .withEnvironment(atTheClear)
+                .build();
+        closeables.add(here);
+        DistributedCache<String, String> other = DistributedCaffeine.<String, String>newBuilder(
+                        settings -> database.openStore("cache"))
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG))
+                .build();
+        closeables.add(other);
+        here.put("k", "before");
+        standing.set(TimeUnit.MILLISECONDS.toMicros(System.currentTimeMillis()));
+        afterClear.set(() -> {
+            here.put("k", "hidden");
+            standing.set(-1);
+        });
+
+        here.invalidateAll();
+
+        assertThat(afterClear.get()).as("the write at the seam done").isNull();
+        assertThat(other.getIfPresent("k")).as("hidden by the control row").isNull();
+        await(() -> here.getIfPresent("k") == null);
+    }
+
     @ParameterizedTest
-    @ValueSource(strings = {"put", "invalidate", "compute"})
+    @ValueSource(strings = {"put", "invalidate", "compute", "putAll", "invalidateAll", "computeToNothing"})
     @Covers(operations = {Operation.WRITE, Operation.INVALIDATE, Operation.ATOMIC}, seams = Seam.STORE_STATE,
             faults = Fault.ROW_LOST)
     @Covers(operations = {Operation.WRITE, Operation.INVALIDATE, Operation.ATOMIC}, seams = Seam.CLOCK,
@@ -2292,7 +2452,7 @@ public class InternalCoreTest {
         InMemoryDatabase database = new InMemoryDatabase(StoreProfile.MONGODB);
         CacheBackend mixed = CacheBackend.of(database);
         DistributedCache<String, String> ahead = builder(mixed, LONG).withDistributionMode(DistributionMode.NONE)
-                .withEnvironment(new AheadEnvironment(Duration.ofSeconds(90))).build();
+                .withEnvironment(new TestEnvironment(Duration.ofSeconds(90))).build();
         DistributedCache<String, String> here = builder(mixed, LONG).withDistributionMode(DistributionMode.NONE)
                 .build();
         closeables.add(ahead);
@@ -2311,11 +2471,49 @@ public class InternalCoreTest {
                 here.asMap().compute("k", (key, current) -> "computed");
                 assertThat(here.getIfPresent("k")).as("after its own compute").isEqualTo("computed");
             }
+            case "putAll" -> {
+                here.putAll(Map.of("k", "own"));
+                assertThat(here.getIfPresent("k")).as("after its own putAll").isEqualTo("own");
+            }
+            case "invalidateAll" -> {
+                here.invalidateAll(List.of("k"));
+                assertThat(here.getIfPresent("k")).as("after its own invalidateAll of the key").isNull();
+            }
+            case "computeToNothing" -> {
+                here.asMap().compute("k", (key, current) -> null);
+                assertThat(here.getIfPresent("k")).as("after its own compute to nothing").isNull();
+            }
             default -> {
                 here.put("k", "own");
                 assertThat(here.getIfPresent("k")).as("after its own put").isEqualTo("own");
             }
         }
+    }
+
+    // an atomic method deciding to write nothing on a newer read than its copy brings the copy up to that read: a later
+    // read here answers no older than the method did (without distribution, nothing else would replace the copy)
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Covers(operations = Operation.ATOMIC)
+    void an_atomic_method_writing_nothing_brings_the_copy_up_to_what_it_read(boolean removedElsewhere) {
+        CacheBackend shared = CacheBackend.of(new InMemoryDatabase());
+        DistributedCache<String, String> here = builder(shared, LONG).withDistributionMode(DistributionMode.NONE)
+                .build();
+        DistributedCache<String, String> other = builder(shared, LONG).withDistributionMode(DistributionMode.NONE)
+                .build();
+        closeables.add(here);
+        closeables.add(other);
+        here.put("k", "older");
+        String now = removedElsewhere ? null : "newer";
+        if (removedElsewhere) {
+            other.invalidate("k");
+        } else {
+            other.put("k", "newer");
+        }
+
+        assertThat(here.asMap().computeIfPresent("k", (key, current) -> current)).isEqualTo(now);
+
+        assertThat(here.getIfPresent("k")).as("no older than the method answered").isEqualTo(now);
     }
 
     // a message below the held version says the row changed under a version the store no longer holds (the row lost,
@@ -2341,7 +2539,7 @@ public class InternalCoreTest {
             }
         };
         DistributedCache<String, String> ahead = builder(mixed, LONG).withDistributionMode(DistributionMode.NONE)
-                .withEnvironment(new AheadEnvironment(Duration.ofSeconds(90))).build();
+                .withEnvironment(new TestEnvironment(Duration.ofSeconds(90))).build();
         DistributedCache<String, String> holder = DistributedCaffeine.newBuilder(offered(failing))
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
@@ -2367,8 +2565,14 @@ public class InternalCoreTest {
         assertThat(holder.getIfPresent("k")).isEqualTo("newer");
     }
 
-    // the real environment with a wall clock ahead by the given time, as another machine's
-    private record AheadEnvironment(Duration ahead) implements InternalEnvironment {
+    // the real environment with a wall clock ahead by the given time, as another machine's, and a step run at the core's
+    // failure points (InternalEnvironment#failurePoint), given their name
+    private record TestEnvironment(Duration ahead, Consumer<String> atFailurePoint) implements InternalEnvironment {
+
+        private TestEnvironment(Duration ahead) {
+            this(ahead, where -> {
+            });
+        }
 
         @Override
         public long nanoTime() {
@@ -2386,13 +2590,18 @@ public class InternalCoreTest {
         }
 
         @Override
-        public java.util.concurrent.ScheduledFuture<?> schedule(Runnable task, Duration delay) {
+        public ScheduledFuture<?> schedule(Runnable task, Duration delay) {
             return InternalEnvironment.REAL.schedule(task, delay);
         }
 
         @Override
         public long random(long bound) {
             return InternalEnvironment.REAL.random(bound);
+        }
+
+        @Override
+        public void failurePoint(String where) {
+            atFailurePoint.accept(where);
         }
     }
 
@@ -2435,6 +2644,122 @@ public class InternalCoreTest {
         assertThat(reloads).as("refreshed without a read").hasValue(0);
         assertThat(cache.stats().loadFailureCount()).isZero();
         assertThat(cache.stats().loadSuccessCount()).isEqualTo(2);
+    }
+
+    // never late (VISION.md, "Never late before never early"): the copy a refresh leaves held counts its time from
+    // when its write was sent, as every copy of a write here does, since the store starts the row's time when it
+    // applies the write, before its answer; counted from its install, after a slow answer, it would outlive its row by
+    // the answer's way back. The copy held is the one the refresh commits, not the one it hands Caffeine (the audit by
+    // bug class, 2026-12-14, candidate A: "a refresh's copy loses its read time", not shown)
+    @Test
+    @Covers(operations = Operation.REFRESH)
+    void a_refreshed_copy_counts_its_time_from_when_its_write_was_sent() {
+        AtomicBoolean slowAnswer = new AtomicBoolean();
+        AtomicLong sent = new AtomicLong(Long.MAX_VALUE);
+        Adapter<String, String> slow = settings -> new DelegatingStore(backend.open(settings)) {
+            @Override
+            public WriteResult write(Collection<Write> writes) {
+                boolean slowly = slowAnswer.getAndSet(false);
+                if (slowly) {
+                    sent.set(System.nanoTime());
+                }
+                WriteResult result = super.write(writes);
+                if (slowly) {
+                    pause(300); // applied, its answer on its way
+                }
+                return result;
+            }
+        };
+        DistributedLoadingCache<String, String> cache = DistributedCaffeine.newBuilder(offered(slow))
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withCaffeine(caffeine -> caffeine.refreshAfterWrite(Duration.ofMillis(100)))
+                .withStore(store -> store.withPollInterval(Duration.ofMillis(10)).expireEverywhereAfterWrite(LONG))
+                .build(new CacheLoader<>() {
+                    @Override
+                    public String load(String key) {
+                        return "loaded";
+                    }
+
+                    @Override
+                    public String reload(String key, String oldValue) {
+                        return "reloaded";
+                    }
+                });
+        closeables.add(cache);
+        assertThat(cache.get("k")).isEqualTo("loaded");
+        pause(200); // past refreshAfterWrite
+
+        slowAnswer.set(true);
+        assertThat(cache.get("k")).as("served while the refresh runs").isEqualTo("loaded");
+        await(() -> "reloaded".equals(cache.policy().getIfPresentQuietly("k")));
+
+        InternalCore<String, String> core = ((InternalDistributedLoadingCache<String, String>) cache).core;
+        InternalValue<String> copy = core.l1().asMap().get(core.wrap("k")).join();
+        assertThat(copy.installedAt()).as("its time counted from the write's sending, not from its install")
+                .isLessThanOrEqualTo(sent.get());
+    }
+
+    // a synchronous reloader runs on the store executor, outside Caffeine's call into the core: with an executor that
+    // runs tasks in the caller (a direct one, or CallerRunsPolicy when saturated) it ran with the mark of that call
+    // still set, so a read of another cache inside it counted as a store call under Caffeine's lock, which the guard
+    // asserts against (the audit by bug class, 2026-12-14, candidate A: "the thread-locals are static and a
+    // CallerRunsPolicy executor slips past the invariant")
+    @Test
+    @Covers(operations = Operation.REFRESH)
+    void a_reloader_on_an_executor_running_in_the_caller_reads_another_cache() {
+        plain().put("source", "elsewhere");
+        DistributedCache<String, String> other = plain(); // holds nothing: its read goes to the store
+        DistributedLoadingCache<String, String> cache = builder(LONG)
+                .withCaffeine(caffeine -> caffeine.refreshAfterWrite(Duration.ofMillis(100)))
+                .withStore(store -> store.withExecutor(Runnable::run))
+                .build(new CacheLoader<>() {
+                    @Override
+                    public String load(String key) {
+                        return "loaded";
+                    }
+
+                    @Override
+                    public @Nullable String reload(String key, String oldValue) {
+                        return other.getIfPresent("source");
+                    }
+                });
+        closeables.add(cache);
+        assertThat(cache.get("k")).isEqualTo("loaded");
+        pause(200); // past refreshAfterWrite
+
+        cache.get("k"); // refreshed, here in the caller
+        await(() -> "elsewhere".equals(cache.policy().getIfPresentQuietly("k")));
+    }
+
+    // as in Caffeine, getIfPresent leaves a load in flight alone, also where the store holds a removal of the key: it
+    // dropped the load's future, so the next get loaded a second time (the audit by bug class, 2026-12-14, candidate
+    // A: "a getIfPresent finding no value drops another thread's load in flight")
+    @Test
+    @Covers(operations = {Operation.READ, Operation.LOAD})
+    void a_getIfPresent_finding_a_removal_leaves_a_load_in_flight_alone() throws Exception {
+        DistributedCache<String, String> cache = plain();
+        cache.put("k", "v");
+        cache.invalidate("k"); // a tombstone in the store
+        AtomicInteger loads = new AtomicInteger();
+        CountDownLatch loading = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Function<String, String> loader = key -> {
+            loads.incrementAndGet();
+            loading.countDown();
+            await(() -> release.getCount() == 0);
+            return "loaded";
+        };
+        CompletableFuture<String> first = CompletableFuture.supplyAsync(() -> cache.get("k", loader));
+        assertThat(loading.await(20, TimeUnit.SECONDS)).isTrue();
+
+        assertThat(cache.getIfPresent("k")).isNull();
+        CompletableFuture<String> second = CompletableFuture.supplyAsync(() -> cache.get("k", loader));
+        release.countDown();
+
+        assertThat(first.get(20, TimeUnit.SECONDS)).isEqualTo("loaded");
+        assertThat(second.get(20, TimeUnit.SECONDS)).isEqualTo("loaded");
+        assertThat(loads).as("one load, the second get joining it").hasValue(1);
     }
 
     // a refresh whose write a newer one elsewhere refused takes what the store holds now, read again; an invalidation

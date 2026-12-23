@@ -227,7 +227,8 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
         return entrySetView;
     }
 
-    // iterates what this instance holds; remove() invalidates the last key globally
+    // iterates what this instance holds; remove() invalidates the last key globally. Refused once the cache is closed,
+    // also where taken before (close's contract), as the store's entries are
     private abstract class LocalIterator<T> implements Iterator<T> {
 
         private final Iterator<Map.Entry<InternalKey<K>, InternalValue<V>>> iterator;
@@ -240,11 +241,13 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
 
         @Override
         public boolean hasNext() {
+            core.checkOpen();
             return iterator.hasNext();
         }
 
         @Override
         public T next() {
+            core.checkOpen();
             Map.Entry<InternalKey<K>, InternalValue<V>> next = iterator.next();
             last = next.getKey().key();
             return map(next.getKey().key(), next.getValue().value());
@@ -364,7 +367,9 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
             if (!(entry instanceof Map.Entry<?, ?> e) || e.getKey() == null || e.getValue() == null) {
                 return false;
             }
-            InternalValue<V> held = local.get(core.wrap((K) e.getKey()));
+            // quietly, as Caffeine's view looks: no access of the entry, so its expiry after access or read and the
+            // eviction order stay as they were (found by the mutation sweep's parity operations, 2026-12-22)
+            InternalValue<V> held = core.l1().synchronous().policy().getIfPresentQuietly(core.wrap((K) e.getKey()));
             return held != null && e.getValue().equals(held.value());
         }
 
