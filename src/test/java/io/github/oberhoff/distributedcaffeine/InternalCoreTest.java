@@ -76,6 +76,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -83,6 +84,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
@@ -2388,6 +2390,57 @@ public class InternalCoreTest {
     // instance's own single write then applied below that version (bounded to the lead ahead of the store's time),
     // and the core, keeping the higher version, went on answering the old value after its own put or invalidate
     // (found 2026-12-14 by the specification's checks in the deterministic simulation, MongoDB profile, size pruning)
+    // a write committed right after the control row of this instance's own invalidateAll, within the store clock's
+    // unit, carries the control row's write time: the store hides it like a row written before, so the copy it
+    // installed here is distrusted once the allowance has passed and read again. Without that, this instance answered
+    // the hidden value for good while every other one read nothing (found 2026-12-23 by the mutation sweep's triage:
+    // no test failed with the distrust taken out). The store's clock stands still from before the call until the write
+    // at the seam right after the clear of L1 is done
+    @Test
+    @Covers(operations = {Operation.INVALIDATE_ALL, Operation.WRITE}, seams = Seam.CLOCK,
+            faults = Fault.STORE_CLOCK_BEHIND)
+    void a_write_the_control_row_of_an_own_invalidateAll_hides_is_not_held_here() {
+        AtomicLong standing = new AtomicLong(-1);
+        InMemoryDatabase database = new InMemoryDatabase(() -> {
+            long micros = standing.get();
+            return micros >= 0 ? micros : TimeUnit.MILLISECONDS.toMicros(System.currentTimeMillis());
+        }, 1, StoreProfile.MONGODB);
+        AtomicReference<@Nullable Runnable> afterClear = new AtomicReference<>();
+        InternalEnvironment atTheClear = new TestEnvironment(Duration.ZERO, where -> {
+            Runnable step = where.equals("the clear of an invalidateAll") ? afterClear.getAndSet(null) : null;
+            if (step != null) {
+                step.run();
+            }
+        });
+        DistributedCache<String, String> here = DistributedCaffeine.<String, String>newBuilder(
+                        settings -> database.openStore("cache"))
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG))
+                .withEnvironment(atTheClear)
+                .build();
+        closeables.add(here);
+        DistributedCache<String, String> other = DistributedCaffeine.<String, String>newBuilder(
+                        settings -> database.openStore("cache"))
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG))
+                .build();
+        closeables.add(other);
+        here.put("k", "before");
+        standing.set(TimeUnit.MILLISECONDS.toMicros(System.currentTimeMillis()));
+        afterClear.set(() -> {
+            here.put("k", "hidden");
+            standing.set(-1);
+        });
+
+        here.invalidateAll();
+
+        assertThat(afterClear.get()).as("the write at the seam done").isNull();
+        assertThat(other.getIfPresent("k")).as("hidden by the control row").isNull();
+        await(() -> here.getIfPresent("k") == null);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"put", "invalidate", "compute", "putAll", "invalidateAll", "computeToNothing"})
     @Covers(operations = {Operation.WRITE, Operation.INVALIDATE, Operation.ATOMIC}, seams = Seam.STORE_STATE,
@@ -2399,7 +2452,7 @@ public class InternalCoreTest {
         InMemoryDatabase database = new InMemoryDatabase(StoreProfile.MONGODB);
         CacheBackend mixed = CacheBackend.of(database);
         DistributedCache<String, String> ahead = builder(mixed, LONG).withDistributionMode(DistributionMode.NONE)
-                .withEnvironment(new AheadEnvironment(Duration.ofSeconds(90))).build();
+                .withEnvironment(new TestEnvironment(Duration.ofSeconds(90))).build();
         DistributedCache<String, String> here = builder(mixed, LONG).withDistributionMode(DistributionMode.NONE)
                 .build();
         closeables.add(ahead);
@@ -2486,7 +2539,7 @@ public class InternalCoreTest {
             }
         };
         DistributedCache<String, String> ahead = builder(mixed, LONG).withDistributionMode(DistributionMode.NONE)
-                .withEnvironment(new AheadEnvironment(Duration.ofSeconds(90))).build();
+                .withEnvironment(new TestEnvironment(Duration.ofSeconds(90))).build();
         DistributedCache<String, String> holder = DistributedCaffeine.newBuilder(offered(failing))
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
@@ -2512,8 +2565,14 @@ public class InternalCoreTest {
         assertThat(holder.getIfPresent("k")).isEqualTo("newer");
     }
 
-    // the real environment with a wall clock ahead by the given time, as another machine's
-    private record AheadEnvironment(Duration ahead) implements InternalEnvironment {
+    // the real environment with a wall clock ahead by the given time, as another machine's, and a step run at the core's
+    // failure points (InternalEnvironment#failurePoint), given their name
+    private record TestEnvironment(Duration ahead, Consumer<String> atFailurePoint) implements InternalEnvironment {
+
+        private TestEnvironment(Duration ahead) {
+            this(ahead, where -> {
+            });
+        }
 
         @Override
         public long nanoTime() {
@@ -2531,13 +2590,18 @@ public class InternalCoreTest {
         }
 
         @Override
-        public java.util.concurrent.ScheduledFuture<?> schedule(Runnable task, Duration delay) {
+        public ScheduledFuture<?> schedule(Runnable task, Duration delay) {
             return InternalEnvironment.REAL.schedule(task, delay);
         }
 
         @Override
         public long random(long bound) {
             return InternalEnvironment.REAL.random(bound);
+        }
+
+        @Override
+        public void failurePoint(String where) {
+            atFailurePoint.accept(where);
         }
     }
 
