@@ -109,32 +109,29 @@ jobs:
           # longest group. Only the first group runs the whole build (Error Prone and NullAway, javadoc, packaging);
           # the others compile without Error Prone and stop after the tests. Together the groups cover every test of a
           # single run, the integration tests on the latest image of each store (-DrunsOnGitHub)
-          # the in-memory tests in three groups: A with the whole build, B and C with the longest classes. A reached
-          # its 30 minutes on 2026-12-23 (27.5 when it passed) once the parity test had grown to about 8 min with
-          # the operations of 2026-12-22, so that one runs in C
+          # the in-memory tests in three groups: A with the whole build, B and C with the longest classes (B about 20
+          # min, C about 13: the parity test, 8, and the explorer, 5). A reached its 30 minutes on 2026-12-23, the
+          # explorers writing 300 MB of the core's log, dropped since
           - name: Test in-memory A
             goal: clean verify
-            tests: "!%regex[.*(IntegrationTest|jmh_generated|InternalPathParityTest|InternalPropertyTest|CaffeineParityTest).*]"
+            tests: "!%regex[.*(IntegrationTest|jmh_generated|InternalPathParityTest|InternalPropertyTest|CaffeineParityTest|InternalExplorationTest).*]"
           - name: Test in-memory B
             goal: -DskipErrorProne test
             tests: "InternalPathParityTest,InternalPropertyTest"
           - name: Test in-memory C
             goal: -DskipErrorProne test
-            tests: "CaffeineParityTest"
+            tests: "CaffeineParityTest,InternalExplorationTest"
           # the same on a store with a feed of its own: the default profile (jdbc) is polled, so without these the
           # feed's paths in the core waited for the nightly, and a regression there went unseen for two days while
-          # GitHub skipped the scheduled nightlies (2026-12-10)
+          # GitHub skipped the scheduled nightlies (2026-12-10). Without the whole build, A holds C's classes here too
+          # (about 20 min)
           - name: Test in-memory A, postgresql
             goal: -DskipErrorProne test
-            tests: "!%regex[.*(IntegrationTest|jmh_generated|InternalPathParityTest|InternalPropertyTest|CaffeineParityTest).*]"
+            tests: "!%regex[.*(IntegrationTest|jmh_generated|InternalPathParityTest|InternalPropertyTest).*]"
             flags: -Dinmemory.profile=postgresql
           - name: Test in-memory B, postgresql
             goal: -DskipErrorProne test
             tests: "InternalPathParityTest,InternalPropertyTest"
-            flags: -Dinmemory.profile=postgresql
-          - name: Test in-memory C, postgresql
-            goal: -DskipErrorProne test
-            tests: "CaffeineParityTest"
             flags: -Dinmemory.profile=postgresql
           - name: Test MongoDB
             goal: -DskipErrorProne test
