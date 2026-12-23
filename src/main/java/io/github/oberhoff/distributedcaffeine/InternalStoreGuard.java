@@ -226,6 +226,14 @@ final class InternalStoreGuard {
         stats.increment(InternalStatsCounter.Counter.GUARD_OPEN);
     }
 
+    // tests: open as since a suspension ago, the next call its probe (InternalExplorationTest)
+    synchronized void openProbeDue() {
+        failures = THRESHOLD;
+        open = true;
+        probing = false;
+        openedAt = environment.nanoTime() - SUSPENSION_NANOS;
+    }
+
     // the store was connected: closed again, logged by the core
     synchronized void connected() {
         failures = 0;

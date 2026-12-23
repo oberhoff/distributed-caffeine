@@ -50,6 +50,7 @@ import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -337,7 +338,8 @@ final class RedisSentinel implements RedisTopology, AutoCloseable {
             Map<String, String> fields = new java.util.LinkedHashMap<>();
             direct.sync().info("replication").lines().filter(line -> line.contains(":")).forEach(line ->
                     fields.put(line.substring(0, line.indexOf(':')), line.substring(line.indexOf(':') + 1).trim()));
-            return fields;
+            // unmodifiable, as the answer where the node does not answer (Map.of)
+            return Collections.unmodifiableMap(fields);
         } catch (RuntimeException e) {
             return Map.of();
         }

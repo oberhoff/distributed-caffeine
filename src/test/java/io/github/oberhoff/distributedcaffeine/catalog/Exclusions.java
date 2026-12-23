@@ -50,6 +50,10 @@ final class Exclusions {
     private static final String SHARED_CLOCK = "the servers of a topology share the host's clock, so no failover "
             + "lands on a clock behind: shown on Redis, whose write script can be given a floor of its own "
             + "(RedisFailoverTests), the core's path the same for every store";
+    private static final String CLOCK_AHEAD = "the servers of a topology share the host's clock, which no test may "
+            + "step, so none lands on a clock ahead: every store reports a row's age and lifetime on its own clock, "
+            + "and the core anchors them to the instance's alike, shown on the in-memory store stepping its clock "
+            + "(InternalPropertyTest, InternalClockTest)";
     private static final String REUSED = "a version again only where a new primary's clock stands where the old "
             + "one's stood (versions carry the store's time), which a shared clock cannot show: shown on Redis "
             + "(RedisFailoverTests#a_later_write_at_the_very_version_of_a_write_the_failover_lost_replaces_it_"
@@ -67,6 +71,10 @@ final class Exclusions {
                     + "never delivered (RedisStoreTests#a_reset_of_the_feeds_connection_loses_nothing_as_lettuce_"
                     + "sends_the_read_again)"),
             Map.entry(new Produced(RealStore.REDIS, Fault.BEFORE_VISIBLE), VISIBLE),
+            Map.entry(new Produced(RealStore.REDIS, Fault.STORE_CLOCK_AHEAD), CLOCK_AHEAD),
+            Map.entry(new Produced(RealStore.MONGODB, Fault.STORE_CLOCK_AHEAD), CLOCK_AHEAD),
+            Map.entry(new Produced(RealStore.POSTGRESQL, Fault.STORE_CLOCK_AHEAD), CLOCK_AHEAD),
+            Map.entry(new Produced(RealStore.JDBC, Fault.STORE_CLOCK_AHEAD), CLOCK_AHEAD),
             Map.entry(new Produced(RealStore.MONGODB, Fault.DUPLICATED), "a change stream resumes after the "
                     + "token of the last event delivered, a reopen for a cache joining or leaving too "
                     + "(MongoAdapterTest#caches_joining_the_shared_stream_with_other_collections_lose_no_event)"),

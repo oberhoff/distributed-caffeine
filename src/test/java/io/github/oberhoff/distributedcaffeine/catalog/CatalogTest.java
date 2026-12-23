@@ -26,6 +26,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -193,7 +194,8 @@ class CatalogTest {
             Set<Cell> known = new TreeSet<>();
             new String(stream.readAllBytes(), StandardCharsets.UTF_8).lines().filter(line -> !line.isBlank())
                     .map(Cell::parse).forEach(known::add);
-            return known;
+            // unmodifiable, as the answer without the file (Set.of)
+            return Collections.unmodifiableSet(known);
         }
     }
 

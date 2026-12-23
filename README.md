@@ -179,7 +179,9 @@ describes, with these differences, which the Javadoc of each method concerned al
 * Expiry and eviction by Caffeine's settings drop only this instance's copy, and the next read finds the value in the
   store again instead of loading it from the source. A copy also expires at the store's expiry, even without a local
   expiry configured (`policy()` then shows `expireAfterWrite` at the store's duration), and an `expireAfterWrite` or
-  `expireAfterAccess` longer than the store's expiry fails the build (see [Configuration](#configuration)).
+  `expireAfterAccess` longer than the store's expiry fails the build (see [Configuration](#configuration)). With a
+  store expiry per entry and no local expiry, each copy expires at its own time, so `policy()` shows
+  `expireVariably()` instead, as Caffeine does for an `Expiry`.
 * `refreshAfterWrite` counts from when this instance got the value, so a value is refreshed at an age of up to twice
   the duration.
 * With distribution, the removal listener also reports copies dropped or replaced by changes made on other instances.
@@ -612,7 +614,9 @@ optional, like the drivers; each integration's details say what it covers and wh
 * **Text values:** stored as UTF-8, so a write of text holding a lone surrogate (half of a character) fails.
 * **Clocks:** keep them synchronized (NTP). Correctness does not depend on the instances' clocks; only with a store
   that takes the versions the instances propose, one running ahead makes other instances' writes of the same keys take
-  one more round trip (`versionRefusalCount`, `clockAheadCount`).
+  one more round trip (`versionRefusalCount`, `clockAheadCount`). The values' times run on the store's clock. After a
+  failover onto a server whose clock is ahead, each instance checks its copies against the new times. If the clock
+  steps forward without a failover (an NTP correction), a copy may be served up to the step past its value's end.
 * **Health checks:** keep the store and the cache's state out of liveness checks. A store outage is what `DEGRADED`
   is for: running instances ride it out, and instances restarted meanwhile start without the store.
   <details><summary>Details</summary>

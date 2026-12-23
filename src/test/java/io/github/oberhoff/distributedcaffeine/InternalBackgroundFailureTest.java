@@ -229,6 +229,52 @@ class InternalBackgroundFailureTest {
         assertThat(events).contains("gap");
     }
 
+    // the gap itself failing once (an Error, the heap full for a moment) is tried again, as the gap of an overflow
+    // already was for an exception: given up, the copies stayed trusted after changes were lost (the audit by bug
+    // class, 2026-12-14, candidate B: "an Error in a gap of InternalDelivery")
+    @Test
+    @Covers(operations = Operation.APPLY_MESSAGE, seams = Seam.MESSAGE, faults = Fault.ERROR)
+    void a_gap_failing_once_is_tried_again() {
+        List<String> events = new ArrayList<>();
+        AtomicBoolean failing = new AtomicBoolean(true);
+        InternalDelivery delivery = new InternalDelivery("test", Runnable::run, messages -> {
+            throw new IllegalStateException("applying failed");
+        }, () -> {
+            if (failing.getAndSet(false)) {
+                throw new OutOfMemoryError("for a moment");
+            }
+            events.add("gap");
+        }, () -> events.add("lost"), () -> events.add("resumed"));
+        quietly(() -> delivery.onChanges(List.of(new Change(Change.Kind.WRITTEN, "h", 1))));
+        assertThat(events).containsExactly("gap");
+    }
+
+    // a store coming back reports its gap at once, often before any call has closed the guard: the gap's pass, which
+    // stopped at the open guard, is tried again once the guard lets a probe through, so that the copies it was to check
+    // are checked without a read of them (the audit by bug class, 2026-12-14, candidate B: "a gap's pass skips the
+    // copies and the control row while the guard is open, and nothing repeats it")
+    @Test
+    @Covers(operations = Operation.REVALIDATION, seams = Seam.FEED, faults = Fault.GAP)
+    void a_gap_while_the_guard_is_open_is_checked_once_the_store_answers() {
+        InMemoryDatabase database = database(StoreProfile.POSTGRESQL);
+        DistributedCache<String, String> holder = simulated(settings -> database.openStore("cache"));
+        DistributedCache<String, String> writer = simulated(settings -> database.openStore("cache"));
+        writer.put("k", "old");
+        environment.advance(Duration.ofSeconds(3));
+        assertThat(holder.getIfPresent("k")).isEqualTo("old");
+        database.pauseDelivery();
+        writer.put("k", "new"); // its message lost with the store going down
+        database.setDown(true);
+        for (int i = 0; i < 5; i++) {
+            quietly(() -> holder.getIfPresent("other")); // the guard opens
+        }
+
+        database.setDown(false); // a gap, the guard still open
+
+        advanceUntil(() -> !"old".equals(holder.policy().getIfPresentQuietly("k")), Duration.ofMinutes(1));
+        assertThat(holder.policy().getIfPresentQuietly("k")).as("checked without a read of it").isNotEqualTo("old");
+    }
+
     @Test
     @Covers(operations = {Operation.START_WITHOUT_STORE, Operation.POLL})
     void a_polled_cache_started_without_its_store_does_not_take_its_feed_for_silent() {

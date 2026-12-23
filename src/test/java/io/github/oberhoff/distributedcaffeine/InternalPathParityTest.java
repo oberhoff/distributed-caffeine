@@ -531,12 +531,21 @@ class InternalPathParityTest {
                 new Decision("async asMap().computeIfPresent unchanged", true, "new", test -> {
                     CompletableFuture<String> current = test.async().asMap().computeIfPresent(KEY, (k, v) -> v);
                     return current == null ? null : current.join();
-                }));
+                }),
+                new Decision("expireVariably().putIfAbsent", false, "new", test ->
+                        variable(test.sync()).putIfAbsent(KEY, "absent", 1, TimeUnit.HOURS), true),
+                new Decision("asynchronous expireVariably().putIfAbsent", true, "new", test ->
+                        variable(test.async().synchronous()).putIfAbsent(KEY, "absent", 1, TimeUnit.HOURS), true));
     }
 
     // a decision and what it must answer, which the key then holds in the store too
     record Decision(String name, boolean async, String expected,
-                    Function<InternalPathParityTest, @Nullable String> decide) {
+                    Function<InternalPathParityTest, @Nullable String> decide, boolean variableExpiry) {
+
+        Decision(String name, boolean async, String expected,
+                 Function<InternalPathParityTest, @Nullable String> decide) {
+            this(name, async, expected, decide, false);
+        }
 
         @Override
         public String toString() {
@@ -547,6 +556,8 @@ class InternalPathParityTest {
     @ParameterizedTest
     @MethodSource("decisionsWritingNothing")
     void a_decision_on_a_copy_lost_in_a_failover_is_made_again_on_the_later_value_at_its_version(Decision decision) {
+        Assumptions.assumeTrue(!decision.variableExpiry() || weighedWithVariableExpiry,
+                "policy().expireVariably() needs a variable expiry");
         holdOldLostToNewAtItsVersion(decision.async(), true);
 
         String answered = decision.decide().apply(this);
@@ -573,6 +584,7 @@ class InternalPathParityTest {
                 new Mutation("asMap().merge", false, test -> test.sync().asMap().merge(KEY, "new", (a, b) -> b)),
                 new Mutation("entry.setValue", false, test ->
                         test.sync().asMap().entrySet().iterator().next().setValue("new")),
+                new Mutation("asMap().replaceAll", false, test -> test.sync().asMap().replaceAll((k, v) -> "new")),
                 new Mutation("async put", true, test ->
                         test.async().put(KEY, CompletableFuture.completedFuture("new"))),
                 new Mutation("async asMap().put", true, test ->
@@ -586,6 +598,12 @@ class InternalPathParityTest {
                         (k, v) -> CompletableFuture.completedFuture("new")))),
                 new Mutation("async asMap().merge", true, test -> complete(test.async().asMap().merge(KEY,
                         CompletableFuture.completedFuture("new"), (a, b) -> b))),
+                new Mutation("async asMap().computeIfPresent", true, test -> complete(test.async().asMap()
+                        .computeIfPresent(KEY, (k, v) -> CompletableFuture.completedFuture("new")))),
+                new Mutation("async asMap().replaceAll", true, test -> test.async().asMap()
+                        .replaceAll((k, v) -> CompletableFuture.completedFuture("new"))),
+                new Mutation("async entry.setValue", true, test -> test.async().asMap().entrySet().iterator().next()
+                        .setValue(CompletableFuture.completedFuture("new"))),
                 new Mutation("expireVariably().put", false, test ->
                         assertThat(variable(test.sync()).put(KEY, "new", 1, TimeUnit.HOURS)).isEqualTo("old"), true),
                 new Mutation("expireVariably().compute", false, test -> assertThat(variable(test.sync())
@@ -599,8 +617,9 @@ class InternalPathParityTest {
         return cache.policy().expireVariably().orElseThrow();
     }
 
-    // the paths that remove the "old" held here and elsewhere
-
+    // the paths that remove the "old" held here and elsewhere; the asynchronous views' values are futures, handed to
+    // them as a caller does, matched however the views match them
+    @SuppressWarnings("UndefinedEquals")
     static List<Mutation> removalPaths() {
         return List.of(
                 new Mutation("invalidate", false, test -> test.sync().invalidate(KEY)),
@@ -624,11 +643,68 @@ class InternalPathParityTest {
                     iterator.next();
                     iterator.remove();
                 }),
+                new Mutation("values().iterator().remove", false, test -> {
+                    var iterator = test.sync().asMap().values().iterator();
+                    iterator.next();
+                    iterator.remove();
+                }),
+                new Mutation("entrySet().iterator().remove", false, test -> {
+                    var iterator = test.sync().asMap().entrySet().iterator();
+                    iterator.next();
+                    iterator.remove();
+                }),
+                new Mutation("keySet().removeAll", false, test ->
+                        test.sync().asMap().keySet().removeAll(Set.of(KEY))),
+                new Mutation("keySet().retainAll", false, test ->
+                        test.sync().asMap().keySet().retainAll(Set.<String>of())),
+                new Mutation("entrySet().removeAll", false, test ->
+                        test.sync().asMap().entrySet().removeAll(Set.of(Map.entry(KEY, "old")))),
+                new Mutation("entrySet().retainAll", false, test ->
+                        test.sync().asMap().entrySet().retainAll(Set.<Map.Entry<String, String>>of())),
+                new Mutation("values().remove", false, test -> test.sync().asMap().values().remove("old")),
+                new Mutation("values().removeAll", false, test ->
+                        test.sync().asMap().values().removeAll(Set.of("old"))),
+                new Mutation("values().retainAll", false, test ->
+                        test.sync().asMap().values().retainAll(Set.<String>of())),
                 new Mutation("async asMap().remove", true, test -> test.async().asMap().remove(KEY)),
                 new Mutation("async asMap().remove(old)", true, test ->
                         test.async().asMap().remove(KEY, CompletableFuture.completedFuture("old"))),
                 new Mutation("async asMap().compute to null", true, test ->
                         complete(test.async().asMap().compute(KEY, (k, v) -> null))),
+                new Mutation("async asMap().computeIfPresent to null", true, test ->
+                        complete(test.async().asMap().computeIfPresent(KEY, (k, v) -> null))),
+                new Mutation("async asMap().merge to null", true, test -> complete(test.async().asMap()
+                        .merge(KEY, CompletableFuture.completedFuture("new"), (a, b) -> null))),
+                new Mutation("async keySet().removeAll", true, test ->
+                        test.async().asMap().keySet().removeAll(Set.of(KEY))),
+                new Mutation("async keySet().iterator().remove", true, test -> {
+                    var iterator = test.async().asMap().keySet().iterator();
+                    iterator.next();
+                    iterator.remove();
+                }),
+                new Mutation("async values().iterator().remove", true, test -> {
+                    var iterator = test.async().asMap().values().iterator();
+                    iterator.next();
+                    iterator.remove();
+                }),
+                new Mutation("async entrySet().iterator().remove", true, test -> {
+                    var iterator = test.async().asMap().entrySet().iterator();
+                    iterator.next();
+                    iterator.remove();
+                }),
+                new Mutation("async entrySet().remove", true, test -> test.async().asMap().entrySet()
+                        .remove(Map.entry(KEY, CompletableFuture.completedFuture("old")))),
+                new Mutation("async entrySet().removeAll", true, test -> test.async().asMap().entrySet()
+                        .removeAll(Set.of(Map.entry(KEY, CompletableFuture.completedFuture("old"))))),
+                new Mutation("async entrySet().retainAll", true, test ->
+                        test.async().asMap().entrySet()
+                                .retainAll(Set.<Map.Entry<String, CompletableFuture<String>>>of())),
+                new Mutation("async values().remove", true, test ->
+                        test.async().asMap().values().remove(CompletableFuture.completedFuture("old"))),
+                new Mutation("async values().removeAll", true, test -> test.async().asMap().values()
+                        .removeAll(Set.of(CompletableFuture.completedFuture("old")))),
+                new Mutation("async values().retainAll", true, test ->
+                        test.async().asMap().values().retainAll(Set.<CompletableFuture<String>>of())),
                 new Mutation("expireVariably().compute to null", false, test -> assertThat(variable(test.sync())
                         .compute(KEY, (k, v) -> null, Duration.ofHours(1))).isNull(), true),
                 new Mutation("async keySet().remove", true, test -> {
@@ -654,6 +730,14 @@ class InternalPathParityTest {
                 new Mutation("async keySet().clear()", true, test -> {
                     Set<String> keys = test.async().asMap().keySet();
                     keys.clear();
+                }),
+                new Mutation("async values().clear()", true, test -> {
+                    Collection<CompletableFuture<String>> values = test.async().asMap().values();
+                    values.clear();
+                }),
+                new Mutation("async entrySet().clear()", true, test -> {
+                    Set<Map.Entry<String, CompletableFuture<String>>> entries = test.async().asMap().entrySet();
+                    entries.clear();
                 }));
     }
 
@@ -794,9 +878,15 @@ class InternalPathParityTest {
         assertThat(stored(elsewhere())).isEqualTo("old");
     }
 
+    // every read, the store's own too (found by the oracles' coverage, 2026-12-22): it holds nothing and remembers no
+    // absence, by its contract, so it is not among the lookups
     static List<Path> allReadPaths() {
         List<Path> paths = new ArrayList<>(loadPaths());
         paths.addAll(lookupPaths());
+        paths.add(new Path("distributedPolicy().store().getAll", false, (test, key) -> {
+            StoredValue<String> stored = test.sync().distributedPolicy().store().getAll(List.of(key)).get(key);
+            return stored == null ? null : stored.value();
+        }));
         return paths;
     }
 

@@ -31,6 +31,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.function.UnaryOperator;
@@ -92,6 +93,16 @@ class InternalRefillTest {
         await(() -> core(cache).isQuiescent());
     }
 
+    // the keys held by the cache, as a test's start: a load does not hold its result where a message of the key came
+    // during it (on a polled store, the poll of the very writes that made the keys), so it is repeated until each is.
+    // A wait for a copy to go proves nothing about a copy never held
+    private static void hold(DistributedCache<String, String> cache, String... keys) {
+        await(() -> {
+            cache.getAll(List.of(keys), missing -> Map.of());
+            return Arrays.stream(keys).allMatch(key -> cache.policy().getIfPresentQuietly(key) != null);
+        });
+    }
+
     private static long revalidated(DistributedCache<String, String> cache) {
         return cache.distributedStats().revalidatedCount();
     }
@@ -106,7 +117,7 @@ class InternalRefillTest {
         DistributedCache<String, String> holder = cache(builder -> builder.withCaffeine(CaffeineConfigurer::recordStats)
                 .withDistributionMode(DistributionMode.UPDATE));
         refiller.putAll(Map.of("kept", "old", "gone", "old"));
-        assertThat(holder.getAll(List.of("kept", "gone"), keys -> Map.of())).hasSize(2);
+        hold(holder, "kept", "gone");
         pause(20); // the mark later than the old writes, also on a clock counting in milliseconds or stepping
 
         DistributedPolicy.Mark mark = refiller.distributedPolicy().store().mark();
@@ -152,7 +163,7 @@ class InternalRefillTest {
         DistributedCache<String, String> holder = cache(builder -> builder
                 .withDistributionMode(DistributionMode.valueOf(mode)));
         refiller.putAll(Map.of("a", "old", "gone", "old"));
-        holder.getAll(List.of("a", "gone"), keys -> Map.of());
+        hold(holder, "a", "gone");
         pause(20);
 
         DistributedPolicy.Mark mark = refiller.distributedPolicy().store().mark();
@@ -228,7 +239,7 @@ class InternalRefillTest {
         DistributedCache<String, String> writer = cache();
         DistributedCache<String, String> holder = cache();
         writer.putAll(Map.of("a", "1", "b", "2"));
-        holder.getAll(List.of("a", "b"), keys -> Map.of());
+        hold(holder, "a", "b");
 
         writer.invalidateAll();
 

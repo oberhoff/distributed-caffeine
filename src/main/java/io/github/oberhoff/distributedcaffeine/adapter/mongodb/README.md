@@ -41,6 +41,11 @@ not blank. A name outside these is rejected when the adapter is built.
 A document holds at most 16 MB, so a key and its value together have to stay a little below that. A write with a
 larger value fails with a `StoreException`; other calls are not affected.
 
+JSON stored in MongoDB's own representation (`storeAsNativeJson`) keeps its numbers exactly: a number a double carries
+as written is a double, any other one (a `BigDecimal` with more digits, or with trailing zeros) a `Decimal128`, up to
+its 34 digits; a write with a number beyond them fails with a `StoreException`. A field whose name MongoDB's extended JSON reserves, such as
+`$date` or `$numberLong`, is read as that type, so such names need JSON stored as text.
+
 ## Consistency
 
 The cache reads from the primary and reads and writes with majority concern, writes also journaled, whatever the

@@ -19,6 +19,7 @@ import io.github.oberhoff.distributedcaffeine.spi.PrimitiveStore;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
 import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
+import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
@@ -30,6 +31,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * The reference adapter on {@link PrimitiveStore}: its primitives over a table in memory, every version as the core
@@ -68,6 +70,8 @@ public final class ProposingPrimitiveStore extends PrimitiveStore {
 
     private final Table table;
     private final String discriminator;
+    // how many more replaces and deletes succeed before each fails as a broken connection would; negative for no limit
+    private final AtomicInteger primitivesLeft = new AtomicInteger(-1);
 
     /**
      * Opens a store on the table for the cache of the discriminator.
@@ -78,6 +82,22 @@ public final class ProposingPrimitiveStore extends PrimitiveStore {
     public ProposingPrimitiveStore(Table table, String discriminator) {
         this.table = table;
         this.discriminator = discriminator;
+    }
+
+    /**
+     * Lets the given number of row replacements and deletions succeed, then fails each with a connection broken before
+     * it was sent (not applied, retryable).
+     *
+     * @param succeeding how many succeed first
+     */
+    public void failPrimitivesAfter(int succeeding) {
+        primitivesLeft.set(succeeding);
+    }
+
+    private void primitive() {
+        if (primitivesLeft.getAndUpdate(left -> left > 0 ? left - 1 : left) == 0) {
+            throw new StoreException("Connection broken", null, false, true);
+        }
     }
 
     // the store's clock: microseconds of the wall clock
@@ -149,6 +169,7 @@ public final class ProposingPrimitiveStore extends PrimitiveStore {
     @Override
     protected boolean replaceRow(String hash, long expected, long version, byte @Nullable [] key,
                                  byte @Nullable [] value, State state, @Nullable Duration expiresAfter) {
+        primitive();
         synchronized (table) {
             Stored stored = rows().get(hash);
             if (stored == null || stored.version() != expected) {
@@ -200,6 +221,7 @@ public final class ProposingPrimitiveStore extends PrimitiveStore {
 
     @Override
     protected boolean deleteRow(String hash, long version) {
+        primitive();
         synchronized (table) {
             Stored stored = rows().get(hash);
             if (stored == null || stored.version() != version) {

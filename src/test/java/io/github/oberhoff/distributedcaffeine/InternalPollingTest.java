@@ -49,6 +49,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -82,6 +83,9 @@ class InternalPollingTest {
     // run after each announcement, e.g. to end a commit delay
     private volatile Runnable afterAnnouncement = () -> {
     };
+    // run before each scan, e.g. to have it wait as a statement waits for a connection
+    private volatile Runnable beforeScan = () -> {
+    };
 
     @AfterEach
     void tearDown() throws Exception {
@@ -112,6 +116,7 @@ class InternalPollingTest {
         ChangeScan recorded = new ChangeScan() {
             @Override
             public List<Change> changedWithin(Duration within) {
+                beforeScan.run();
                 return scanned.changedWithin(within);
             }
 
@@ -438,6 +443,52 @@ class InternalPollingTest {
         assertThat(read.get("h1").version()).as("its version as written").isEqualTo(written);
         assertThat(read.get("h1").age()).as("hidden by the control row")
                 .isGreaterThanOrEqualTo(read.get(Store.CONTROL_HASH).age());
+    }
+
+    // a scan counts its window back from when its statement runs: two polls waiting longer than the one before them
+    // by more than the overlap (a pool's connections all taken at once) left a write just after that poll in no
+    // window, and nothing told (the audit by bug class, 2026-12-14, candidate C: "a poll's window moved on by its
+    // statement's wait"). Reported as a gap now, the copies checked; a store slow alike at every poll causes none
+    @Test
+    @Covers(operations = Operation.POLL, seams = Seam.STORE_CALL, faults = Fault.SLOWER_THAN_WINDOW)
+    void a_poll_waiting_longer_than_the_one_before_by_more_than_the_overlap_misses_nothing_untold() {
+        InternalPollingStore store = polling(track(database.openStore("cache")), Duration.ofSeconds(10));
+        RecordingListener observer = new RecordingListener();
+        track(store.subscribe(observer));
+        pause(100);
+        AtomicInteger slowPolls = new AtomicInteger();
+        CountDownLatch slowStarted = new CountDownLatch(1);
+        beforeScan = () -> {
+            if (slowPolls.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+                slowStarted.countDown();
+                pause(200);
+            }
+        };
+
+        slowPolls.set(2);
+        await(() -> slowStarted.getCount() == 0);
+        put(track(database.openStore("cache")));
+        await(() -> slowPolls.get() == 0);
+        observer.settle(Duration.ofMillis(300));
+
+        assertThat(observer.gaps() > 0 || observer.messages().stream().anyMatch(change -> "h1".equals(change.hash())))
+                .as("the write delivered, or a gap told").isTrue();
+    }
+
+    @Test
+    void polls_alike_slow_cause_no_gap() {
+        InternalPollingStore store = polling(track(database.openStore("cache")), Duration.ofSeconds(10));
+        RecordingListener observer = new RecordingListener();
+        track(store.subscribe(observer));
+        beforeScan = () -> pause(100); // five times the overlap, at every poll
+        pause(300);
+        int before = observer.gaps();
+
+        put(track(database.openStore("cache")));
+
+        observer.await(messages -> messages.stream().anyMatch(change -> "h1".equals(change.hash())),
+                Duration.ofSeconds(5));
+        assertThat(observer.gaps()).as("no gap after the first slow poll").isEqualTo(before);
     }
 
     // polls failing

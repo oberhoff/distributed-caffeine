@@ -87,6 +87,8 @@ final class PostgresListener {
     private static final int PROBE_ATTEMPTS = 3;
     // by listener data source (a test's stand-in for one too)
     private static final IdentityHashMap<Object, Session> SESSIONS = new IdentityHashMap<>();
+    // the lock order's assertion, failing (see register)
+    private static final String NESTED_LOCK = "a session's lock taken under the lock of all sessions";
     // what the sessions of listener data sources do, for a test's trace (observe); empty outside tests, replaced whole
     // on a change (never changed once set) so that a notification looks it up without a lock
     private static final AtomicReference<IdentityHashMap<Object, Consumer<String>>> OBSERVERS =
@@ -119,10 +121,20 @@ final class PostgresListener {
                                         String channel, String name, ChangeListener listener) {
         Session session;
         Registration registration;
-        synchronized (SESSIONS) {
-            session = SESSIONS.computeIfAbsent(listenerDataSource, key -> new Session(key, sessions));
+        // the session looked up under the lock of all sessions, the registration made under the session's own: never
+        // one under the other, as the session's lock is held for whole connects (see unregister). A session closed
+        // meanwhile refuses it, and is replaced
+        do {
+            synchronized (SESSIONS) {
+                session = SESSIONS.computeIfAbsent(listenerDataSource, key -> new Session(key, sessions));
+            }
             registration = session.register(channel, name, listener, notifier);
-        }
+            if (registration == null) {
+                synchronized (SESSIONS) {
+                    SESSIONS.remove(listenerDataSource, session);
+                }
+            }
+        } while (registration == null);
         try {
             session.listen(registration);
             session.requireDelivery(registration);
@@ -316,7 +328,17 @@ final class PostgresListener {
             this.sessions = sessions;
         }
 
-        Registration register(String channel, String name, ChangeListener listener, Notifier notifier) {
+        // null where the session was closed (its last registration gone): the caller takes a new one
+        synchronized @Nullable Registration register(String channel, String name, ChangeListener listener,
+                                                     Notifier notifier) {
+            // the lock order, checked wherever a session's lock is taken for its caches and before every connect:
+            // never a session's lock under the lock of all sessions, whose holders would wait out a connect on a
+            // server not answering (unregister). An assertion, so that the explorers find a nesting coming back
+            // (PostgresListenerExplorationTest)
+            assert !Thread.holdsLock(SESSIONS) : NESTED_LOCK;
+            if (closed) {
+                return null;
+            }
             Registration registration = new Registration(this, channel, name, listener, notifier);
             channels.computeIfAbsent(channel, ignored -> new CopyOnWriteArrayList<>()).add(registration);
             return registration;
@@ -475,6 +497,7 @@ final class PostgresListener {
         // committing meanwhile, through the given notifier, the cache's own. Fails with a StoreException
         @GuardedBy("this")
         private void connect(Notifier notifier) {
+            assert !Thread.holdsLock(SESSIONS) : NESTED_LOCK;
             List<String> listened = new ArrayList<>();
             listened.add(probeChannel);
             listened.addAll(channels.keySet());
@@ -629,27 +652,37 @@ final class PostgresListener {
             }
         }
 
+        // under the session's lock only, which a connect holds for as long as it takes (up to its timeout, the server not
+        // answering): taken under the lock of all sessions, as before, it held that one meanwhile, and every cache
+        // subscribing or closing on any other database waited too (the audit by bug class, 2026-12-14, candidate C:
+        // "PostgreSQL's listener blocking under the global session lock"). The session closed with its last
+        // registration refuses new ones (register), so it leaves the map of sessions afterwards
         void unregister(Registration registration) {
-            synchronized (SESSIONS) {
-                synchronized (this) {
-                    List<Registration> registrations = channels.get(registration.channel);
-                    if (registrations != null) {
-                        registrations.remove(registration);
-                        if (registrations.isEmpty()) {
-                            channels.remove(registration.channel);
-                            if (held != null && !channels.isEmpty()) {
-                                try {
-                                    held.execute("UNLISTEN " + PostgresTable.quote(registration.channel));
-                                } catch (StoreException e) {
-                                    // the session breaks anyway
-                                }
+            boolean ended;
+            synchronized (this) {
+                assert !Thread.holdsLock(SESSIONS) : NESTED_LOCK;
+                List<Registration> registrations = channels.get(registration.channel);
+                if (registrations != null) {
+                    registrations.remove(registration);
+                    if (registrations.isEmpty()) {
+                        channels.remove(registration.channel);
+                        if (held != null && !channels.isEmpty()) {
+                            try {
+                                held.execute("UNLISTEN " + PostgresTable.quote(registration.channel));
+                            } catch (StoreException e) {
+                                // the session breaks anyway
                             }
                         }
                     }
-                    if (channels.isEmpty()) {
-                        close();
-                        SESSIONS.remove(listenerDataSource, this);
-                    }
+                }
+                ended = channels.isEmpty() && !closed;
+                if (ended) {
+                    close();
+                }
+            }
+            if (ended) {
+                synchronized (SESSIONS) {
+                    SESSIONS.remove(listenerDataSource, this);
                 }
             }
         }

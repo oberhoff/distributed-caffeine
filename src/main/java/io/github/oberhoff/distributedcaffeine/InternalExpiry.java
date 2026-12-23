@@ -321,6 +321,11 @@ final class InternalExpiry<K, V> implements Expiry<InternalKey<K>, InternalValue
         }
     }
 
+    // a time that many nanoseconds after the ticks, saturated (InternalCore#capToRow)
+    static long after(long ticks, long nanos) {
+        return plus(ticks, nanos);
+    }
+
     // saturated, as an unbounded maximum age is Long.MAX_VALUE nanoseconds
     private static long plus(long ticks, long nanos) {
         long sum = ticks + nanos;

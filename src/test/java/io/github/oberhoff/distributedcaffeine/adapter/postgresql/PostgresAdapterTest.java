@@ -538,11 +538,21 @@ abstract class PostgresAdapterTest {
         writer.put("k", "old");
         assertThat(holder.getIfPresent("k")).isEqualTo("old");
         CompletableFuture<Void> write;
+        String written;
         setSynchronousStandby("nobody");
         try {
-            write = CompletableFuture.runAsync(() -> writer.put("k", "new"));
-            pause(500); // until it waits in its commit, which PostgreSQL 9.6 does not show (pg_stat_activity)
-            assertThat(write).as("held up in its commit").isNotDone();
+            // a session open before the reload takes the setting when PostgreSQL signals it, which may come after the
+            // new sessions see it already (setSynchronousStandby waits for those): a write committing before that is not
+            // held up, and the next one is (found 2026-12-23 on GitHub, a Dependabot pull request's run)
+            int attempt = 0;
+            do {
+                attempt++;
+                written = "new " + attempt;
+                String value = written;
+                write = CompletableFuture.runAsync(() -> writer.put("k", value));
+                pause(500); // until it waits in its commit, which PostgreSQL 9.6 does not show (pg_stat_activity)
+            } while (write.isDone() && attempt < 5);
+            assertThat(write).as("held up in its commit, after %d attempts", attempt).isNotDone();
 
             database.terminateListeners();
             pause(1_000); // the new session listens, and what is held is checked, as far as it can be meanwhile
@@ -551,7 +561,8 @@ abstract class PostgresAdapterTest {
         }
         write.get(20, TimeUnit.SECONDS);
 
-        await(() -> "new".equals(holder.getIfPresent("k")));
+        String last = written;
+        await(() -> last.equals(holder.getIfPresent("k")));
     }
 
     // a cache suspecting the session silent lets go of it; where no new one can be connected, the others on it, which

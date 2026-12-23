@@ -41,12 +41,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * The clocks in the background work: the store's clock set back while the instances run (a failover onto a clock
- * behind, by 30 seconds or 10 minutes), and the writer's wall clock ahead (by 90 seconds or a day, beyond the store's
+ * behind, by 30 seconds or 10 minutes), or forward (a failover onto a clock ahead, told as a gap, by 30 seconds or 5
+ * minutes; a step on one server is the stated limit, InternalPropertyTest), and the writer's wall clock ahead (by 90 seconds or a day, beyond the store's
  * lead), stepped there three minutes in. Through the renewals of rows expiring ten minutes after their last access,
  * read every minute by both instances, and through the maintenance's pruning of tombstones while the key is written,
  * invalidated and loaded again every minute. Every minute each answer is the store's value or none, and the store holds
  * what the last step wrote; at the end the checks after an error. A clock behind relaxes presence only: a row may end
- * early, so a renewed row must outlive the reads only with the clock ahead (Fault#relaxed).
+ * early, as with the store's clock ahead, so a renewed row must outlive the reads only with the writer's clock ahead
+ * (Fault#relaxed).
  *
  * @author Andreas Oberhoff
  */
@@ -54,12 +56,15 @@ class InternalClockTest {
 
     private static final Duration STEP_AT = Duration.ofMinutes(3);
 
-    // the fault: the store's clock set back, or the writer's ahead, by the amount
+    // the fault: the store's clock set back or forward, or the writer's ahead, by the amount
     record Clock(Fault fault, Duration by) {
 
         void step(World world) {
             if (fault == Fault.STORE_CLOCK_BEHIND) {
                 world.storeBehindMillis.set(by.toMillis());
+            } else if (fault == Fault.STORE_CLOCK_AHEAD) {
+                world.database.failover(Duration.ofMillis(1));
+                world.storeBehindMillis.set(-by.toMillis());
             } else {
                 world.aheadMillis.set(by.toMillis());
             }
@@ -74,6 +79,8 @@ class InternalClockTest {
     static Stream<Arguments> clocks() {
         List<Clock> clocks = List.of(new Clock(Fault.STORE_CLOCK_BEHIND, Duration.ofSeconds(30)),
                 new Clock(Fault.STORE_CLOCK_BEHIND, Duration.ofMinutes(10)),
+                new Clock(Fault.STORE_CLOCK_AHEAD, Duration.ofSeconds(30)),
+                new Clock(Fault.STORE_CLOCK_AHEAD, Duration.ofMinutes(5)),
                 new Clock(Fault.INSTANCE_CLOCK_AHEAD, Duration.ofSeconds(90)),
                 new Clock(Fault.INSTANCE_CLOCK_AHEAD, Duration.ofDays(1)));
         return Stream.of("renewal", "maintenance").flatMap(work -> clocks.stream().map(clock -> Arguments.of(work,
@@ -83,7 +90,7 @@ class InternalClockTest {
     @ParameterizedTest(name = "{0}, {1}")
     @MethodSource("clocks")
     @Covers(operations = {Operation.MAINTENANCE, Operation.RENEWAL}, seams = Seam.CLOCK,
-            faults = {Fault.STORE_CLOCK_BEHIND, Fault.INSTANCE_CLOCK_AHEAD})
+            faults = {Fault.STORE_CLOCK_BEHIND, Fault.STORE_CLOCK_AHEAD, Fault.INSTANCE_CLOCK_AHEAD})
     void the_background_work_with_a_clock_off(String work, Clock clock) {
         Consumer<World> activity = work.equals("renewal") ? world -> renewals(world, clock)
                 : world -> maintenance(world, clock);

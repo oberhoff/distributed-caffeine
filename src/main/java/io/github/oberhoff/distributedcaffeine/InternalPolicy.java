@@ -16,6 +16,7 @@
 package io.github.oberhoff.distributedcaffeine;
 
 import com.github.benmanes.caffeine.cache.Policy;
+import io.github.oberhoff.distributedcaffeine.InternalCore.Unchanged;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
@@ -123,13 +124,30 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
     // the expiry emulating fixed durations, if L1 has one
     private @Nullable InternalExpiry<K, V> emulated() {
         InternalExpiry<K, V> expiry = core.expiry();
-        return expiry == null || expiry.isVariable() ? null : expiry;
+        return expiry == null || expiry.isVariable() || perEntryOnly(expiry) ? null : expiry;
+    }
+
+    // the store's expiry per entry the only one, without a fixed duration set or a maximum age: each copy expires at
+    // its own row's end, variably, as under Caffeine's equivalent (Expiry.creating, writing or accessing), so the
+    // policy shows expireVariably() and no fixed expiry, as Caffeine's does (found by the parity test given that
+    // equivalent, 2026-12-22: expireAfterWrite() was shown, unbounded)
+    private boolean perEntryOnly(InternalExpiry<K, V> expiry) {
+        return core.hasMaximumAgePerEntry() && !core.hasMaximumAge() && expiry.afterWrite() == Long.MAX_VALUE
+                && expiry.afterAccess() == InternalExpiry.NONE;
     }
 
     @Override
     public Optional<FixedRefresh<K, V>> refreshAfterWrite() {
         core.checkOpen();
         return policy.refreshAfterWrite().map(FixedRefreshView::new);
+    }
+
+    // a view's delegate, once the cache is checked open: close()'s contract for every method of the views, also those
+    // without a key, which core.wrap checks (found by InternalCloseContractTest, 2026-12-22: the durations, bounds and
+    // snapshots of a view taken before the close answered, and its setters changed them)
+    private <T> T open(T delegate) {
+        core.checkOpen();
+        return delegate;
     }
 
     // translation
@@ -156,57 +174,57 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
 
         @Override
         public boolean isWeighted() {
-            return eviction.isWeighted();
+            return open(eviction).isWeighted();
         }
 
         @Override
         public OptionalInt weightOf(K key) {
-            return eviction.weightOf(core.wrap(key));
+            return open(eviction).weightOf(core.wrap(key));
         }
 
         @Override
         public OptionalLong weightedSize() {
-            return eviction.weightedSize();
+            return open(eviction).weightedSize();
         }
 
         @Override
         public long getMaximum() {
-            return eviction.getMaximum();
+            return open(eviction).getMaximum();
         }
 
         @Override
         public void setMaximum(long maximum) {
-            eviction.setMaximum(maximum);
+            open(eviction).setMaximum(maximum);
         }
 
         @Override
         public Map<K, V> coldest(int limit) {
-            return unwrap(eviction.coldest(limit));
+            return unwrap(open(eviction).coldest(limit));
         }
 
         @Override
         public Map<K, V> coldestWeighted(long weightLimit) {
-            return unwrap(eviction.coldestWeighted(weightLimit));
+            return unwrap(open(eviction).coldestWeighted(weightLimit));
         }
 
         @Override
         public <T extends @Nullable Object> T coldest(Function<Stream<CacheEntry<K, V>>, T> mappingFunction) {
-            return eviction.coldest(unwrap(mappingFunction));
+            return open(eviction).coldest(unwrap(mappingFunction));
         }
 
         @Override
         public Map<K, V> hottest(int limit) {
-            return unwrap(eviction.hottest(limit));
+            return unwrap(open(eviction).hottest(limit));
         }
 
         @Override
         public Map<K, V> hottestWeighted(long weightLimit) {
-            return unwrap(eviction.hottestWeighted(weightLimit));
+            return unwrap(open(eviction).hottestWeighted(weightLimit));
         }
 
         @Override
         public <T extends @Nullable Object> T hottest(Function<Stream<CacheEntry<K, V>>, T> mappingFunction) {
-            return eviction.hottest(unwrap(mappingFunction));
+            return open(eviction).hottest(unwrap(mappingFunction));
         }
     }
 
@@ -220,37 +238,37 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
 
         @Override
         public OptionalLong ageOf(K key, TimeUnit unit) {
-            return expiration.ageOf(core.wrap(key), unit);
+            return open(expiration).ageOf(core.wrap(key), unit);
         }
 
         @Override
         public long getExpiresAfter(TimeUnit unit) {
-            return expiration.getExpiresAfter(unit);
+            return open(expiration).getExpiresAfter(unit);
         }
 
         @Override
         public void setExpiresAfter(long duration, TimeUnit unit) {
-            expiration.setExpiresAfter(duration, unit);
+            open(expiration).setExpiresAfter(duration, unit);
         }
 
         @Override
         public Map<K, V> oldest(int limit) {
-            return unwrap(expiration.oldest(limit));
+            return unwrap(open(expiration).oldest(limit));
         }
 
         @Override
         public <T extends @Nullable Object> T oldest(Function<Stream<CacheEntry<K, V>>, T> mappingFunction) {
-            return expiration.oldest(unwrap(mappingFunction));
+            return open(expiration).oldest(unwrap(mappingFunction));
         }
 
         @Override
         public Map<K, V> youngest(int limit) {
-            return unwrap(expiration.youngest(limit));
+            return unwrap(open(expiration).youngest(limit));
         }
 
         @Override
         public <T extends @Nullable Object> T youngest(Function<Stream<CacheEntry<K, V>>, T> mappingFunction) {
-            return expiration.youngest(unwrap(mappingFunction));
+            return open(expiration).youngest(unwrap(mappingFunction));
         }
     }
 
@@ -264,7 +282,7 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
 
         @Override
         public OptionalLong getExpiresAfter(K key, TimeUnit unit) {
-            return expiration.getExpiresAfter(core.wrap(key), unit);
+            return open(expiration).getExpiresAfter(core.wrap(key), unit);
         }
 
         // at most until the copy must go, as the store's maximum age bounds every duration of the user's Expiry
@@ -274,10 +292,10 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
             InternalExpiry<K, V> expiry = core.expiry();
             InternalValue<V> held = expiry == null ? null : policy.getIfPresentQuietly(internalKey);
             if (expiry == null || held == null || duration < 0) {
-                expiration.setExpiresAfter(internalKey, duration, unit); // Caffeine rejects a negative one
+                open(expiration).setExpiresAfter(internalKey, duration, unit); // Caffeine rejects a negative one
                 return;
             }
-            expiration.setExpiresAfter(internalKey,
+            open(expiration).setExpiresAfter(internalKey,
                     expiry.capped(held, expiry.now(), saturatedNanos(duration, unit)), TimeUnit.NANOSECONDS);
         }
 
@@ -293,7 +311,15 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
         @Override
         public @Nullable V putIfAbsent(K key, V value, long duration, TimeUnit unit) {
             requireDuration(duration, unit);
-            V previous = map.putIfAbsent(key, value);
+            requireNonNull(value, "value cannot be null");
+            // decided as the map's putIfAbsent, on the store where the held copy is not trusted; only a present
+            // value's copy is left untouched, not read: Caffeine's asks the duration given, not the user's Expiry, for
+            // the read, which leaves the time as it was (BoundedLocalCache#put, FixedExpireAfterWrite), and its
+            // asynchronous cache looks quietly (putIfAbsentAsync). Caffeine's synchronous one still counts the look in
+            // the eviction order, which a read of the copy here cannot without the user's Expiry (found by the parity
+            // operations, 2026-12-22)
+            V previous = core.update(key, (k, current) -> current != null ? current : value,
+                    Unchanged.NOTHING.always()).oldValue();
             if (previous == null) {
                 setExpiresAfter(key, duration, unit);
             }
@@ -325,22 +351,22 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
 
         @Override
         public Map<K, V> oldest(int limit) {
-            return unwrap(expiration.oldest(limit));
+            return unwrap(open(expiration).oldest(limit));
         }
 
         @Override
         public <T extends @Nullable Object> T oldest(Function<Stream<CacheEntry<K, V>>, T> mappingFunction) {
-            return expiration.oldest(unwrap(mappingFunction));
+            return open(expiration).oldest(unwrap(mappingFunction));
         }
 
         @Override
         public Map<K, V> youngest(int limit) {
-            return unwrap(expiration.youngest(limit));
+            return unwrap(open(expiration).youngest(limit));
         }
 
         @Override
         public <T extends @Nullable Object> T youngest(Function<Stream<CacheEntry<K, V>>, T> mappingFunction) {
-            return expiration.youngest(unwrap(mappingFunction));
+            return open(expiration).youngest(unwrap(mappingFunction));
         }
     }
 
@@ -368,7 +394,8 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
 
         @Override
         public long getExpiresAfter(TimeUnit unit) {
-            return unit.convert(access ? expiry.afterAccess() : expiry.afterWrite(), TimeUnit.NANOSECONDS);
+            InternalExpiry<K, V> open = open(expiry);
+            return unit.convert(access ? open.afterAccess() : open.afterWrite(), TimeUnit.NANOSECONDS);
         }
 
         @Override
@@ -377,6 +404,7 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
                 throw new IllegalArgumentException("duration cannot be negative: " + duration + " " + unit);
             }
             long nanos = saturatedNanos(duration, unit);
+            core.checkOpen();
             if (access) {
                 expiry.afterAccess(nanos);
             } else {
@@ -408,6 +436,7 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
         private <T extends @Nullable Object> T mapped(Comparator<Long> order,
                                                       Function<Stream<CacheEntry<K, V>>, T> mappingFunction) {
             requireNonNull(mappingFunction, "mappingFunction cannot be null");
+            core.checkOpen();
             return mappingFunction.apply(ordered(order));
         }
 
@@ -448,18 +477,18 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
 
         @Override
         public OptionalLong ageOf(K key, TimeUnit unit) {
-            return refresh.ageOf(core.wrap(key), unit);
+            return open(refresh).ageOf(core.wrap(key), unit);
         }
 
         @Override
         public long getRefreshesAfter(TimeUnit unit) {
-            return refresh.getRefreshesAfter(unit);
+            return open(refresh).getRefreshesAfter(unit);
         }
 
         @Override
         public void setRefreshesAfter(long duration, TimeUnit unit) {
-            refresh.setRefreshesAfter(duration, unit);
-            core.refreshAfterWrite(refresh.getRefreshesAfter());
+            open(refresh).setRefreshesAfter(duration, unit);
+            core.refreshAfterWrite(open(refresh).getRefreshesAfter());
         }
     }
 

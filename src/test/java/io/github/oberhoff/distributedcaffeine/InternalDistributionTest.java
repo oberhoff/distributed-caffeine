@@ -584,9 +584,12 @@ public class InternalDistributionTest {
         assertThat(cache.get("missing")).isNull();
         assertThat(cache.get("missing")).isNull();
         assertThat(cache.getIfPresent("missing")).isNull();
+        assertThat(cache.asMap().containsKey("missing")).isFalse();
 
         assertThat(loads).hasValue(1);
         assertThat(reads).hasValue(1);
+        assertThat(cache.distributedPolicy().negativeCaching()).contains(Duration.ofMinutes(1));
+        assertThat(plain().distributedPolicy().negativeCaching()).as("not configured").isEmpty();
     }
 
     @Test
@@ -602,6 +605,21 @@ public class InternalDistributionTest {
         second.put("k", "written");
 
         await(() -> "written".equals(first.get("k")));
+    }
+
+    @Test
+    @Covers(operations = {Operation.WRITE, Operation.LOAD})
+    void a_write_here_ends_an_absence_also_once_its_copy_is_gone() {
+        // the written copy hides the absence while it is held; once it expired here, the absence must not answer
+        DistributedLoadingCache<String, String> cache = track(builder(Function.identity())
+                .withCaffeine(caffeine -> caffeine.expireAfterWrite(Duration.ofMillis(100)))
+                .withNegativeCaching(Duration.ofMinutes(1)).build(key -> null));
+        assertThat(cache.get("k")).isNull();
+
+        cache.put("k", "written");
+        pause(150);
+
+        assertThat(cache.get("k")).isEqualTo("written");
     }
 
     @Test

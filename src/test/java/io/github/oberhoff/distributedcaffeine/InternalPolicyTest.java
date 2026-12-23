@@ -15,7 +15,9 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.CacheLoader;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Expiry;
 import com.github.benmanes.caffeine.cache.Policy;
 import io.github.oberhoff.distributedcaffeine.catalog.Covers;
@@ -103,7 +105,9 @@ class InternalPolicyTest {
         assertThat(entry).isNotNull();
         assertThat(entry.getKey()).isEqualTo("k");
         assertThat(entry.getValue()).isEqualTo("v");
-        assertThat(entry).isEqualTo(Map.entry("k", "v"));
+        // equal as a map entry only by both key and value, as Caffeine's snapshots
+        assertThat(entry).isEqualTo(Map.entry("k", "v")).hasSameHashCodeAs(Map.entry("k", "v"))
+                .isNotEqualTo(Map.entry("k", "other")).isNotEqualTo(Map.entry("other", "v"));
         assertThat(first.policy().getEntryIfPresentQuietly("missing")).isNull();
     }
 
@@ -243,6 +247,31 @@ class InternalPolicyTest {
         }
     }
 
+    // VarExpiration's putIfAbsent of an asynchronous cache leaves a present copy untouched, as Caffeine's looks at it
+    // quietly, but decides on the store as the map's putIfAbsent: a copy another instance removed, whose message has
+    // not come yet, is no answer (a first fix answered from the copy, losing the write; found in review, 2026-12-22)
+    @Test
+    @Covers(operations = Operation.WRITE)
+    void an_asynchronous_putIfAbsent_with_a_duration_decides_on_the_store() {
+        Configurer<CaffeineConfigurer<String, String>> variable = caffeine -> caffeine
+                .expireAfter(Expiry.writing((String key, String value) -> Duration.ofMinutes(5)));
+        DistributedAsyncCache<String, String> holding = track(builder().withCaffeine(variable).buildAsync());
+        DistributedAsyncCache<String, String> removing = track(builder().withCaffeine(variable).buildAsync());
+        holding.synchronous().put("k", "old");
+        assertThat(removing.synchronous().getIfPresent("k")).isEqualTo("old");
+
+        database.pauseDelivery();
+        removing.synchronous().invalidate("k");
+        Policy.VarExpiration<String, String> writing =
+                holding.synchronous().policy().expireVariably().orElseThrow();
+        assertThat(writing.putIfAbsent("k", "new", Duration.ofMinutes(20))).as("absent in the store").isNull();
+        database.resumeDelivery();
+
+        assertThat(removing.synchronous().get("k", key -> "loaded")).as("written to the store").isEqualTo("new");
+        assertThat(writing.getExpiresAfter("k")).as("the duration given, not the Expiry's")
+                .hasValueSatisfying(left -> assertThat(left).isGreaterThan(Duration.ofMinutes(19)));
+    }
+
     @Test
     @Covers(operations = Operation.WRITE)
     void variable_expiration_writes_through_the_store_with_a_local_duration() {
@@ -283,6 +312,50 @@ class InternalPolicyTest {
         assertThatThrownBy(() -> expiration.putIfAbsent("k", "v", 1, null)).isInstanceOf(NullPointerException.class);
 
         assertThat(cache.distributedPolicy().store().get("k")).isNull();
+    }
+
+    // a duration of zero is valid, as by Caffeine: written, expired here at once; set as a fixed duration too
+    @Test
+    void a_write_with_a_zero_duration_is_accepted_as_by_caffeine() {
+        Expiry<String, String> fiveMinutes = Expiry.writing((String key, String value) -> Duration.ofMinutes(5));
+        Policy.VarExpiration<String, String> caffeine = Caffeine.newBuilder().expireAfter(fiveMinutes)
+                .build().policy().expireVariably().orElseThrow();
+        DistributedCache<String, String> cache = track(builder().withCaffeine(c -> c.expireAfter(fiveMinutes))
+                .build());
+        Policy.VarExpiration<String, String> expiration = cache.policy().expireVariably().orElseThrow();
+
+        assertThat(caffeine.put("k", "v", 0, TimeUnit.SECONDS)).isNull();
+        assertThat(expiration.put("k", "v", 0, TimeUnit.SECONDS)).isNull();
+        assertThat(caffeine.putIfAbsent("other", "v", 0, TimeUnit.SECONDS)).isNull();
+        assertThat(expiration.putIfAbsent("other", "v", 0, TimeUnit.SECONDS)).isNull();
+
+        // and as the fixed duration of expireAfterAccess
+        Policy.FixedExpiration<String, String> caffeineFixed = Caffeine.newBuilder()
+                .expireAfterAccess(Duration.ofMinutes(5)).<String, String>build().policy().expireAfterAccess()
+                .orElseThrow();
+        Policy.FixedExpiration<String, String> fixed = track(builder().withCaffeine(c -> c
+                .expireAfterAccess(Duration.ofMinutes(5))).build()).policy().expireAfterAccess().orElseThrow();
+        caffeineFixed.setExpiresAfter(0, TimeUnit.SECONDS);
+        fixed.setExpiresAfter(0, TimeUnit.SECONDS);
+        assertThat(fixed.getExpiresAfter()).isEqualTo(caffeineFixed.getExpiresAfter()).isZero();
+    }
+
+    // a duration past what nanoseconds hold, saturated as Caffeine saturates it: the entry is kept, not expired at once
+    @Test
+    void a_duration_too_long_for_nanoseconds_is_saturated_as_by_caffeine() {
+        Duration forever = Duration.ofSeconds(Long.MAX_VALUE);
+        Cache<String, String> caffeine = Caffeine.newBuilder().expireAfterWrite(forever).expireAfterAccess(forever)
+                .build();
+        // longer than the values are valid in the store only with the maximum age for the store only
+        DistributedCache<String, String> cache = track(builder(store -> store.expireStoreOnlyAfterWrite(LONG))
+                .withCaffeine(c -> c.expireAfterWrite(forever).expireAfterAccess(forever)).build());
+        for (Cache<String, String> side : List.of(caffeine, cache)) {
+            side.put("k", "v");
+
+            assertThat(side.policy().getIfPresentQuietly("k")).isEqualTo("v");
+        }
+        assertThat(cache.policy().expireAfterWrite().orElseThrow().getExpiresAfter())
+                .isEqualTo(caffeine.policy().expireAfterWrite().orElseThrow().getExpiresAfter());
     }
 
     @Test

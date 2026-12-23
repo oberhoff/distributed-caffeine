@@ -62,6 +62,11 @@ import java.util.function.UnaryOperator;
 @SuppressWarnings({"unused", "resource"})
 public abstract class AbstractTwoInstanceLinearizabilityTest {
 
+    // fewer under mutation testing (the pom's profile "mutation"), where every surviving mutant runs it again and a
+    // mutant that breaks the cache makes each invocation's check search long for an order that explains it
+    private static final int STRESS_SCENARIOS = Integer.getInteger("lincheck.stress.scenarios", 50);
+    private static final int STRESS_INVOCATIONS = Integer.getInteger("lincheck.stress.invocations", 1_000);
+
     private static final Duration LONG = Duration.ofHours(1);
 
     // Lincheck creates an instance per invocation and never closes it: the previous ones are closed by the next
@@ -213,8 +218,8 @@ public abstract class AbstractTwoInstanceLinearizabilityTest {
     @Test
     void stress() {
         LincheckSettings settings = new LincheckSettings().strategy(new Stress());
-        settings.getScenarioGeneration().randomScenarios(50).invocationsPerScenario(1_000).threads(3)
-                .operationsPerThread(3).sequentialSpecification(Model.class);
+        settings.getScenarioGeneration().randomScenarios(STRESS_SCENARIOS).invocationsPerScenario(STRESS_INVOCATIONS)
+                .threads(3).operationsPerThread(3).sequentialSpecification(Model.class);
         Lincheck.runConcurrentTest(settings, getClass());
     }
 
