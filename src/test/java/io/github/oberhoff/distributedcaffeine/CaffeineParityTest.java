@@ -15,12 +15,14 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import com.github.benmanes.caffeine.cache.AsyncCacheLoader;
 import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import com.github.benmanes.caffeine.cache.CacheLoader;
 import com.github.benmanes.caffeine.cache.Expiry;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.github.benmanes.caffeine.cache.Policy;
+import com.github.benmanes.caffeine.cache.Weigher;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import io.github.oberhoff.distributedcaffeine.catalog.Covers;
 import io.github.oberhoff.distributedcaffeine.catalog.Fault;
@@ -39,6 +41,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -49,13 +52,16 @@ import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.stream.Stream;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.fail;
 
 /**
@@ -104,10 +110,23 @@ public class CaffeineParityTest {
     private static final int MINIMUM_STEP_MILLIS = 1_001;
 
     // how the policy variants time the entries: Caffeine's fixed expiries, or a variable Expiry whose three answers
-    // differ, so that each key's time left tells which of them was asked last, and when
+    // differ, so that each key's time left tells which of them was asked last, and when. On the fixed expiries also:
+    // the store's maximum age for the store only (the copies emulate the fixed expiries, bounded only where no store
+    // confirmed them), no maximum age at all (the copies expire by Caffeine's own fixed expiries, not emulated),
+    // a weight bound or a size bound that nothing reaches (the eviction view, weighted or not, and its order; which entry goes is Caffeine's random
+    // admission over hashes of other keys, so a bound reached would compare chance), and a refresh after write
+    // shorter than a run, so that reads refresh
     enum Timing {
-        NONE, FIXED, VARIABLE
+        NONE, FIXED, VARIABLE, STORE_ONLY, UNBOUNDED, SIZED, COUNTED, REFRESHING;
+
+        boolean fixed() {
+            return this != NONE && this != VARIABLE;
+        }
     }
+
+    private static final long MAXIMUM_WEIGHT = 10_000;
+    private static final Weigher<String, String> WEIGHER = (key, value) -> value.length();
+    private static final Duration REFRESH = Duration.ofMinutes(2);
 
     private static final Expiry<String, String> VARIABLE_EXPIRY = new Expiry<>() {
         @Override
@@ -206,7 +225,8 @@ public class CaffeineParityTest {
     @ParameterizedTest
     @ValueSource(strings = {"sync INVALIDATE FIXED", "sync UPDATE FIXED", "async INVALIDATE FIXED",
             "async UPDATE FIXED", "sync INVALIDATE VARIABLE", "sync UPDATE VARIABLE", "async INVALIDATE VARIABLE",
-            "async UPDATE VARIABLE"})
+            "async UPDATE VARIABLE", "sync INVALIDATE STORE_ONLY", "async UPDATE STORE_ONLY", "sync UPDATE UNBOUNDED", "async INVALIDATE UNBOUNDED", "sync UPDATE SIZED",
+            "async INVALIDATE SIZED", "sync INVALIDATE COUNTED", "async UPDATE COUNTED", "sync INVALIDATE REFRESHING", "async UPDATE REFRESHING"})
     @Covers(operations = {Operation.REVALIDATION, Operation.APPLY_MESSAGE})
     @Covers(operations = {Operation.READ, Operation.WRITE, Operation.ATOMIC, Operation.INVALIDATE,
             Operation.APPLY_MESSAGE}, seams = Seam.MESSAGE, faults = Fault.REORDERED)
@@ -278,9 +298,10 @@ public class CaffeineParityTest {
         };
     }
 
-    // the null arguments and results are the point (both sides reject or skip them), and so are the views
-    // (keySet().remove)
-    @SuppressWarnings({"NullArgumentForNonNullParameter", "DataFlowIssue", "RedundantCollectionOperation"})
+    // the null arguments and results are the point (both sides reject or skip them), and so are the views' own methods
+    // (keySet().remove, entrySet().removeAll with a list), each compared as it is called
+    @SuppressWarnings({"NullArgumentForNonNullParameter", "DataFlowIssue", "RedundantCollectionOperation",
+            "SlowAbstractSetRemoveAll"})
     private static List<Step> syncOperations(boolean withLocal) {
         List<Step> operations = new ArrayList<>(List.of(
                 // Cache / LoadingCache
@@ -534,6 +555,211 @@ public class CaffeineParityTest {
                             return "not held";
                         });
                     }),
+                    // the views' remaining methods (found by the mutation sweep, 2026-12-21: each could answer
+                    // wrongly, or do nothing, with no test failing)
+                    local("map.entrySet.contains", random -> {
+                        String key = key(random);
+                        String value = value(random);
+                        return new Named("asMap().entrySet().contains(" + key + "=" + value + ")",
+                                side -> side.sync().asMap().entrySet().contains(Map.entry(key, value)));
+                    }),
+                    local("map.entrySet.removeAll", random -> {
+                        List<String> keys = keys(random);
+                        String value = value(random);
+                        List<Map.Entry<String, String>> entries = keys.stream()
+                                .map(key -> Map.entry(key, value)).toList();
+                        return new Named("asMap().entrySet().removeAll(" + entries + ")",
+                                side -> side.sync().asMap().entrySet().removeAll(entries));
+                    }),
+                    local("map.entrySet.retainAll", random -> {
+                        List<String> keys = keys(random);
+                        String value = value(random);
+                        List<Map.Entry<String, String>> entries = keys.stream()
+                                .map(key -> Map.entry(key, value)).toList();
+                        return new Named("asMap().entrySet().retainAll(" + entries + ")",
+                                side -> side.sync().asMap().entrySet().retainAll(entries));
+                    }),
+                    local("map.keySet.contains", random -> {
+                        String key = key(random);
+                        return new Named("asMap().keySet().contains(" + key + ")",
+                                side -> side.sync().asMap().keySet().contains(key));
+                    }),
+                    local("map.keySet.removeAll", random -> {
+                        List<String> keys = keys(random);
+                        return new Named("asMap().keySet().removeAll(" + keys + ")",
+                                side -> side.sync().asMap().keySet().removeAll(keys));
+                    }),
+                    local("map.values.contains", random -> {
+                        String value = value(random);
+                        return new Named("asMap().values().contains(" + value + ")",
+                                side -> side.sync().asMap().values().contains(value));
+                    }),
+                    local("map.values.remove", random -> {
+                        String value = value(random);
+                        // which of two entries with the value goes depends on the iteration order, which neither
+                        // map defines: removed only where one entry at most holds it
+                        return new Named("asMap().values().remove(" + value + ")", side -> {
+                            long holding = side.sync().asMap().values().stream().filter(value::equals).count();
+                            return holding > 1 ? "held twice" : side.sync().asMap().values().remove(value);
+                        });
+                    }),
+                    local("map.values.removeAll", random -> {
+                        String value = value(random);
+                        return new Named("asMap().values().removeAll(" + value + ")",
+                                side -> side.sync().asMap().values().removeAll(List.of(value)));
+                    }),
+                    local("map.values.retainAll", random -> {
+                        String value = value(random);
+                        return new Named("asMap().values().retainAll(" + value + ")",
+                                side -> side.sync().asMap().values().retainAll(List.of(value)));
+                    }),
+                    local("map.view.clear", random -> {
+                        int view = random.nextInt(3);
+                        return new Named("asMap() view " + view + " clear()", side -> {
+                            switch (view) {
+                                case 0 -> side.sync().asMap().keySet().clear();
+                                case 1 -> side.sync().asMap().values().clear();
+                                default -> side.sync().asMap().entrySet().clear();
+                            }
+                            return null;
+                        });
+                    }),
+                    // the rest of what the instance implements (every_method_the_instance_implements_is_called...)
+                    local("map.replaceAll", random -> new Named("asMap().replaceAll(v0 -> v1)", side -> {
+                        side.sync().asMap().replaceAll((key, value) -> value.equals("v0") ? "v1" : value);
+                        return null;
+                    })),
+                    local("map.view.sizes", random -> new Named("asMap() views' sizes", side -> List.of(
+                            side.sync().asMap().keySet().size(), side.sync().asMap().values().size(),
+                            side.sync().asMap().entrySet().size()))),
+                    local("map.values.iterator", random -> {
+                        String value = value(random);
+                        return new Named("asMap().values().iterator() remove " + value, side -> {
+                            // which of two entries with the value goes depends on the iteration order, which neither
+                            // map defines: removed only where one entry at most holds it
+                            boolean once = side.sync().asMap().values().stream().filter(value::equals).count() <= 1;
+                            List<String> seen = new ArrayList<>();
+                            Iterator<String> iterator = side.sync().asMap().values().iterator();
+                            while (iterator.hasNext()) {
+                                String next = iterator.next();
+                                seen.add(next);
+                                if (once && next.equals(value)) {
+                                    iterator.remove();
+                                }
+                            }
+                            return sorted(seen);
+                        });
+                    }),
+                    local("map.keySet.iterator.remove", random -> {
+                        String key = key(random);
+                        return new Named("asMap().keySet().iterator() remove " + key, side -> {
+                            Iterator<String> iterator = side.sync().asMap().keySet().iterator();
+                            while (iterator.hasNext()) {
+                                if (iterator.next().equals(key)) {
+                                    iterator.remove();
+                                    return true;
+                                }
+                            }
+                            return false;
+                        });
+                    }),
+                    local("policy.fixed", random -> {
+                        boolean write = random.nextBoolean();
+                        String key = key(random);
+                        int method = random.nextInt(5);
+                        long minutes = 20L + random.nextInt(21);
+                        return new Named("policy() " + (write ? "expireAfterWrite" : "expireAfterAccess") + " method "
+                                + method + " for " + key + ", " + minutes + " min", side -> {
+                            Policy<String, String> policy = side.sync().policy();
+                            return (write ? policy.expireAfterWrite() : policy.expireAfterAccess())
+                                    .map(expiration -> switch (method) {
+                                        case 0 -> expiration.ageOf(key, TimeUnit.SECONDS);
+                                        case 1 -> expiration.getExpiresAfter(TimeUnit.SECONDS);
+                                        case 2 -> expiration.oldest(entries -> entries.map(Map.Entry::getKey)
+                                                .sorted().toList());
+                                        case 3 -> expiration.youngest(entries -> entries.map(Map.Entry::getKey)
+                                                .sorted().toList());
+                                        default -> {
+                                            expiration.setExpiresAfter(minutes, TimeUnit.MINUTES);
+                                            yield "set";
+                                        }
+                                    }).orElse("absent");
+                        });
+                    }),
+                    local("policy.variable", random -> {
+                        String key = key(random);
+                        String value = value(random);
+                        int method = random.nextInt(9);
+                        long minutes = 20L + random.nextInt(21);
+                        return new Named("policy().expireVariably() method " + method + " for " + key + "=" + value
+                                + ", " + minutes + " min", side -> side.sync().policy().expireVariably()
+                                .map(variable -> switch (method) {
+                                    // in minutes: the pairs without a shared ticker (deciding) read on real time, the
+                                    // two sides moments apart; the ticker variants compare exact times in policyOf
+                                    case 0 -> variable.getExpiresAfter(key, TimeUnit.MINUTES);
+                                    case 1 -> {
+                                        variable.setExpiresAfter(key, minutes, TimeUnit.MINUTES);
+                                        yield "set";
+                                    }
+                                    case 2 -> String.valueOf(variable.put(key, value, minutes, TimeUnit.MINUTES));
+                                    case 3 -> String.valueOf(variable.putIfAbsent(key, value, minutes,
+                                            TimeUnit.MINUTES));
+                                    case 4 -> String.valueOf(variable.compute(key, (k, current) ->
+                                            current == null ? value : null, Duration.ofMinutes(minutes)));
+                                    case 5 -> variable.oldest(entries -> entries.map(Map.Entry::getKey)
+                                            .sorted().toList());
+                                    case 6 -> variable.youngest(entries -> entries.map(Map.Entry::getKey)
+                                            .sorted().toList());
+                                    // sorted: the order within a bucket of the timer wheel is not compared (policyOf)
+                                    case 7 -> sorted(variable.oldest(KEYS.size()).keySet());
+                                    default -> sorted(variable.youngest(KEYS.size()).keySet());
+                                }).orElse("absent"));
+                    }),
+                    local("policy.eviction", random -> {
+                        String key = key(random);
+                        int method = random.nextInt(12);
+                        int limit = 1 + random.nextInt(KEYS.size());
+                        long maximum = MAXIMUM_WEIGHT / 2 + random.nextInt((int) MAXIMUM_WEIGHT);
+                        return new Named("policy().eviction() method " + method + " for " + key + ", " + limit + ", "
+                                + maximum, side -> side.sync().policy().eviction().map(eviction -> switch (method) {
+                                    case 0 -> eviction.isWeighted();
+                                    case 1 -> eviction.weightOf(key);
+                                    case 2 -> eviction.weightedSize();
+                                    case 3 -> eviction.getMaximum();
+                                    case 4 -> {
+                                        eviction.setMaximum(maximum);
+                                        yield "set";
+                                    }
+                                    case 5 -> List.copyOf(eviction.coldest(limit).keySet());
+                                    case 6 -> List.copyOf(eviction.coldestWeighted(limit * 2L).keySet());
+                                    case 7 -> eviction.coldest(entries -> entries.limit(limit)
+                                            .map(Map.Entry::getKey).toList());
+                                    case 8 -> List.copyOf(eviction.hottest(limit).keySet());
+                                    case 9 -> List.copyOf(eviction.hottestWeighted(limit * 2L).keySet());
+                                    case 10 -> eviction.hottest(entries -> entries.limit(limit)
+                                            .map(Map.Entry::getKey).toList());
+                                    default -> eviction.weightedSize().orElse(-1) <= eviction.getMaximum();
+                                }).orElse("absent"));
+                    }),
+                    local("policy.refreshAfterWrite", random -> {
+                        String key = key(random);
+                        int method = random.nextInt(5);
+                        long minutes = 1L + random.nextInt(4);
+                        return new Named("policy().refreshAfterWrite() method " + method + " for " + key + ", "
+                                + minutes + " min", side -> side.sync().policy().refreshAfterWrite()
+                                .map(refresh -> switch (method) {
+                                    case 0 -> refresh.ageOf(key, TimeUnit.SECONDS);
+                                    case 1 -> refresh.ageOf(key).map(Duration::toString).orElse("-");
+                                    case 2 -> refresh.getRefreshesAfter(TimeUnit.SECONDS);
+                                    case 3 -> refresh.getRefreshesAfter().toString();
+                                    default -> {
+                                        refresh.setRefreshesAfter(minutes, TimeUnit.MINUTES);
+                                        yield "set";
+                                    }
+                                }).orElse("absent"));
+                    }),
+                    local("policy.refreshes", random -> new Named("policy().refreshes()",
+                            side -> side.sync().policy().refreshes().keySet().stream().sorted().toList())),
                     local("policy.getIfPresentQuietly", random -> {
                         String key = key(random);
                         return new Named("policy().getIfPresentQuietly(" + key + ")",
@@ -541,9 +767,29 @@ public class CaffeineParityTest {
                     }),
                     local("policy.getEntryIfPresentQuietly", random -> {
                         String key = key(random);
-                        return new Named("policy().getEntryIfPresentQuietly(" + key + ")", side -> {
+                        int method = random.nextInt(7);
+                        return new Named("policy().getEntryIfPresentQuietly(" + key + ") method " + method, side -> {
                             var entry = side.sync().policy().getEntryIfPresentQuietly(key);
-                            return entry == null ? null : entry.getKey() + "=" + entry.getValue();
+                            if (entry == null) {
+                                return null;
+                            }
+                            // Map.Entry's contract: equal to any entry of the same key and value, hashed by those
+                            return switch (method) {
+                                case 0 -> entry.getKey() + "=" + entry.getValue();
+                                case 1 -> List.of(entry.equals(Map.entry(entry.getKey(), entry.getValue())),
+                                        entry.hashCode() == Map.entry(entry.getKey(), entry.getValue()).hashCode());
+                                case 2 -> {
+                                    try {
+                                        yield entry.setValue("set");
+                                    } catch (UnsupportedOperationException e) {
+                                        yield "unsupported";
+                                    }
+                                }
+                                case 3 -> entry.weight();
+                                case 4 -> entry.expiresAt();
+                                case 5 -> entry.refreshableAt();
+                                default -> entry.snapshotAt();
+                            };
                         });
                     }),
                     local("policy.flags", random -> new Named("policy() flags", side -> List.of(
@@ -554,8 +800,10 @@ public class CaffeineParityTest {
         return operations;
     }
 
-    // the futures are returned to outcome(), which waits for them; the null results are the point, as above
-    @SuppressWarnings("FutureReturnValueIgnored")
+    // the futures are returned to outcome(), which waits for them; the null results are the point, as above, and so are
+    // the views' own methods (values().size(), putAll with one entry), and so are futures compared by equality: the
+    // asynchronous map's values are futures, matched by identity in Caffeine's views as in ours
+    @SuppressWarnings({"FutureReturnValueIgnored", "RedundantCollectionOperation", "UndefinedEquals"})
     private static List<Step> asyncOperations(boolean withLocal) {
         List<Step> operations = new ArrayList<>(List.of(
                 global("async.getIfPresent", random -> {
@@ -622,8 +870,385 @@ public class CaffeineParityTest {
                 side.async().asMap().forEach((key, future) -> joined.put(key, normalize(future)));
                 return List.of(joined, side.async().asMap().size());
             })));
+            // the rest of the asynchronous map and its views (found by the mutation sweep, 2026-12-21: each could
+            // answer wrongly, or do nothing, with no test failing). Where a future is compared, the map's own is handed
+            // back, or for a key not held one whose value no entry holds: Caffeine compares the futures by identity,
+            // the instance by their values (its futures are derived anew on every access, InternalAsyncConcurrentMap),
+            // and the two agree on these
+            operations.addAll(List.of(
+                    local("async.map.containsKey", random -> {
+                        String key = key(random);
+                        return new Named("async asMap().containsKey(" + key + ")",
+                                side -> side.async().asMap().containsKey(key));
+                    }),
+                    local("async.map.isEmpty", random -> new Named("async asMap().isEmpty()",
+                            side -> side.async().asMap().isEmpty())),
+                    local("async.map.containsValue", random -> {
+                        String key = key(random);
+                        return new Named("async asMap().containsValue(the future of " + key + ")",
+                                side -> side.async().asMap().containsValue(future(side, key)));
+                    }),
+                    local("async.map.replace", random -> {
+                        String key = key(random);
+                        String value = value(random);
+                        return new Named("async asMap().replace(" + key + ", its future, " + value + ")",
+                                side -> side.async().asMap().replace(key, future(side, key),
+                                        CompletableFuture.completedFuture(value)));
+                    }),
+                    local("async.map.merge", random -> {
+                        String key = key(random);
+                        String value = value(random);
+                        boolean remove = random.nextBoolean();
+                        return new Named("async asMap().merge(" + key + ", " + value + ", remove " + remove + ")",
+                                side -> side.async().asMap().merge(key, CompletableFuture.completedFuture(value),
+                                        (current, next) -> remove ? null : next));
+                    }),
+                    local("async.map.compute", random -> {
+                        String key = key(random);
+                        String value = value(random);
+                        int kind = random.nextInt(3);
+                        // not a future of null: Caffeine replaces the value with it (REPLACED) and then removes it,
+                        // the instance removes the value (EXPLICIT); weighed in VISION.md
+                        return new Named("async asMap().compute(" + key + ", r" + kind + ")",
+                                side -> side.async().asMap().compute(key, (k, current) -> switch (kind) {
+                                    case 0 -> CompletableFuture.completedFuture(value);
+                                    case 1 -> null;
+                                    default -> current; // unchanged
+                                }));
+                    }),
+                    local("async.map.computeIfPresent", random -> {
+                        String key = key(random);
+                        String value = value(random);
+                        boolean remove = random.nextBoolean();
+                        return new Named("async asMap().computeIfPresent(" + key + ", remove " + remove + ")",
+                                side -> side.async().asMap().computeIfPresent(key, (k, current) -> remove ? null
+                                        : CompletableFuture.completedFuture(value)));
+                    }),
+                    local("async.getAllWithFunction", random -> {
+                        List<String> keys = keys(random);
+                        boolean asynchronous = random.nextBoolean();
+                        return new Named("async getAll(" + keys + ", " + (asynchronous ? "async f" : "f") + ")",
+                                side -> asynchronous
+                                        ? side.async().getAll(keys, (missing, executor) ->
+                                        CompletableFuture.completedFuture(loadedFor(missing)))
+                                        : side.async().getAll(keys, CaffeineParityTest::loadedFor));
+                    }),
+                    local("async.synchronous", random -> {
+                        String key = key(random);
+                        return new Named("async synchronous().getIfPresent(" + key + ")",
+                                side -> side.async().synchronous().getIfPresent(key));
+                    }),
+                    local("async.map.clear", random -> new Named("async asMap().clear()", side -> {
+                        side.async().asMap().clear();
+                        return null;
+                    })),
+                    local("async.map.putAll", random -> {
+                        String key = key(random);
+                        String value = value(random);
+                        return new Named("async asMap().putAll(" + key + "=" + value + ")", side -> {
+                            side.async().asMap().putAll(Map.of(key, CompletableFuture.completedFuture(value)));
+                            return null;
+                        });
+                    }),
+                    local("async.map.removeIfFuture", random -> {
+                        String key = key(random);
+                        return new Named("async asMap().remove(" + key + ", its future)",
+                                side -> side.async().asMap().remove(key, future(side, key)));
+                    }),
+                    local("async.map.replaceAll", random -> new Named("async asMap().replaceAll(v0 -> v1)", side -> {
+                        side.async().asMap().replaceAll((key, future) ->
+                                future.thenApply(value -> "v0".equals(value) ? "v1" : value));
+                        return null;
+                    })),
+                    local("async.map.iterators", random -> {
+                        String key = key(random);
+                        int view = random.nextInt(3);
+                        return new Named("async asMap() view " + view + " iterator, remove " + key, side -> {
+                            Iterator<?> iterator = switch (view) {
+                                case 0 -> side.async().asMap().entrySet().iterator();
+                                case 1 -> side.async().asMap().keySet().iterator();
+                                default -> side.async().asMap().values().iterator();
+                            };
+                            CompletableFuture<String> held = side.async().asMap().get(key);
+                            Object removeValue = held == null ? null : normalize(held);
+                            List<String> seen = new ArrayList<>();
+                            boolean removed = false;
+                            while (iterator.hasNext()) {
+                                Object next = iterator.next();
+                                String shown = next instanceof Map.Entry<?, ?> entry
+                                        ? entry.getKey() + "=" + normalize(entry.getValue())
+                                        : String.valueOf(normalize(next));
+                                seen.add(shown);
+                                boolean match = switch (view) {
+                                    case 0 -> shown.startsWith(key + "=");
+                                    case 1 -> shown.equals(key);
+                                    // by value, as the view compares: only where no other entry holds it
+                                    default -> removeValue != null && shown.equals(String.valueOf(removeValue))
+                                            && side.async().asMap().values().stream()
+                                            .filter(future -> String.valueOf(normalize(future)).equals(shown))
+                                            .count() == 1;
+                                };
+                                if (!removed && match) {
+                                    iterator.remove();
+                                    removed = true;
+                                }
+                            }
+                            return List.of(sorted(seen), removed, side.async().asMap().values().size());
+                        });
+                    }),
+                    local("async.map.values.clear", random -> new Named("async asMap().values().clear()", side -> {
+                        side.async().asMap().values().clear();
+                        return null;
+                    })),
+                    local("async.map.entrySet", random -> {
+                        String key = key(random);
+                        int method = random.nextInt(6);
+                        return new Named("async asMap().entrySet() method " + method + " for " + key, side -> {
+                            Set<Map.Entry<String, CompletableFuture<String>>> entries = side.async().asMap().entrySet();
+                            Map.Entry<String, CompletableFuture<String>> entry = Map.entry(key, future(side, key));
+                            return switch (method) {
+                                case 0 -> entries.size();
+                                case 1 -> entries.contains(entry);
+                                case 2 -> entries.remove(entry);
+                                case 3 -> entries.removeAll(List.of(entry));
+                                case 4 -> entries.retainAll(List.of(entry));
+                                default -> {
+                                    entries.clear();
+                                    yield null;
+                                }
+                            };
+                        });
+                    }),
+                    local("async.map.keySet", random -> {
+                        String key = key(random);
+                        int method = random.nextInt(5);
+                        return new Named("async asMap().keySet() method " + method + " for " + key, side -> {
+                            Set<String> keys = side.async().asMap().keySet();
+                            return switch (method) {
+                                case 0 -> keys.size();
+                                case 1 -> keys.contains(key);
+                                case 2 -> keys.remove(key);
+                                case 3 -> keys.removeAll(List.of(key));
+                                default -> {
+                                    keys.clear();
+                                    yield null;
+                                }
+                            };
+                        });
+                    }),
+                    local("async.map.values", random -> {
+                        String key = key(random);
+                        int method = random.nextInt(4);
+                        return new Named("async asMap().values() method " + method + " for " + key, side -> {
+                            Collection<CompletableFuture<String>> values = side.async().asMap().values();
+                            CompletableFuture<String> future = future(side, key);
+                            // compared by value here, by identity in Caffeine: the same only where no other entry
+                            // holds the value
+                            Object value = settled(future) ? future.join() : null;
+                            if (value != null && side.sync().asMap().values().stream().filter(value::equals).count() > 1) {
+                                return "held twice";
+                            }
+                            return switch (method) {
+                                case 0 -> values.contains(future);
+                                case 1 -> values.remove(future);
+                                case 2 -> values.removeAll(List.of(future));
+                                default -> values.retainAll(List.of(future));
+                            };
+                        });
+                    })));
         }
         return operations;
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // the operations' reach
+
+    // every method the instance implements for Caffeine's interfaces (the caches, their maps and views, the policy) is
+    // called by an operation or by a step's comparison, or named in NEEDS_NO_OPERATION with the reason: a method no
+    // operation calls is compared with nothing (found by the mutation sweep, 2026-12-21: forty methods of the maps and
+    // their views could answer wrongly, or do nothing, with no test failing). What a view inherits from the JDK
+    // (AbstractSet's toArray, stream, containsAll...) is built on what it implements, so only its own methods count.
+    // Recorded behind proxies on one instance, in seconds; fails where an operation is removed or a method added
+    @org.junit.jupiter.api.Test
+    void every_method_the_instance_implements_is_called_by_an_operation() throws Exception {
+        Recorder recorder = new Recorder();
+        // one generator for every draw: generators of consecutive small seeds start alike, and missed variants
+        Random random = new Random(0);
+        for (Timing timing : java.util.EnumSet.complementOf(java.util.EnumSet.of(Timing.NONE))) {
+            try (Pair pair = new Pair(backend(), true, 1, DistributionMode.INVALIDATE, true, false, timing)) {
+                DistributedSide instance = pair.instances.get(0);
+                // the proxies implement the interfaces they are recorded as
+                @SuppressWarnings("unchecked")
+                Side side = new RecordedSide(
+                        (LoadingCache<String, String>) recorder.recorded("sync", LoadingCache.class, instance.sync()),
+                        (AsyncLoadingCache<String, String>) recorder.recorded("async", AsyncLoadingCache.class,
+                                instance.async()));
+                List<Step> operations = new ArrayList<>(asyncOperations(true));
+                operations.addAll(syncOperations(true));
+                for (Step operation : operations) {
+                    for (int draw = 0; draw < 60; draw++) {
+                        // entries to work on, put behind the proxies: an empty view asked isEmpty() calls no more
+                        instance.sync().putAll(Map.of("a", "v0", "b", "v1", "c", "v2"));
+                        outcome(operation.draw.apply(random).call, side);
+                        // a step's comparison (run)
+                        statsOf(side.sync().stats());
+                        new TreeMap<>(side.sync().asMap());
+                        policyOf(side.sync(), timing);
+                    }
+                }
+            }
+        }
+        assertThat(recorder.unseen()).as("implementing, never handed out to an operation").isEmpty();
+        assertThat(recorder.uncalled()).as("implemented, called by no operation").isEmpty();
+    }
+
+    // the methods no operation needs to call, each with the reason
+    private static final Map<String, String> NEEDS_NO_OPERATION = Map.of();
+
+    // the implementing classes no operation needs, each with the reason
+    private static final Map<String, String> NEVER_HANDED_OUT = Map.of(
+            "io.github.oberhoff.distributedcaffeine.InternalCore$1", "the store's pages as one iterator, inside the core");
+
+    // a parity side whose caches record every call, theirs and their views'
+    private record RecordedSide(LoadingCache<String, String> sync, AsyncLoadingCache<String, String> async)
+            implements Side {
+    }
+
+    // wraps a cache and every view it hands out in a proxy that records each method called on it, by the view's role
+    // (the path that handed it out), and the classes behind each role
+    private static final class Recorder {
+
+        // the views recorded: the role of each by the method handing it out from its parent's role, and its interface
+        private static final Map<String, Class<?>> ROLES = new LinkedHashMap<>();
+
+        static {
+            for (String cache : List.of("sync", "async")) {
+                String map = cache + ".asMap()";
+                ROLES.put(map, java.util.concurrent.ConcurrentMap.class);
+                ROLES.put(map + ".keySet()", Set.class);
+                ROLES.put(map + ".values()", Collection.class);
+                ROLES.put(map + ".entrySet()", Set.class);
+                for (String view : List.of(".keySet()", ".values()", ".entrySet()")) {
+                    ROLES.put(map + view + ".iterator()", Iterator.class);
+                }
+                ROLES.put(map + ".entrySet().iterator().next()", Map.Entry.class);
+            }
+            ROLES.put("sync.policy()", Policy.class);
+            ROLES.put("sync.policy().expireAfterWrite()", Policy.FixedExpiration.class);
+            ROLES.put("sync.policy().expireAfterAccess()", Policy.FixedExpiration.class);
+            ROLES.put("sync.policy().expireVariably()", Policy.VarExpiration.class);
+            ROLES.put("sync.policy().eviction()", Policy.Eviction.class);
+            ROLES.put("sync.policy().refreshAfterWrite()", Policy.FixedRefresh.class);
+            ROLES.put("sync.policy().getEntryIfPresentQuietly()", Policy.CacheEntry.class);
+        }
+
+        // what the instance can hand out: the caches and the interfaces of the roles
+        private static final List<Class<?>> IMPLEMENTED = List.of(com.github.benmanes.caffeine.cache.Cache.class,
+                com.github.benmanes.caffeine.cache.AsyncCache.class, java.util.concurrent.ConcurrentMap.class,
+                Policy.CacheEntry.class,
+                Collection.class, Iterator.class, Map.Entry.class, Policy.class, Policy.Eviction.class,
+                Policy.FixedExpiration.class, Policy.VarExpiration.class, Policy.FixedRefresh.class);
+
+        private final Set<String> called = ConcurrentHashMap.newKeySet();
+        // each role's interface and the classes found behind it
+        private final Map<String, Class<?>> interfaces = new ConcurrentHashMap<>();
+        private final Map<String, Set<Class<?>>> classes = new ConcurrentHashMap<>();
+
+        private static String signature(java.lang.reflect.Method method) {
+            return method.getName() + java.util.Arrays.stream(method.getParameterTypes()).map(Class::getSimpleName)
+                    .collect(java.util.stream.Collectors.joining(", ", "(", ")"));
+        }
+
+        Object recorded(String role, Class<?> type, Object target) {
+            interfaces.put(role, type);
+            classes.computeIfAbsent(role, ignored -> ConcurrentHashMap.newKeySet()).add(target.getClass());
+            return java.lang.reflect.Proxy.newProxyInstance(CaffeineParityTest.class.getClassLoader(),
+                    new Class<?>[] {type}, (proxy, method, arguments) -> {
+                        called.add(role + " " + signature(method));
+                        Object result;
+                        try {
+                            result = method.invoke(target, arguments);
+                        } catch (java.lang.reflect.InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                        return wrapped(role, method, result);
+                    });
+        }
+
+        // a view handed out, recorded in its role; anything else as it is
+        private @Nullable Object wrapped(String role, java.lang.reflect.Method method, @Nullable Object result) {
+            String child = role + "." + method.getName() + "()";
+            Class<?> type = ROLES.get(child);
+            if (result == null || type == null) {
+                return result;
+            }
+            if (result instanceof java.util.Optional<?> optional) {
+                return optional.map(present -> recorded(child, type, present));
+            }
+            return type.isInstance(result) ? recorded(child, type, result) : result;
+        }
+
+        // the classes of this library implementing what the instance hands out, found among its compiled classes, that
+        // no operation was handed: their methods are not looked at by uncalled(), so a view built only under a setting
+        // no pair uses would go unseen
+        List<String> unseen() throws Exception {
+            Set<Class<?>> seen = new HashSet<>();
+            classes.values().forEach(seen::addAll);
+            java.nio.file.Path folder = java.nio.file.Path.of(InternalPolicy.class.getProtectionDomain().getCodeSource()
+                    .getLocation().toURI()).resolve(InternalPolicy.class.getPackageName().replace('.', '/'));
+            List<String> unseen = new ArrayList<>();
+            try (Stream<java.nio.file.Path> files = java.nio.file.Files.list(folder)) {
+                for (java.nio.file.Path file : files.toList()) {
+                    String name = file.getFileName().toString();
+                    if (!name.endsWith(".class")) {
+                        continue;
+                    }
+                    Class<?> type = Class.forName(InternalPolicy.class.getPackageName() + "."
+                            + name.substring(0, name.length() - ".class".length()));
+                    if (!type.isInterface() && !java.lang.reflect.Modifier.isAbstract(type.getModifiers())
+                            && IMPLEMENTED.stream().anyMatch(implemented -> implemented.isAssignableFrom(type))
+                            && seen.stream().noneMatch(type::isAssignableFrom)
+                            && !NEVER_HANDED_OUT.containsKey(type.getName())) {
+                        unseen.add(type.getName());
+                    }
+                }
+            }
+            return unseen.stream().sorted().toList();
+        }
+
+        // the methods of each role's interface that a class of this library behind it declares, never called
+        List<String> uncalled() {
+            List<String> uncalled = new ArrayList<>();
+            interfaces.forEach((role, type) -> {
+                for (java.lang.reflect.Method method : type.getMethods()) {
+                    String name = role + " " + signature(method);
+                    if (!java.lang.reflect.Modifier.isStatic(method.getModifiers()) && !called.contains(name)
+                            && !NEEDS_NO_OPERATION.containsKey(name) && declaredHere(role, method)) {
+                        uncalled.add(name);
+                    }
+                }
+            });
+            return uncalled.stream().sorted().distinct().toList();
+        }
+
+        // whether a class of this library behind the role implements the method itself
+        private boolean declaredHere(String role, java.lang.reflect.Method method) {
+            for (Class<?> behind : classes.get(role)) {
+                for (Class<?> type = behind; type != null
+                        && type.getPackageName().startsWith("io.github.oberhoff"); type = type.getSuperclass()) {
+                    try {
+                        java.lang.reflect.Method declared = type.getDeclaredMethod(method.getName(),
+                                method.getParameterTypes());
+                        if (!declared.isSynthetic() && !declared.isBridge()) {
+                            return true;
+                        }
+                    } catch (NoSuchMethodException e) {
+                        // not declared by this class: inherited, from a superclass of this library or the JDK
+                    }
+                }
+            }
+            return false;
+        }
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -665,6 +1290,47 @@ public class CaffeineParityTest {
                 }
             }
             return loaded;
+        }
+    }
+
+    // a side's loader as an AsyncCacheLoader, its futures completed at once, as the pairs run on the caller's thread,
+    // with asyncLoadAll only for a bulk loader, as the builders bulk load only where it is overridden
+    private static class AsyncLoader implements AsyncCacheLoader<String, String> {
+
+        final Loader loader;
+
+        AsyncLoader(Loader loader) {
+            this.loader = loader;
+        }
+
+        static AsyncLoader of(Loader loader, boolean bulk) {
+            return bulk ? new BulkAsyncLoader(loader) : new AsyncLoader(loader);
+        }
+
+        @Override
+        public CompletableFuture<? extends @Nullable String> asyncLoad(String key, Executor executor) {
+            try {
+                return CompletableFuture.completedFuture(loader.load(key));
+            } catch (RuntimeException e) {
+                return CompletableFuture.failedFuture(e);
+            }
+        }
+    }
+
+    private static final class BulkAsyncLoader extends AsyncLoader {
+
+        BulkAsyncLoader(Loader loader) {
+            super(loader);
+        }
+
+        @Override
+        public CompletableFuture<? extends Map<? extends String, ? extends String>> asyncLoadAll(
+                Set<? extends String> keys, Executor executor) {
+            try {
+                return CompletableFuture.completedFuture(loader.loadAll(keys));
+            } catch (Exception e) {
+                return CompletableFuture.failedFuture(e);
+            }
         }
     }
 
@@ -755,18 +1421,36 @@ public class CaffeineParityTest {
                             caffeineRemovals.add(cause + " " + key + "=" + value));
             if (timing == Timing.VARIABLE) {
                 builder.expireAfter(VARIABLE_EXPIRY);
+            } else if (deciding) {
+                // the store's expiry per entry, as Caffeine's equivalent: a lifetime from creation
+                builder.expireAfter(Expiry.creating((String key, String value) -> Duration.ofHours(1)));
             } else {
-                builder.expireAfterWrite(timing == Timing.FIXED ? WRITE_EXPIRY : Duration.ofHours(1));
+                builder.expireAfterWrite(timing.fixed() ? WRITE_EXPIRY : Duration.ofHours(1));
             }
-            if (timing == Timing.FIXED) {
+            if (timing.fixed()) {
                 builder.expireAfterAccess(ACCESS_EXPIRY);
+            }
+            if (timing == Timing.SIZED) {
+                builder.maximumWeight(MAXIMUM_WEIGHT).weigher(WEIGHER);
+            }
+            if (timing == Timing.COUNTED) {
+                builder.maximumSize(MAXIMUM_WEIGHT);
+            }
+            if (timing == Timing.REFRESHING) {
+                builder.refreshAfterWrite(REFRESH);
             }
             if (time != null) {
                 builder.ticker(time::get);
             }
             Loader caffeineLoader = new Loader(bulkLoader);
+            // the policy variants' asynchronous pairs built from an AsyncCacheLoader, the others from a CacheLoader, so
+            // that both of the builder's ways are compared (the first found unreached by the oracles' coverage,
+            // 2026-12-22)
+            boolean fromAsync = async && timing != Timing.NONE;
             if (async) {
-                AsyncLoadingCache<String, String> cache = builder.buildAsync(caffeineLoader);
+                AsyncLoadingCache<String, String> cache = fromAsync
+                        ? builder.buildAsync(AsyncLoader.of(caffeineLoader, bulkLoader))
+                        : builder.buildAsync(caffeineLoader);
                 caffeine = new CaffeineSide(cache.synchronous(), cache, caffeineRemovals);
             } else {
                 caffeine = new CaffeineSide(builder.build(caffeineLoader), null, caffeineRemovals);
@@ -780,6 +1464,8 @@ public class CaffeineParityTest {
                         .withStore(store -> (deciding
                                 ? store.expireEverywhereAfter(DistributedExpiry.creating((key, value) ->
                                         Duration.ofHours(1)))
+                                : timing == Timing.STORE_ONLY ? store.expireStoreOnlyAfterWrite(Duration.ofHours(1))
+                                : timing == Timing.UNBOUNDED ? store
                                 : store.expireEverywhereAfterWrite(Duration.ofHours(1)))
                                 .withPollInterval(Duration.ofMillis(10)).withMaximumSize(10_000))
                         .withDistributionMode(mode)
@@ -789,14 +1475,18 @@ public class CaffeineParityTest {
                                             distributedRemovals.add(cause + " " + key + "=" + value));
                             return switch (timing) {
                                 case NONE -> configured;
-                                case FIXED -> configured.ticker(java.util.Objects.requireNonNull(time)::get)
-                                        .expireAfterWrite(WRITE_EXPIRY).expireAfterAccess(ACCESS_EXPIRY);
+                                case FIXED, STORE_ONLY, UNBOUNDED -> fixed(configured, time);
+                                case SIZED -> fixed(configured, time).maximumWeight(MAXIMUM_WEIGHT).weigher(WEIGHER);
+                                case COUNTED -> fixed(configured, time).maximumSize(MAXIMUM_WEIGHT);
+                                case REFRESHING -> fixed(configured, time).refreshAfterWrite(REFRESH);
                                 case VARIABLE -> configured.ticker(java.util.Objects.requireNonNull(time)::get)
                                         .expireAfter(VARIABLE_EXPIRY);
                             };
                         });
                 if (async) {
-                    DistributedAsyncLoadingCache<String, String> cache = distributed.buildAsync(distributedLoader);
+                    DistributedAsyncLoadingCache<String, String> cache = fromAsync
+                            ? distributed.buildAsync(AsyncLoader.of(distributedLoader, bulkLoader))
+                            : distributed.buildAsync(distributedLoader);
                     instances.add(new DistributedSide(cache.synchronous(), cache,
                             ((InternalDistributedAsyncLoadingCache<String, String>) cache).core, cache));
                 } else {
@@ -1007,14 +1697,43 @@ public class CaffeineParityTest {
     }
 
     // what the policy shows of the keys: per expiry its duration, every key's age, and the keys from the oldest and
-    // from the youngest, grouped by age (keys of one age, written or read in one call, have no order to compare)
+    // from the youngest, grouped by age (keys of one age, written or read in one call, have no order to compare); the
+    // eviction's weight, bound and orders, and the refresh's duration and ages, where configured
     private static List<Object> policyOf(LoadingCache<String, String> cache, Timing timing) {
+        List<Object> shown = new ArrayList<>(expirationsOf(cache, timing));
+        cache.policy().eviction().ifPresent(eviction -> shown.add(List.of(eviction.weightedSize(),
+                eviction.getMaximum(), eviction.coldest(KEYS.size()).keySet(), eviction.hottest(KEYS.size()).keySet())));
+        cache.policy().refreshAfterWrite().ifPresent(refresh -> {
+            Map<String, String> ages = new TreeMap<>();
+            KEYS.forEach(key -> ages.put(key, refresh.ageOf(key).map(Duration::toString).orElse("-")));
+            shown.add(List.of(refresh.getRefreshesAfter(), ages));
+        });
+        return shown;
+    }
+
+    // the fixed expiries of the policy variants, on the distributed side
+    private static CaffeineConfigurer<String, String> fixed(CaffeineConfigurer<String, String> configurer,
+                                                          @Nullable AtomicLong time) {
+        return configurer.ticker(java.util.Objects.requireNonNull(time)::get).expireAfterWrite(WRITE_EXPIRY)
+                .expireAfterAccess(ACCESS_EXPIRY);
+    }
+
+    private static List<Object> expirationsOf(LoadingCache<String, String> cache, Timing timing) {
         if (timing == Timing.VARIABLE) {
             Policy.VarExpiration<String, String> variable = cache.policy().expireVariably().orElseThrow();
             Map<String, String> left = new TreeMap<>();
             KEYS.forEach(key -> left.put(key, variable.getExpiresAfter(key).map(Duration::toString).orElse("-")));
-            return List.of(left, byTime(variable.oldest(KEYS.size()).keySet(), variable),
-                    byTime(variable.youngest(KEYS.size()).keySet(), variable));
+            // ordered by the times shown, not by oldest(): with a variable expiry Caffeine reads its timer wheel,
+            // whose buckets (about a minute wide here) keep the order of the last scheduling, not of the time, so a
+            // copy scheduled once more at the same time moves within its bucket (found 2026-12-22: Caffeine listed a key
+            // 5 s younger first). The times themselves are compared exactly above
+            // one snapshot with each entry's time, as a key listed may be gone by a later look
+            List<String> byLeft = variable.oldest(entries -> entries
+                    .sorted(java.util.Comparator.comparingLong(Policy.CacheEntry::expiresAt))
+                    .map(Map.Entry::getKey).toList());
+            List<String> byLeftReversed = new ArrayList<>(byLeft);
+            java.util.Collections.reverse(byLeftReversed);
+            return List.of(left, byTime(byLeft, variable), byTime(byLeftReversed, variable));
         }
         return List.of(expirationOf(cache.policy().expireAfterWrite().orElseThrow()),
                 expirationOf(cache.policy().expireAfterAccess().orElseThrow()));
@@ -1066,6 +1785,19 @@ public class CaffeineParityTest {
     private static List<Long> statsOf(CacheStats stats) {
         return List.of(stats.hitCount(), stats.missCount(), stats.loadSuccessCount(), stats.loadFailureCount(),
                 stats.evictionCount());
+    }
+
+    // what the operations' bulk functions load: a value for every key asked
+    private static Map<String, String> loadedFor(Set<? extends String> keys) {
+        Map<String, String> loaded = new LinkedHashMap<>();
+        keys.forEach(key -> loaded.put(key, "g-" + key));
+        return loaded;
+    }
+
+    // the future the asynchronous map holds for the key, or one whose value no entry holds where nothing is held
+    private static CompletableFuture<String> future(Side side, String key) {
+        CompletableFuture<String> held = side.async().asMap().get(key);
+        return held != null ? held : CompletableFuture.completedFuture("held by no entry");
     }
 
     private static List<String> sorted(Collection<String> values) {

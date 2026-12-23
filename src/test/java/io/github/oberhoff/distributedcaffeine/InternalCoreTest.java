@@ -44,6 +44,7 @@ import io.github.oberhoff.distributedcaffeine.testing.LogCapture;
 import io.github.oberhoff.distributedcaffeine.testing.ScanOnlyStore;
 import io.github.oberhoff.distributedcaffeine.testing.StorageOnlyStore;
 import org.jspecify.annotations.Nullable;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
@@ -59,6 +60,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -734,6 +736,86 @@ public class InternalCoreTest {
         assertThatThrownBy(store::estimatedSizeNow).isInstanceOf(IllegalStateException.class);
     }
 
+    // close()'s contract: every operation throws afterwards but the reads metrics use, also through the views and their
+    // iterators (an iterator taken before the close as well); policy() and distributedPolicy() still hand out their
+    // views, for the metrics among their reads. The mutation sweep (2026-12-21) found most of these checks unguarded,
+    // and the iterators answering after a close
+    @Test
+    @Covers(operations = Operation.READ)
+    @SuppressWarnings({"ResultOfMethodCallIgnored", "RedundantCollectionOperation"}) // each method itself is the point
+    void every_operation_of_a_closed_cache_throws_but_the_reads_of_metrics() {
+        DistributedLoadingCache<String, String> cache = loading(key -> "loaded");
+        cache.put("k", "v");
+        Map<String, String> map = cache.asMap();
+        Iterator<String> keysBefore = map.keySet().iterator();
+        Policy<String, String> policy = cache.policy();
+        DistributedPolicy.Store<String, String> store = cache.distributedPolicy().store();
+        DistributedPolicy.Mark mark = store.mark();
+        cache.close();
+
+        Map<String, ThrowingCallable> operations = new LinkedHashMap<>();
+        operations.put("getIfPresent", () -> cache.getIfPresent("k"));
+        operations.put("get", () -> cache.get("k"));
+        operations.put("get with a function", () -> cache.get("k", key -> "v"));
+        operations.put("getAll", () -> cache.getAll(List.of("k")));
+        operations.put("getAllPresent", () -> cache.getAllPresent(List.of("k")));
+        operations.put("put", () -> cache.put("k", "w"));
+        operations.put("putAll", () -> cache.putAll(Map.of("k", "w")));
+        operations.put("invalidate", () -> cache.invalidate("k"));
+        operations.put("invalidateAll of keys", () -> cache.invalidateAll(List.of("k")));
+        operations.put("invalidateAll", cache::invalidateAll);
+        operations.put("refresh", () -> cache.refresh("k"));
+        operations.put("refreshAll", () -> cache.refreshAll(List.of("k")));
+        operations.put("cleanUp", cache::cleanUp);
+        operations.put("asMap", cache::asMap);
+        operations.put("asMap isEmpty", map::isEmpty);
+        operations.put("asMap size", map::size);
+        operations.put("asMap containsKey", () -> map.containsKey("k"));
+        operations.put("asMap containsValue", () -> map.containsValue("v"));
+        operations.put("asMap get", () -> map.get("k"));
+        operations.put("asMap put", () -> map.put("k", "w"));
+        operations.put("asMap putIfAbsent", () -> map.putIfAbsent("k", "w"));
+        operations.put("asMap putAll", () -> map.putAll(Map.of("k", "w")));
+        operations.put("asMap remove", () -> map.remove("k"));
+        operations.put("asMap remove of a value", () -> map.remove("k", "v"));
+        operations.put("asMap replace", () -> map.replace("k", "w"));
+        operations.put("asMap compute", () -> map.compute("k", (key, value) -> "w"));
+        operations.put("asMap merge", () -> map.merge("k", "w", (old, value) -> value));
+        operations.put("asMap clear", map::clear);
+        operations.put("keySet iterator", () -> map.keySet().iterator());
+        operations.put("keySet iterator taken before", keysBefore::hasNext);
+        operations.put("keySet contains", () -> map.keySet().contains("k"));
+        operations.put("keySet remove", () -> map.keySet().remove("k"));
+        operations.put("values iterator", () -> map.values().iterator());
+        operations.put("values contains", () -> map.values().contains("v"));
+        operations.put("entrySet iterator", () -> map.entrySet().iterator());
+        operations.put("entrySet contains", () -> map.entrySet().contains(Map.entry("k", "v")));
+        operations.put("policy getIfPresentQuietly", () -> policy.getIfPresentQuietly("k"));
+        operations.put("policy eviction", policy::eviction);
+        operations.put("policy expireAfterWrite", policy::expireAfterWrite);
+        operations.put("store getAll", () -> store.getAll(List.of("k")));
+        operations.put("store entries", store::entries);
+        operations.put("store estimatedSize", store::estimatedSize);
+        operations.put("store estimatedSizeNow", store::estimatedSizeNow);
+        operations.put("store mark", store::mark);
+        operations.put("store invalidateAllBeforeMark", () -> store.invalidateAllBeforeMark(mark));
+        operations.put("store invalidateAllOlderThan", () -> store.invalidateAllOlderThan(Duration.ofSeconds(1)));
+        List<String> notThrowing = new ArrayList<>();
+        operations.forEach((name, operation) -> {
+            if (!(catchThrowable(operation) instanceof IllegalStateException)) {
+                notThrowing.add(name);
+            }
+        });
+
+        assertThat(notThrowing).as("operations not refused after close").isEmpty();
+        // the reads that metrics use
+        assertThat(cache.stats()).isNotNull();
+        assertThat(cache.estimatedSize()).isZero();
+        assertThat(policy.isRecordingStats()).isFalse();
+        assertThat(cache.distributedPolicy().synchronizationState()).isEqualTo(SynchronizationState.CLOSED);
+        assertThat(cache.distributedStats()).isNotNull();
+    }
+
     // the maximum age for the store only: a value expires in the store after the maximum age (short here), which
     // answers the misses within it; after it, misses call the source, and the copies stay, also for the atomic methods
 
@@ -866,7 +948,8 @@ public class InternalCoreTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("five heartbeat intervals");
         assertThat(age.getExpiresAfter()).isEqualTo(storeAge());
         age.setExpiresAfter(storeAge().multipliedBy(2));
-        assertThat(age.getExpiresAfter()).isEqualTo(storeAge().multipliedBy(2));
+        assertThat(age.getExpiresAfter()).isEqualTo(storeAge().multipliedBy(2));        age.setExpiresAfter(storeAge());
+        assertThat(age.getExpiresAfter()).as("the minimum itself").isEqualTo(storeAge());
     }
 
     // the maximum age set on one instance only, as while a change reaches the instances one after another: its reads
@@ -1779,8 +1862,9 @@ public class InternalCoreTest {
             Future<@Nullable String> a = threads.submit(() -> cache.get("a", askingForTheOther));
             Future<@Nullable String> b = threads.submit(() -> cache.get("b", askingForTheOther));
 
-            assertThat(a.get(10, TimeUnit.SECONDS)).startsWith("outer a");
-            assertThat(b.get(10, TimeUnit.SECONDS)).startsWith("outer b");
+            // the load closing the cycle answers its own value, not nothing
+            assertThat(a.get(10, TimeUnit.SECONDS)).startsWith("outer a").doesNotContain("null");
+            assertThat(b.get(10, TimeUnit.SECONDS)).startsWith("outer b").doesNotContain("null");
             assertThat(cache.getIfPresent("a")).isNotNull();
             assertThat(cache.getIfPresent("b")).isNotNull();
         } finally {
@@ -2305,7 +2389,7 @@ public class InternalCoreTest {
     // and the core, keeping the higher version, went on answering the old value after its own put or invalidate
     // (found 2026-12-14 by the specification's checks in the deterministic simulation, MongoDB profile, size pruning)
     @ParameterizedTest
-    @ValueSource(strings = {"put", "invalidate", "compute"})
+    @ValueSource(strings = {"put", "invalidate", "compute", "putAll", "invalidateAll", "computeToNothing"})
     @Covers(operations = {Operation.WRITE, Operation.INVALIDATE, Operation.ATOMIC}, seams = Seam.STORE_STATE,
             faults = Fault.ROW_LOST)
     @Covers(operations = {Operation.WRITE, Operation.INVALIDATE, Operation.ATOMIC}, seams = Seam.CLOCK,
@@ -2334,11 +2418,49 @@ public class InternalCoreTest {
                 here.asMap().compute("k", (key, current) -> "computed");
                 assertThat(here.getIfPresent("k")).as("after its own compute").isEqualTo("computed");
             }
+            case "putAll" -> {
+                here.putAll(Map.of("k", "own"));
+                assertThat(here.getIfPresent("k")).as("after its own putAll").isEqualTo("own");
+            }
+            case "invalidateAll" -> {
+                here.invalidateAll(List.of("k"));
+                assertThat(here.getIfPresent("k")).as("after its own invalidateAll of the key").isNull();
+            }
+            case "computeToNothing" -> {
+                here.asMap().compute("k", (key, current) -> null);
+                assertThat(here.getIfPresent("k")).as("after its own compute to nothing").isNull();
+            }
             default -> {
                 here.put("k", "own");
                 assertThat(here.getIfPresent("k")).as("after its own put").isEqualTo("own");
             }
         }
+    }
+
+    // an atomic method deciding to write nothing on a newer read than its copy brings the copy up to that read: a later
+    // read here answers no older than the method did (without distribution, nothing else would replace the copy)
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Covers(operations = Operation.ATOMIC)
+    void an_atomic_method_writing_nothing_brings_the_copy_up_to_what_it_read(boolean removedElsewhere) {
+        CacheBackend shared = CacheBackend.of(new InMemoryDatabase());
+        DistributedCache<String, String> here = builder(shared, LONG).withDistributionMode(DistributionMode.NONE)
+                .build();
+        DistributedCache<String, String> other = builder(shared, LONG).withDistributionMode(DistributionMode.NONE)
+                .build();
+        closeables.add(here);
+        closeables.add(other);
+        here.put("k", "older");
+        String now = removedElsewhere ? null : "newer";
+        if (removedElsewhere) {
+            other.invalidate("k");
+        } else {
+            other.put("k", "newer");
+        }
+
+        assertThat(here.asMap().computeIfPresent("k", (key, current) -> current)).isEqualTo(now);
+
+        assertThat(here.getIfPresent("k")).as("no older than the method answered").isEqualTo(now);
     }
 
     // a message below the held version says the row changed under a version the store no longer holds (the row lost,

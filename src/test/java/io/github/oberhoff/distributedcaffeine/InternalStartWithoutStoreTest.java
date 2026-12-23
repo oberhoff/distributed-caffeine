@@ -130,6 +130,26 @@ class InternalStartWithoutStoreTest {
         connectsAndDistributes(new InMemoryDatabase(StoreProfile.JDBC));
     }
 
+    // once connected, the store's own clock allowance applies, not the default of the store not reached yet: here
+    // longer, so that an invalidateAll waits it out (a put after it is stamped after the control row) and distrusts
+    // what is installed within it (found by the mutation sweep's triage, 2026-12-23: nothing failed with the default
+    // kept after the connect)
+    @Test
+    @Covers(operations = {Operation.START_WITHOUT_STORE, Operation.INVALIDATE_ALL})
+    void once_connected_the_clock_allowance_is_the_stores() {
+        Duration allowance = Duration.ofMillis(300);
+        InMemoryDatabase database = new InMemoryDatabase(
+                StoreProfile.MONGODB.with(StoreProfile.Clock.MILLIS, allowance));
+        DistributedLoadingCache<String, String> cache = track(builder(restarted(database)).build(key -> "source"));
+        reachable.set(true);
+        await(() -> cache.distributedPolicy().synchronizationState() == SynchronizationState.SYNCHRONIZED);
+
+        long start = System.nanoTime();
+        cache.invalidateAll();
+
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).as("waited out").isGreaterThanOrEqualTo(allowance);
+    }
+
     private void connectsAndDistributes(InMemoryDatabase database) {
         DistributedLoadingCache<String, String> other = other(database);
         other.put("k", "stored");

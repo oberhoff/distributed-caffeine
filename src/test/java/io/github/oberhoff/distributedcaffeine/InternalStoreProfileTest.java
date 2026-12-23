@@ -43,8 +43,10 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
@@ -233,6 +235,51 @@ class InternalStoreProfileTest {
         assertThat(once).isTrue();
         assertThat(read).containsEntry("k1", "loaded-k1").containsEntry("k2", "new");
         assertThat(stored(writer, "k2")).isEqualTo("new");
+    }
+
+    // a load in flight that read a key's value before another instance removed it, and a getIfPresent here that read
+    // the removal before the load completed: the load's copy, older than that answer, must not be held, or the next
+    // read answers older than the one before, until the removal's message arrives (held back here). The getIfPresent
+    // raises the key's reservation to the removal's version, which the load's completion is checked against
+    // (readThrough's dropOlder; found by the mutation sweep, 2026-12-21: the drop taken out, no test failed). MongoDB
+    // reads document by document, which holds the load in flight here; PostgreSQL's versions, its removal exactly one
+    // above the copy's, hold the reservation to its bound (raised to the copy's version, it kept the copy), its read
+    // made row by row here to stand in for the moment between a load's read and its completion
+    static Stream<StoreProfile> readingRowByRow() {
+        StoreProfile postgresql = StoreProfile.POSTGRESQL;
+        return Stream.of(StoreProfile.MONGODB, new StoreProfile("postgresql-row-by-row", postgresql.versioning(),
+                postgresql.changes(), postgresql.clock(), postgresql.clockStepBack(), false, postgresql.batch(),
+                postgresql.losesWritesOnFailover(), postgresql.tombstoneOnPurgedRow(), postgresql.evicts(),
+                postgresql.lossyFeed()));
+    }
+
+    @ParameterizedTest
+    @MethodSource("readingRowByRow")
+    @Covers(operations = {Operation.READ, Operation.LOAD}, seams = Seam.MESSAGE, faults = Fault.REORDERED)
+    void a_load_completing_after_a_read_saw_its_key_removed_is_not_held(StoreProfile profile) {
+        InMemoryDatabase database = new InMemoryDatabase(profile);
+        DistributedCache<String, String> writer = cache(database);
+        DistributedCache<String, String> reader = cache(database);
+        writer.put("k", "old");
+        writer.put("a", "other");
+        settle(database, writer, reader);
+        AtomicBoolean once = new AtomicBoolean();
+        AtomicReference<@Nullable String> answeredBetween = new AtomicReference<>("not read");
+        database.setBetweenRows(() -> {
+            if (once.compareAndSet(false, true)) {
+                database.pauseDelivery();
+                writer.invalidate("k");
+                // on another thread: this one is inside the load's store call
+                answeredBetween.set(CompletableFuture.supplyAsync(() -> reader.getIfPresent("k")).join());
+            }
+        });
+        Map<String, String> read = reader.getAll(List.of("k", "a"), keys -> Map.of());
+        database.setBetweenRows(null);
+
+        assertThat(read).as("the load read the key before its removal").containsEntry("k", "old");
+        assertThat(answeredBetween.get()).as("the removal read").isNull();
+        assertThat(reader.getIfPresent("k")).as("never older than the answer before").isNull();
+        database.resumeDelivery();
     }
 
     // dimension 3: a batch applied in part

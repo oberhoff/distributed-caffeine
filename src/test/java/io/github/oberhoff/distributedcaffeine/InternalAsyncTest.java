@@ -18,6 +18,8 @@ package io.github.oberhoff.distributedcaffeine;
 import com.github.benmanes.caffeine.cache.AsyncCache;
 import com.github.benmanes.caffeine.cache.AsyncCacheLoader;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.Expiry;
+import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import io.github.oberhoff.distributedcaffeine.InternalCoreTest.DelegatingStore;
 import io.github.oberhoff.distributedcaffeine.catalog.Covers;
@@ -33,6 +35,7 @@ import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -46,6 +49,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
@@ -71,6 +75,8 @@ import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.assertj.core.api.Assertions.within;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
@@ -147,6 +153,53 @@ class InternalAsyncTest {
 
     static InternalCore<String, String> core(DistributedAsyncCache<String, String> cache) {
         return ((InternalDistributedAsyncCache<String, String>) cache).core;
+    }
+
+    // close()'s contract for the asynchronous cache: every operation throws afterwards, also through its map view and
+    // that view's iterators (one taken before the close as well), as InternalCoreTest checks for the synchronous one
+    @Test
+    @Covers(operations = Operation.READ)
+    // each method itself is the point, a future as the map's value too
+    @SuppressWarnings({"ResultOfMethodCallIgnored", "RedundantCollectionOperation", "UndefinedEquals"})
+    void every_operation_of_a_closed_asynchronous_cache_throws() {
+        DistributedAsyncLoadingCache<String, String> cache = loading((key, executor) ->
+                CompletableFuture.completedFuture("loaded"));
+        cache.put("k", CompletableFuture.completedFuture("v"));
+        ConcurrentMap<String, CompletableFuture<String>> map = cache.asMap();
+        Iterator<String> keysBefore = map.keySet().iterator();
+        cache.close();
+
+        Map<String, ThrowingCallable> operations = new LinkedHashMap<>();
+        operations.put("getIfPresent", () -> cache.getIfPresent("k"));
+        operations.put("get", () -> cache.get("k"));
+        operations.put("get with a function", () -> cache.get("k", key -> "v"));
+        operations.put("getAll", () -> cache.getAll(List.of("k")));
+        operations.put("put", () -> cache.put("k", CompletableFuture.completedFuture("w")));
+        operations.put("asMap", cache::asMap);
+        operations.put("synchronous getIfPresent", () -> cache.synchronous().getIfPresent("k"));
+        operations.put("asMap isEmpty", map::isEmpty);
+        operations.put("asMap size", map::size);
+        operations.put("asMap containsKey", () -> map.containsKey("k"));
+        operations.put("asMap containsValue", () -> map.containsValue(CompletableFuture.completedFuture("v")));
+        operations.put("asMap get", () -> map.get("k"));
+        operations.put("asMap put", () -> map.put("k", CompletableFuture.completedFuture("w")));
+        operations.put("asMap putIfAbsent", () -> map.putIfAbsent("k", CompletableFuture.completedFuture("w")));
+        operations.put("asMap remove", () -> map.remove("k"));
+        operations.put("asMap replace", () -> map.replace("k", CompletableFuture.completedFuture("w")));
+        operations.put("asMap clear", map::clear);
+        operations.put("keySet iterator", () -> map.keySet().iterator());
+        operations.put("keySet iterator taken before", keysBefore::hasNext);
+        operations.put("keySet contains", () -> map.keySet().contains("k"));
+        operations.put("values iterator", () -> map.values().iterator());
+        operations.put("entrySet iterator", () -> map.entrySet().iterator());
+        List<String> notThrowing = new ArrayList<>();
+        operations.forEach((name, operation) -> {
+            if (!(catchThrowable(operation) instanceof IllegalStateException)) {
+                notThrowing.add(name);
+            }
+        });
+
+        assertThat(notThrowing).as("operations not refused after close").isEmpty();
     }
 
     // the store's view, as for a synchronous cache: the same distributed policy
@@ -428,6 +481,70 @@ class InternalAsyncTest {
 
         assertThat(value).isEqualTo("v");
         assertThat(executors).containsExactly(userExecutor);
+    }
+
+    // the identical instance put again as a completed future replaces nothing to the removal listener, as in Caffeine
+    @Test
+    void the_identical_value_put_again_is_no_replacement_to_the_listener() {
+        List<RemovalCause> caffeineCauses = new CopyOnWriteArrayList<>();
+        List<RemovalCause> causes = new CopyOnWriteArrayList<>();
+        AsyncCache<String, String> caffeine = Caffeine.newBuilder().executor(Runnable::run)
+                .removalListener((String key, String value, RemovalCause cause) -> caffeineCauses.add(cause))
+                .buildAsync();
+        DistributedAsyncCache<String, String> cache = track(builder(Function.identity())
+                .withCaffeine(c -> c.removalListener(
+                        (String key, String value, RemovalCause cause) -> causes.add(cause)))
+                .buildAsync());
+        String value = "v";
+        for (AsyncCache<String, String> side : List.of(caffeine, cache)) {
+            side.put("k", CompletableFuture.completedFuture(value));
+            await(() -> side.synchronous().policy().getIfPresentQuietly("k") != null);
+            side.put("k", CompletableFuture.completedFuture(value));
+            side.put("k", CompletableFuture.completedFuture("other"));
+            await(() -> "other".equals(side.synchronous().policy().getIfPresentQuietly("k")));
+        }
+
+        await(() -> causes.size() >= caffeineCauses.size());
+        pause(100);
+        assertThat(causes).isEqualTo(caffeineCauses);
+    }
+
+    // a completed future put over a completed one is an update to the user's Expiry, told the time the entry had left,
+    // as in Caffeine (which updates the entry at once), although the future held here completes after the write
+    @Test
+    void a_completed_put_over_a_completed_one_is_an_update_to_the_expiry() {
+        Expiry<String, String> expiry = new Expiry<>() {
+            @Override
+            public long expireAfterCreate(String key, String value, long currentTime) {
+                return TimeUnit.MINUTES.toNanos(10);
+            }
+
+            @Override
+            public long expireAfterUpdate(String key, String value, long currentTime, long currentDuration) {
+                return currentDuration + TimeUnit.MINUTES.toNanos(1);
+            }
+
+            @Override
+            public long expireAfterRead(String key, String value, long currentTime, long currentDuration) {
+                return currentDuration;
+            }
+        };
+        AsyncCache<String, String> caffeine = Caffeine.newBuilder().expireAfter(expiry).buildAsync();
+        DistributedAsyncCache<String, String> cache = track(builder(Function.identity())
+                .withCaffeine(c -> c.expireAfter(expiry)).buildAsync());
+        for (AsyncCache<String, String> side : List.of(caffeine, cache)) {
+            side.put("k", CompletableFuture.completedFuture("v1"));
+            await(() -> side.synchronous().policy().getIfPresentQuietly("k") != null);
+            side.put("k", CompletableFuture.completedFuture("v2"));
+            await(() -> "v2".equals(side.synchronous().policy().getIfPresentQuietly("k")));
+        }
+
+        long expected = caffeine.synchronous().policy().expireVariably().orElseThrow()
+                .getExpiresAfter("k", TimeUnit.SECONDS).orElseThrow();
+        long actual = cache.synchronous().policy().expireVariably().orElseThrow()
+                .getExpiresAfter("k", TimeUnit.SECONDS).orElseThrow();
+        assertThat(expected).isBetween(TimeUnit.MINUTES.toSeconds(10), TimeUnit.MINUTES.toSeconds(11));
+        assertThat(actual).isCloseTo(expected, within(5L));
     }
 
     @Test
@@ -1098,5 +1215,30 @@ class InternalAsyncTest {
         assertThatThrownBy(() -> cache.getAll(keys)).isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(map::size).isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(cache::asMap).isInstanceOf(IllegalStateException.class);
+    }
+
+    // the argument edge cases of the asynchronous map, answered as Caffeine answers them: a future not completed is no
+    // value held, the entry set holds no other objects, and putIfAbsent over a load in flight answers that load
+    @Test
+    // the objects of other types are the point, and a future asked for by containsValue (the map compares completed
+    // values); the views' own contains is the method under test, which AssertJ's doesNotContain would bypass by
+    // iterating (java:S5838)
+    @SuppressWarnings({"SuspiciousMethodCalls", "CollectionIncompatibleType", "UndefinedEquals", "java:S5838"})
+    void the_async_map_answers_its_edge_cases_as_caffeine() {
+        AsyncCache<String, String> caffeine = Caffeine.newBuilder().buildAsync();
+        DistributedAsyncCache<String, String> cache = cache();
+        for (AsyncCache<String, String> side : List.of(caffeine, cache)) {
+            ConcurrentMap<String, CompletableFuture<String>> map = side.asMap();
+            side.put("k", CompletableFuture.completedFuture("v"));
+            await(() -> side.synchronous().policy().getIfPresentQuietly("k") != null);
+            CompletableFuture<String> pending = new CompletableFuture<>();
+            assertThat(side.get("loading", (key, executor) -> pending)).isNotDone();
+
+            assertThat(map.containsValue(new CompletableFuture<String>())).isFalse();
+            assertThat(map.replace("k", new CompletableFuture<>(), CompletableFuture.completedFuture("w"))).isFalse();
+            assertThat(map.entrySet().contains("k")).isFalse();
+            assertThat(map.putIfAbsent("loading", CompletableFuture.completedFuture("put"))).isNotNull();
+            pending.complete("loaded");
+        }
     }
 }
