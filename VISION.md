@@ -406,11 +406,14 @@ down, so that what lies outside is a known gap with a reason, not an unknown. Th
   announcements, store reads instead of a copy, extra loads); availability only (the guard, the supervision of the
   feed and the connect, a check not retried: the gap's distrust stays, misses load from the source); races bounded by
   what follows (a lost wakeup until the next message or the heartbeat, a missed renewal expiring a row early, never
-  late); and equivalents (a store raises a version and never lowers it; L1 holds only its own keys). **Open:** one
-  mutant, the distrust after this instance's own `invalidateAll` taken out (`InternalCore#invalidateAll`, a store
-  with a clock unit), fails no test: a write elsewhere landing after the clear of L1 but within the clock unit of the
-  clear relies on it alone. A test needs a hook between the clear of L1 and the distrust; the attempt with a latch in
-  the store raced the own echo and was dropped.
+  late); and equivalents (a store raises a version and never lowers it; L1 holds only its own keys). The last one
+  read, the distrust after this instance's own `invalidateAll` taken out (a store whose clock counts in units), failed
+  no test: a write committed right after the control row, within the clock's unit, carries its write time, the store
+  hides it, and only that distrust keeps the copy installed here from being answered for good. A latch in the store
+  raced the own echo; the test now writes at a seam right after the clear of L1 (`InternalEnvironment#failurePoint`,
+  "the clear of an invalidateAll"), the store's clock standing still until then
+  (`InternalCoreTest#a_write_the_control_row_of_an_own_invalidateAll_hides_is_not_held_here`): it fails with the
+  distrust taken out, and passed five runs in five with it.
 - *The servers:* the PostgreSQL and MongoDB server suites over the fixes of 2026-12-21, in the next nightly.
 - *The fresh audit:* by reviewers without the context, a brief drafted; started on the user's word, now that the
   mutation triage is done. What it finds and no explorer did extends the catalog, and the round repeats.
