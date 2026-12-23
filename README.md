@@ -179,7 +179,9 @@ describes, with these differences, which the Javadoc of each method concerned al
 * Expiry and eviction by Caffeine's settings drop only this instance's copy, and the next read finds the value in the
   store again instead of loading it from the source. A copy also expires at the store's expiry, even without a local
   expiry configured (`policy()` then shows `expireAfterWrite` at the store's duration), and an `expireAfterWrite` or
-  `expireAfterAccess` longer than the store's expiry fails the build (see [Configuration](#configuration)).
+  `expireAfterAccess` longer than the store's expiry fails the build (see [Configuration](#configuration)). With a
+  store expiry per entry and no local expiry, each copy expires at its own time, so `policy()` shows
+  `expireVariably()` instead, as Caffeine does for an `Expiry`.
 * `refreshAfterWrite` counts from when this instance got the value, so a value is refreshed at an age of up to twice
   the duration.
 * With distribution, the removal listener also reports copies dropped or replaced by changes made on other instances.
