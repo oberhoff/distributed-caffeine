@@ -133,23 +133,50 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
         if (inFlight != null) {
             return inFlight;
         }
+        Deferred deferred = new Deferred(valueFuture);
         V value = joinedOrNull(valueFuture);
         if (value == null) {
             // a future completing with null or failing, which Caffeine holds and removes once it completes: absent
             // afterwards, so nothing put, and the present value returned as Caffeine returns it. Joined, the null
             // failed the synchronous putIfAbsent's check and the failure was rethrown (the fresh audit, 2026-12-23)
-            return get(key);
+            CompletableFuture<V> present = get(key);
+            deferred.stored(present == null, false);
+            return present;
         }
-        return completed(synchronous.putIfAbsent(key, value));
+        V present = synchronous.putIfAbsent(key, value);
+        deferred.stored(present == null, true);
+        return completed(present);
     }
 
     @Override
     public @Nullable CompletableFuture<V> replace(K key, CompletableFuture<V> valueFuture) {
         requireNonNull(valueFuture, VALUE_FUTURE_CANNOT_BE_NULL);
+        Deferred deferred = new Deferred(valueFuture);
         V value = joinedOrNull(valueFuture);
         // as above: Caffeine replaces a present value by it and removes it once it completes, so the key goes, and the
         // value replaced is returned (a removal of a key absent changes nothing visible)
-        return completed(value == null ? synchronous.remove(key) : synchronous.replace(key, value));
+        V replaced = value == null ? synchronous.remove(key) : synchronous.replace(key, value);
+        deferred.stored(replaced != null, value != null);
+        return completed(replaced);
+    }
+
+    // a future handed to putIfAbsent or replace: where it had no value yet, Caffeine defers the entry to its completion
+    // and counts that as a load, if the entry was stored; one completed with a value counts nothing (LocalAsyncCache,
+    // found by the parity operations given futures of every kind, 2026-12-24: such a load was not counted)
+    private final class Deferred {
+
+        private final boolean notReady;
+        private final long startedAt = core.loadStarted();
+
+        Deferred(CompletableFuture<V> valueFuture) {
+            this.notReady = InternalCore.completedValue(valueFuture) == null;
+        }
+
+        void stored(boolean stored, boolean succeeded) {
+            if (notReady && stored) {
+                core.countDeferredLoad(startedAt, succeeded);
+            }
+        }
     }
 
     // the future's value once completed, waited for as the synchronous methods need it; null where it completes with
@@ -169,11 +196,14 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
         if (InternalCore.completedValue(oldValue) == null) {
             return false;
         }
+        Deferred deferred = new Deferred(newValue);
         V value = joinedOrNull(newValue);
         // as above: a new value completing with null or failing removes the old one, as Caffeine's does once it
         // completes
-        return value == null ? synchronous.remove(key, oldValue.join())
+        boolean replaced = value == null ? synchronous.remove(key, oldValue.join())
                 : synchronous.replace(key, oldValue.join(), value);
+        deferred.stored(replaced, value != null);
+        return replaced;
     }
 
     // like AsyncCache.get(key, function): does not wait, and completes with null when the value is absent, which

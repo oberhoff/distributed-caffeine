@@ -1373,6 +1373,23 @@ final class InternalCore<K, V> {
         };
     }
 
+    /**
+     * The load of a future handed to the asynchronous map's {@code putIfAbsent} or {@code replace} and stored, counted
+     * as Caffeine counts it: only where the future had no value yet when handed over, failed if it ended without one.
+     */
+    void countDeferredLoad(long startedAt, boolean succeeded) {
+        long loadTime = environment.nanoTime() - startedAt;
+        if (succeeded) {
+            caffeineStats.recordLoadSuccess(loadTime);
+        } else {
+            caffeineStats.recordLoadFailure(loadTime);
+        }
+    }
+
+    long loadStarted() {
+        return environment.nanoTime();
+    }
+
     // what a decision to write nothing does to the held copy, as Caffeine's method of the same name does to its entry:
     // a read (putIfAbsent on a present key), nothing (a replace or a remove whose value does not match), or a write
     // (a replace, and compute, computeIfPresent and merge returning the same instance, which Caffeine counts as an
