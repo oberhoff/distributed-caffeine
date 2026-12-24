@@ -415,14 +415,77 @@ down, so that what lies outside is a known gap with a reason, not an unknown. Th
   (`InternalCoreTest#a_write_the_control_row_of_an_own_invalidateAll_hides_is_not_held_here`): it fails with the
   distrust taken out, and passed five runs in five with it.
 - *The servers:* the PostgreSQL and MongoDB server suites over the fixes of 2026-12-21, in the next nightly.
-- *The fresh audit:* by reviewers without the context, a brief drafted; started on the user's word, now that the
-  mutation triage is done. What it finds and no explorer did extends the catalog, and the round repeats.
+- *The fresh audit:* run 1 on 2026-12-23, six reviewers without the context (one per area: the core's loads and
+  writes, its distribution and recovery, polling and SQL, Redis and MongoDB, the SPI's contract, the API surface), on
+  a3c4b72 with the JDBC discriminator fix. About 45 findings, about 35 distinct, read from the code; each is shown by a
+  failing test before it is fixed, or weighed. In tiers: wrong or stale answers first, then liveness, then Caffeine
+  parity, then the narrow ones. Shown and fixed so far: a pending `AsyncCache.put` whose future completed while a
+  removal here was halfway wrote after it (`InternalAsyncTest#a_pending_put_completing_while_a_removal_here_is_halfway…`,
+  failing before the fix for `invalidate`, `invalidateAll` and `put`). Shown since, each by a test failing before its
+  fix: the synchronous reads of a pending put answered the value it replaced (`InternalAsyncTest#the_synchronous_reads_of_a_pending_put…`;
+  `containsKey` tells a pending future by the map view's `containsKey`, which is as quiet as Caffeine's own lookup,
+  and a pending put from a load by a record of the pending puts: a first fix looked the future up through the map
+  view's `get`, an access, which moved the entry's age, and the parity test's policy failed on MariaDB 13 and MySQL 8);
+  an absence found while the store failed was trusted once it answered (`InternalDistributionTest#an_absence_found_while_the_store_failed…`;
+  the single load's own check was missed at first, and only Redis took that path in the test);
+  MongoDB opened a stream afresh without the majority time (`MongoWatcherThreadsTest#a_stream_is_never_opened_afresh…`);
+  MariaDB/MySQL compared the discriminator in the connection's character set, and `exists()` ignored a table name's case
+  (`JdbcAdapterTest#discriminators_stay_apart_whatever_the_connections_character_set`, `#a_table_differing_only_in_case…`);
+  `getIfPresent` counted a dropped copy twice (`InternalStatsTest#a_lookup_whose_copy_is_dropped_on_its_check…`);
+  `policy()` showed `expireAfterWrite` at 292 years without any expiry (`InternalDistributionModeTest#without_a_bound…`);
+  the asynchronous map's entry set read the entry, its `put` reported a replacement Caffeine does not, and its
+  conditional puts threw on a future of nothing (`InternalAsyncTest#the_asynchronous_maps_…`), and so did its
+  `compute`, `computeIfPresent` and `merge` given one, keeping the value replaced where Caffeine removes the key and
+  returns that future (`InternalPathParityTest#an_asynchronous_map_method_given_a_failing_future_removes_…`, found by
+  the verification run after the triage: the test held the old behavior as intended); an `Error` starting a
+  Redis read silenced the reader for good (`RedisFeedExplorationTest#an_error_starting_a_read…`); a removal listener on
+  a direct executor running an atomic operation inside `invalidateAll` deadlocked on the clear lock, now reentrant for
+  its exclusive holder (`InternalCoreTest#a_removal_listener_on_the_calling_thread…`); a spec's `+PT5M` was refused
+  (`CaffeineConfigurerTest#a_spec_configures_as_caffeine_reads_it`); a builder building again ignored expiry settings
+  changed after its first build, a maximum age among them, now refused (`InternalDistributionModeTest#a_build_after_the_expiry_settings_changed…`);
+  MongoDB took a write failing per write in a step-down for a refusal (`MongoWriteErrorTest`); a Redis failover right
+  after a subscription read its position went unseen, the subscription reading its server after the position
+  (`RedisFeedExplorationTest#a_failover_while_a_subscription_starts…`); an `Error` after the store applied a `put`,
+  `putAll` or atomic write left the old copy held and trusted, without distribution for good
+  (`InternalDistributionModeTest#an_error_after_the_store_applied_a_write…`). Fixed by reading, no
+  test reaching them: a load whose first steps threw an `Error` left its future pending in L1; two concurrent
+  `close()` calls released the adapter's claim twice; PostgreSQL kept a session no thread read after an `Error`
+  starting the thread; Redis delivered a read's answer concurrently with the next (the read now in flight until
+  delivered). Written, to run on their servers: Redis and PostgreSQL before 14 read `MAX_EXPIRY` back negative
+  (`StoreContractTest#contract7_the_largest_own_maximum_age…`); PostgreSQL's change channels collided through dots
+  in names (`PostgresAdapterTest#names_holding_dots…`). Refuted: a throwing Redis listener stalling its stream (the
+  core's only queues), an interrupted backoff opening the guard (counted once, after an attempt that failed). Weighed: in *Weighed and deferred*. MariaDB/MySQL: a write of a new
+  key waiting for another session's lock landed up to `innodb_lock_wait_timeout` (50 s) after its call failed, the
+  statement's own check never reached (`JdbcRetryTest#an_insert_of_a_new_key_cut_off…`, failing on MySQL 8 while
+  unbounded); bounded per statement on MariaDB (`SET STATEMENT`), on MySQL by the session's setting, documented and
+  warned of at start (its `SET_VAR` hint refuses the variable, and setting it around each insert costs two round
+  trips). A key without a hash, given to a map method taking any object (`get`, `containsKey`, `remove`, the views),
+  threw the first use's error where Caffeine answers absent, so that even a plain map's `equals` with the view failed:
+  absent now, told only once the call failed, so that no key is hashed twice; the typed methods keep the error
+  (decided with the user; `InternalMapTest#a_key_the_cache_cannot_hash…`). Tier 4, the narrow ones, is
+  weighed in *Weighed and deferred*, for the second round.
+- *Why the method missed them, and what changes (decided with the user 2026-12-23):* the catalog was written from what
+  was known, a cell counted as covered once one test touched it; the explorers run on the in-memory store, which
+  computes exactly where servers round, convert and lock; PIT judges only code that exists, never a guard missing.
+  Five extensions follow the triage of tier 1, before the second round of the audit:
+  1. the catalog derived from the code: the public API enumerated by reflection (the cache types, `asMap()` and its
+     views, `policy()`, synchronous and asynchronous), an operation no explorer drives failing the catalog's check;
+  2. differential testing against plain Caffeine over the whole API: random sequences, the asynchronous API, the views,
+     stats and removal events included, compared step by step on one instance;
+  3. faults inside the adapters: the feeds' explorers inject a refusing executor, an `Error` (a thread not started)
+     and a failed side read (MongoDB's majority time) besides the network's faults; a stress variant with real threads
+     where two threads race;
+  4. edge values on every real server: one contract test in each server suite writing and reading back `MAX_EXPIRY`,
+     zero, the largest version, the longest key and discriminator, names with dots, case, accents and characters
+     outside Latin-1, everything back exactly and every name apart;
+  5. the review as a recurring step: two or three reviewers on the areas changed after every larger change, the six
+     areas before each release; each finding that holds extends the catalog.
 
 Open besides, from the steps of "Robustness" (checked 2026-12-21; steps 1, 2a, 6 and 9b closed then): step 3, hunt
 area 1, closed 2026-12-21 (a step forward of the store's clock, the fault `STORE_CLOCK_AHEAD`: fixed for a failover,
 a stated limit on one server, "Area 1"), once tier 2 has run over the fix; step 5, hunt area 3, its list written 2026-12-21 ("Area 3"), MongoDB's
-native JSON rounding decimals fixed, one candidate open: MariaDB/MySQL comparing discriminators without case (a test
-on the servers after the PIT run);
+native JSON rounding decimals fixed, MariaDB/MySQL comparing discriminators without case fixed 2026-12-23 (the table
+names on a server folding them documented), so its list is worked through;
 step 8, built, but the Redis clock-ahead item it carries still on
 *Watch*; and the three items on *Watch* (MySQL parity, the Redis clock-ahead failover, MongoDB without a majority),
 each read and not reproduced, open by the first criterion of "stable" until explained.
@@ -1152,19 +1215,25 @@ against the libraries themselves; what it had found 2026-12-10 is in the step's 
   `MongoLocationTest#a_decimal_with_more_digits_than_a_double_carries_reads_back_as_written`, failing, no server;
   **fixed 2026-12-21** (`MongoLocation#exactNumbers`: a number stays a double or a long only where it writes back as
   the same text, any other one a `Decimal128`, a number beyond 34 digits a refused write; the MongoDB README, Values);
-- **candidate, found 2026-12-21:** MariaDB/MySQL compare the discriminator, a `VARCHAR` in the table's default
-  character set and collation, by that collation, by default without case and accents (MySQL 8's
+- **found 2026-12-21, fixed 2026-12-23:** MariaDB/MySQL compared the discriminator, a `VARCHAR` in the table's
+  default character set and collation, by that collation, by default without case and accents (MySQL 8's
   `utf8mb4_0900_ai_ci`, MariaDB's `utf8mb4_general_ci` and `uca1400_ai_ci`, which also pad trailing spaces): two caches
-  in one table with the discriminators `users` and `Users` share their rows (consistency, normal operation, for such
-  names); likewise, on a server with `lower_case_table_names` set, two caches whose table names differ in case only.
-  A fix: the discriminator binary (`utf8mb4_bin`, trailing spaces refused, or `VARBINARY`), the table names checked
-  in lower case; no migration (no JDBC cache in use); to be shown first by a test on MariaDB and MySQL.
+  in one table with the discriminators `users` and `Users` shared their rows (consistency, normal operation, for such
+  names). Shown by `JdbcAdapterTest#discriminators_differing_only_in_case_accents_or_trailing_spaces_keep_caches_apart`
+  on MariaDB 13 (case, accents, trailing spaces) and MySQL 8 (case, accents; its collation pads no spaces), failing
+  before the fix; the discriminator is now `VARBINARY(800)`, compared as bytes (no migration: no JDBC cache in use).
+  Checked the same day in the other adapters: PostgreSQL compares its `text` discriminator by a deterministic
+  collation (equal only where the bytes are, a non-deterministic one cannot be a database's default) and quotes its
+  names, so their case counts; MongoDB's collection, which the discriminator's equality follows, is created by the
+  adapter with the simple collation (one it did not create is dropped if empty, refused otherwise); Redis compares
+  keys as bytes. The table names on a server folding them are in *Weighed and deferred*.
 
 *Weighed and deferred* (each gap or fix weighed and not built now: its class by the triage above, why, the cost of
 fixing it; taken up again when its reason changes):
 
 | Item | When | Class | Decision and why | What fixing it would cost |
 |---|---|---|---|---|
+| On MariaDB/MySQL with `lower_case_table_names` set to 1 or 2, two caches whose table names differ only in case, with one discriminator, share their rows (found 2026-12-21 with the discriminator's collation, hunt of area 3) | a server folding table names (the default on macOS and Windows, rare on Linux) and two names differing only in case | consistency, for such names | **weighed 2026-12-23 with the user, documented** (JDBC README, Names): the other adapters take names as given and compare them exactly, so refusing capitals would make this one the odd one; quoting does not help, as the server applies the setting to how it stores and looks up a table, whatever the quoting; the server's own rule, which its administrators know, and a naming accident rather than normal operation | refusing a table name with capitals where `@@lower_case_table_names` is not 0, read with the server's version at the schema check, and a server test started with that setting |
 | A write stamped before a cut-off the store's clock stands behind (a failover onto a clock behind by more than the allowance) is hidden for good (2026-12-10) | rare: a failover onto a clock behind | miss | accepted, as every cache accepts a write racing an invalidation; the divergence it caused (the writer serving its own copy) is fixed (`InternalCore#aheadOfClock`, and since 2026-12-14 the gap's pass checking the copies written before it began), once the wait for the store's clock has passed: during it (as far as the clock stands behind, plus the allowance) the writer still serves its own copies of writes made meanwhile (weighed 2026-12-21, the audit's candidate B; distrusting them during the wait would cost a comparison on every hit, and the window comes with the failover only) | stamping no write before the control row: a read of the control row in every write (PostgreSQL, MariaDB/MySQL, Redis), impossible atomically on MongoDB; rejected for its cost on every write |
 | The deterministic property mode opens no time between a write's time and its commit (`setCommitDelay` parks outside the simulated time) (2026-12-10) | test model | test model | the threaded mode covers it, up to beyond the allowance since 2026-12-10 | a commit delay in simulated time: the in-memory store applying a write in a later simulation step |
 | Redisson reads the stream from a replica by default (`ReadMode.SLAVE`), the commands writing on the primary (2026-12-10) | normal operation (Redisson behind Sentinel or in a cluster) | delay | **weighed 2026-12-10, documented**: a replica follows the primary's history, so messages come later by the replication lag; one that stops following is a silent feed (the own beats stop), `DEGRADED`, every read checked; a reader behind the stream never triggers the stream-gone-back repositioning (only a position ahead does); every Redisson Sentinel and cluster suite has run so in every nightly, failovers included. README: `ReadMode.MASTER` for no lag. Lettuce with `ReadFrom.REPLICA` set by the user alike | reading the stream from the primary in the binding (Redisson offers no routing per stream read) |
@@ -1210,7 +1279,11 @@ fixing it; taken up again when its reason changes):
 | A polled store's expiry slower than the overlap rewrites the expired rows as tombstones, announced as invalidations: with the maximum age for the store only, every instance then drops those copies (the sibling hunt, 2026-12-14) | rare: an `expire` over 2 s, MariaDB/MySQL | cost (reloads) | **gone 2026-12-15:** the rows are announced, not rewritten, and reported as expired (step 9c phase 2) | `Write.expired` in the SPI, or no rewrite of expired rows where expiries are ignored |
 | MongoDB: a reopen for a cache joining or leaving that the server refuses is tried again at once, without a pause, the joining cache waiting its timeout (the sibling hunt, 2026-12-14) | rare (a privilege revoked while caches come and go) | cost (a busy loop) | not shown by a test | a pause and the joiners told, as for a failed read |
 | Two losses in quick succession: a resume after the second counts as one of a feed taken for silent, a needless reconnect (PostgreSQL: a gap for every cache on the session) (the sibling hunt, 2026-12-14) | rare (a flapping network) | cost | not shown by a test | the core telling the adapter which loss a resume covers |
-| Redis: a lost registration's resume racing a reader's split returns on the old reader, delivery resumed late, by the heartbeat (the sibling hunt, 2026-12-14) | very rare | consistency, bounded by the heartbeat | not shown by a test | the resume sent on to the registration's new reader |
+| Redis: a lost registration's resume racing a reader's split returns on the old reader, delivery resumed late, by the heartbeat (the sibling hunt, 2026-12-14) | very rare | consistency, bounded by the heartbeat | **fixed 2026-12-23** (named again by the fresh audit): the resume is sent on to the registration's new reader, read under the readers' lock, where the split moves it; by reading, not shown by a test (the race lies inside one call; the real-thread stress of extension 3 below) | — |
+| `update()` (the atomic map operations) retries without a bound while other instances keep winning the same key, holding the clear lock's shared side, so this instance's `invalidateAll` waits (fresh audit 2026-12-23) | unending contention on one key | liveness, of one caller | **weighed 2026-12-23, not built**: lock-free, each refusal means another write applied, as Caffeine's compute against a CAS; no caller waits for long in practice | a bound on the attempts, failing the call, which Caffeine's API has no answer for |
+| An old control row delivered to a fresh subscription, or again after a gap, clears L1 once more (fresh audit 2026-12-23) | a cache's start on a polled store, every gap | performance (one cold start) | **weighed 2026-12-23, not built**: the next control row after a gap must apply whatever its version, as a failover may set the store's sequence back; at the start L1 holds next to nothing | the control row's version read with the subscription, and kept over a gap only where the store's history is known unbroken |
+| Tier 4 of the fresh audit, not verified (2026-12-23): `resumed()` marks the feed up before the gap's epoch moves; the polling store announces unknown outcomes for a `StoreException` only, not an `Error`; MongoDB's `fromNow` truncates below a millisecond, and an expiry applied in chunks reports a partly applied one as not applied; a feed's listener called once after `close()` returned; a close racing a Redis split; MariaDB/MySQL `NOW()` against `SYSDATE()` across a daylight-saving switch of a server not on UTC; a semi-synchronous replica stalling the polls; pruning by size before a steadily slow poll reached a row | each narrow: an `Error`, under a millisecond, after close, a clock switch, an overloaded replica | mostly consistency, each bounded (the maximum age, the next heartbeat, the next poll) | **weighed 2026-12-23, not built**: none in normal operation, each narrower than what tier 1 to 3 fixed; read again in the second round of the audit, with the explorers of extension 3 | each a small fix once shown; showing several needs the faults of extension 3 |
+| A closed cache answers a few `asMap()` calls (`remove(k, null)`, the views' `remove` and `contains` of a non-entry, the asynchronous `replace` and `remove` fast paths) with false instead of failing (fresh audit 2026-12-23) | a call on a closed cache | API, a closed cache's error | **weighed 2026-12-23, not built**: nothing stale is answered, the call would change nothing | a `checkOpen` on each fast path |
 
 *Open:* none (the heartbeat's exact versions built 2026-12-09, see History).
 
