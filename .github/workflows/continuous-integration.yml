@@ -123,15 +123,19 @@ jobs:
             tests: "CaffeineParityTest,InternalExplorationTest"
           # the same on a store with a feed of its own: the default profile (jdbc) is polled, so without these the
           # feed's paths in the core waited for the nightly, and a regression there went unseen for two days while
-          # GitHub skipped the scheduled nightlies (2026-12-10). Without the whole build, A holds C's classes here too
-          # (about 20 min)
+          # GitHub skipped the scheduled nightlies (2026-12-10). Split as above: A holding C's classes took 29 of its
+          # 30 min on this profile (2026-12-23)
           - name: Test in-memory A, postgresql
             goal: -DskipErrorProne test
-            tests: "!%regex[.*(IntegrationTest|jmh_generated|InternalPathParityTest|InternalPropertyTest).*]"
+            tests: "!%regex[.*(IntegrationTest|jmh_generated|InternalPathParityTest|InternalPropertyTest|CaffeineParityTest|InternalExplorationTest).*]"
             flags: -Dinmemory.profile=postgresql
           - name: Test in-memory B, postgresql
             goal: -DskipErrorProne test
             tests: "InternalPathParityTest,InternalPropertyTest"
+            flags: -Dinmemory.profile=postgresql
+          - name: Test in-memory C, postgresql
+            goal: -DskipErrorProne test
+            tests: "CaffeineParityTest,InternalExplorationTest"
             flags: -Dinmemory.profile=postgresql
           - name: Test MongoDB
             goal: -DskipErrorProne test
