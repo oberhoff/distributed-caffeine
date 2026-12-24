@@ -346,10 +346,11 @@ final class PostgresListener {
 
         // listens on the registration's channel, connecting if there is no connection (re-established for the caches
         // that lost it, who learn of it when they resume)
+        @SuppressWarnings("java:S1181") // an Error leaves others orphaned as any failure does, and is rethrown
         void listen(Registration registration) {
             List<Registration> delivering = List.of();
             List<Registration> orphaned = List.of();
-            StoreException failure = null;
+            Throwable failure = null;
             synchronized (this) {
                 if (held != null) {
                     try {
@@ -363,7 +364,7 @@ final class PostgresListener {
                     try {
                         connect(registration.notifier);
                         delivering = replaced(registration);
-                    } catch (StoreException e) {
+                    } catch (RuntimeException | Error e) {
                         failure = e;
                         orphaned = orphaned(registration);
                     }
@@ -378,11 +379,16 @@ final class PostgresListener {
 
         // no connection could be had in place of one let go of: the others that were delivering on it, and were not
         // told, hear nothing from now on (found by the review of 2026-12-11: they trusted their copies until their own
-        // heartbeat failed). Told outside the lock, then the failure is the caller's
-        private void requireConnected(@Nullable StoreException failure, List<Registration> orphaned) {
+        // heartbeat failed). An Error too (a thread that cannot be started, the heap full for a moment): passed over,
+        // the others were left so, where the cache that failed closed rather than tried again (found 2026-12-24 by
+        // PostgresListenerExplorationTest). Told outside the lock, then the failure is the caller's
+        private void requireConnected(@Nullable Throwable failure, List<Registration> orphaned) {
             if (failure != null) {
                 orphaned.forEach(other -> notify(other, () -> other.listener.onLost(failure)));
-                throw failure;
+                if (failure instanceof Error error) {
+                    throw error;
+                }
+                throw (RuntimeException) failure;
             }
         }
 
@@ -404,10 +410,11 @@ final class PostgresListener {
         // silent), which the others delivering on it are told as a gap. Only a registration not told of a loss can
         // suspect its connection: for one told, a connection there now is a newer one. PostgreSQL keeps no history:
         // a gap either way
+        @SuppressWarnings("java:S1181") // as in listen
         void resume(Registration registration) {
             List<Registration> delivering = List.of();
             List<Registration> orphaned = List.of();
-            StoreException failure = null;
+            Throwable failure = null;
             synchronized (this) {
                 if (closed) {
                     return;
@@ -421,7 +428,7 @@ final class PostgresListener {
                         connect(registration.notifier);
                         LOGGER.log(Level.INFO, "{0}: The listener reconnected", serving());
                         delivering = replaced(registration);
-                    } catch (StoreException e) {
+                    } catch (RuntimeException | Error e) {
                         failure = e;
                         orphaned = orphaned(registration);
                     }
@@ -572,7 +579,11 @@ final class PostgresListener {
                 try {
                     registration.listener.onChanges(List.of(message));
                 } catch (RuntimeException e) {
+                    // it missed the change: told of a gap, so that it checks what it holds, as MongoWatcher and
+                    // RedisFeed do. Logged alone, the change was missed with nothing told (found 2026-12-24 by
+                    // PostgresListenerExplorationTest)
                     LOGGER.log(Level.WARNING, registration.name + ": Its listener failed on a notification", e);
+                    notify(registration, registration.listener::onGap);
                 }
             }
         }
@@ -585,11 +596,6 @@ final class PostgresListener {
             probes.put(token, arrived);
             try {
                 notifier.notify(probeChannel, token, Duration.ofSeconds(PROBE_TIMEOUT_SECONDS));
-            } catch (RuntimeException e) {
-                probes.remove(token);
-                return true;
-            }
-            try {
                 sessions.await(arrived, Duration.ofSeconds(PROBE_TIMEOUT_SECONDS));
                 return true;
             } catch (TimeoutException e) {
@@ -597,7 +603,8 @@ final class PostgresListener {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return true;
-            } catch (ExecutionException e) {
+            } catch (ExecutionException | RuntimeException e) {
+                // the store down (above)
                 return true;
             } finally {
                 probes.remove(token);
@@ -645,10 +652,14 @@ final class PostgresListener {
                     .sorted().collect(Collectors.joining(", "));
         }
 
+        // a listener's failure, an Error too (the heap full for a moment), leaves the others told: passed on, it left
+        // every cache after it on a connection gone, told of nothing until its heartbeat (found 2026-12-24 by
+        // PostgresListenerExplorationTest)
+        @SuppressWarnings("java:S1181") // a listener's Error stops neither the others nor the caller
         private static void notify(Registration registration, Runnable call) {
             try {
                 call.run();
-            } catch (RuntimeException e) {
+            } catch (RuntimeException | Error e) {
                 LOGGER.log(Level.WARNING, registration.name + ": Its listener failed", e);
             }
         }
@@ -664,6 +675,7 @@ final class PostgresListener {
         // subscribing or closing on any other database waited too (the audit by bug class, 2026-12-14, candidate C:
         // "PostgreSQL's listener blocking under the global session lock"). The session closed with its last
         // registration refuses new ones (register), so it leaves the map of sessions afterwards
+        @SuppressWarnings("java:S1181") // an Error out of UNLISTEN does not keep the cache from closing
         void unregister(Registration registration) {
             boolean ended;
             synchronized (this) {
@@ -676,8 +688,11 @@ final class PostgresListener {
                         if (held != null && !channels.isEmpty()) {
                             try {
                                 held.execute("UNLISTEN " + PostgresTable.quote(registration.channel));
-                            } catch (StoreException e) {
-                                // the session breaks anyway
+                            } catch (StoreException | Error e) {
+                                // the session breaks anyway; or an Error (the heap full for a moment) left the
+                                // command unsent or its answer unread, which fails the next command, and that one
+                                // connects anew. The close goes on either way: passed on, it failed the cache's
+                                // (found 2026-12-24 by PostgresListenerExplorationTest)
                             }
                         }
                     }

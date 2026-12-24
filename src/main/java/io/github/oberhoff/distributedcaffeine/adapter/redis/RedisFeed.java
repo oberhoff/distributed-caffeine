@@ -34,6 +34,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 import static java.util.Objects.requireNonNull;
@@ -386,6 +387,8 @@ final class RedisFeed {
         private boolean ended;
         // a read started and not yet handled: at most one, so that every subscription's changes arrive in order
         private boolean reading;
+        // the connections lost where they could not be closed (refused), closed by the next resume or the reader's end
+        private final List<RedisStreamReader> abandoned = new ArrayList<>();
 
         Reader(RedisDriver driver, String route) {
             this.driver = driver;
@@ -409,34 +412,64 @@ final class RedisFeed {
 
         // the last one out ends the reader
         void remove(Registration registration) {
-            RedisStreamReader closing = null;
+            List<RedisStreamReader> closing = List.of();
             boolean last = false;
+            Reader with;
             synchronized (READERS) {
-                synchronized (this) {
-                    registrations.remove(registration);
-                    if (registrations.isEmpty()) {
-                        last = true;
-                        ended = true;
-                        Map<String, Reader> byRoute = READERS.get(driver);
-                        if (byRoute != null) {
-                            byRoute.remove(route);
-                            if (byRoute.isEmpty()) {
-                                READERS.remove(driver);
-                                // remembered only while a reader uses the driver, so that a closed client is not kept:
-                                // a reader started on it later tries one read for all again, split after one refusal
-                                SPLIT.remove(driver);
+                with = with(registration);
+                if (with == this) {
+                    synchronized (this) {
+                        registrations.remove(registration);
+                        if (registrations.isEmpty()) {
+                            last = true;
+                            ended = true;
+                            Map<String, Reader> byRoute = READERS.get(driver);
+                            if (byRoute != null) {
+                                byRoute.remove(route);
+                                if (byRoute.isEmpty()) {
+                                    READERS.remove(driver);
+                                    // remembered only while a reader uses the driver, so that a closed client is
+                                    // not kept: a reader started on it later tries one read for all again, split
+                                    // after one refusal
+                                    SPLIT.remove(driver);
+                                }
                             }
+                            closing = letGo(connection);
+                            connection = null;
                         }
-                        closing = connection;
-                        connection = null;
                     }
                 }
             }
+            if (with != this) {
+                // split since the close looked: the registration is its keyspace's reader's (split moves it under
+                // READERS). Taken for this one's, which the split had emptied, it stayed with the other, which read on
+                // for a closed cache for good (found 2026-12-24 by RedisFeedRaceTest)
+                with.remove(registration);
+                return;
+            }
             if (last) {
-                if (closing != null) {
-                    closing.close();
-                }
+                closing.forEach(Reader::closeQuietly);
                 session.close();
+            }
+        }
+
+        // the connections to close outside the lock: the one given, if any, and those abandoned; under the lock
+        private List<RedisStreamReader> letGo(@Nullable RedisStreamReader released) {
+            List<RedisStreamReader> closing = new ArrayList<>(abandoned);
+            abandoned.clear();
+            if (released != null) {
+                closing.add(released);
+            }
+            return closing;
+        }
+
+        // whatever closing it meets, an Error too (the heap full for a moment)
+        @SuppressWarnings("java:S1181")
+        private static void closeQuietly(RedisStreamReader closing) {
+            try {
+                closing.close();
+            } catch (RuntimeException | Error ignored) {
+                // a broken connection being let go of
             }
         }
 
@@ -460,54 +493,41 @@ final class RedisFeed {
             // from the old one, ahead, before the stream's was set, and kept the cache degraded). A store not
             // answering keeps the position, as before, so that the reader still starts for the others on it; the
             // next silence looks again
-            RedisFeed.@Nullable Position now = null;
-            if (!lost) {
-                try {
-                    now = registration.store.position();
-                } catch (RuntimeException e) {
-                    // the store does not answer: the position kept (above)
-                }
-            }
-            boolean reposition;
+            RedisFeed.@Nullable Position now = lost ? null : positionIfAnswering(registration.store);
+            boolean reposition = false;
             boolean behind = false;
-            RedisStreamReader replaced = null;
+            List<RedisStreamReader> replaced = List.of();
             boolean split;
             synchronized (this) {
                 split = ended;
+                if (!split) {
+                    RedisStreamReader before = null;
+                    if (connection == null || !registration.lost) {
+                        before = connection;
+                        connection = session.openReader();
+                        generation++;
+                    }
+                    replaced = letGo(before);
+                    reposition = registration.lost;
+                    if (!reposition && now != null && after(registration.position.id(), now.id())) {
+                        registration.moveTo(now);
+                        behind = true;
+                    }
+                }
             }
             if (split) {
                 // split meanwhile: the registration moved to its keyspace's reader, which resumes it; split moves it
                 // under READERS, so read there it has moved. Returned from here, a lost one stayed undelivered to until
-                // a later heartbeat resumed it again (the fresh audit, 2026-12-23)
-                Reader moved;
-                synchronized (READERS) {
-                    moved = registration.reader;
-                }
-                if (moved != null && moved != this && !registration.closed) {
+                // a later heartbeat resumed it again (the fresh audit, 2026-12-23; the split between a check of its
+                // own and the block above found 2026-12-24 by RedisFeedRaceTest)
+                Reader moved = with(registration);
+                if (moved != this && !registration.closed) {
                     moved.resume(registration);
                 }
                 return;
             }
-            synchronized (this) {
-                if (ended) {
-                    // ended since: as above, on the next resume (a check finds it silent)
-                    return;
-                }
-                if (connection == null || !registration.lost) {
-                    replaced = connection;
-                    connection = session.openReader();
-                    generation++;
-                }
-                reposition = registration.lost;
-                if (!reposition && now != null && after(registration.position.id(), now.id())) {
-                    registration.moveTo(now);
-                    behind = true;
-                }
-            }
-            if (replaced != null) {
-                // fails the read waiting on it, which is then taken for no loss (another generation)
-                replaced.close();
-            }
+            // fails the read waiting on the one replaced, which is then taken for no loss (another generation)
+            replaced.forEach(Reader::closeQuietly);
             if (reposition) {
                 // lost: not delivered to until repositioned, so no read starts from the old position. Outside the
                 // lock: a round trip, through the cache's own session; throws if the store cannot answer
@@ -519,7 +539,25 @@ final class RedisFeed {
             } else if (behind) {
                 registration.listener.onGap();
             }
-            read();
+            // split since: the reader it moved to, which had nobody to read for while this one was lost
+            // (RedisFeedExplorationTest#a_split_while_a_resume_reads_the_position…)
+            with(registration).read();
+        }
+
+        private static RedisFeed.@Nullable Position positionIfAnswering(RedisStore store) {
+            try {
+                return store.position();
+            } catch (RuntimeException e) {
+                return null;
+            }
+        }
+
+        // the reader the registration is with: this one, or its keyspace's after a split, which moves it under READERS
+        private Reader with(Registration registration) {
+            synchronized (READERS) {
+                Reader with = registration.reader;
+                return with != null ? with : this;
+            }
         }
 
         // closes the connection in its generation, so the read waiting on it fails as a loss (see simulateLoss)
@@ -553,9 +591,8 @@ final class RedisFeed {
         }
 
         // starts a read, unless one is in flight, or there is no connection or nobody to deliver to; its answer is
-        // handled on the feed's threads, which start the next (the handler takes every outcome, failures included, so
-        // the future it returns is not needed)
-        // an Error clears the read in flight, then is rethrown as it is (java:S1181)
+        // handled on the feed's threads, which start the next. The handler takes every outcome, failures included, so
+        // the future it returns fails without it only where no thread could be had for it (refused)
         @SuppressWarnings({"FutureReturnValueIgnored", "java:S1181"})
         void read() {
             RedisStreamReader used;
@@ -580,19 +617,48 @@ final class RedisFeed {
             CompletableFuture<Map<String, List<RedisStreamReader.Entry>>> answer;
             try {
                 answer = used.readAsync(afterIds, BLOCK, COUNT);
-            } catch (RuntimeException e) {
+            } catch (RuntimeException | Error e) {
+                // an Error too (the heap full for a moment, a thread that cannot be started): a read failed, of which
+                // every subscription is told. Passed on, the read counted as in flight for good, each resume finding it
+                // (the fresh audit, 2026-12-23); released but passed on, it was told to nobody where an answer's
+                // handler had started it, and where a subscription had, that one failed but stayed with the reader,
+                // which never ended (found 2026-12-24 by RedisFeedExplorationTest)
                 answer = CompletableFuture.failedFuture(e);
-            } catch (Error e) {
-                // no read in flight, and no answer to release it: released here, so that a resume starts the next
-                // read. Kept in flight, every subscription of the reader stayed silent for good, each resume finding a
-                // read in flight (the fresh audit, 2026-12-23). Rethrown, as an Error is not this reader's to handle
-                synchronized (this) {
-                    reading = false;
-                }
-                throw e;
             }
-            answer.whenCompleteAsync((entries, failure) -> answered(used, current, delivering, entries, failure),
-                    driver.handling());
+            AtomicBoolean handled = new AtomicBoolean();
+            answer.whenCompleteAsync((entries, failure) -> {
+                handled.set(true);
+                answered(used, current, delivering, entries, failure);
+            }, driver.handling()).whenComplete((ignored, failure) -> {
+                if (!handled.get()) {
+                    refused(failure);
+                }
+            });
+        }
+
+        // an answer no thread could be had to handle (an "unable to create native thread" out of the pool, which the
+        // future swallows): every subscription is told of a loss, and resumes as after any other. Told of nothing,
+        // the read counted as in flight for good, so that no resume started another, and every subscription of the
+        // reader stayed silent until the last of them closed (found 2026-12-24 by RedisFeedExplorationTest).
+        // This runs on whatever thread completed the read, one of the client library's I/O threads among them, so it
+        // does nothing that waits: the listeners only enqueue, and closing the connection, which Lettuce waits for on
+        // that very thread, is left to the resume. The current connection, also where a resume replaced the read's
+        // meanwhile: that resume found the read in flight and left the next one to this answer
+        private void refused(@Nullable Throwable failure) {
+            Throwable cause = failure != null ? failure : new IllegalStateException("An answer was not handled");
+            List<Registration> lost;
+            synchronized (this) {
+                reading = false;
+                if (ended) {
+                    return;
+                }
+                if (connection != null) {
+                    abandoned.add(connection);
+                    connection = null;
+                }
+                lost = markLost();
+            }
+            tellLost(lost, cause);
         }
 
         private void answered(RedisStreamReader used, long current, List<Registration> delivering,
@@ -693,7 +759,7 @@ final class RedisFeed {
         // driver's reader of its keyspace with its position and state, missing nothing; later ones go there at once
         private void split(Throwable cause) {
             List<Registration> moving;
-            RedisStreamReader closing;
+            List<RedisStreamReader> closing;
             Set<Reader> targets = Collections.newSetFromMap(new IdentityHashMap<>());
             synchronized (READERS) {
                 synchronized (this) {
@@ -703,7 +769,7 @@ final class RedisFeed {
                     ended = true;
                     moving = List.copyOf(registrations);
                     registrations.clear();
-                    closing = connection;
+                    closing = letGo(connection);
                     connection = null;
                 }
                 SPLIT.add(driver);
@@ -719,9 +785,7 @@ final class RedisFeed {
             }
             LOGGER.log(Logger.Level.INFO, names(moving) + ": The server refused reading the changes of several "
                     + "keyspaces at once (" + cause.getMessage() + "); reading them by keyspace from now on");
-            if (closing != null) {
-                closing.close();
-            }
+            closing.forEach(Reader::closeQuietly);
             session.close();
             targets.forEach(Reader::read);
         }
@@ -741,10 +805,20 @@ final class RedisFeed {
                     return;
                 }
                 connection = null;
-                lost = delivering();
-                lost.forEach(registration -> registration.lost = true);
+                lost = markLost();
             }
-            used.close();
+            closeQuietly(used);
+            tellLost(lost, cause);
+        }
+
+        // every subscription delivering, now lost; under the lock
+        private List<Registration> markLost() {
+            List<Registration> lost = delivering();
+            lost.forEach(registration -> registration.lost = true);
+            return lost;
+        }
+
+        private static void tellLost(List<Registration> lost, Throwable cause) {
             LOGGER.log(Logger.Level.WARNING, names(lost) + ": Reading the changes failed; delivery lost until "
                     + "resumed: " + cause.getMessage());
             lost.forEach(registration -> notify(registration, () -> registration.listener.onLost(cause)));

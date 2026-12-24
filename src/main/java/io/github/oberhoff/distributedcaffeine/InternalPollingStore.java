@@ -169,13 +169,14 @@ final class InternalPollingStore implements Store, ChangeFeed {
     // writes: timed, and announced again if a poll may have missed them
 
     @Override
+    @SuppressWarnings("java:S1181") // rethrown as it is
     public WriteResult write(Collection<Write> writes) {
         long start = environment.nanoTime();
         WriteResult result;
         try {
             result = store.write(writes);
-        } catch (StoreException e) {
-            if (e.isOutcomeUnknown()) {
+        } catch (RuntimeException | Error e) {
+            if (isOutcomeUnknown(e)) {
                 // by then it has landed or never will
                 announceLater(timeout.multipliedBy(2), () -> hashesOf(writes));
             }
@@ -188,6 +189,13 @@ final class InternalPollingStore implements Store, ChangeFeed {
             announceLater(Duration.ZERO, () -> hashesOf(writes));
         }
         return result;
+    }
+
+    // whether a failed call may have committed: as the store says, and for anything else it cannot have said (an Error,
+    // the heap full for a moment while its answer was read; announced by nothing before, found 2026-12-24 by
+    // InternalPollingExplorationTest)
+    private static boolean isOutcomeUnknown(Throwable failure) {
+        return !(failure instanceof StoreException known) || known.isOutcomeUnknown();
     }
 
     private static List<String> hashesOf(Collection<Write> writes) {
@@ -203,6 +211,7 @@ final class InternalPollingStore implements Store, ChangeFeed {
 
     // which rows it expired is not returned: if late, the rows expired since the call began are announced
     @Override
+    @SuppressWarnings("java:S1181") // rethrown as it is
     public int expire(Duration maxAge, long version, int limit) {
         long start = environment.nanoTime();
         try {
@@ -211,8 +220,8 @@ final class InternalPollingStore implements Store, ChangeFeed {
                 announceLater(Duration.ZERO, () -> expiredSince(start));
             }
             return expired;
-        } catch (StoreException e) {
-            if (e.isOutcomeUnknown()) {
+        } catch (RuntimeException | Error e) {
+            if (isOutcomeUnknown(e)) {
                 announceLater(timeout.multipliedBy(2), () -> expiredSince(start));
             }
             throw e;
@@ -231,12 +240,13 @@ final class InternalPollingStore implements Store, ChangeFeed {
     // missing the rows. So it counts as a failed poll of this store's subscriptions (a gap once one succeeds), and
     // the announcement is tried once more (announceLater). Found 2026-12-18 by InternalPollingExplorationTest, with a
     // store whose subscription was lost (no polls of its own since the failover) expiring rows
+    @SuppressWarnings("java:S1181") // an Error is a failed scan as well, rethrown
     private List<String> expiredSince(long start) {
         Duration window = Duration.ofNanos(environment.nanoTime() - start).plus(overlap);
         List<Change> changes;
         try {
             changes = scan.changedWithin(window);
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             pollers.forEach(Poller::failedOutsidePolls);
             throw e;
         }
@@ -253,7 +263,8 @@ final class InternalPollingStore implements Store, ChangeFeed {
         announceLater(delay, hashes, LATE_ANNOUNCEMENTS, true);
     }
 
-    @SuppressWarnings("FutureReturnValueIgnored") // scheduled for its effect, never canceled
+    // scheduled for its effect, never canceled; an Error is a failed announcement as well
+    @SuppressWarnings({"FutureReturnValueIgnored", "java:S1181"})
     private void announceLater(Duration delay, Supplier<List<String>> hashes, int lateRepeats, boolean retry) {
         Runnable announce = () -> {
             try {
@@ -266,10 +277,11 @@ final class InternalPollingStore implements Store, ChangeFeed {
                 if (environment.nanoTime() - start > overlap.toNanos() && lateRepeats > 0) {
                     announceLater(Duration.ZERO, () -> rows, lateRepeats - 1, true);
                 }
-            } catch (RuntimeException e) {
-                // tried once more at once: the failure may only have told of another server (expiredSince). A store
-                // that does not answer fails again: the late write stays unannounced, as it would without the
-                // announcement
+            } catch (RuntimeException | Error e) {
+                // tried once more at once: the failure may only have told of another server (expiredSince), or have
+                // been an Error (the heap full for a moment), which ended the announcement, the late write told by
+                // nothing (found 2026-12-24 by InternalPollingExplorationTest). A store that does not answer fails
+                // again: the late write stays unannounced, as it would without the announcement
                 if (retry) {
                     announceLater(Duration.ZERO, hashes, lateRepeats, false);
                 }
@@ -383,14 +395,14 @@ final class InternalPollingStore implements Store, ChangeFeed {
             try {
                 changes = windows.keySet().iterator().next().changedWithin(windows);
             } catch (RuntimeException | Error e) {
-                windows.keySet().forEach(memberScan -> requireNonNull(polling.get(memberScan)).polled(start, start, null,
+                windows.keySet().forEach(memberScan -> requireNonNull(polling.get(memberScan)).hand(start, start, null,
                         e));
                 return;
             }
             long end = environment.nanoTime();
             for (ChangeScan memberScan : windows.keySet()) {
                 List<Change> found = changes.get(memberScan);
-                requireNonNull(polling.get(memberScan)).polled(start, end, found == null ? List.of() : found, null);
+                requireNonNull(polling.get(memberScan)).hand(start, end, found == null ? List.of() : found, null);
             }
         }
 
@@ -615,12 +627,35 @@ final class InternalPollingStore implements Store, ChangeFeed {
             failed = true;
         }
 
-        // what its group's poll found for it: the changes of its scan, or the failure of the call. The control row's
+        // what its group's poll found for it (polled). A listener failing, or an Error on the way (the heap full for a
+        // moment), leaves the group's others handed theirs, and counts as a failed poll of this one: it may have missed
+        // what it was told, so the next poll that succeeds tells it of a gap.
+        // Passed on, its changes, remembered as delivered, came with no later poll and nothing told it so, and the
+        // others were not told of a failure that comes once (found 2026-12-24 by InternalPollingExplorationTest)
+        @SuppressWarnings("java:S1181")
+        void hand(long start, long end, @Nullable List<Change> changes, @Nullable Throwable scanFailure) {
+            try {
+                polled(start, end, changes, scanFailure);
+            } catch (RuntimeException | Error e) {
+                LOGGER.log(System.Logger.Level.WARNING, name + ": Its listener failed; it is told of a gap once a poll "
+                        + "succeeds", e);
+                lock.lock();
+                try {
+                    if (!closed) {
+                        failed = true;
+                    }
+                } finally {
+                    lock.unlock();
+                }
+            }
+        }
+
+        // the changes of its scan, or the failure of the call. The control row's
         // change too, which the core takes as an invalidateAll: in every scan, so its entry below is renewed by every
         // poll and each of its versions delivered once. The version found by a subscription's first poll is delivered
         // too, though it may be older than the subscription: nothing tells, and once more is safe (the core applies a
         // version once, and revalidates)
-        void polled(long start, long end, @Nullable List<Change> changes, @Nullable Throwable scanFailure) {
+        private void polled(long start, long end, @Nullable List<Change> changes, @Nullable Throwable scanFailure) {
             List<Change> messages = new ArrayList<>();
             Throwable failure = null;
             // the failure that began a run of failed polls, logged once, as the poll succeeding again is

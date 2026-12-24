@@ -381,8 +381,12 @@ final class MongoWatcher {
                         throw new StoreException("Opening a change stream on " + databaseName + " failed: "
                                 + e.getMessage(), e, false);
                     }
-                    started = true;
+                    // started only once the thread is: where it could not be (an Error), this subscription fails, and
+                    // a cache registered meanwhile opens and starts anew here. Set before, that cache, its collection
+                    // covered, was left with a stream nobody read, and so was every later one and every resume, until
+                    // the last of them closed (found 2026-12-24 by MongoWatcherExplorationTest)
                     streams.start("distributed-caffeine-mongodb-" + databaseName, this::guarded);
+                    started = true;
                     return;
                 }
                 if (cursor == null) {
@@ -901,11 +905,15 @@ final class MongoWatcher {
             cursor = null;
         }
 
+        // whatever closing it meets, an Error too (the heap full for a moment): passed on, it left a cursor just
+        // opened in its place open for good, or a loss told to no cache and the watching thread ended (found
+        // 2026-12-24 by MongoWatcherExplorationTest)
+        @SuppressWarnings("java:S1181")
         private static void closeQuietly(MongoStreams.@Nullable Cursor cursor) {
             if (cursor != null) {
                 try {
                     cursor.close();
-                } catch (RuntimeException ignored) {
+                } catch (RuntimeException | Error ignored) {
                     // closing a broken cursor
                 }
             }

@@ -38,6 +38,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
@@ -147,7 +148,7 @@ final class PostgresDriverSessions implements PostgresSessions {
     // the connection is held until the listener lets go of it (release); LISTEN one channel at a time, so that a
     // failure is the channel's own, not a batch's
     @Override
-    @SuppressWarnings({"java:S2095", "java:S6912"})
+    @SuppressWarnings({"java:S2095", "java:S6912", "java:S1181"})
     public Link connect(Collection<String> channels) {
         Connection connection;
         try {
@@ -188,6 +189,10 @@ final class PostgresDriverSessions implements PostgresSessions {
             release(connection);
             throw e instanceof StoreException storeException ? storeException
                     : new StoreException("Listening on PostgreSQL failed: " + e.getMessage(), e, false);
+        } catch (Error e) {
+            // as above, and rethrown as it is: the connection would stay out of the pool for good
+            release(connection);
+            throw e;
         }
     }
 
@@ -223,10 +228,20 @@ final class PostgresDriverSessions implements PostgresSessions {
     // aborted, not closed: the stream was taken over, so the connection must never be used again, and a pool must
     // not hand it out again. Closed after that, which hands it back to a pool as broken (HikariCP evicts it, failing
     // to reset its state). On a thread of its own: a broken connection must hold nothing up, and is released under
-    // the listener's lock
-    @SuppressWarnings("java:S1166") // a connection being let go of fails as it pleases
+    // the listener's lock. Never fails (PostgresSessions.Link#release): where no thread can be started, on the calling
+    // one, which an abort holds up least. The Error passed on instead, a loss was reported to no cache and the
+    // connection kept open (the fresh audit's faults inside the adapters, 2026-12-24)
     private static void release(Connection connection) {
-        Thread closer = new Thread(() -> {
+        release(connection, closing -> {
+            Thread closer = new Thread(closing, "distributed-caffeine-postgresql-release");
+            closer.setDaemon(true);
+            closer.start();
+        });
+    }
+
+    @SuppressWarnings({"java:S1166", "java:S1181"}) // a connection being let go of fails as it pleases
+    static void release(Connection connection, Executor closer) {
+        Runnable closing = () -> {
             try {
                 connection.abort(Runnable::run);
             } catch (SQLException | RuntimeException ignored) {
@@ -237,9 +252,12 @@ final class PostgresDriverSessions implements PostgresSessions {
             } catch (SQLException | RuntimeException ignored) {
                 // a pool finding it broken
             }
-        }, "distributed-caffeine-postgresql-release");
-        closer.setDaemon(true);
-        closer.start();
+        };
+        try {
+            closer.execute(closing);
+        } catch (Error e) {
+            closing.run();
+        }
     }
 
     // pgjdbc's stream read by its type byte and length (which counts itself): NotificationResponse ('A'),

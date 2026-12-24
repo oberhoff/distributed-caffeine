@@ -87,6 +87,7 @@ interface PostgresSessions {
 
         void send(String sql) throws IOException;
 
+        // never fails, whatever closing it meets: a loss is told after it, and a connect's own failure thrown
         void release();
     }
 }

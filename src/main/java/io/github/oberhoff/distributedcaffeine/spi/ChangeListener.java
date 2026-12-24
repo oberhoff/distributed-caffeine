@@ -29,7 +29,8 @@ public interface ChangeListener {
 
     /**
      * Receives a batch of changes in delivery order. Duplicates and reordering across keys are allowed; per key the
-     * changes arrive in commit order.
+     * changes arrive in commit order, except that one received before a gap or a loss may still come after it, and
+     * after newer ones.
      *
      * @param changes the changes, never empty
      */
