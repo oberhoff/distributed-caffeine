@@ -34,6 +34,11 @@ can share a table.
 The table name consists of letters, digits and underscores and does not start with a digit; the discriminator is not
 blank and has up to 200 characters. A name outside these is rejected when the adapter is built.
 
+The discriminator is compared exactly: `users` and `Users` are two caches. The table name is taken as given, and the
+server decides whether its case counts. On a server with `lower_case_table_names` set to 1 or 2 (the default on macOS
+and Windows), table names that differ only in case name one table, so two such caches with the same discriminator share
+their values.
+
 ## Values
 
 A write has to fit into one packet, whose size the server bounds with `max_allowed_packet` (by default 16 MB on MariaDB
@@ -99,6 +104,13 @@ it, each single write statement refuses itself on the server once it has run for
 That check reads `SYSDATE()`, so it needs a server whose binary log is row-based or mixed (the defaults) and that does
 not run with `--sysdate-is-now`; otherwise the cache warns at start, and such a write may go unseen by the other caches
 until their copies expire.
+
+A write of a new key waits for a lock another session holds on that key before the statement's check runs. The cache
+keeps that wait to the operation timeout's whole seconds, at least one. On MariaDB the cache sets that bound per
+statement where the session's `innodb_lock_wait_timeout` is longer. On MySQL the session's `innodb_lock_wait_timeout`
+bounds the wait (50 seconds by default), and the cache warns at start where it is longer than the bound. Set it in the
+pool's initial SQL, for example HikariCP's `connectionInitSql = SET SESSION innodb_lock_wait_timeout = 10` for the
+default operation timeout.
 
 ## Failovers
 

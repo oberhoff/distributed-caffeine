@@ -338,9 +338,10 @@ public class Key implements Hashable {
 ```
 
 Note: A key's hash must follow its `equals()`. Keys that are equal must have the same hash, on every instance. So put
-exactly the values `equals()` compares into the hasher, no more and no fewer. A hash provider is asked before
-`Hashable` and the built-in hash, so it can also hash such keys itself. A key it returns `null` for is hashed as
-without it.
+exactly the values `equals()` compares into the hasher, no more and no fewer. A hash provider is asked before `Hashable`
+and the built-in hash, so it can also hash such keys itself. A key it returns `null` for is hashed as without it. The
+methods of `asMap()` that take any object, such as `get`, `containsKey` and `remove`, answer a key without a hash as
+absent, as Caffeine does.
 
 #### Serialization
 
