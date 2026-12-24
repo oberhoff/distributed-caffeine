@@ -110,6 +110,26 @@ class MongoWatcherThreadsTest {
         }
     }
 
+    // a stream opened afresh starts at the majority snapshot's time, read before: where that read failed (a step-down,
+    // a moment of outage) and the open did not, it was opened without it, at the latest applied time, and a write
+    // applied before but majority-committed after was in neither the stream nor the reads after a gap (the fresh
+    // audit, 2026-12-23). The open fails instead, as one refused, and succeeds once the time is read
+    @Test
+    void a_stream_is_never_opened_afresh_without_the_majority_time() {
+        Fake fake = new Fake();
+        fake.majorityUnread = true;
+
+        StoreException failure = catchThrowableOfType(StoreException.class,
+                () -> fake.subscribe("c1", new Recorder()).close());
+
+        assertThat(failure).as("the subscription failed").isNotNull();
+        assertThat(fake.openedUnstarted).as("a stream opened without a time to start at").isFalse();
+        fake.majorityUnread = false;
+        try (ChangeSubscription ignored = fake.subscribe("c1", new Recorder())) {
+            assertThat(fake.openedUnstarted).isFalse();
+        }
+    }
+
     // closing a cache waited for its watcher's lock under the lock of every watcher, and a watcher's lock is held
     // across a reopen: while one database's stream reopened on a server not answering, subscribing a cache on any
     // other database waited for it, up to the operation's timeout
@@ -225,6 +245,9 @@ class MongoWatcherThreadsTest {
         volatile @Nullable CountDownLatch hang;
         volatile boolean refuseOpens;
         volatile boolean breakNextRead;
+        volatile boolean majorityUnread;
+        // whether a stream was opened without a resume token and without a time to start at
+        volatile boolean openedUnstarted;
 
         ChangeSubscription subscribe(String collection, ChangeListener listener) {
             return MongoWatcher.subscribe(client, new MongoLocation(database, collection, "d", Format.BINARY,
@@ -237,14 +260,17 @@ class MongoWatcherThreadsTest {
         }
 
         @Override
-        public BsonTimestamp majorityTime(String collection) {
-            return new BsonTimestamp(oplog.size() + 1, 0);
+        public @Nullable BsonTimestamp majorityTime(String collection) {
+            return majorityUnread ? null : new BsonTimestamp(oplog.size() + 1, 0);
         }
 
         @Override
         public Cursor open(List<BsonDocument> stages, @Nullable BsonDocument resumeAfter,
                            @Nullable BsonTimestamp startAt) {
             opens.incrementAndGet();
+            if (resumeAfter == null && startAt == null) {
+                openedUnstarted = true;
+            }
             if (refuseOpens) {
                 throw new MongoException("simulated: the open refused");
             }

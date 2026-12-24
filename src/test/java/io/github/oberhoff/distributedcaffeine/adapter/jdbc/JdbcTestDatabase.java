@@ -38,6 +38,7 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static java.util.Objects.requireNonNull;
@@ -174,12 +175,25 @@ final class JdbcTestDatabase implements AutoCloseable {
     }
 
     private static HikariDataSource pool(String driver, String host, int port) {
+        return pool(driver, host, port, Map.of());
+    }
+
+    private static HikariDataSource pool(String driver, String host, int port, Map<String, String> properties) {
+        return pool(driver, host, port, properties, null);
+    }
+
+    private static HikariDataSource pool(String driver, String host, int port, Map<String, String> properties,
+                                         @Nullable String sessionSql) {
         JdbcTestDatabase database = get();
         HikariConfig config = TestPools.mysqlConfig();
+        properties.forEach(config::addDataSourceProperty);
         config.setJdbcUrl(url(driver, host, port));
         config.setUsername(database.container.getUsername());
         config.setPassword(database.container.getPassword());
         config.setMaximumPoolSize(1);
+        if (sessionSql != null) {
+            config.setConnectionInitSql(sessionSql);
+        }
         // connecting on first use, so that a server the driver cannot connect to fails the store's creation, not
         // the pool's
         config.setInitializationFailTimeout(-1);
@@ -241,10 +255,20 @@ final class JdbcTestDatabase implements AutoCloseable {
         return pool(MYSQL_CONNECTOR_J, host(), port());
     }
 
+    // a pool of one connection through MySQL Connector/J encoding text in Latin-1
+    static HikariDataSource throughConnectorJLatin1() {
+        return pool(MYSQL_CONNECTOR_J, host(), port(), Map.of("characterEncoding", "ISO-8859-1"));
+    }
+
     // a pool of one connection reaching the database through the given local port (a proxy in front of it), so that a
     // connection silenced there is the one handed out next
     static HikariDataSource through(int port) {
         return pool(get().driver, "127.0.0.1", port);
+    }
+
+    // the same, each connection starting with the given SQL (HikariCP's connectionInitSql)
+    static HikariDataSource through(int port, String sessionSql) {
+        return pool(get().driver, "127.0.0.1", port, Map.of(), sessionSql);
     }
 
     static String freshTable() {

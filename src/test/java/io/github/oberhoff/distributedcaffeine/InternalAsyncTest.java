@@ -65,6 +65,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -259,6 +260,185 @@ class InternalAsyncTest {
         assertThat(stored(cache, "k")).isEqualTo(expected);
         assertThat(get(cache.getIfPresent("k"))).isEqualTo(expected);
         assertThat(get(other.getIfPresent("k"))).isEqualTo(expected);
+    }
+
+    // as above, the future completing while the removal is halfway: its write applied, its copy not yet dropped (the
+    // fresh audit, 2026-12-23). The put's write, made then, came after the removal's and stood, here and everywhere
+    @ParameterizedTest
+    @ValueSource(strings = {"invalidate", "invalidateAll", "put"})
+    @Timeout(30)
+    @Covers(operations = {Operation.ASYNC, Operation.INVALIDATE, Operation.INVALIDATE_ALL, Operation.WRITE})
+    void a_pending_put_completing_while_a_removal_here_is_halfway_writes_nothing(String overtaking) throws Exception {
+        CountDownLatch applied = new CountDownLatch(1);
+        CountDownLatch go = new CountDownLatch(1);
+        AtomicBoolean holding = new AtomicBoolean(true);
+        DistributedAsyncCache<String, String> cache = track(builder(store -> new DelegatingStore(store) {
+            @Override
+            public WriteResult write(Collection<Write> writes) {
+                WriteResult result = super.write(writes);
+                // the removal's write only, held once applied
+                if (Thread.currentThread().getName().equals("removal") && holding.compareAndSet(true, false)) {
+                    applied.countDown();
+                    awaitQuietly(go);
+                }
+                return result;
+            }
+        }).buildAsync());
+        DistributedAsyncCache<String, String> other = cache();
+        CompletableFuture<String> pending = new CompletableFuture<>();
+        cache.put("k", pending);
+        CompletableFuture<@Nullable String> reader = cache.getIfPresent("k");
+        CompletableFuture<Void> removal = CompletableFuture.runAsync(() -> {
+            switch (overtaking) {
+                case "invalidate" -> cache.synchronous().invalidate("k");
+                case "invalidateAll" -> cache.synchronous().invalidateAll();
+                case "put" -> cache.synchronous().put("k", "later");
+                default -> throw new IllegalArgumentException(overtaking);
+            }
+        }, runnable -> new Thread(runnable, "removal").start());
+        assertThat(applied.await(10, TimeUnit.SECONDS)).isTrue();
+
+        pending.complete("pending");
+        // completed once its write ran or was skipped; a write waiting for the paused removal to end does not complete
+        // it, so the wait is bounded (the paused removal still holds its reservation, and invalidateAll its lock)
+        try {
+            reader.get(1, TimeUnit.SECONDS);
+        } catch (TimeoutException waitingForTheRemoval) {
+            // the put's write waits for the removal: nothing to see before it ends
+        }
+        go.countDown();
+        removal.get(10, TimeUnit.SECONDS);
+        await(() -> core(cache).reservedKeys() == 0);
+
+        String expected = overtaking.equals("put") ? "later" : null;
+        assertThat(stored(cache, "k")).isEqualTo(expected);
+        assertThat(get(cache.getIfPresent("k"))).isEqualTo(expected);
+        assertThat(get(other.getIfPresent("k"))).isEqualTo(expected);
+    }
+
+    // the synchronous reads of a key whose put is pending answer as Caffeine's: from the put's future, its value once
+    // completed and nothing before, never the value the put replaced, which the store holds until the put's write ran
+    // (the fresh audit, 2026-12-23: getIfPresent, getAllPresent, asMap().get and containsKey read it through the store)
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @Covers(operations = {Operation.ASYNC, Operation.READ})
+    @SuppressWarnings("java:S5838") // each read method is the point, not the shorter assertion
+    void the_synchronous_reads_of_a_pending_put_answer_from_its_future_never_the_value_it_replaced(boolean completed) {
+        List<Runnable> held = new CopyOnWriteArrayList<>();
+        AtomicBoolean holding = new AtomicBoolean();
+        Executor storeExecutor = task -> {
+            if (holding.get()) {
+                held.add(task);
+            } else {
+                userExecutor.execute(task);
+            }
+        };
+        DistributedAsyncCache<String, String> cache = track(builder(Function.identity())
+                .withStore(store -> store.withExecutor(storeExecutor)).buildAsync());
+        cache.synchronous().put("k", "before");
+        cache.synchronous().put("absent before", "x");
+        cache.synchronous().invalidate("absent before");
+        holding.set(true);
+        CompletableFuture<String> value = completed ? CompletableFuture.completedFuture("after")
+                : new CompletableFuture<>();
+        cache.put("k", value);
+        cache.put("absent before", value);
+
+        String expected = completed ? "after" : null;
+        assertThat(stored(cache, "k")).as("the put's write held back").isEqualTo("before");
+        assertThat(cache.synchronous().getIfPresent("k")).isEqualTo(expected);
+        assertThat(cache.synchronous().asMap().get("k")).isEqualTo(expected);
+        assertThat(cache.synchronous().asMap().containsKey("k")).isEqualTo(completed);
+        assertThat(cache.synchronous().asMap().containsKey("absent before")).isEqualTo(completed);
+        assertThat(cache.synchronous().getAllPresent(List.of("k", "absent before")))
+                .isEqualTo(completed ? Map.of("k", "after", "absent before", "after") : Map.of());
+
+        value.complete("after");
+        holding.set(false);
+        held.forEach(userExecutor::execute);
+        await(() -> core(cache).reservedKeys() == 0 && "after".equals(stored(cache, "k")));
+        assertThat(cache.synchronous().getIfPresent("k")).isEqualTo("after");
+    }
+
+    // the asynchronous map's parity with Caffeine's (the fresh audit, 2026-12-23): its entry set looks quietly, put
+    // reports no replacement where Caffeine reports none, and a future completing with null or failing is taken by
+    // putIfAbsent and replace as Caffeine takes it, not thrown
+    @Test
+    @Covers(operations = {Operation.ASYNC, Operation.READ})
+    @SuppressWarnings("java:S5838") // the entry set's own contains is the point, not the shorter assertion
+    void the_asynchronous_maps_entry_set_looks_quietly() {
+        AtomicInteger reads = new AtomicInteger();
+        DistributedAsyncCache<String, String> cache = track(builder(Function.identity())
+                .withCaffeine(caffeine -> caffeine.expireAfter(new Expiry<>() {
+                    @Override
+                    public long expireAfterCreate(String key, String value, long currentTime) {
+                        return Long.MAX_VALUE;
+                    }
+
+                    @Override
+                    public long expireAfterUpdate(String key, String value, long currentTime, long currentDuration) {
+                        return currentDuration;
+                    }
+
+                    @Override
+                    public long expireAfterRead(String key, String value, long currentTime, long currentDuration) {
+                        reads.incrementAndGet();
+                        return currentDuration;
+                    }
+                })).buildAsync());
+        cache.synchronous().put("k", "v");
+        int before = reads.get();
+
+        assertThat(cache.asMap().entrySet().contains(Map.entry("k", CompletableFuture.completedFuture("v"))))
+                .isTrue();
+
+        assertThat(reads.get() - before).as("reads of the entry").isZero();
+    }
+
+    @Test
+    @Covers(operations = {Operation.ASYNC, Operation.WRITE})
+    void the_asynchronous_maps_put_of_a_key_held_elsewhere_reports_no_replacement() throws Exception {
+        List<RemovalCause> causes = new CopyOnWriteArrayList<>();
+        DistributedAsyncCache<String, String> other = cache();
+        DistributedAsyncCache<String, String> cache = track(builder(Function.identity())
+                .withCaffeine(caffeine -> caffeine.removalListener((key, value, cause) -> causes.add(cause)))
+                .buildAsync());
+        other.synchronous().put("k", "before");
+
+        CompletableFuture<String> previous = cache.asMap().put("k", CompletableFuture.completedFuture("after"));
+
+        assertThat(get(requireNonNull(previous))).as("the previous value, from the store").isEqualTo("before");
+        await(() -> core(cache).reservedKeys() == 0 && "after".equals(stored(cache, "k")));
+        // the listener runs on the user's executor: a moment for an event to arrive
+        pause(200);
+        assertThat(causes).as("as plain Caffeine: no entry was held here to replace").isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Covers(operations = {Operation.ASYNC, Operation.WRITE})
+    void the_asynchronous_maps_conditional_puts_take_a_future_of_nothing_as_caffeine(boolean failed) throws Exception {
+        DistributedAsyncCache<String, String> cache = cache();
+        CompletableFuture<String> nothing = failed ? CompletableFuture.failedFuture(new IllegalStateException("x"))
+                : CompletableFuture.completedFuture(null);
+
+        assertThat(cache.asMap().putIfAbsent("absent", nothing)).isNull();
+        assertThat(cache.synchronous().getIfPresent("absent")).isNull();
+        cache.synchronous().put("k", "v");
+        assertThat(get(requireNonNull(cache.asMap().putIfAbsent("k", nothing)))).isEqualTo("v");
+        assertThat(get(requireNonNull(cache.asMap().replace("k", nothing)))).as("the value replaced").isEqualTo("v");
+        assertThat(cache.synchronous().getIfPresent("k")).as("removed, as Caffeine removes it").isNull();
+    }
+
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            if (!latch.await(10, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("not released");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
     }
 
     // as above for a future completed when put, removed before its write ran: no load counted, as Caffeine counts

@@ -167,6 +167,64 @@ class RedisFeedExplorationTest {
                 again.serial()))).as("the write at the lost entry's ID delivered, or a marker after it").isTrue();
     }
 
+    // a failover losing the stream's tail right after a subscription read its position: its first check sees another
+    // server than the one it started on, and the write at the lost entry's ID reaches it. Read after the position,
+    // the server was the new one already, nothing told, and the write was passed over (the fresh audit, 2026-12-23)
+    @Test
+    void a_failover_while_a_subscription_starts_is_seen_by_its_first_check() {
+        Run run = new Run(0);
+        run.fake.refusingCrossSlot = false;
+        run.steady = true;
+        run.write("a", "h1");
+        Stored lost = run.write("a", "h2");
+        Subscriber subscriber = new Subscriber(run, 0, "a");
+        long at = run.tick + 1;
+        run.fake.afterPosition = () -> run.fake.failover(1, 0, true)
+                .forEach(stored -> run.lostAt.put(stored.serial(), at));
+        subscriber.subscribedAt = ++run.tick;
+        subscriber.subscription = run.stores.get("a").subscribe(subscriber);
+        subscriber.open = true;
+        run.subscribers.add(subscriber);
+        run.drain();
+        subscriber.checkSubscription();
+        run.drain();
+        Stored again = run.write("a", "h1");
+        assertThat(again.id()).as("the lost entry's ID again").isEqualTo(lost.id());
+        run.write("a", "h2");
+        run.drain();
+
+        assertThat(subscriber.delivered.contains(again.serial()) || subscriber.markedAfter(run.writtenAt.get(
+                again.serial()))).as("the write at the lost entry's ID delivered, or a marker after it").isTrue();
+    }
+
+    // an Error thrown where a read starts (the heap full for a moment) leaves no read in flight: the reader starts
+    // the next one on the subscription's resume. Before, it counted the read as in flight for good, no answer coming
+    // to release it, and every subscription of the reader stayed silent (the fresh audit, 2026-12-23)
+    @Test
+    void an_error_starting_a_read_leaves_the_reader_to_read_again_on_a_resume() {
+        Run run = new Run(0);
+        run.fake.refusingCrossSlot = false;
+        run.steady = true;
+        Subscriber subscriber = new Subscriber(run, 0, "a");
+        subscriber.subscribedAt = ++run.tick;
+        subscriber.subscription = run.stores.get("a").subscribe(subscriber);
+        subscriber.open = true;
+        run.subscribers.add(subscriber);
+        run.drain();
+        run.fake.erring = new OutOfMemoryError("for a moment");
+        run.write("a", "h1");
+        // the answer's handler throws it, into the future its completion stage returns, which nobody looks at
+        run.drain();
+        assertThat(run.fake.erring).as("thrown").isNull();
+        assertThat(run.fake.pending).as("no read in flight").isEmpty();
+
+        subscriber.resumeSubscription();
+        Stored after = run.write("a", "h2");
+        run.drain();
+
+        assertThat(subscriber.delivered).as("read again").contains(after.serial());
+    }
+
     // an entry of a stream: its stream, ID, number, key and version (the entry's serial, unique across the run)
     private record Stored(String stream, String id, long number, String hash, long serial) {
     }
@@ -577,6 +635,10 @@ class RedisFeedExplorationTest {
         // whether a connection went silent in this run
         boolean silenced;
         boolean refusingCrossSlot;
+        // thrown once by the next read started
+        @Nullable Error erring;
+        // run once right after the next position read: a failover between a subscription's reads
+        @Nullable Runnable afterPosition;
         int openSessions;
         int openConnections;
         int connectionsOpened;
@@ -685,7 +747,14 @@ class RedisFeedExplorationTest {
                 if (script.equals(RedisScripts.POSITION)) {
                     List<Stored> stream = streams.get(keys.get(0));
                     String id = stream.isEmpty() ? "0-0" : stream.get(stream.size() - 1).id();
-                    return List.of(id.getBytes(StandardCharsets.UTF_8), counters.getOrDefault(keys.get(1), 0L));
+                    List<Object> position = List.of(id.getBytes(StandardCharsets.UTF_8),
+                            counters.getOrDefault(keys.get(1), 0L));
+                    Runnable after = afterPosition;
+                    if (after != null) {
+                        afterPosition = null;
+                        after.run();
+                    }
+                    return position;
                 }
                 if (script.equals(RedisScripts.SERVER)) {
                     return ("server-" + server).getBytes(StandardCharsets.UTF_8);
@@ -740,6 +809,11 @@ class RedisFeedExplorationTest {
             @Override
             public CompletableFuture<Map<String, List<Entry>>> readAsync(Map<String, String> afterIds,
                                                                           Duration block, int count) {
+                Error error = erring;
+                if (error != null) {
+                    erring = null;
+                    throw error;
+                }
                 if (closed) {
                     return CompletableFuture.failedFuture(new RedisCommandException(
                             RedisCommandException.Kind.UNAVAILABLE, "the connection closed",

@@ -32,6 +32,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -73,7 +75,11 @@ class InternalStatsTest {
     }
 
     private DistributedCaffeine<String, String> builder() {
-        Adapter<String, String> adapter = settings -> database.openStore("cache");
+        return builder(database);
+    }
+
+    private static DistributedCaffeine<String, String> builder(InMemoryDatabase on) {
+        Adapter<String, String> adapter = settings -> on.openStore("cache");
         return DistributedCaffeine.newBuilder(adapter)
                 .withCaffeine(CaffeineConfigurer::recordStats)
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
@@ -409,6 +415,38 @@ class InternalStatsTest {
         clockMicros.addAndGet(LONG.plusHours(1).toNanos() / 1_000);
         await(() -> stats(cache).maintenanceExpiredCount() == 2);
         assertThat(stats(cache).maintenancePrunedCount()).as("tombstones pruned are not counted").isEqualTo(3);
+    }
+
+    // a getIfPresent whose copy is checked and dropped (the store holds none any more) is one lookup, a miss, as the
+    // model forces: counted a hit before the check, it counted a hit and the read's miss (the fresh audit, 2026-12-23)
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Covers(operations = {Operation.READ, Operation.REVALIDATION}, seams = Seam.FEED, faults = Fault.LOSS)
+    void a_lookup_whose_copy_is_dropped_on_its_check_counts_once_as_a_miss(boolean async) throws Exception {
+        // a store with a feed of its own, to interrupt
+        InMemoryDatabase feed = new InMemoryDatabase(StoreProfile.POSTGRESQL);
+        DistributedCache<String, String> writer = track(builder(feed).build());
+        DistributedAsyncCache<String, String> asyncHolder = async ? track(builder(feed).buildAsync()) : null;
+        DistributedCache<String, String> holder = asyncHolder != null ? asyncHolder.synchronous()
+                : track(builder(feed).build());
+        writer.put("k", "v");
+        assertThat(holder.getIfPresent("k")).isEqualTo("v");
+        feed.interruptSubscriptions();
+        try {
+            await(() -> holder.distributedPolicy().synchronizationState() == SynchronizationState.DEGRADED);
+            writer.invalidate("k");
+            CacheStats before = holder.stats();
+
+            String answer = asyncHolder != null ? asyncHolder.getIfPresent("k").get(10, TimeUnit.SECONDS)
+                    : holder.getIfPresent("k");
+
+            assertThat(answer).isNull();
+            CacheStats after = holder.stats();
+            assertThat(after.requestCount() - before.requestCount()).as("lookups counted").isOne();
+            assertThat(after.missCount() - before.missCount()).as("misses counted").isOne();
+        } finally {
+            feed.resumeSubscriptions(false);
+        }
     }
 
     @Test

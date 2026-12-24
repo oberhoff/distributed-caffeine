@@ -26,6 +26,7 @@ import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
+import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
 import org.jspecify.annotations.Nullable;
@@ -44,6 +45,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
@@ -760,6 +762,37 @@ public class InternalDistributionTest {
         } finally {
             faults.resumeSubscriptions(false);
         }
+    }
+
+    // an absence only the source found, while the store did not answer and the feed went on delivering (the store's
+    // pool exhausted, the listening session apart), is checked against the store once it answers: trusted as one the
+    // store confirmed, it hid a value written before, until it expired (the fresh audit, 2026-12-23)
+    @Test
+    @Covers(operations = {Operation.LOAD, Operation.BULK_LOAD}, seams = Seam.STORE_CALL, faults = Fault.FAILS)
+    void an_absence_found_while_the_store_failed_is_checked_against_the_store_once_it_answers() {
+        DistributedCache<String, String> second = plain();
+        second.put("viaGet", "written");
+        second.put("viaGetAll", "written");
+        AtomicBoolean failing = new AtomicBoolean();
+        DistributedLoadingCache<String, String> first = track(builder(store -> new DelegatingStore(store) {
+            @Override
+            public Map<String, Row> read(Collection<String> hashes, Duration maxAge) {
+                if (failing.get()) {
+                    throw new StoreException("the store's pool is exhausted", null, false, true);
+                }
+                return super.read(hashes, maxAge);
+            }
+        }).withNegativeCaching(Duration.ofMinutes(1)).build(key -> null));
+        failing.set(true);
+        assertThat(first.get("viaGet")).as("the source alone, while the store fails").isNull();
+        assertThat(first.getAll(List.of("viaGetAll"))).isEmpty();
+        assertThat(first.distributedPolicy().synchronizationState()).as("the feed delivers")
+                .isNotEqualTo(SynchronizationState.DEGRADED);
+
+        failing.set(false);
+
+        await(() -> "written".equals(first.get("viaGet")));
+        await(() -> first.getAll(List.of("viaGetAll")).containsKey("viaGetAll"));
     }
 
     @Test

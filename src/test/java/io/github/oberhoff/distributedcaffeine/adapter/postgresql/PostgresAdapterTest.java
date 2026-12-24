@@ -62,6 +62,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
@@ -341,6 +342,33 @@ abstract class PostgresAdapterTest {
         assertThat(requireNonNull(orders.distributedPolicy().store().get("k")).value()).isEqualTo("order");
         assertThat(users.distributedPolicy().store().get("k")).isNull();
         assertThat(orders.getIfPresent("k")).isEqualTo("order");
+    }
+
+    // names holding dots keep their caches apart on the change feed too: joined by dots alone, (t.a, b) and (t, a.b)
+    // met on one channel, and each cache took the other's changes, its invalidateAll included (the fresh audit,
+    // 2026-12-23). Names without a dot keep the channel they always had, so instances of an earlier version still hear
+    // them
+    @Test
+    void names_holding_dots_keep_caches_apart_on_the_change_feed() {
+        assertThat(PostgresTable.channelName("adapter", table, "d")).isEqualTo("dc_adapter." + table + ".d");
+        assertThat(PostgresTable.channelName("adapter", table + ".a", "b"))
+                .isNotEqualTo(PostgresTable.channelName("adapter", table, "a.b"));
+        assertThat(PostgresTable.channelName("a.b", "c", "d")).isNotEqualTo(PostgresTable.channelName("a", "b.c", "d"));
+        AtomicInteger removals = new AtomicInteger();
+        DistributedCache<String, String> first = track(strings(PostgresAdapter.newBuilder(database.dataSource,
+                "adapter", table + ".a").withDiscriminator("b").withListenerDataSource(database.listener).build())
+                .withCaffeine(caffeine -> caffeine.removalListener((key, value, cause) -> removals.incrementAndGet()))
+                .build());
+        DistributedCache<String, String> second = track(strings(adapter().withDiscriminator("a.b").build()).build());
+        first.put("k", "first");
+        assertThat(first.asMap()).containsKey("k");
+
+        second.put("k", "second");
+        second.invalidateAll();
+        pause(1_000);
+
+        assertThat(removals).as("the other cache's changes reach no copy here").hasValue(0);
+        assertThat(first.getIfPresent("k")).isEqualTo("first");
     }
 
     record Order(String id, int amount) {

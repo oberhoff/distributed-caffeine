@@ -1273,15 +1273,26 @@ class InternalPathParityTest {
 
     @ParameterizedTest
     @MethodSource("asyncMapMethodsGivenFutures")
-    void an_asynchronous_map_method_given_a_failing_future_changes_nothing(String name) {
-        holdOldHereAndElsewhere(true);
-
+    void an_asynchronous_map_method_given_a_failing_future_removes_the_key_as_caffeine(String name) {
+        DistributedCache<String, String> other = holdOldHereAndElsewhere(true);
+        ConcurrentMap<String, CompletableFuture<String>> map = async().asMap();
         CompletableFuture<String> failing = CompletableFuture.failedFuture(new SourceFailure());
-        assertThatThrownBy(() -> applyAsyncMapMethod(name, failing))
-                .satisfies(failure -> assertThat(causes(failure)).anyMatch(SourceFailure.class::isInstance));
 
-        assertThat(stored(true)).isEqualTo("old");
-        assertThat(held(true)).isEqualTo("old");
+        // returned as Caffeine returns it (probed on 3.3.1): the failed future by compute, computeIfPresent and merge,
+        // the value replaced by replace, a match by replace(old); the key gone, here, in the store and elsewhere
+        switch (name) {
+            case "compute" -> assertThat(map.compute(KEY, (k, v) -> failing)).isSameAs(failing);
+            case "computeIfPresent" -> assertThat(map.computeIfPresent(KEY, (k, v) -> failing)).isSameAs(failing);
+            case "merge" -> assertThat(map.merge(KEY, failing, (a, b) -> b)).isSameAs(failing);
+            case "replace" -> assertThat(map.replace(KEY, failing)).isCompletedWithValue("old");
+            case "replace(old)" -> assertThat(map.replace(KEY, CompletableFuture.completedFuture("old"), failing))
+                    .isTrue();
+            default -> throw new IllegalArgumentException(name);
+        }
+
+        assertThat(stored(true)).isNull();
+        await(() -> held(true) == null);
+        assertTheOtherCopy(other, null);
     }
 
     @Test

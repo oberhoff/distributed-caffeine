@@ -592,6 +592,33 @@ public abstract class StoreContractTest extends AbstractContractTest {
         assertThat(applied(writer, ifVersion(entry("soon", "n"), soon))).as("replaced at its version").isTrue();
     }
 
+    // the largest own maximum age a write takes (Write.MAX_EXPIRY, a value that never expires on its own) and a touch
+    // to it read back at most it and live, never past it: stores computing in doubles round its microseconds, above
+    // 2^53, and a touch keeps a later expiry time than its write's. Before, Redis and PostgreSQL before 14 read it
+    // back overflowed, as long expired, in about every second write (the fresh audit, 2026-12-23). Twenty rows, written
+    // one after another, so that the store clock's parity, which decides the rounding, varies
+    @Test
+    void contract7_the_largest_own_maximum_age_reads_back_live_and_at_most_itself() {
+        Store writer = open();
+        List<String> hashes = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            hashes.add("forever" + i);
+            written(writer, entry("forever" + i, "v").expiring(Write.MAX_EXPIRY));
+        }
+        long touched = written(writer, entry("touched", "v").expiring(Duration.ofHours(1)));
+        pause(5);
+        assertThat(writer.touch(List.of(new Touch("touched", touched, Write.MAX_EXPIRY)))).isEqualTo(1);
+        hashes.add("touched");
+
+        Map<String, Row> rows = writer.read(hashes, LONG);
+        assertThat(rows.values()).hasSize(hashes.size()).allSatisfy(row -> {
+            assertThat(row.state()).as(row.hash()).isEqualTo(State.VALUE);
+            assertThat(row.expiresAfter()).as(row.hash() + ": its own expiry").isNotNull()
+                    .isLessThanOrEqualTo(Write.MAX_EXPIRY).isGreaterThan(Write.MAX_EXPIRY.minusDays(1));
+        });
+        assertThat(writer.readVersions(hashes, LONG).versions().keySet()).containsExactlyInAnyOrderElementsOf(hashes);
+    }
+
     @Test
     void contract7_every_write_sets_the_rows_own_maximum_age_anew_or_clears_it() {
         Store writer = open();

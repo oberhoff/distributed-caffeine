@@ -101,6 +101,46 @@ class InternalMapTest {
         return closeable;
     }
 
+    // a key the cache cannot hash (no built-in hash, no Hashable, no provider), given to a map method taking any
+    // object: absent, as Caffeine answers, nothing read or written. It threw the first use's error (the fresh audit,
+    // 2026-12-23, decided with the user), so that even a plain map's equals with the view failed
+    @Test
+    @Covers(operations = {Operation.READ, Operation.INVALIDATE})
+    // each view's own method is the point, not the shorter assertion or the map's method
+    @SuppressWarnings({"unlikely-arg-type", "SuspiciousMethodCalls", "CollectionIncompatibleType", "java:S5838",
+            "RedundantCollectionOperation"})
+    void a_key_the_cache_cannot_hash_is_absent_from_the_views_as_in_caffeine() {
+        DistributedCache<String, String> cache = cache();
+        cache.put("k", "v");
+        Object foreign = new Object();
+        ConcurrentMap<String, String> map = cache.asMap();
+        long writes = cache.distributedStats().storeWriteCount();
+
+        assertThat(map.get(foreign)).isNull();
+        assertThat(map.getOrDefault(foreign, "d")).isEqualTo("d");
+        assertThat(map.containsKey(foreign)).isFalse();
+        assertThat(map.remove(foreign)).isNull();
+        assertThat(map.remove(foreign, "v")).isFalse();
+        assertThat(map.keySet().contains(foreign)).isFalse();
+        assertThat(map.keySet().remove(foreign)).isFalse();
+        assertThat(map.entrySet().contains(Map.entry(foreign, "v"))).isFalse();
+        assertThat(map.entrySet().remove(Map.entry(foreign, "v"))).isFalse();
+        assertThat(Map.of(foreign, "v").equals(map)).isFalse();
+
+        ConcurrentMap<String, CompletableFuture<String>> async = track(builder(Function.identity()).buildAsync())
+                .asMap();
+        assertThat(async.get(foreign)).isNull();
+        assertThat(async.containsKey(foreign)).isFalse();
+        assertThat(async.remove(foreign)).isNull();
+        assertThat(async.remove(foreign, CompletableFuture.completedFuture("v"))).isFalse();
+        assertThat(async.keySet().contains(foreign)).isFalse();
+        assertThat(async.keySet().remove(foreign)).isFalse();
+        assertThat(async.entrySet().contains(Map.entry(foreign, CompletableFuture.completedFuture("v")))).isFalse();
+
+        assertThat(cache.distributedStats().storeWriteCount()).as("nothing written").isEqualTo(writes);
+        assertThat(cache.getIfPresent("k")).isEqualTo("v");
+    }
+
     // the value this instance holds for "k"
     private static @Nullable String held(DistributedCache<String, String> cache) {
         InternalCore<String, String> core = ((InternalDistributedCache<String, String>) cache).core;

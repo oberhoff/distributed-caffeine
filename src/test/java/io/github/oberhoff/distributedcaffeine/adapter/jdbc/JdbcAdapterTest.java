@@ -36,6 +36,8 @@ import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.Map;
 import javax.sql.DataSource;
@@ -45,6 +47,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -55,6 +58,7 @@ import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * The plain JDBC adapter itself, on MariaDB: its schema, its discriminators, and caches distributing through the core's
@@ -77,8 +81,12 @@ abstract class JdbcAdapterTest {
     }
 
     private DistributedCache<String, String> cache(String discriminator) {
+        return cache(JdbcTestDatabase.dataSource(), table, discriminator);
+    }
+
+    private DistributedCache<String, String> cache(DataSource dataSource, String tableName, String discriminator) {
         DistributedCache<String, String> cache = DistributedCaffeine.<String, String>newBuilder(
-                        JdbcTestDatabase.adapter(JdbcTestDatabase.dataSource(), table, discriminator))
+                        JdbcTestDatabase.adapter(dataSource, tableName, discriminator))
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
                 .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1)).withMaximumSize(1_000)
@@ -389,6 +397,70 @@ abstract class JdbcAdapterTest {
 
         assertThat(orders.distributedPolicy().store().get("k")).isNotNull();
         assertThat(users.distributedPolicy().store().get("k")).isNull();
+    }
+
+    // discriminators that differ only where MariaDB's and MySQL's default collations see no difference (case, accents,
+    // trailing spaces) are two caches all the same: compared as their default collation compares, they shared their
+    // rows (found 2026-12-21 by the hunt of area 3, shown 2026-12-23)
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"users|Users", "resume|résumé", "users|'users '"})
+    void discriminators_differing_only_in_case_accents_or_trailing_spaces_keep_caches_apart(String one,
+                                                                                            String other) {
+        DistributedCache<String, String> first = cache(one);
+        DistributedCache<String, String> second = cache(other);
+
+        first.put("k", "first");
+        second.put("k", "second");
+
+        assertThat(requireNonNull(first.distributedPolicy().store().get("k")).value()).isEqualTo("first");
+        assertThat(requireNonNull(second.distributedPolicy().store().get("k")).value()).isEqualTo("second");
+        second.invalidateAll();
+        assertThat(first.distributedPolicy().store().get("k")).as("not cleared by the other").isNotNull();
+    }
+
+    // the discriminator as bytes, whatever the connection's character set: passed as text, a connection encoding in one
+    // that lacks a character turned it into '?', so two discriminators differing in such characters shared their rows
+    // (the fresh audit, 2026-12-23). MySQL only: MySQL Connector/J encodes text as the connection says, MariaDB
+    // Connector/J always in UTF-8
+    @Test
+    void discriminators_stay_apart_whatever_the_connections_character_set() {
+        assumeTrue(JdbcTestDatabase.mysql(), "MySQL only");
+        HikariDataSource latin1 = JdbcTestDatabase.throughConnectorJLatin1();
+        closeables.add(latin1);
+        DistributedCache<String, String> first = cache(latin1, table, "cache ő");
+        DistributedCache<String, String> second = cache(latin1, table, "cache ű");
+
+        first.put("k", "first");
+        second.put("k", "second");
+
+        assertThat(requireNonNull(first.distributedPolicy().store().get("k")).value()).isEqualTo("first");
+        assertThat(requireNonNull(second.distributedPolicy().store().get("k")).value()).isEqualTo("second");
+    }
+
+    // a table name is compared as the server compares it, in both lookups of the schema check: on a server where the
+    // case of table names counts (lower_case_table_names 0, as in the images here), a table differing only in case is
+    // another table. Before, the check for the table ignored the case, took Cache for cache, and refused cache as
+    // lacking the marker (the fresh audit, 2026-12-23)
+    @Test
+    void a_table_differing_only_in_case_is_another_table_where_the_server_counts_case() throws Exception {
+        int folding;
+        try (Connection root = JdbcTestDatabase.root();
+             Statement statement = root.createStatement();
+             ResultSet resultSet = statement.executeQuery("SELECT @@lower_case_table_names")) {
+            resultSet.next();
+            folding = resultSet.getInt(1);
+        }
+        assumeTrue(folding == 0, "a server where the case of table names counts");
+        String upper = "Case_" + table;
+        String lower = "case_" + table;
+        DistributedCache<String, String> first = cache(JdbcTestDatabase.dataSource(), upper, "d");
+        DistributedCache<String, String> second = cache(JdbcTestDatabase.dataSource(), lower, "d");
+
+        first.put("k", "first");
+        second.put("k", "second");
+
+        assertThat(requireNonNull(first.distributedPolicy().store().get("k")).value()).isEqualTo("first");
+        assertThat(requireNonNull(second.distributedPolicy().store().get("k")).value()).isEqualTo("second");
     }
 
     // a data source that does not reset its connections: one connection, handed out again, closed by nobody

@@ -828,6 +828,45 @@ public class InternalCoreTest {
         return backend.shortestHeartbeat().multipliedBy(5);
     }
 
+    // a removal listener run on the calling thread (a direct executor) that writes to the cache, which Caffeine
+    // allows: it runs once the operation is done, and the write completes. Run inside the operation, it waited for
+    // itself: inside invalidateAll's exclusive hold of the clear lock (a write waits for the shared side), or inside
+    // the reservation's compute of the key (the same key's bin: a recursive update) (the fresh audit, 2026-12-23)
+    @ParameterizedTest
+    @ValueSource(strings = {"invalidateAll", "invalidate", "put"})
+    @Covers(operations = {Operation.INVALIDATE, Operation.INVALIDATE_ALL, Operation.WRITE})
+    void a_removal_listener_on_the_calling_thread_may_write_to_the_cache(String operation) throws Exception {
+        AtomicReference<@Nullable DistributedCache<String, String>> self = new AtomicReference<>();
+        Queue<String> written = new ConcurrentLinkedQueue<>();
+        DistributedCache<String, String> cache = builder(LONG)
+                .withCaffeine(caffeine -> caffeine.executor(Runnable::run).removalListener((key, value, cause) -> {
+                    DistributedCache<String, String> target = self.get();
+                    if (target != null && key != null && !key.startsWith("after ")) {
+                        // an atomic operation, which takes the clear lock's shared side; a plain put does not
+                        target.asMap().putIfAbsent("after " + key, cause.name());
+                        written.add(key);
+                    }
+                })).build();
+        closeables.add(cache);
+        cache.put("k", "v");
+        self.set(cache);
+
+        CompletableFuture<Void> done = CompletableFuture.runAsync(() -> {
+            switch (operation) {
+                case "invalidateAll" -> cache.invalidateAll();
+                case "invalidate" -> cache.invalidate("k");
+                default -> cache.put("k", "w");
+            }
+        });
+
+        done.get(10, TimeUnit.SECONDS);
+        // the copy's removal may also come from the operation's own message, on the feed's thread, just after the
+        // operation returned (seen on PostgreSQL 19, whose notifications arrive within the call)
+        await(() -> !written.isEmpty());
+        assertThat(written).containsExactly("k");
+        assertThat(cache.getIfPresent("after k")).isNotNull();
+    }
+
     // every removal from the local caches of these tests, for a failure to say who removed a copy and why
     private final Queue<String> removals = new ConcurrentLinkedQueue<>();
 

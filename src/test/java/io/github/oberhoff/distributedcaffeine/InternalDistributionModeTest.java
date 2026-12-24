@@ -15,6 +15,7 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Expiry;
 import com.github.benmanes.caffeine.cache.Policy;
 import com.github.benmanes.caffeine.cache.RemovalCause;
@@ -24,16 +25,22 @@ import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
+import io.github.oberhoff.distributedcaffeine.spi.Write;
+import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
@@ -177,6 +184,92 @@ class InternalDistributionModeTest {
 
         assertThat(cache.getIfPresent("a")).isEqualTo("1+");
         assertThat(requireNonNull(cache.distributedPolicy().store().get("b")).value()).isEqualTo("2");
+    }
+
+    // without anything bounding the copies' age, the policy shows the expiry plain Caffeine shows for the same local
+    // settings: none without one, the access expiry alone with it alone. Before, expireAfterWrite at 292 years (the
+    // fresh audit, 2026-12-23)
+    @Test
+    @Covers(operations = Operation.READ)
+    void without_a_bound_the_policy_shows_the_expiry_caffeine_shows() {
+        List<Function<DistributedCaffeine<String, String>, DistributedCaffeine<String, String>>> settings = List.of(
+                Function.identity(),
+                builder -> builder.withCaffeine(caffeine -> caffeine.expireAfterAccess(Duration.ofMinutes(10))),
+                builder -> builder.withStore(store -> store.expireStoreOnlyAfterWrite(Duration.ofHours(1))));
+        List<Caffeine<Object, Object>> plain = List.of(Caffeine.newBuilder(),
+                Caffeine.newBuilder().expireAfterAccess(Duration.ofMinutes(10)), Caffeine.newBuilder());
+        for (int i = 0; i < settings.size(); i++) {
+            DistributedCache<String, String> cache = track(settings.get(i).apply(unbounded()).build());
+            Policy<Object, Object> expected = plain.get(i).build().policy();
+            assertThat(cache.policy().expireAfterWrite().isPresent()).as("expireAfterWrite, settings " + i)
+                    .isEqualTo(expected.expireAfterWrite().isPresent());
+            assertThat(cache.policy().expireAfterAccess().isPresent()).as("expireAfterAccess, settings " + i)
+                    .isEqualTo(expected.expireAfterAccess().isPresent());
+            assertThat(cache.policy().expireVariably().isPresent()).as("expireVariably, settings " + i)
+                    .isEqualTo(expected.expireVariably().isPresent());
+        }
+    }
+
+    // the expiry settings changed after a build: refused, as Caffeine's builder takes its expiry once and a later build
+    // could not apply them. Ignored, a maximum age set after the first build left the next cache's copies without
+    // one, and an access expiry was dropped (the fresh audit, 2026-12-23); unchanged, the builder builds again
+    @Test
+    @Covers(operations = Operation.READ)
+    void a_build_after_the_expiry_settings_changed_is_refused() {
+        DistributedCaffeine<String, String> local = unbounded();
+        local.build().close();
+        local.build().close();
+        local.withCaffeine(caffeine -> caffeine.expireAfterAccess(Duration.ofMinutes(10)));
+        assertThatThrownBy(local::build).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("expiry settings");
+
+        DistributedCaffeine<String, String> stored = unbounded();
+        stored.build().close();
+        stored.withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1)));
+        assertThatThrownBy(stored::build).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("expiry settings");
+    }
+
+    // an Error (the heap full for a moment) after the store applied a write: its outcome unknown, so the copy held
+    // goes, as invalidate takes it. Kept, the old copy stayed trusted, and without distribution no message drops it
+    // (the fresh audit, 2026-12-23)
+    @ParameterizedTest
+    @ValueSource(strings = {"put", "putAll", "compute"})
+    @Covers(operations = Operation.WRITE)
+    void an_error_after_the_store_applied_a_write_leaves_no_old_copy_held(String operation) {
+        AtomicBoolean erring = new AtomicBoolean();
+        DistributedCache<String, String> cache = track(DistributedCaffeine.newBuilder((Adapter<String, String>)
+                        settings -> new InternalCoreTest.DelegatingStore(database.openStore("cache")) {
+                            @Override
+                            public WriteResult write(Collection<Write> writes) {
+                                WriteResult result = super.write(writes);
+                                if (erring.getAndSet(false)) {
+                                    throw new OutOfMemoryError("for a moment");
+                                }
+                                return result;
+                            }
+                        })
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withDistributionMode(DistributionMode.NONE).build());
+        cache.put("k", "old");
+        Runnable write = switch (operation) {
+            case "put" -> () -> cache.put("k", "new");
+            case "putAll" -> () -> cache.putAll(java.util.Map.of("k", "new"));
+            default -> () -> cache.asMap().compute("k", (key, value) -> "new");
+        };
+        erring.set(true);
+
+        assertThatThrownBy(write::run).isInstanceOf(OutOfMemoryError.class);
+
+        assertThat(cache.getIfPresent("k")).as("the store's").isEqualTo("new");
+    }
+
+    // a builder without the maximum age the others set
+    private DistributedCaffeine<String, String> unbounded() {
+        return DistributedCaffeine.newBuilder((Adapter<String, String>) settings -> database.openStore("cache"))
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()));
     }
 
     @Test

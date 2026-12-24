@@ -36,6 +36,8 @@ import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.sql.DataSource;
 import java.lang.reflect.InvocationHandler;
@@ -582,6 +584,67 @@ abstract class JdbcRetryTest {
     void a_write_cut_off_while_waiting_for_a_lock_released_in_time_lands() throws Exception {
         assertThat(versionAfterCutOff(write("h", "w", 2), CUT_OFF_TIMEOUT.dividedBy(2))).as("applied")
                 .isEqualTo(2);
+    }
+
+    // the same for a new key, its insert waiting for a lock before any of its expressions run, so that the statement's
+    // own check (JdbcStore#fresh) never sees it: another session's gap lock on the key, held for three timeouts and
+    // rolled back. It landed then up to innodb_lock_wait_timeout after its start (the fresh audit, 2026-12-23).
+    // Bounded per statement on MariaDB; on MySQL by the session's setting, the pool's initial SQL, as the adapter's
+    // README tells
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void an_insert_of_a_new_key_cut_off_while_waiting_for_a_lock_does_not_land_after_its_bound(boolean ifMissing)
+            throws Exception {
+        Write write = write("n", "w", 2);
+        assertThat(landedAfterCutOff(ifMissing ? write.ifMissing() : write)).as("not applied").isFalse();
+    }
+
+    // whether a write of the new key "n" through a proxy, waiting for a gap lock on it, was cut off there, its call
+    // failed, and it landed after the lock was rolled back three timeouts after it began
+    private static boolean landedAfterCutOff(Write write) throws Exception {
+        String table = JdbcTestDatabase.freshTable();
+        try (SilencingProxy proxy = new SilencingProxy(JdbcTestDatabase.host(), JdbcTestDatabase.port());
+             HikariDataSource pool = JdbcTestDatabase.mysql()
+                     ? JdbcTestDatabase.through(proxy.port(), "SET SESSION innodb_lock_wait_timeout = "
+                     + JdbcStore.lockWaitSeconds(CUT_OFF_TIMEOUT))
+                     : JdbcTestDatabase.through(proxy.port());
+             Store store = JdbcTestDatabase.adapter(pool, table, JdbcTestDatabase.DEFAULT_DISCRIMINATOR)
+                     .createStore(new StoreSettings(Format.TEXT, Format.TEXT, CUT_OFF_TIMEOUT));
+             Store direct = store(JdbcTestDatabase.dataSource(), table)) {
+            store.write(List.of(WRITE));
+            long session;
+            try (Connection connection = pool.getConnection()) {
+                session = id(connection);
+            }
+            try (Connection locker = JdbcTestDatabase.dataSource().getConnection()) {
+                locker.setAutoCommit(false);
+                try (PreparedStatement statement = locker.prepareStatement("SELECT id FROM " + table
+                        + " WHERE discriminator = ? AND id = 'n' FOR UPDATE")) {
+                    statement.setBytes(1, JdbcTestDatabase.DEFAULT_DISCRIMINATOR.getBytes(StandardCharsets.UTF_8));
+                    try (ResultSet resultSet = statement.executeQuery()) {
+                        assertThat(resultSet.next()).as("no row: a gap lock").isFalse();
+                    }
+                }
+                long start = System.nanoTime();
+                try {
+                    CompletableFuture<WriteResult> writing = CompletableFuture.supplyAsync(
+                            () -> store.write(List.of(write)));
+                    assertThat(awaitUpTo(() -> busy(session), Duration.ofSeconds(10), Duration.ofMillis(10)))
+                            .as("the write waiting").isTrue();
+                    proxy.silenceOpenConnections();
+                    proxy.silenceNewConnections(true);
+                    assertThatThrownBy(() -> writing.get(30, TimeUnit.SECONDS)).cause()
+                            .isInstanceOf(StoreException.class);
+                    pauseUntil(start + CUT_OFF_TIMEOUT.multipliedBy(3).toNanos());
+                } finally {
+                    locker.rollback();
+                    locker.setAutoCommit(true);
+                }
+            }
+            // whatever was still waiting has run by then
+            pauseUntil(System.nanoTime() + Duration.ofSeconds(1).toNanos());
+            return direct.read(List.of("n"), LONG).get("n") != null;
+        }
     }
 
     // what the polling's fake assumes (InternalPollingExplorationTest; VISION.md, phase 4, item 6): a write becomes

@@ -201,14 +201,12 @@ class CaffeineConfigurerTest {
                         + "recordStats",
                 " maximumWeight = 1000 , expireAfterWrite=45S ,,",
                 "expireAfterAccess=3h,refreshAfterWrite=PT10S",
+                // ISO-8601 wherever a p is, as Caffeine tells it: a sign first (the fresh audit, 2026-12-23)
+                "expireAfterWrite=+PT5M,expireAfterAccess=-pt-1h",
                 "maximumSize=1_000_000,expireAfterWrite=1d",
                 "")) {
-            Caffeine<Object, Object> caffeine = Caffeine.from(spec);
-            if (!spec.contains("expireAfterWrite")) {
-                // without a store's maximum age, the configurer always sets one, at the unbounded age if none was set
-                caffeine.expireAfterWrite(StoreConfigurer.UNBOUNDED_AGE);
-            }
-            String expected = caffeine.toString();
+            // without a store's maximum age, the expiry as set, none if none is
+            String expected = Caffeine.from(spec).toString();
 
             assertThat(new CaffeineConfigurer<String, String>().withSpec(spec).caffeine(StoreConfigurer.UNBOUNDED_AGE))
                     .as("[%s]", spec).hasToString(expected);

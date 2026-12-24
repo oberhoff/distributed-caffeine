@@ -265,7 +265,7 @@ class InternalStartWithoutStoreTest {
     void with_the_maximum_age_for_the_store_only_unconfirmed_copies_expire_at_the_maximum_age() {
         Duration age = Duration.ofMinutes(1);
         InternalExpiry<String, String> expiry = new InternalExpiry<>(StoreConfigurer.UNBOUNDED_AGE, age,
-                Ticker.systemTicker(), Long.MAX_VALUE, InternalExpiry.NONE);
+                Ticker.systemTicker(), InternalExpiry.NONE, InternalExpiry.NONE);
         InternalKey<String> key = new InternalHasher<String>(null).wrap("k");
 
         long unconfirmed = expiry.expireAfterCreate(key, new InternalValue<>("v", InternalVersion.UNCONFIRMED, -1), 0);

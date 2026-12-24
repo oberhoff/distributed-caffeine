@@ -126,7 +126,13 @@ final class InMemoryTable {
         }
 
         @Nullable Duration expiresAfter() {
-            return expiresAtMicros == null ? null : Duration.ofNanos((expiresAtMicros - writeTimeMicros) * 1_000);
+            // at most MAX_EXPIRY, as the adapters read it back: a touch to it keeps a later expiry time than its write,
+            // which in nanoseconds overflowed and read back long expired (found by contract7, 2026-12-23)
+            if (expiresAtMicros == null) {
+                return null;
+            }
+            long micros = expiresAtMicros - writeTimeMicros;
+            return micros >= Write.MAX_EXPIRY.toNanos() / 1_000 ? Write.MAX_EXPIRY : Duration.ofNanos(micros * 1_000);
         }
     }
 
