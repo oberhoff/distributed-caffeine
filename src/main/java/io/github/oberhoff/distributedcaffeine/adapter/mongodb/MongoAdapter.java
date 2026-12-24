@@ -20,6 +20,7 @@ import com.mongodb.client.MongoClient;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.spi.StoreNames;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
 
 import java.nio.charset.StandardCharsets;
@@ -144,15 +145,11 @@ public final class MongoAdapter<K, V> implements Adapter<K, V> {
          * Sets the discriminator that tells this cache's documents apart from those of other caches in the same
          * collection. Optional: {@value #DEFAULT_DISCRIMINATOR} by default.
          *
-         * @param discriminator the discriminator (not blank)
+         * @param discriminator the discriminator (not blank, at most 200 characters)
          * @return this builder
          */
         public Builder withDiscriminator(String discriminator) {
-            requireNonNull(discriminator, "discriminator cannot be null");
-            if (discriminator.isBlank()) {
-                throw new IllegalArgumentException("discriminator cannot be blank");
-            }
-            this.discriminator = discriminator;
+            this.discriminator = StoreNames.requireDiscriminator(discriminator);
             return this;
         }
 
@@ -190,7 +187,7 @@ public final class MongoAdapter<K, V> implements Adapter<K, V> {
             if (name.getBytes(StandardCharsets.UTF_8).length > MAXIMUM_DATABASE_BYTES) {
                 throw new IllegalArgumentException("databaseName is longer than " + MAXIMUM_DATABASE_BYTES + " bytes");
             }
-            return name;
+            return StoreNames.requireCharacters(name, "databaseName");
         }
 
         private static String checkedCollectionName(String name) {
@@ -199,7 +196,7 @@ public final class MongoAdapter<K, V> implements Adapter<K, V> {
                 throw new IllegalArgumentException("collectionName is empty, contains $ or NUL, or starts with "
                         + "system.: " + name);
             }
-            return name;
+            return StoreNames.requireCharacters(name, "collectionName");
         }
     }
 }

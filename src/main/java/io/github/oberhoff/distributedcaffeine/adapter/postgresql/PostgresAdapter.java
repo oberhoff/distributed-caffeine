@@ -17,6 +17,7 @@ package io.github.oberhoff.distributedcaffeine.adapter.postgresql;
 
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
+import io.github.oberhoff.distributedcaffeine.spi.StoreNames;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
 import org.jspecify.annotations.Nullable;
 
@@ -127,15 +128,11 @@ public final class PostgresAdapter<K, V> implements Adapter<K, V> {
          * Sets the discriminator that tells this cache's rows apart from those of other caches in the same table.
          * Optional: {@value #DEFAULT_DISCRIMINATOR} by default.
          *
-         * @param discriminator the discriminator (not blank)
+         * @param discriminator the discriminator (not blank, at most 200 characters)
          * @return this builder
          */
         public Builder withDiscriminator(String discriminator) {
-            requireNonNull(discriminator, "discriminator cannot be null");
-            if (discriminator.isBlank()) {
-                throw new IllegalArgumentException("discriminator cannot be blank");
-            }
-            this.discriminator = discriminator;
+            this.discriminator = StoreNames.requireDiscriminator(discriminator);
             return this;
         }
 
@@ -188,7 +185,7 @@ public final class PostgresAdapter<K, V> implements Adapter<K, V> {
                 throw new IllegalArgumentException(what + " is longer than " + PostgresTable.MAXIMUM_NAME_BYTES
                         + " bytes: " + name);
             }
-            return name;
+            return StoreNames.requireCharacters(name, what);
         }
 
         // the driver is an optional dependency of this library: a clear message where it is missing

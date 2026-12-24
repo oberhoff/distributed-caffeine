@@ -28,8 +28,9 @@ values with `invalidateAll()` is not enough); building refuses a table created f
 ## Names
 
 The schema and the table names have up to 63 bytes each and are quoted, so their case is kept (`Cache` and `cache` are
-two tables); the schema is created if missing. The discriminator is not blank. A name outside these is rejected when
-the adapter is built.
+two tables); the schema is created if missing. The discriminator is not
+blank and has up to 200 characters. No name contains the character NUL or half of a surrogate pair. A name outside these
+is rejected when the adapter is built.
 
 ## Values
 

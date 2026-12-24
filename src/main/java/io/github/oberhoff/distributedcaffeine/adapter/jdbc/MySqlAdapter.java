@@ -18,6 +18,7 @@ package io.github.oberhoff.distributedcaffeine.adapter.jdbc;
 import io.github.oberhoff.distributedcaffeine.adapter.jdbc.JdbcStore.Dialect;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
+import io.github.oberhoff.distributedcaffeine.spi.StoreNames;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
 
 import javax.sql.DataSource;
@@ -126,7 +127,7 @@ public final class MySqlAdapter<K, V> implements Adapter<K, V> {
          * @return this builder
          */
         public Builder withDiscriminator(String discriminator) {
-            this.discriminator = JdbcStore.requireDiscriminator(discriminator);
+            this.discriminator = StoreNames.requireDiscriminator(discriminator);
             return this;
         }
 

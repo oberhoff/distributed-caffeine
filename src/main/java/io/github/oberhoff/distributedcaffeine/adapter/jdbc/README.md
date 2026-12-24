@@ -32,7 +32,8 @@ can share a table.
 ## Names
 
 The table name consists of letters, digits and underscores and does not start with a digit; the discriminator is not
-blank and has up to 200 characters. A name outside these is rejected when the adapter is built.
+blank, has up to 200 characters and contains neither the character NUL nor half of a surrogate pair. A name outside
+these is rejected when the adapter is built.
 
 The discriminator is compared exactly: `users` and `Users` are two caches. The table name is taken as given, and the
 server decides whether its case counts. On a server with `lower_case_table_names` set to 1 or 2 (the default on macOS

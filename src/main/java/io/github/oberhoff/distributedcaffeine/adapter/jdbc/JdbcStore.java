@@ -290,16 +290,6 @@ final class JdbcStore extends PrimitiveStore {
         return tableName;
     }
 
-    // a discriminator fitting its column
-    static String requireDiscriminator(String discriminator) {
-        requireNonNull(discriminator, "discriminator cannot be null");
-        // not blank, as on the other adapters (a discriminator of spaces only is a mistake, not a name)
-        if (discriminator.isBlank() || discriminator.length() > 200) {
-            throw new IllegalArgumentException("discriminator must be 1 to 200 characters, not blank");
-        }
-        return discriminator;
-    }
-
     // the schema: the table and its index for scans by write time, created where missing, with the schema marker. A
     // table without the marker is refused, naming the remedy; a missing index is warned of. First the server is
     // checked: the dialect's product (the

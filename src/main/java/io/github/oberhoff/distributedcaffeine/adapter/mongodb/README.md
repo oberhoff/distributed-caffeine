@@ -34,7 +34,8 @@ one of a later version or one holding other documents.
 
 The database name has up to 63 bytes, without `/`, `\`, `.`, space, `"`, `$`, `*`, `<`, `>`, `:`, `|` or `?`; the
 collection name has no `$` and does not begin with `system.`; together they have up to 255 bytes. The discriminator is
-not blank. A name outside these is rejected when the adapter is built.
+not blank and has up to 200 characters. No name contains the character NUL or half of a surrogate pair. A name outside
+these is rejected when the adapter is built.
 
 ## Values
 
