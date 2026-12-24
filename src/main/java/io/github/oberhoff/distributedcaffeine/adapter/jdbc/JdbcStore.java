@@ -32,6 +32,7 @@ import org.jspecify.annotations.Nullable;
 import javax.sql.DataSource;
 import java.io.Serial;
 import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -120,6 +121,10 @@ final class JdbcStore extends PrimitiveStore {
     private final boolean rowAlias;
     private final String table;
     private final String discriminator;
+    // as the column holds it: UTF-8, whatever the connection's character set, which a string parameter or column
+    // would pass through, so that two discriminators differing in a character it lacks became the same bytes (the
+    // fresh audit, 2026-12-23)
+    private final byte[] discriminatorBytes;
     private final Duration timeout;
     private final int timeoutSeconds;
     // true while a single statement has run for less than one and a half timeouts, read when it reaches its row (after
@@ -134,6 +139,21 @@ final class JdbcStore extends PrimitiveStore {
     // within twice the timeout. A transaction (a batch's chunk) commits only by the client's COMMIT, so it cannot land
     // late
     private final @Nullable String fresh;
+    // the start of a single statement that may insert a row (assign, insertRow), its lock waits bounded: an insert of a
+    // key another session holds a lock on (its own insert of the key, uncommitted, or a gap lock) waits before any of
+    // its expressions run, so fresh never sees it, and once that session rolls back it inserted up to
+    // innodb_lock_wait_timeout (50 s by default) after its start, dated by it, past every poll (the fresh audit,
+    // 2026-12-23). Bounded to the timeout's whole seconds, at least one, it fails as a lock wait timeout instead,
+    // retryable and not applied, or at worst with its outcome unknown when the call's timeout comes first; never later
+    // than one and a half timeouts. Half the timeout would refuse every write whose lock is released between the two,
+    // which JdbcRetryTest#a_write_cut_off_while_waiting_for_a_lock_released_in_time_lands showed. On MariaDB by SET
+    // STATEMENT, in the same round trip, only where the session's own setting is longer: a shorter one (the pool's
+    // initial SQL) is kept, never raised (found by JdbcRetryTest#a_real_lock_wait_timeout…, 2026-12-23). MySQL takes no
+    // such bound per statement (its SET_VAR hint refuses this variable, warning 3637): there the session's setting
+    // bounds it, set by the pool's initial SQL (the adapter's README), warned of at the schema check where it is longer
+    // (lockWait); setting it around every insert would cost two round trips, and a transaction per insert one more and
+    // a lock held by a session cut off
+    private final String boundedInsert;
 
     // server: the identity the schema's check found (ensure)
     @SuppressWarnings("java:S2637")
@@ -146,10 +166,25 @@ final class JdbcStore extends PrimitiveStore {
         this.rowAlias = dialect.rowAlias(server.version());
         this.table = table;
         this.discriminator = discriminator;
+        this.discriminatorBytes = discriminator.getBytes(StandardCharsets.UTF_8);
         this.timeout = timeout;
         this.timeoutSeconds = seconds(timeout);
         this.fresh = server.lateWritesRefusable() ? "TIMESTAMPDIFF(MICROSECOND, NOW(6), SYSDATE(6)) < "
                 + timeout.multipliedBy(3).dividedBy(2).toNanos() / 1_000 : null;
+        this.boundedInsert = boundedInsert(dialect, server.lockWaitSeconds(), lockWaitSeconds(timeout))
+                + INSERT.substring("INSERT ".length()).formatted(table);
+    }
+
+    // the start of a bounded insert, up to INSERT (see boundedInsert): the session's lock wait where it is no longer
+    // than the bound
+    static String boundedInsert(Dialect dialect, long sessionSeconds, long boundSeconds) {
+        return dialect == Dialect.MARIADB && sessionSeconds > boundSeconds
+                ? "SET STATEMENT innodb_lock_wait_timeout = " + boundSeconds + " FOR INSERT " : "INSERT ";
+    }
+
+    // the longest lock wait an insert of this store may take (boundedInsert): the timeout's whole seconds, at least one
+    static long lockWaitSeconds(Duration timeout) {
+        return Math.max(1, timeout.toSeconds());
     }
 
     // what SQL leaves to each database: the types of bytes and times, the time now, how a time comes back, and the
@@ -282,7 +317,8 @@ final class JdbcStore extends PrimitiveStore {
     // can refuse itself once it ran too long (JdbcStore#fresh): SYSDATE() read when evaluated, not fixed with the
     // statement as with --sysdate-is-now, and no statement-based binary log, which would replicate the statement and
     // have each replica decide anew
-    record Server(String id, String version, boolean lateWritesRefusable) {
+    // lockWaitSeconds: the sessions' innodb_lock_wait_timeout (see boundedInsert)
+    record Server(String id, String version, boolean lateWritesRefusable, long lockWaitSeconds) {
     }
 
     static Server ensure(DataSource dataSource, Dialect dialect, String table, String discriminator, Duration timeout) {
@@ -290,7 +326,7 @@ final class JdbcStore extends PrimitiveStore {
             int previousTimeout = bound(connection, timeout);
             try (Statement statement = connection.createStatement()) {
                 statement.setQueryTimeout(seconds(timeout));
-                return ensure(connection, statement, dialect, table, name(dialect, table, discriminator));
+                return ensure(connection, statement, dialect, table, name(dialect, table, discriminator), timeout);
             } finally {
                 unbound(connection, previousTimeout);
             }
@@ -301,8 +337,8 @@ final class JdbcStore extends PrimitiveStore {
         }
     }
 
-    private static Server ensure(Connection connection, Statement statement, Dialect dialect, String table, String name)
-            throws SQLException {
+    private static Server ensure(Connection connection, Statement statement, Dialect dialect, String table, String name,
+                                 Duration timeout) throws SQLException {
         String version;
         String server;
         try (ResultSet resultSet = statement.executeQuery("SELECT VERSION(), " + dialect.server)) {
@@ -348,10 +384,11 @@ final class JdbcStore extends PrimitiveStore {
             }
         }
         boolean lateWritesRefusable = lateWritesRefusable(statement, name);
+        long lockWait = lockWait(statement, dialect, name, timeout);
         if (exists(connection, table)) {
             requireMarker(connection, dialect, table);
             checkIndex(connection, table, name);
-            return new Server(server, version, lateWritesRefusable);
+            return new Server(server, version, lateWritesRefusable, lockWait);
         }
         try {
             statement.execute(ddl(dialect, table));
@@ -363,7 +400,7 @@ final class JdbcStore extends PrimitiveStore {
                         + "). Where the user may not create tables, create it with:\n" + ddl(dialect, table), e, false);
             }
         }
-        return new Server(server, version, lateWritesRefusable);
+        return new Server(server, version, lateWritesRefusable, lockWait);
     }
 
     // whether a statement can tell how long it has run (Server#lateWritesRefusable): SYSDATE(6) moved on over a sleep
@@ -386,12 +423,34 @@ final class JdbcStore extends PrimitiveStore {
         }
     }
 
+    // the session's lock wait (see boundedInsert), the same on every connection of the pool, which sets it by its
+    // initial SQL; on MySQL, which takes no bound per statement, warned of where longer than the bound
+    private static long lockWait(Statement statement, Dialect dialect, String name, Duration timeout)
+            throws SQLException {
+        try (ResultSet resultSet = statement.executeQuery("SELECT @@innodb_lock_wait_timeout")) {
+            resultSet.next();
+            long seconds = resultSet.getLong(1);
+            long bound = lockWaitSeconds(timeout);
+            if (dialect == Dialect.MYSQL && seconds > bound) {
+                LOGGER.log(System.Logger.Level.WARNING, "{0}: innodb_lock_wait_timeout is {1} s; a write of a new key "
+                        + "held up by another session''s lock may commit up to that long after its call failed, later "
+                        + "than the other caches'' polls can report it: set it to at most {2} s in the pool''s initial "
+                        + "SQL (SET SESSION innodb_lock_wait_timeout = {2})", name, seconds, bound);
+            }
+            return seconds;
+        }
+    }
+
     // the table with its index and the schema marker in one statement, so that another instance starting at the same
-    // time finds all of them or nothing
+    // time finds all of them or nothing. The discriminator is bytes, compared exactly: as text in the table's default
+    // collation, MariaDB and MySQL compared it without case and accents (and MariaDB without trailing spaces), so that
+    // caches named "users" and "Users" shared their rows (found 2026-12-21 by the hunt of area 3, shown 2026-12-23 by
+    // JdbcAdapterTest#discriminators_differing_only_in_case_accents_or_trailing_spaces_keep_caches_apart). 800 bytes
+    // hold any 200 characters in UTF-8, the connection's character set binding and reading it alike
     static String ddl(Dialect dialect, String table) {
         return """
                 CREATE TABLE %1$s (
-                    discriminator VARCHAR(200) NOT NULL,
+                    discriminator VARBINARY(800) NOT NULL,
                     id VARCHAR(200) NOT NULL,
                     k %2$s,
                     v %2$s,
@@ -467,17 +526,19 @@ final class JdbcStore extends PrimitiveStore {
         }
     }
 
-    // in the connection's own database only, where another may hold a table of the name
+    // in the connection's own database only, where another may hold a table of the name. Looked up as requireMarker
+    // looks up the marker, so that both compare the name by the server's rule: exactly where the case of table names
+    // counts, without it where the server folds them (lower_case_table_names). Before, this one ignored the case
+    // everywhere, so on a server where it counts a table differing only in case was taken for this one and refused as
+    // lacking the marker (the fresh audit, 2026-12-23)
     private static boolean exists(Connection connection, String table) throws SQLException {
-        try (ResultSet tables = connection.getMetaData().getTables(connection.getCatalog(), null, "%",
-                new String[]{"TABLE"})) {
-            while (tables.next()) {
-                if (table.equalsIgnoreCase(tables.getString("TABLE_NAME"))) {
-                    return true;
-                }
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?")) {
+            statement.setString(1, table);
+            try (ResultSet resultSet = statement.executeQuery()) {
+                return resultSet.next();
             }
         }
-        return false;
     }
 
     // reads
@@ -511,7 +572,7 @@ final class JdbcStore extends PrimitiveStore {
             rows.putAll(run(Kind.READ, connection -> {
                 Map<String, Row> found = new LinkedHashMap<>();
                 try (PreparedStatement statement = prepare(connection, sql)) {
-                    statement.setString(1, discriminator);
+                    statement.setBytes(1, discriminatorBytes);
                     for (int i = 0; i < chunk.size(); i++) {
                         statement.setString(i + 2, chunk.get(i));
                     }
@@ -578,10 +639,10 @@ final class JdbcStore extends PrimitiveStore {
                 + "LIMIT ?) UNION ALL (" + select + "AND id = ?)";
         List<Row> read = new ArrayList<>(rows + 1);
         try (PreparedStatement statement = prepare(connection, sql)) {
-            statement.setString(1, discriminator);
+            statement.setBytes(1, discriminatorBytes);
             statement.setString(2, after == null ? "" : after);
             statement.setInt(3, rows);
-            statement.setString(4, discriminator);
+            statement.setBytes(4, discriminatorBytes);
             statement.setString(5, CONTROL_HASH);
             try (ResultSet resultSet = statement.executeQuery()) {
                 while (resultSet.next()) {
@@ -614,7 +675,7 @@ final class JdbcStore extends PrimitiveStore {
             Instant bound = EARLIEST_TIME;
             try (PreparedStatement statement = prepare(connection, ("SELECT %s, (SELECT write_time FROM %s WHERE "
                     + "discriminator = ? AND id = ?)").formatted(dialect.now, table))) {
-                statement.setString(1, discriminator);
+                statement.setBytes(1, discriminatorBytes);
                 statement.setString(2, CONTROL_HASH);
                 try (ResultSet resultSet = statement.executeQuery()) {
                     resultSet.next();
@@ -629,7 +690,7 @@ final class JdbcStore extends PrimitiveStore {
                 bound = aged;
             }
             try (PreparedStatement statement = prepare(connection, countSql())) {
-                statement.setString(1, discriminator);
+                statement.setBytes(1, discriminatorBytes);
                 statement.setObject(2, dialect.parameter(bound));
                 statement.setObject(3, dialect.parameter(now));
                 try (ResultSet resultSet = statement.executeQuery()) {
@@ -653,7 +714,7 @@ final class JdbcStore extends PrimitiveStore {
                 .formatted(dialect.now, table);
         return run(Kind.READ, connection -> {
             try (PreparedStatement statement = prepare(connection, sql)) {
-                statement.setString(1, discriminator);
+                statement.setBytes(1, discriminatorBytes);
                 return heads(statement);
             }
         });
@@ -706,9 +767,9 @@ final class JdbcStore extends PrimitiveStore {
             String answering = null;
             String readOnly = null;
             try (PreparedStatement statement = prepare(connection, sql)) {
-                statement.setString(1, discriminator);
+                statement.setBytes(1, discriminatorBytes);
                 statement.setLong(2, micros);
-                statement.setString(3, discriminator);
+                statement.setBytes(3, discriminatorBytes);
                 statement.setString(4, Store.CONTROL_HASH);
                 statement.setLong(5, micros);
                 try (ResultSet resultSet = statement.executeQuery()) {
@@ -824,9 +885,9 @@ final class JdbcStore extends PrimitiveStore {
         String answering = null;
         String readOnly = null;
         try (PreparedStatement statement = prepare(connection, sql)) {
-            int index = bindAll(statement, 1, discriminators);
+            int index = bindDiscriminators(statement, 1, discriminators);
             statement.setLong(index++, widest);
-            index = bindAll(statement, index, discriminators);
+            index = bindDiscriminators(statement, index, discriminators);
             statement.setString(index++, Store.CONTROL_HASH);
             statement.setLong(index, widest);
             try (ResultSet resultSet = statement.executeQuery()) {
@@ -836,7 +897,7 @@ final class JdbcStore extends PrimitiveStore {
                         answering = resultSet.getString(9);
                         readOnly = resultSet.getString(3);
                     } else {
-                        byDiscriminator.computeIfAbsent(resultSet.getString(1), ignored -> new ArrayList<>())
+                        byDiscriminator.computeIfAbsent(new String(resultSet.getBytes(1), StandardCharsets.UTF_8), ignored -> new ArrayList<>())
                                 .add(new Scanned(new PrimitiveStore.Head(id, state(resultSet.getString(3)),
                                         resultSet.getLong(4), age(resultSet, 5, 6), expiresAfter(resultSet, 5, 7)),
                                         age(resultSet, 8, 6)));
@@ -852,12 +913,23 @@ final class JdbcStore extends PrimitiveStore {
     }
 
     // the values bound from the index on; returns the index after them
-    private static int bindAll(PreparedStatement statement, int from, Collection<String> values) throws SQLException {
+    // as the column holds them (see discriminatorBytes)
+    private static int bindDiscriminators(PreparedStatement statement, int from, Collection<String> discriminators)
+            throws SQLException {
         int index = from;
+        for (String discriminator : discriminators) {
+            statement.setBytes(index++, discriminator.getBytes(StandardCharsets.UTF_8));
+        }
+        return index;
+    }
+
+    // the values bound after the discriminator, from the second parameter on
+    private static void bindAfterDiscriminator(PreparedStatement statement, Collection<String> values)
+            throws SQLException {
+        int index = 2;
         for (String value : values) {
             statement.setString(index++, value);
         }
-        return index;
     }
 
     // the server that answered a group's statement, now every member's: another than a member's last fails the call
@@ -895,8 +967,13 @@ final class JdbcStore extends PrimitiveStore {
 
     // the row's own expiry, from its write time to its expiry time; null for a row without one
     private @Nullable Duration expiresAfter(ResultSet resultSet, int writeTime, int expireTime) throws SQLException {
-        return resultSet.getObject(expireTime) == null ? null
-                : Duration.between(dialect.time(resultSet, writeTime), dialect.time(resultSet, expireTime));
+        if (resultSet.getObject(expireTime) == null) {
+            return null;
+        }
+        // at most Write.MAX_EXPIRY: a touch keeps a later expiry time than its write's, so that the difference may
+        // exceed the largest maximum age a write takes (the fresh audit, 2026-12-23)
+        Duration own = Duration.between(dialect.time(resultSet, writeTime), dialect.time(resultSet, expireTime));
+        return own.compareTo(Write.MAX_EXPIRY) > 0 ? Write.MAX_EXPIRY : own;
     }
 
     // the value's own expiry time (Write#expiresAfter): the statement's time plus its own maximum age, bound in
@@ -1048,7 +1125,7 @@ final class JdbcStore extends PrimitiveStore {
         String sql = "SELECT id, %s FROM %s WHERE discriminator = ? AND id IN (%s)".formatted(VERSION_COLUMN, table,
                 String.join(", ", Collections.nCopies(writes.size(), "?")));
         try (PreparedStatement statement = prepare(connection, sql)) {
-            statement.setString(1, discriminator);
+            statement.setBytes(1, discriminatorBytes);
             for (int i = 0; i < writes.size(); i++) {
                 statement.setString(i + 2, writes.get(i).hash());
             }
@@ -1069,7 +1146,7 @@ final class JdbcStore extends PrimitiveStore {
         try (PreparedStatement statement = prepare(connection, sql)) {
             int next = 1;
             for (Write write : writes) {
-                statement.setString(next, discriminator);
+                statement.setBytes(next, discriminatorBytes);
                 statement.setString(next + 1, write.hash());
                 bind(statement, next + 2, write.key(), write.value(),
                         write.isTombstone() ? State.TOMBSTONE : State.VALUE);
@@ -1106,13 +1183,13 @@ final class JdbcStore extends PrimitiveStore {
                         @Nullable Instant writeTime, @Nullable Duration expiresAfter) {
         String row = "(?, ?, ?, ?, ?, LAST_INSERT_ID(?), %s, %s, %s)".formatted(writeTime == null ? dialect.now : "?",
                 expiryTime(), dialect.now);
-        String sql = INSERT.formatted(table) + row + guardedUpdate(writeTime == null
+        String sql = boundedInsert + row + guardedUpdate(writeTime == null
                         ? proposed(WRITE_TIME_COLUMN)
                         : "GREATEST(%s.%s, %s)".formatted(table, WRITE_TIME_COLUMN, proposed(WRITE_TIME_COLUMN)),
                 "LAST_INSERT_ID(GREATEST(%s.%s + 1, %s))".formatted(table, VERSION_COLUMN, proposed(VERSION_COLUMN)));
         return run(Kind.WRITE, connection -> {
             try (PreparedStatement statement = prepare(connection, sql, true)) {
-                statement.setString(1, discriminator);
+                statement.setBytes(1, discriminatorBytes);
                 statement.setString(2, hash);
                 bind(statement, 3, key, value, state);
                 statement.setLong(6, version);
@@ -1190,7 +1267,7 @@ final class JdbcStore extends PrimitiveStore {
                 bind(statement, 1, key, value, state);
                 statement.setLong(4, version);
                 bindMicros(statement, 5, expiresAfter);
-                statement.setString(6, discriminator);
+                statement.setBytes(6, discriminatorBytes);
                 statement.setString(7, hash);
                 statement.setLong(8, expected);
                 return statement.executeUpdate() > 0;
@@ -1202,11 +1279,11 @@ final class JdbcStore extends PrimitiveStore {
     @Override
     protected boolean insertRow(String hash, long version, byte @Nullable [] key, byte @Nullable [] value,
                                 State state, @Nullable Duration expiresAfter) {
-        String sql = INSERT.formatted(table) + ROW.formatted(dialect.now, expiryTime(), dialect.now);
+        String sql = boundedInsert + ROW.formatted(dialect.now, expiryTime(), dialect.now);
         try {
             return run(Kind.INSERT, connection -> {
                 try (PreparedStatement statement = prepare(connection, sql)) {
-                    statement.setString(1, discriminator);
+                    statement.setBytes(1, discriminatorBytes);
                     statement.setString(2, hash);
                     bind(statement, 3, key, value, state);
                     statement.setLong(6, version);
@@ -1231,8 +1308,8 @@ final class JdbcStore extends PrimitiveStore {
                     dialect.now, String.join(", ", Collections.nCopies(chunk.size(), "?")), freshOnly());
             run(Kind.WRITE, connection -> {
                 try (PreparedStatement statement = prepare(connection, sql)) {
-                    statement.setString(1, discriminator);
-                    bindAll(statement, 2, chunk);
+                    statement.setBytes(1, discriminatorBytes);
+                    bindAfterDiscriminator(statement, chunk);
                     return statement.executeUpdate();
                 }
             });
@@ -1273,7 +1350,7 @@ final class JdbcStore extends PrimitiveStore {
                         statement.setString(next++, touch.hash());
                         statement.setLong(next++, touch.expiresAfter().toNanos() / 1_000);
                     }
-                    statement.setString(next++, discriminator);
+                    statement.setBytes(next++, discriminatorBytes);
                     for (Touch touch : chunk) {
                         statement.setString(next++, touch.hash());
                     }
@@ -1298,7 +1375,7 @@ final class JdbcStore extends PrimitiveStore {
         return run(Kind.WRITE, connection -> {
             try (PreparedStatement statement = prepare(connection,
                     "DELETE FROM %s WHERE discriminator = ? AND id = ? AND version = ?".formatted(table))) {
-                statement.setString(1, discriminator);
+                statement.setBytes(1, discriminatorBytes);
                 statement.setString(2, hash);
                 statement.setLong(3, version);
                 return statement.executeUpdate() == 1;

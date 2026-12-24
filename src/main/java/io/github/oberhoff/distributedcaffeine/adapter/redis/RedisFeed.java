@@ -173,9 +173,14 @@ final class RedisFeed {
     // refused a read across slots; ALL otherwise
     static ChangeSubscription subscribe(RedisDriver driver, RedisStore store, String stream, String keyspace,
                                         boolean clustered, ChangeListener listener) {
+        // the server to compare with before the position: a failover between the two then shows at the next check
+        // (another server than the one read here), with a gap. Read after it, as before, the position could be the old
+        // server's, ahead of the new one's stream, and its server the new one: nothing told the two apart (the fresh
+        // audit, 2026-12-23). A store not answering leaves the server unseen, for the next check to see
+        String server = store.server();
         // before registering, so that every later entry is above it
         Registration registration = new Registration(store, stream, keyspace, listener, store.position());
-        registration.check(); // the server to compare with
+        registration.server = server;
         Reader reader;
         synchronized (READERS) {
             reader = readerOf(driver, clustered || SPLIT.contains(driver) ? keyspace : ALL);
@@ -244,7 +249,8 @@ final class RedisFeed {
         void deliver(List<RedisStreamReader.Entry> entries) {
             List<Change> changes = new ArrayList<>();
             boolean gap = false;
-            Position at = position;
+            Position from = position;
+            Position at = from;
             for (RedisStreamReader.Entry entry : entries) {
                 // an entry not after the position was read for another subscription of the stream, further behind
                 if (after(entry.id(), at.id())) {
@@ -267,7 +273,22 @@ final class RedisFeed {
                     listener.onChanges(changes);
                 }
             }
-            position = at;
+            moveFrom(from, at);
+        }
+
+        // the position moved by a delivery, unless a resume moved it meanwhile. A resume may move it behind, after a
+        // failover onto a server whose clock is behind. Written over, the resume's position was lost, and the entries
+        // between the two passed over without a gap, as the fresh audit found on 2026-12-23. A resume moves it through
+        // moveTo, under the same lock
+        @SuppressWarnings("ReferenceEquality") // moved meanwhile by a resume, at any value: the instance tells
+        synchronized void moveFrom(Position from, Position to) {
+            if (position == from) {
+                position = to;
+            }
+        }
+
+        synchronized void moveTo(Position to) {
+            position = to;
         }
 
         // the entry's number; unnumbered, the one before, so that the next one is a gap
@@ -450,8 +471,26 @@ final class RedisFeed {
             boolean reposition;
             boolean behind = false;
             RedisStreamReader replaced = null;
+            boolean split;
+            synchronized (this) {
+                split = ended;
+            }
+            if (split) {
+                // split meanwhile: the registration moved to its keyspace's reader, which resumes it; split moves it
+                // under READERS, so read there it has moved. Returned from here, a lost one stayed undelivered to until
+                // a later heartbeat resumed it again (the fresh audit, 2026-12-23)
+                Reader moved;
+                synchronized (READERS) {
+                    moved = registration.reader;
+                }
+                if (moved != null && moved != this && !registration.closed) {
+                    moved.resume(registration);
+                }
+                return;
+            }
             synchronized (this) {
                 if (ended) {
+                    // ended since: as above, on the next resume (a check finds it silent)
                     return;
                 }
                 if (connection == null || !registration.lost) {
@@ -461,7 +500,7 @@ final class RedisFeed {
                 }
                 reposition = registration.lost;
                 if (!reposition && now != null && after(registration.position.id(), now.id())) {
-                    registration.position = now;
+                    registration.moveTo(now);
                     behind = true;
                 }
             }
@@ -474,7 +513,7 @@ final class RedisFeed {
                 // lock: a round trip, through the cache's own session; throws if the store cannot answer
                 RedisFeed.Position at = registration.store.position();
                 synchronized (this) {
-                    registration.position = at;
+                    registration.moveTo(at);
                     registration.lost = false;
                 }
             } else if (behind) {
@@ -516,7 +555,8 @@ final class RedisFeed {
         // starts a read, unless one is in flight, or there is no connection or nobody to deliver to; its answer is
         // handled on the feed's threads, which start the next (the handler takes every outcome, failures included, so
         // the future it returns is not needed)
-        @SuppressWarnings("FutureReturnValueIgnored")
+        // an Error clears the read in flight, then is rethrown as it is (java:S1181)
+        @SuppressWarnings({"FutureReturnValueIgnored", "java:S1181"})
         void read() {
             RedisStreamReader used;
             long current;
@@ -542,6 +582,14 @@ final class RedisFeed {
                 answer = used.readAsync(afterIds, BLOCK, COUNT);
             } catch (RuntimeException e) {
                 answer = CompletableFuture.failedFuture(e);
+            } catch (Error e) {
+                // no read in flight, and no answer to release it: released here, so that a resume starts the next
+                // read. Kept in flight, every subscription of the reader stayed silent for good, each resume finding a
+                // read in flight (the fresh audit, 2026-12-23). Rethrown, as an Error is not this reader's to handle
+                synchronized (this) {
+                    reading = false;
+                }
+                throw e;
             }
             answer.whenCompleteAsync((entries, failure) -> answered(used, current, delivering, entries, failure),
                     driver.handling());
@@ -550,10 +598,10 @@ final class RedisFeed {
         private void answered(RedisStreamReader used, long current, List<Registration> delivering,
                               @Nullable Map<String, List<RedisStreamReader.Entry>> entries,
                               @Nullable Throwable failure) {
-            synchronized (this) {
-                reading = false;
-            }
             if (failure != null || entries == null) {
+                synchronized (this) {
+                    reading = false;
+                }
                 Throwable cause = failure instanceof CompletionException && failure.getCause() != null
                         ? failure.getCause() : failure;
                 if (route.equals(ALL) && cause != null && crossSlot(cause)) {
@@ -562,7 +610,19 @@ final class RedisFeed {
                 }
                 lost(used, current, cause != null ? cause : new IllegalStateException("A read answered nothing"));
             } else {
-                deliverAll(delivering, entries);
+                // the read counts as in flight until its entries are delivered. Released before, a read started
+                // meanwhile from positions not yet advanced, by a subscription joining, a resume or a split, was
+                // answered on another of the feed's threads while these were delivered. Then a subscription took a
+                // key's older version after its newer one, and a resume's position moved back was overwritten by this
+                // delivery's, as the fresh audit found on 2026-12-23. Released whatever a listener does, as deliverAll
+                // guards each
+                try {
+                    deliverAll(delivering, entries);
+                } finally {
+                    synchronized (this) {
+                        reading = false;
+                    }
+                }
             }
             read();
         }

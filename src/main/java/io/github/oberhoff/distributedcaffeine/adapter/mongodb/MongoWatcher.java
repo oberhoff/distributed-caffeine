@@ -17,6 +17,7 @@ package io.github.oberhoff.distributedcaffeine.adapter.mongodb;
 
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
+import com.mongodb.MongoClientException;
 import com.mongodb.MongoCommandException;
 import com.mongodb.MongoException;
 import com.mongodb.MongoServerException;
@@ -444,6 +445,13 @@ final class MongoWatcher {
                             .append("errmsg", new BsonString("simulated: the history is lost")), new ServerAddress());
                 }
                 start = streams.majorityTime(collections.iterator().next());
+                if (start == null) {
+                    // failed as the open would: opened without it, the stream started at the latest applied time,
+                    // and a write applied before it but majority-committed after was in neither the stream nor the
+                    // reads after a gap (MongoDriverStreams#majorityTime), its copies outdated with no event to come
+                    // (the fresh audit, 2026-12-23). The open is tried again as any failed one
+                    throw new MongoClientException("The time of the majority snapshot could not be read");
+                }
             }
             MongoStreams.Cursor opened = streams.open(stages, token, start);
             if (closed) {

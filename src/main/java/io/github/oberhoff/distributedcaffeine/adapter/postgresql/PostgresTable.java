@@ -22,6 +22,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
+import java.util.stream.Stream;
 
 /**
  * One cache's place in PostgreSQL: the quoted table, the discriminator, the column types of its formats, and the
@@ -60,7 +61,19 @@ final class PostgresTable {
         this.indexName = derivedName(tableName + "_maintenance");
         this.expiryIndexName = derivedName(tableName + "_expiry");
         this.sequence = quote(schemaName) + "." + quote(derivedName(tableName + "_versions"));
-        this.channel = derivedName("dc_" + schemaName + "." + tableName + "." + discriminator);
+        this.channel = derivedName(channelName(schemaName, tableName, discriminator));
+    }
+
+    // the cache's own channel, one per schema, table and discriminator: joined by dots where no part holds a dot or a
+    // quote, as every channel was named before; otherwise each part quoted, so that the parts are read back apart.
+    // Joined by dots alone, names holding dots met on one channel, (a.b, c, d) and (a, b.c, d) for one, and each cache
+    // took the other's changes, its invalidateAll included (the fresh audit, 2026-12-23). The quoted form holds a
+    // quote, the plain one none, so the two never meet
+    static String channelName(String schemaName, String tableName, String discriminator) {
+        boolean plain = Stream.of(schemaName, tableName, discriminator)
+                .noneMatch(part -> part.contains(".") || part.contains("\""));
+        return plain ? "dc_" + schemaName + "." + tableName + "." + discriminator
+                : "dc_" + quote(schemaName) + "." + quote(tableName) + "." + quote(discriminator);
     }
 
     static String quote(String identifier) {

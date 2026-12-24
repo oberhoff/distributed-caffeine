@@ -110,7 +110,7 @@ final class RedisStore implements Store, ChangeFeed {
             byte[] value = state == State.VALUE ? (byte[]) fields.get(5) : null;
             Long expireTime = fields.size() > 6 ? (Long) fields.get(6) : null;
             rows.put(hash, new Row(hash, key, value, state, version, age(now, (Long) fields.get(3)),
-                    expireTime == null ? null : Duration.ofNanos((expireTime - (Long) fields.get(3)) * 1_000)));
+                    expireTime == null ? null : ownMaximumAge(expireTime - (Long) fields.get(3))));
         });
         return rows;
     }
@@ -463,6 +463,14 @@ final class RedisStore implements Store, ChangeFeed {
 
     static long version(long high, long low) {
         return (high << LOW_BITS) | low;
+    }
+
+    // a row's own maximum age from its expiry and write times in microseconds, saturated at Write.MAX_EXPIRY: the
+    // scripts add a maximum age to the server's time as Lua numbers, doubles, which round Write.MAX_EXPIRY's
+    // microseconds (above 2^53) up, so that the difference read back exceeded it; multiplied into nanoseconds it then
+    // overflowed, and a value written to never expire read back as long expired (the fresh audit, 2026-12-23)
+    private static Duration ownMaximumAge(long micros) {
+        return micros >= Write.MAX_EXPIRY.toNanos() / 1_000 ? Write.MAX_EXPIRY : Duration.ofNanos(micros * 1_000);
     }
 
     // whole microseconds, saturated: a maximum age of years is still far below Long.MAX_VALUE microseconds

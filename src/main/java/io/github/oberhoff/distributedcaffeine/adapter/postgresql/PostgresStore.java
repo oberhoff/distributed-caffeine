@@ -864,7 +864,7 @@ final class PostgresStore implements Store, ChangeFeed {
         long version = resultSet.getLong(5);
         Duration age = age(resultSet.getLong(6));
         long expiresAfter = resultSet.getLong(7);
-        Duration own = resultSet.wasNull() ? null : age(expiresAfter);
+        Duration own = resultSet.wasNull() ? null : ownMaximumAge(expiresAfter);
         return new Row(hash, key == null ? new byte[0] : key, value, state, version, age, own);
     }
 
@@ -881,6 +881,14 @@ final class PostgresStore implements Store, ChangeFeed {
     // so that the ages of the statement still compare like its rows' write times (Store#read)
     private static Duration age(long micros) {
         return Duration.ofNanos(micros * 1_000);
+    }
+
+    // a row's own maximum age in microseconds, saturated at Write.MAX_EXPIRY: before PostgreSQL 14 extract() answers a
+    // double, which rounds Write.MAX_EXPIRY's microseconds (above 2^53) up, and a touch keeping a later expiry time
+    // than a write's makes the difference larger on every version; multiplied into nanoseconds it then overflowed,
+    // and a value written to never expire read back as long expired (the fresh audit, 2026-12-23)
+    private static Duration ownMaximumAge(long micros) {
+        return micros >= Write.MAX_EXPIRY.toNanos() / 1_000 ? Write.MAX_EXPIRY : Duration.ofNanos(micros * 1_000);
     }
 
     private static byte @Nullable [] bytes(ResultSet resultSet, int column, Format format) throws SQLException {

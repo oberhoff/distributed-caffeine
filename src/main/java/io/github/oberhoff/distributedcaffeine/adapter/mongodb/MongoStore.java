@@ -144,6 +144,11 @@ final class MongoStore implements Store, ChangeFeed {
     private static final String FIELD_DISCRIMINATOR = "_id.d";
     private static final int CHUNK = 1_000;
     private static final int DUPLICATE_KEY = 11000;
+    // the codes a write fails with while its server is not, or no longer, the primary, or shuts down: the error
+    // labels of the drivers' retryable writes, here reported per write of a batch (NotWritablePrimary,
+    // NotPrimaryNoSecondaryOk, NotPrimaryOrSecondary, InterruptedDueToReplStateChange, PrimarySteppedDown,
+    // ShutdownInProgress, InterruptedAtShutdown)
+    private static final Set<Integer> NOT_PRIMARY = Set.of(10107, 13435, 13436, 11602, 189, 91, 11600);
     // how often an advance is made again after losing the race to insert its document (writeOne, bulkWrite)
     private static final int RACED_ATTEMPTS = 3;
     private static final Set<Integer> REFUSED_ALONE = Set.of(10334, 17419, 121, 112, 14031);
@@ -591,13 +596,23 @@ final class MongoStore implements Store, ChangeFeed {
                         + e.getMessage(), e, true, true);
             }
             if (!failures.isEmpty()) {
-                // every duplicate key is a conflict or a refusal (above); any other failure of a write is the store's
-                StoreException failure = StoreException.refusal("Writing to " + location + " failed: " + e.getMessage(),
-                        e, false, false);
+                StoreException failure = failure(String.valueOf(location), e, failures);
                 throw applied ? failure.afterPartlyApplied() : failure;
             }
             return new Outcome(duplicates, upserted(result));
         }
+    }
+
+    // every duplicate key is a conflict or a refusal (above); any other failure of a write is the store's: a refusal,
+    // unless every one failed as the primary stepped down or the server shut down, which is the store not answering
+    // for a moment, retried. Taken for a refusal, a failover's writes failed at once, unretried, and the guard saw no
+    // outage (the fresh audit, 2026-12-23)
+    static StoreException failure(String location, MongoBulkWriteException e, List<BulkWriteError> failures) {
+        String message = "Writing to " + location + " failed: " + e.getMessage();
+        if (failures.stream().allMatch(error -> NOT_PRIMARY.contains(error.getCode()))) {
+            return new StoreException(message, e, false, true);
+        }
+        return StoreException.refusal(message, e, false, false);
     }
 
     private static Set<Integer> upserted(BulkWriteResult result) {

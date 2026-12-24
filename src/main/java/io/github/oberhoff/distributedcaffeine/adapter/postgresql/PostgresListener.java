@@ -496,6 +496,7 @@ final class PostgresListener {
         // takes a connection of the listener's data source over, listening on every channel, and waits for the writes
         // committing meanwhile, through the given notifier, the cache's own. Fails with a StoreException
         @GuardedBy("this")
+        @SuppressWarnings("java:S1181") // an Error lets the session go, then is rethrown as it is
         private void connect(Notifier notifier) {
             assert !Thread.holdsLock(SESSIONS) : NESTED_LOCK;
             List<String> listened = new ArrayList<>();
@@ -519,6 +520,12 @@ final class PostgresListener {
                 link.release();
                 throw e instanceof StoreException storeException ? storeException
                         : new StoreException("Listening on PostgreSQL failed: " + e.getMessage(), e, false);
+            } catch (Error e) {
+                // as above, and rethrown as it is: kept, a session no thread reads (one that could not be started)
+                // stayed the current one, and every notification on it went unread (the fresh audit, 2026-12-23)
+                held = null;
+                link.release();
+                throw e;
             }
         }
 
