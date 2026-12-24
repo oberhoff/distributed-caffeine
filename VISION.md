@@ -500,7 +500,16 @@ down, so that what lies outside is a known gap with a reason, not an unknown. Th
      where two threads race;
   4. edge values on every real server: one contract test in each server suite writing and reading back `MAX_EXPIRY`,
      zero, the largest version, the longest key and discriminator, names with dots, case, accents and characters
-     outside Latin-1, everything back exactly and every name apart;
+     outside Latin-1, everything back exactly and every name apart. Built 2026-12-24 in the contract suites, so on
+     every server of the matrix: versions up to the end of the range told from their neighbors, empty and large keys and
+     values (256 KB and 1 MB), a duration of zero, the largest bounds, the control row backdated before the epoch (`StoreContractTest`),
+     and 38 names, each taken and kept apart in the store and on its feed or refused when the adapter is built
+     (`#contract6_caches_of_unusual_names_work_and_stay_apart`, `ChangeFeedContractTest#contract7_caches_of_unusual_names…`).
+     Only names failed: an unpaired surrogate went to PostgreSQL, MySQL and MariaDB as `?`, so such caches shared the
+     rows of the cache named `?`, and on MongoDB size pruning and the feed missed them; NUL and names beyond an index
+     entry were taken by the PostgreSQL adapter and failed at every write. One rule now for the adapters that store any
+     text (`StoreNames` in the SPI): 1 to 200 characters, not blank, no NUL, no unpaired surrogate, checked when the
+     adapter is built;
   5. the review as a recurring step: two or three reviewers on the areas changed after every larger change, the six
      areas before each release; each finding that holds extends the catalog.
 
@@ -6223,7 +6232,9 @@ supervised the feed).
 works. The composite `_id` could become the shard key later; out of scope for now.
 
 **Names:** mandatory (PostgreSQL schema and table, MongoDB database and collection; the discriminator optional,
-`default` if not given, and not blank). A default name would hide where the data lives.
+`default` if not given). A default name would hide where the data lives. A discriminator has 1 to 200 characters, is
+not blank and holds neither NUL nor an unpaired surrogate (`StoreNames`); Redis takes fewer, as it becomes part of the
+keys.
 
 - **User-given PostgreSQL names** (schema, table) over 63 bytes are rejected with an error: PostgreSQL would
   truncate them silently, and shortening them with a hash would leave the user unable to find the table under the
