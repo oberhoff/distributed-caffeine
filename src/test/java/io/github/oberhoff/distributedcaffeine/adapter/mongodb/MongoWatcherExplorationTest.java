@@ -41,6 +41,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -67,7 +69,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * that stopped carrying, which only the core's heartbeat notices, or the read's timeout as it ends), the store down for a while (opens and reads
  * failing, no majority time), the oplog truncated behind a cursor (error 286 on its next read and on a resume from a
  * token behind it), a collection dropped, and a listener failing: an {@code Error} out of its next loss (the heap full
- * for a moment), an exception out of its next change. Meanwhile writes as inserts and as updates of two
+ * for a moment), an exception out of its next change; and faults inside the instance: the majority time unread while
+ * the store answers, and an {@code Error} out of reading it, opening a stream, starting the watching loop (a thread
+ * that cannot be started, another cache subscribing at that moment), closing a cursor, or a listener told of a gap.
+ * Meanwhile writes as inserts and as updates of two
  * collections and two discriminators each, subscriptions opened and closed (a collection joining and leaving reopens
  * the stream from its token), and the core's part: a resume after a loss, and a resume of a subscription that seems
  * silent. The fake's watching loop ends for good on whatever a round throws, as the driver's does.
@@ -99,9 +104,12 @@ class MongoWatcherExplorationTest {
     // events the cursor had passed over
     private static final AtomicInteger SILENT_TIMEOUTS = new AtomicInteger();
     private static final AtomicInteger LAGGING_REOPENS = new AtomicInteger();
+    // the faults inside the instance that came out, by where
+    private static final Map<Point, Integer> ERRORS = new EnumMap<>(Point.class);
 
     @Test
     void every_change_reaches_every_subscription_or_a_marker_follows_it() {
+        ERRORS.clear();
         SILENT_TIMEOUTS.set(0);
         LAGGING_REOPENS.set(0);
         // The core logs what it meets in every run, such as a gap, a store not answering or an error with its stack.
@@ -117,16 +125,21 @@ class MongoWatcherExplorationTest {
                     run.explore();
                     run.rest();
                     run.closeAll();
-                } catch (AssertionError | RuntimeException e) {
+                } catch (AssertionError | RuntimeException | OutOfMemoryError e) {
+                    // an injected Error where none may come out, too, which JUnit would take for the JVM's own
                     throw new AssertionError("seed " + seed + ", the last steps:\n" + String.join("\n", run.trace), e);
                 }
             }
         } finally {
             System.setErr(original);
         }
+        assertThat(ERRORS.keySet()).as("where a fault came out").containsExactlyInAnyOrder(Point.values());
         assertThat(SILENT_TIMEOUTS.get()).as("silent reads failed by their timeout").isPositive();
         assertThat(LAGGING_REOPENS.get()).as("streams reopened from a lagging token").isPositive();
     }
+
+    // the faults inside the instance, by where: the majority time unread, or an Error coming out
+    private enum Point { MAJORITY_UNREAD, MAJORITY, OPEN, START, CLOSE, GAP }
 
     // an event of the oplog: its place (from 1), time, collection, and for a write its discriminator, key and version
     // (the event's serial, unique across the run); a drop has none
@@ -235,8 +248,8 @@ class MongoWatcherExplorationTest {
                 subscriber.lost = false;
                 subscriber.failed = false;
                 subscriber.marker(++tick);
-            } catch (StoreException e) {
-                // the core tries again later
+            } catch (StoreException | OutOfMemoryError e) {
+                // the core tries again later, after an Error too
                 subscriber.failed = true;
                 step("resume failed: " + e.getMessage());
             }
@@ -260,7 +273,7 @@ class MongoWatcherExplorationTest {
                         subscriber.collection, subscriber.discriminator, Format.BINARY, Format.BINARY), subscriber,
                         subscriber.clusterTime, fake);
                 subscribers.add(subscriber);
-            } catch (StoreException e) {
+            } catch (StoreException | OutOfMemoryError e) {
                 subscriber.open = false;
                 step("subscribe failed: " + e.getMessage());
             }
@@ -268,7 +281,12 @@ class MongoWatcherExplorationTest {
 
         void fault() {
             faults++;
-            switch (random.nextInt(7)) {
+            switch (random.nextInt(10)) {
+                case 7, 8, 9 -> {
+                    Point point = pick(List.of(Point.values()));
+                    step("a fault to come out of the next " + point);
+                    fake.erring.add(point);
+                }
                 case 0 -> {
                     step("the cursors broken");
                     fake.breakCursors();
@@ -320,6 +338,11 @@ class MongoWatcherExplorationTest {
         void rest() {
             step("rest");
             fake.down = false;
+            fake.erring.clear();
+            subscribers.forEach(subscriber -> {
+                subscriber.errorsOnLost = 0;
+                subscriber.failuresOnChanges = 0;
+            });
             drain();
             open().stream().filter(subscriber -> subscriber.lost || subscriber.failed).toList().forEach(this::resume);
             drain();
@@ -494,6 +517,7 @@ class MongoWatcherExplorationTest {
             }
             run.step("  gap to " + index);
             marker(++run.tick);
+            run.fake.mayErr(Point.GAP);
         }
 
         @Override
@@ -533,8 +557,26 @@ class MongoWatcherExplorationTest {
         // whether a cursor went silent in this run
         boolean silenced;
 
+        // the faults inside the instance armed, each coming out once of the next call there
+        final Set<Point> erring = EnumSet.noneOf(Point.class);
+
         Fake(Run run) {
             this.run = run;
+        }
+
+        boolean comesOut(Point point) {
+            if (!erring.remove(point)) {
+                return false;
+            }
+            run.step("  a fault out of " + point);
+            ERRORS.merge(point, 1, Integer::sum);
+            return true;
+        }
+
+        void mayErr(Point point) {
+            if (comesOut(point)) {
+                throw new OutOfMemoryError("simulated: at " + point);
+            }
         }
 
         Event append(String collection, String discriminator, String hash, long serial) {
@@ -589,9 +631,10 @@ class MongoWatcherExplorationTest {
 
         @Override
         public @Nullable BsonTimestamp majorityTime(String collection) {
-            if (down) {
+            if (down || comesOut(Point.MAJORITY_UNREAD)) {
                 return null;
             }
+            mayErr(Point.MAJORITY);
             return oplog.isEmpty() ? new BsonTimestamp(0, 0) : oplog.get(oplog.size() - 1).time();
         }
 
@@ -601,6 +644,7 @@ class MongoWatcherExplorationTest {
             if (down) {
                 throw new MongoException("the store down");
             }
+            mayErr(Point.OPEN);
             Set<String> collections = new HashSet<>();
             BsonValue names = stages.get(0).getDocument("$match").getArray("$or").get(0).asDocument()
                     .getDocument("ns.coll").getArray("$in");
@@ -638,6 +682,12 @@ class MongoWatcherExplorationTest {
 
         @Override
         public void start(String name, Supplier<Round> round) {
+            if (comesOut(Point.START)) {
+                // another cache of the database subscribing at that moment: it waits for the watcher's lock and goes
+                // on once this one's subscription has failed
+                run.subscribe();
+                throw new OutOfMemoryError("simulated: at " + Point.START);
+            }
             loops.add(round);
         }
 
@@ -720,6 +770,7 @@ class MongoWatcherExplorationTest {
             public void close() {
                 closed = true;
                 cursors.remove(this);
+                mayErr(Point.CLOSE);
             }
 
             // an insert of the whole document, or an update of its version, and its state or the flag of a value

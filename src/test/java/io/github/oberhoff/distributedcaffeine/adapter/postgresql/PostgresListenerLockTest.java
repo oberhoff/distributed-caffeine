@@ -24,6 +24,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.io.IOException;
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -109,6 +111,25 @@ class PostgresListenerLockTest {
             assertThat(second).isNotNull();
             assertThat(PostgresListener.openSessions()).isEqualTo(1);
         }
+    }
+
+    // a connection is let go of on a thread of its own; where none can be started, on the calling one, and nothing comes
+    // out: a loss is told after it, and an Error passed on told no cache (2026-12-24)
+    @Test
+    @SuppressWarnings("SuspiciousInvocationHandlerImplementation") // called for abort and close alone
+    void a_connection_is_let_go_of_where_no_thread_can_be_started() {
+        List<String> calls = new ArrayList<>();
+        Connection connection = (Connection) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{Connection.class}, (proxy, method, arguments) -> {
+                    calls.add(method.getName());
+                    return null;
+                });
+
+        PostgresDriverSessions.release(connection, closing -> {
+            throw new OutOfMemoryError("simulated: unable to create native thread");
+        });
+
+        assertThat(calls).as("aborted, then handed back to its pool").containsExactly("abort", "close");
     }
 
     // a fake of pgjdbc behind PostgresSessions: links whose commands are answered at once and notifications delivered

@@ -41,6 +41,8 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
+import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -49,6 +51,7 @@ import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -63,7 +66,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * table (two of one discriminator, one of another) poll as one group. Faults: the store down for a while (writes,
  * scans, announcements and reads failing; longer than the grace period too), and a failover losing the latest commits
  * onto another server, each store's first scan there failing for it (as the JDBC store notices another server),
- * whether a poll makes it or an announcement. Meanwhile writes of values
+ * whether a poll makes it or an announcement; and faults inside the instance: the store executor refusing a poll or an
+ * announcement, an {@code Error} (the heap full for a moment) out of a scan, an announcement, or a listener told of a
+ * gap or a loss, and a listener failing on a change. Meanwhile writes of values
  * and tombstones (fast, slower than the overlap, of unknown outcome), invalidateAll (the control row), expiry runs,
  * subscriptions opened and closed, the time moving on, and the core's part: a resume, after a loss or not.
  * <p>
@@ -89,10 +94,14 @@ class InternalPollingExplorationTest {
     private static final Duration GRACE = Duration.ofSeconds(10);
     // longer than half the overlap: a write of unknown outcome may land later than every poll window could report it
     private static final Duration TIMEOUT = Duration.ofSeconds(3);
-    // as maintenance prunes: the core's grace is the tombstones' minus the overlap
+    // as maintenance prunes: the core's grace is the tombstones' minus the overlap. So short (five minutes in the
+    // library) that in one run of some hundred thousand, scans waiting inside a call for as long as it, a row is pruned
+    // before its late announcement: a limit of this test, met only with many more seeds than it runs
     private static final Duration RETENTION = GRACE.plus(OVERLAP);
     private static final List<String> HASHES = List.of("h1", "h2", "h3");
-    private static final Executor DIRECT = Runnable::run;
+
+    // the faults inside the instances that came out across the runs, by where
+    private static final Map<Point, Integer> ERRORS = new EnumMap<>(Point.class);
 
     @Test
     void every_change_reaches_every_subscription_or_a_marker_follows_it() {
@@ -100,6 +109,7 @@ class InternalPollingExplorationTest {
         // Over tens of thousands of seeds that took the test's time and filled the build's log, so it is dropped
         // meanwhile: the tests' logging writes to the System.err of the moment. A failure still names its seed and
         // its last steps.
+        ERRORS.clear();
         PrintStream original = System.err;
         System.setErr(new PrintStream(OutputStream.nullOutputStream(), false, StandardCharsets.UTF_8));
         try {
@@ -109,14 +119,20 @@ class InternalPollingExplorationTest {
                     run.explore();
                     run.rest();
                     run.closeAll();
-                } catch (AssertionError | RuntimeException e) {
+                } catch (AssertionError | RuntimeException | OutOfMemoryError e) {
+                    // an injected Error where none may come out, too, which JUnit would take for the JVM's own
                     throw new AssertionError("seed " + seed + ", the last steps:\n" + String.join("\n", run.trace), e);
                 }
             }
         } finally {
             System.setErr(original);
         }
+        assertThat(ERRORS.keySet()).as("where a fault came out").containsExactlyInAnyOrder(Point.values());
     }
+
+    // the faults inside the instances, by where: the store executor refusing, a listener failing on a change, or an Error
+    // coming out
+    private enum Point { EXECUTOR, SCAN, ANNOUNCE, CHANGE, GAP, LOSS }
 
     // a row's state: its kind (as a scan reports it), version, write time and the time it was last announced, by the
     // store's clock (nanoseconds)
@@ -149,6 +165,36 @@ class InternalPollingExplorationTest {
         int subscriptions;
         // the first check a listener found broken
         @Nullable AssertionError broken;
+
+        // the faults inside the instances armed, each coming out once of the next call there
+        final Set<Point> erring = EnumSet.noneOf(Point.class);
+        // the store executor every instance shares: runs a task at once, whose failure ends its thread and nothing
+        // else, or refuses it, as a bounded one while it is full
+        final Executor executor = task -> {
+            if (comesOut(Point.EXECUTOR)) {
+                throw new RejectedExecutionException("simulated: the executor full");
+            }
+            try {
+                task.run();
+            } catch (RuntimeException | OutOfMemoryError e) {
+                step("  the executor's thread ended: " + e.getMessage());
+            }
+        };
+
+        boolean comesOut(Point point) {
+            if (!erring.remove(point)) {
+                return false;
+            }
+            step("  a fault out of " + point);
+            ERRORS.merge(point, 1, Integer::sum);
+            return true;
+        }
+
+        void mayErr(Point point) {
+            if (comesOut(point)) {
+                throw new OutOfMemoryError("simulated: at " + point);
+            }
+        }
 
         Run(long seed) {
             random = new Random(seed);
@@ -231,7 +277,7 @@ class InternalPollingExplorationTest {
                     ? " (outcome unknown)" : ""));
             try {
                 instance.polling.write(List.of(write));
-            } catch (StoreException e) {
+            } catch (StoreException | OutOfMemoryError e) {
                 step("  write failed: " + e.getMessage());
             }
         }
@@ -259,7 +305,7 @@ class InternalPollingExplorationTest {
                     + (instance.store.partly ? " (by the primitives, failing after the first)" : ""));
             try {
                 instance.polling.expire(maxAge, version, 100);
-            } catch (StoreException e) {
+            } catch (StoreException | OutOfMemoryError e) {
                 step("  expire failed: " + e.getMessage());
             }
         }
@@ -313,7 +359,11 @@ class InternalPollingExplorationTest {
 
         void fault() {
             faults++;
-            if (random.nextBoolean()) {
+            if (random.nextInt(3) == 0) {
+                Point point = pick(List.of(Point.values()));
+                step("a fault to come out of the next " + point);
+                erring.add(point);
+            } else if (random.nextBoolean()) {
                 table.down = !table.down;
                 step(table.down ? "the store down" : "the store back");
             } else {
@@ -337,6 +387,7 @@ class InternalPollingExplorationTest {
             step("rest");
             resting = true;
             table.down = false;
+            erring.clear();
             // resumed as often as lost, as the core does: a loss may still come once the store is back, a poll after
             // the grace failing once more for another server
             for (int round = 0; round < 3; round++) {
@@ -436,7 +487,7 @@ class InternalPollingExplorationTest {
             this.discriminator = discriminator;
             this.store = new FakeStore(run, discriminator);
             this.polling = new InternalPollingStore("cache " + index, store, store, INTERVAL, OVERLAP, GRACE,
-                    TIMEOUT, DIRECT, run.environment);
+                    TIMEOUT, run.executor, run.environment);
         }
     }
 
@@ -457,7 +508,8 @@ class InternalPollingExplorationTest {
         final List<Long> markers = new ArrayList<>();
         // per key the newest version delivered since the last marker
         final Map<String, Long> newest = new HashMap<>();
-        // the control row's version delivered last
+        // the control row's version delivered last; not known once the listener failed, as the changes it failed on, or
+        // those after a gap it failed on, were handed out and may have held one it did not see
         @Nullable Long lastControl;
 
         Subscriber(Run run, int index, Instance instance) {
@@ -492,6 +544,11 @@ class InternalPollingExplorationTest {
 
         @Override
         public void onChanges(List<Change> changes) {
+            if (run.comesOut(Point.CHANGE)) {
+                // failing before it takes them: the changes missed, which a marker must follow
+                lastControl = null;
+                throw new IllegalStateException("simulated: a listener failing");
+            }
             try {
                 changed(changes);
             } catch (AssertionError e) {
@@ -534,6 +591,10 @@ class InternalPollingExplorationTest {
             }
             run.step("  gap to " + index);
             marker(++run.tick);
+            if (run.erring.contains(Point.GAP)) {
+                lastControl = null;
+            }
+            run.mayErr(Point.GAP);
         }
 
         @Override
@@ -544,6 +605,7 @@ class InternalPollingExplorationTest {
             run.step("  lost to " + index);
             lost = true;
             marker(++run.tick);
+            run.mayErr(Point.LOSS);
         }
     }
 
@@ -671,6 +733,10 @@ class InternalPollingExplorationTest {
             // failing at its timeout, or earlier (a connection reset while it commits), the commit landing after
             long failsIn = 1 + run.random.nextInt((int) TIMEOUT.toMillis()) * 1_000_000L;
             taking(run.random.nextBoolean() ? TIMEOUT.toNanos() : failsIn);
+            if (run.random.nextInt(4) == 0) {
+                // an Error after the call was sent (the heap full for a moment, reading its answer), as unknown
+                throw new OutOfMemoryError("simulated: reading the answer");
+            }
             throw new StoreException("the call's outcome is unknown", true);
         }
 
@@ -734,7 +800,9 @@ class InternalPollingExplorationTest {
                     if (now == null || now.version() != expected) {
                         return false;
                     }
-                    taking(run.callNanos());
+                    // within its timeout, as the adapters bound each call: longer, the announcement twice the timeout
+                    // later came after the row was pruned, the retention being short here (five minutes in the library)
+                    taking(Math.min(run.callNanos(), TIMEOUT.toNanos()));
                     table.commit(discriminator, hash, new State(Change.Kind.EXPIRED, version, start, Long.MIN_VALUE));
                     return true;
                 }
@@ -828,6 +896,7 @@ class InternalPollingExplorationTest {
         @Override
         public List<Change> changedWithin(Duration within) {
             table.requireUp();
+            run.mayErr(Point.SCAN);
             table.scans++;
             if (server != table.server) {
                 server = table.server;
@@ -841,6 +910,7 @@ class InternalPollingExplorationTest {
         @Override
         public Map<ChangeScan, List<Change>> changedWithin(Map<ChangeScan, Duration> scans) {
             table.requireUp();
+            run.mayErr(Point.SCAN);
             table.scans++;
             boolean another = false;
             for (ChangeScan member : scans.keySet()) {
@@ -883,6 +953,7 @@ class InternalPollingExplorationTest {
         @Override
         public void announce(Collection<String> hashes) {
             table.requireUp();
+            run.mayErr(Point.ANNOUNCE);
             long now = table.now();
             run.step("  announced " + discriminator + " " + hashes);
             for (String hash : hashes) {

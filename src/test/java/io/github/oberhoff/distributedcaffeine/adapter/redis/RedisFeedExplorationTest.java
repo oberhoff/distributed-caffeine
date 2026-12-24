@@ -29,6 +29,8 @@ import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -51,7 +53,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * carrying: no answer, no failure, which only the core's heartbeat notices), the store down for a while (its commands
  * and reads failing), and a failover losing the streams' tails onto another server (its run ID another), its clock
  * where it was or back where the lost tail began, the connection broken or kept (Redisson's default, Lettuce healing
- * it).
+ * it), and faults inside the instance: the threads handling the answers refused (a thread that cannot be started), an
+ * {@code Error} out of starting a read (which connects), closing a connection, or a listener told of a gap or a loss,
+ * and a listener failing on a change.
  * Meanwhile writes to two keyspaces sharing one reader, subscriptions opened and closed, and the core's part: the
  * heartbeat's check after each beat, a resume after a loss, and a resume of a subscription that seems silent.
  * <p>
@@ -75,12 +79,16 @@ class RedisFeedExplorationTest {
     private static final List<String> KEYSPACES = List.of("a", "b");
     private static final List<String> HASHES = List.of("h1", "h2");
 
+    // the faults inside the instance that came out across the runs, by where
+    private static final Map<Point, Integer> ERRORS = new EnumMap<>(Point.class);
+
     @Test
     void every_change_reaches_every_subscription_or_a_marker_follows_it() {
         // The core logs what it meets in every run, such as a gap, a store not answering or an error with its stack.
         // Over tens of thousands of seeds that took the test's time and filled the build's log, so it is dropped
         // meanwhile: the tests' logging writes to the System.err of the moment. A failure still names its seed and
         // its last steps.
+        ERRORS.clear();
         PrintStream original = System.err;
         System.setErr(new PrintStream(OutputStream.nullOutputStream(), false, StandardCharsets.UTF_8));
         try {
@@ -90,13 +98,15 @@ class RedisFeedExplorationTest {
                     run.explore();
                     run.rest();
                     run.closeAll();
-                } catch (AssertionError | RuntimeException e) {
+                } catch (AssertionError | RuntimeException | OutOfMemoryError e) {
+                    // an injected Error where none may come out, too, which JUnit would take for the JVM's own
                     throw new AssertionError("seed " + seed + ", the last steps:\n" + String.join("\n", run.trace), e);
                 }
             }
         } finally {
             System.setErr(original);
         }
+        assertThat(ERRORS.keySet()).as("where a fault came out").containsExactlyInAnyOrder(Point.values());
     }
 
     // the case the exploration found first (seed 65, before the fake broke a connection for good): a subscription has
@@ -197,9 +207,9 @@ class RedisFeedExplorationTest {
                 again.serial()))).as("the write at the lost entry's ID delivered, or a marker after it").isTrue();
     }
 
-    // an Error thrown where a read starts (the heap full for a moment) leaves no read in flight: the reader starts
-    // the next one on the subscription's resume. Before, it counted the read as in flight for good, no answer coming
-    // to release it, and every subscription of the reader stayed silent (the fresh audit, 2026-12-23)
+    // an Error thrown where a read starts (the heap full for a moment) is told as a loss, and leaves no read in flight:
+    // the reader starts the next one on the subscription's resume. Before, it counted the read as in flight for good,
+    // no answer coming to release it, and every subscription of the reader stayed silent (the fresh audit, 2026-12-23)
     @Test
     void an_error_starting_a_read_leaves_the_reader_to_read_again_on_a_resume() {
         Run run = new Run(0);
@@ -211,18 +221,53 @@ class RedisFeedExplorationTest {
         subscriber.open = true;
         run.subscribers.add(subscriber);
         run.drain();
-        run.fake.erring = new OutOfMemoryError("for a moment");
+        run.fake.erring.add(Point.READ);
         run.write("a", "h1");
-        // the answer's handler throws it, into the future its completion stage returns, which nobody looks at
         run.drain();
-        assertThat(run.fake.erring).as("thrown").isNull();
+        assertThat(run.fake.erring).as("thrown").isEmpty();
         assertThat(run.fake.pending).as("no read in flight").isEmpty();
+        assertThat(subscriber.lost).as("told of the loss").isTrue();
 
         subscriber.resumeSubscription();
         Stored after = run.write("a", "h2");
         run.drain();
 
         assertThat(subscriber.delivered).as("read again").contains(after.serial());
+    }
+
+    // the faults inside the instance, by where: the handling refused, a listener failing on a change, or an Error coming
+    // out
+    private enum Point { HANDLING, READ, CLOSE, CHANGE, GAP, LOSS }
+
+    // the reader splits while a lost subscription's resume reads the stream's position: the read is started on the
+    // reader it moved to. Started on the one it left, which had ended, it was none, and the subscription, alone on its
+    // keyspace's reader, resumed without a read (found 2026-12-24 by reading, after RedisFeedRaceTest had found the
+    // split a step earlier)
+    @Test
+    void a_split_while_a_resume_reads_the_position_leaves_the_subscription_read() {
+        Run run = new Run(0);
+        run.fake.refusingCrossSlot = true;
+        run.steady = true;
+        Subscriber lost = run.subscribed("a");
+        run.fake.pending.remove(0).fail("the connection lost");
+        run.runTask();
+        assertThat(lost.lost).isTrue();
+        Subscriber closing = run.subscribed("a");
+        run.subscribed("b");
+        run.fake.pending.remove(0).future().complete(Map.of());
+        run.runTask(); // the next read, of both keyspaces, is refused: its answer waits to be handled
+        assertThat(run.fake.tasks).hasSize(1);
+        closing.open = false;
+        closing.closeSubscription();
+
+        run.fake.afterPosition = run::runTask;
+        lost.resumeSubscription();
+        Stored after = run.write("a", "h1");
+        run.drain();
+
+        assertThat(RedisFeed.isSplit(run.fake.driver)).as("split meanwhile").isTrue();
+        assertThat(lost.delivered).as("read again").contains(after.serial());
+        run.closeAll();
     }
 
     // an entry of a stream: its stream, ID, number, key and version (the entry's serial, unique across the run)
@@ -233,7 +278,7 @@ class RedisFeedExplorationTest {
 
         final Random random;
         final Deque<String> trace = new ArrayDeque<>();
-        final Fake fake = new Fake();
+        final Fake fake = new Fake(this);
         final List<Subscriber> subscribers = new ArrayList<>();
         final Map<String, RedisStore> stores = new LinkedHashMap<>();
         // every entry ever written, by serial, with the tick it was written at
@@ -261,6 +306,15 @@ class RedisFeedExplorationTest {
                         "Redis"));
                 fake.streams.put(keys.stream(), new ArrayList<>());
             }
+        }
+
+        Subscriber subscribed(String keyspace) {
+            Subscriber subscriber = new Subscriber(this, subscribers.size(), keyspace);
+            subscriber.open = true;
+            subscriber.subscribedAt = ++tick;
+            subscriber.subscription = stores.get(keyspace).subscribe(subscriber);
+            subscribers.add(subscriber);
+            return subscriber;
         }
 
         void step(String what) {
@@ -351,12 +405,18 @@ class RedisFeedExplorationTest {
 
         void resume(Subscriber subscriber) {
             try {
+                int losses = subscriber.losses;
                 subscriber.resumeSubscription();
+                if (subscriber.losses != losses) {
+                    // lost again meanwhile: not resumed, the core tries again (InternalDelivery#onResumed)
+                    step("resume lost again");
+                    return;
+                }
                 subscriber.lost = false;
                 subscriber.failed = false;
                 subscriber.marker(++tick);
-            } catch (StoreException e) {
-                // the core tries again later
+            } catch (StoreException | OutOfMemoryError e) {
+                // the core tries again later, after an Error too
                 subscriber.failed = true;
                 step("resume failed: " + e.getMessage());
             }
@@ -373,19 +433,26 @@ class RedisFeedExplorationTest {
             String keyspace = KEYSPACES.get(random.nextInt(KEYSPACES.size()));
             Subscriber subscriber = new Subscriber(this, subscribers.size(), keyspace);
             step("subscribe " + subscriber.index + " to " + keyspace);
+            // open while it subscribes: the reader may tell it of a loss before subscribe returns
+            subscriber.open = true;
             try {
                 subscriber.subscribedAt = ++tick;
                 subscriber.subscription = stores.get(keyspace).subscribe(subscriber);
-                subscriber.open = true;
                 subscribers.add(subscriber);
-            } catch (StoreException e) {
+            } catch (StoreException | OutOfMemoryError e) {
+                subscriber.open = false;
                 step("subscribe failed: " + e.getMessage());
             }
         }
 
         void fault() {
             faults++;
-            switch (random.nextInt(4)) {
+            switch (random.nextInt(6)) {
+                case 4, 5 -> {
+                    Point point = pick(List.of(Point.values()));
+                    step("a fault to come out of the next " + point);
+                    fake.erring.add(point);
+                }
                 case 3 -> {
                     step("the connections silent");
                     fake.connections.forEach(Fake.Connection::silence);
@@ -428,6 +495,7 @@ class RedisFeedExplorationTest {
         void rest() {
             step("rest");
             fake.down = false;
+            fake.erring.clear();
             open().forEach(Subscriber::checkSubscription);
             drain();
             open().stream().filter(subscriber -> subscriber.lost || subscriber.failed).toList().forEach(this::resume);
@@ -550,6 +618,8 @@ class RedisFeedExplorationTest {
         }
         boolean open;
         boolean lost;
+        // how often it was told of a loss
+        int losses;
         // whether its last resume failed, which the core tries again, as after a loss
         boolean failed;
         long subscribedAt;
@@ -575,6 +645,10 @@ class RedisFeedExplorationTest {
 
         @Override
         public void onChanges(List<Change> changes) {
+            if (run.fake.comesOut(Point.CHANGE)) {
+                // failing before it takes them: the changes missed, which a marker must follow
+                throw new IllegalStateException("simulated: a listener failing");
+            }
             try {
                 changed(changes);
             } catch (AssertionError e) {
@@ -608,6 +682,7 @@ class RedisFeedExplorationTest {
             }
             run.step("  gap to " + index);
             marker(++run.tick);
+            run.fake.mayErr(Point.GAP);
         }
 
         @Override
@@ -617,7 +692,9 @@ class RedisFeedExplorationTest {
             }
             run.step("  lost to " + index);
             lost = true;
+            losses++;
             marker(++run.tick);
+            run.fake.mayErr(Point.LOSS);
         }
     }
 
@@ -635,14 +712,34 @@ class RedisFeedExplorationTest {
         // whether a connection went silent in this run
         boolean silenced;
         boolean refusingCrossSlot;
-        // thrown once by the next read started
-        @Nullable Error erring;
+        final Run run;
+        // the faults inside the instance armed, each coming out once of the next call there
+        final Set<Point> erring = EnumSet.noneOf(Point.class);
         // run once right after the next position read: a failover between a subscription's reads
         @Nullable Runnable afterPosition;
         int openSessions;
         int openConnections;
         int connectionsOpened;
         final List<Connection> connections = new ArrayList<>();
+
+        Fake(Run run) {
+            this.run = run;
+        }
+
+        boolean comesOut(Point point) {
+            if (!erring.remove(point)) {
+                return false;
+            }
+            run.step("  a fault out of " + point);
+            ERRORS.merge(point, 1, Integer::sum);
+            return true;
+        }
+
+        void mayErr(Point point) {
+            if (comesOut(point)) {
+                throw new OutOfMemoryError("simulated: at " + point);
+            }
+        }
 
         // a read waiting for its answer
         // the connection by its number, which tells it apart
@@ -706,7 +803,7 @@ class RedisFeedExplorationTest {
             }
             server++;
             if (!kept) {
-                List.copyOf(connections).forEach(Connection::close);
+                List.copyOf(connections).forEach(Connection::end);
             }
             return lost;
         }
@@ -730,7 +827,11 @@ class RedisFeedExplorationTest {
 
             @Override
             Executor handling() {
-                return tasks::addLast;
+                return task -> {
+                    // a cached pool's thread that cannot be started
+                    mayErr(Point.HANDLING);
+                    tasks.addLast(task);
+                };
             }
         }
 
@@ -809,11 +910,7 @@ class RedisFeedExplorationTest {
             @Override
             public CompletableFuture<Map<String, List<Entry>>> readAsync(Map<String, String> afterIds,
                                                                           Duration block, int count) {
-                Error error = erring;
-                if (error != null) {
-                    erring = null;
-                    throw error;
-                }
+                mayErr(Point.READ);
                 if (closed) {
                     return CompletableFuture.failedFuture(new RedisCommandException(
                             RedisCommandException.Kind.UNAVAILABLE, "the connection closed",
@@ -834,9 +931,14 @@ class RedisFeedExplorationTest {
                 return read.future();
             }
 
-            // fails the read waiting on it, as closing a connection does
             @Override
             public void close() {
+                end();
+                mayErr(Point.CLOSE);
+            }
+
+            // fails the read waiting on it, as closing a connection does, or the server ending it
+            void end() {
                 if (!closed) {
                     closed = true;
                     openConnections--;

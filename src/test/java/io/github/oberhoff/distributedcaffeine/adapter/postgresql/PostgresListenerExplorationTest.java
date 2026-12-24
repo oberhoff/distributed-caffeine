@@ -31,6 +31,8 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
+import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -55,7 +57,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * pgjdbc's early notifications), and the listener's reading loops run when the run chooses, a wait for an answer or a
  * probe running them. Faults: the connections broken (a network failure), the backends terminated (an ErrorResponse,
  * then the connection closed), the connections silent (a network that stopped carrying, which only the core's
- * heartbeat notices), the store down for a while (connections and notifications failing, the connections broken).
+ * heartbeat notices), the store down for a while (connections and notifications failing, the connections broken), and
+ * faults inside the instance: an {@code Error} (the heap full for a moment, a thread that cannot be started) out of
+ * connecting, starting the reading loop, sending a command, notifying, or a listener told of a gap or a loss, and a
+ * listener failing on a change.
  * Meanwhile writes to three channels, subscriptions opened and closed (a channel joining and leaving on the
  * connection), and the core's part: a resume after a loss, and a resume of a subscription that seems silent.
  * <p>
@@ -76,7 +81,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class PostgresListenerExplorationTest {
 
-    private static final int SEEDS = 5_000;
+    private static final int SEEDS = 20_000;
     private static final int STEPS = 120;
     private static final int MOST_FAULTS = 4;
     private static final int MOST_SUBSCRIPTIONS = 3;
@@ -84,12 +89,16 @@ class PostgresListenerExplorationTest {
     private static final List<String> CHANNELS = List.of("t1.d1", "t1.d2", "t2.d1");
     private static final List<String> HASHES = List.of("h1", "h2");
 
+    // the Errors thrown across the runs, by where: each must have come out somewhere
+    private static final Map<Point, Integer> ERRORS = new EnumMap<>(Point.class);
+
     @Test
     void every_change_reaches_every_subscription_or_a_marker_follows_it() {
         // The core logs what it meets in every run, such as a gap, a store not answering or an error with its stack.
         // Over tens of thousands of seeds that took the test's time and filled the build's log, so it is dropped
         // meanwhile: the tests' logging writes to the System.err of the moment. A failure still names its seed and
         // its last steps.
+        ERRORS.clear();
         PrintStream original = System.err;
         System.setErr(new PrintStream(OutputStream.nullOutputStream(), false, StandardCharsets.UTF_8));
         try {
@@ -99,14 +108,20 @@ class PostgresListenerExplorationTest {
                     run.explore();
                     run.rest();
                     run.closeAll();
-                } catch (AssertionError | RuntimeException e) {
+                } catch (AssertionError | RuntimeException | OutOfMemoryError e) {
+                    // an injected Error where none may come out, too, which JUnit would take for the JVM's own
                     throw new AssertionError("seed " + seed + ", the last steps:\n" + String.join("\n", run.trace), e);
                 }
             }
         } finally {
             System.setErr(original);
         }
+        assertThat(ERRORS.keySet()).as("where an Error came out").containsExactlyInAnyOrder(Point.values());
     }
+
+    // where an Error may come out: of the driver and the threads (PostgresSessions), or of a listener told of a gap or a
+    // loss, which it took first
+    private enum Point { CONNECT, START, SEND, NOTIFY, GAP, LOSS }
 
     // a write: its channel, key and version (its serial, unique across the run)
     private record Write(String channel, String hash, long serial) {
@@ -238,8 +253,8 @@ class PostgresListenerExplorationTest {
                 subscriber.lost = false;
                 subscriber.failed = false;
                 subscriber.marker(++tick);
-            } catch (StoreException e) {
-                // the core tries again later
+            } catch (StoreException | OutOfMemoryError e) {
+                // the core tries again later, after an Error too
                 subscriber.failed = true;
                 step("resume failed: " + e.getMessage());
             }
@@ -264,7 +279,7 @@ class PostgresListenerExplorationTest {
                 // what commits from now on is delivered (contract point 4)
                 subscriber.subscribedAt = ++tick;
                 subscribers.add(subscriber);
-            } catch (StoreException e) {
+            } catch (StoreException | OutOfMemoryError e) {
                 subscriber.open = false;
                 step("subscribe failed: " + e.getMessage());
             }
@@ -272,7 +287,16 @@ class PostgresListenerExplorationTest {
 
         void fault() {
             faults++;
-            switch (random.nextInt(4)) {
+            switch (random.nextInt(7)) {
+                case 4, 5 -> {
+                    Point point = pick(List.of(Point.values()));
+                    step("an Error to come out of the next " + point);
+                    fake.erring.add(point);
+                }
+                case 6 -> {
+                    step("a listener to fail on its next change");
+                    fake.failingOnChange = true;
+                }
                 case 0 -> {
                     step("the connections broken");
                     fake.links.forEach(link -> link.broken = true);
@@ -308,6 +332,8 @@ class PostgresListenerExplorationTest {
         void rest() {
             step("rest");
             fake.down = false;
+            fake.erring.clear();
+            fake.failingOnChange = false;
             fake.commit();
             drain();
             open().stream().filter(subscriber -> subscriber.lost || subscriber.failed).toList().forEach(this::resume);
@@ -423,6 +449,12 @@ class PostgresListenerExplorationTest {
 
         @Override
         public void onChanges(List<Change> changes) {
+            if (run.fake.failingOnChange) {
+                // failing before it takes them: the changes missed, which a marker must follow
+                run.fake.failingOnChange = false;
+                run.step("  failed on " + changes.stream().map(Change::version).toList() + " at " + index);
+                throw new IllegalStateException("simulated: a listener failing");
+            }
             try {
                 changed(changes);
             } catch (AssertionError e) {
@@ -459,6 +491,7 @@ class PostgresListenerExplorationTest {
             }
             run.step("  gap to " + index);
             marker(++run.tick);
+            run.fake.mayErr(Point.GAP);
         }
 
         @Override
@@ -469,6 +502,7 @@ class PostgresListenerExplorationTest {
             run.step("  lost to " + index);
             lost = true;
             marker(++run.tick);
+            run.fake.mayErr(Point.LOSS);
         }
     }
 
@@ -543,6 +577,9 @@ class PostgresListenerExplorationTest {
             if (released || broken || terminated) {
                 throw new IOException("the connection reset");
             }
+            if (fake.run.random.nextBoolean()) {
+                fake.mayErr(Point.SEND); // nothing of it sent; or below, all of it
+            }
             if (silent) {
                 return;
             }
@@ -555,6 +592,7 @@ class PostgresListenerExplorationTest {
                 throw new IllegalArgumentException(sql);
             }
             inbox.add(new PostgresSessions.Ready());
+            fake.mayErr(Point.SEND);
         }
 
         @Override
@@ -588,8 +626,20 @@ class PostgresListenerExplorationTest {
         // whether a connection went silent in this run
         boolean silenced;
 
+        // the faults inside the instance armed, each thrown once by the next call there
+        final Set<Point> erring = EnumSet.noneOf(Point.class);
+        boolean failingOnChange;
+
         Fake(Run run) {
             this.run = run;
+        }
+
+        void mayErr(Point point) {
+            if (erring.remove(point)) {
+                run.step("  an Error out of " + point);
+                ERRORS.merge(point, 1, Integer::sum);
+                throw new OutOfMemoryError("simulated: at " + point);
+            }
         }
 
         // queued, the one committing before committed first (it holds the lock this one waits for)
@@ -613,6 +663,7 @@ class PostgresListenerExplorationTest {
             if (down) {
                 throw new StoreException("the store down", false);
             }
+            mayErr(Point.NOTIFY);
             commit();
             long at = ++ticks;
             List.copyOf(links).forEach(link -> link.deliver(channel, payload, at));
@@ -621,8 +672,14 @@ class PostgresListenerExplorationTest {
         // runs one round of a reading loop, the last one gone once it stops
         void round() {
             Supplier<Round> loop = loops.get(run.random.nextInt(loops.size()));
-            if (loop.get() == Round.STOP) {
+            try {
+                if (loop.get() == Round.STOP) {
+                    loops.remove(loop);
+                }
+            } catch (OutOfMemoryError e) {
+                // the driver's loop ends its thread on whatever a round throws (PostgresDriverSessions#start)
                 loops.remove(loop);
+                run.step("the reading thread ended: " + e);
             }
         }
 
@@ -631,6 +688,7 @@ class PostgresListenerExplorationTest {
             if (down) {
                 throw new StoreException("Connecting the PostgreSQL listener failed: the store down", false);
             }
+            mayErr(Point.CONNECT);
             FakeLink link = new FakeLink(this, ++pids);
             for (String channel : channels) {
                 link.listening.putIfAbsent(channel, ++ticks);
@@ -652,6 +710,7 @@ class PostgresListenerExplorationTest {
 
         @Override
         public void start(String name, Supplier<Round> round) {
+            mayErr(Point.START);
             loops.add(round);
         }
 
