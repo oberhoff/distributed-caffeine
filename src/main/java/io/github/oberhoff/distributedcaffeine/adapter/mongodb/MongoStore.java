@@ -978,12 +978,17 @@ final class MongoStore implements Store, ChangeFeed {
                 || (expireTime.isDateTime() && expireTime.asDateTime().getValue() > now));
     }
 
-    // a value's own lifetime from its write (Write#expiresAfter), or null without an expiry time
+    // a value's own lifetime from its write (Write#expiresAfter), or null without an expiry time. At most
+    // Write.MAX_EXPIRY: a touch counts its duration from its own time, later than the write's, so that the difference
+    // may lie past it (as in the other adapters)
     private static @Nullable Duration expiresAfter(BsonDocument document) {
         BsonValue writeTime = document.get(FIELD_WRITE_TIME);
         BsonValue expireTime = document.get(FIELD_EXPIRE_TIME);
-        return writeTime != null && writeTime.isDateTime() && expireTime != null && expireTime.isDateTime()
-                ? Duration.ofMillis(expireTime.asDateTime().getValue() - writeTime.asDateTime().getValue()) : null;
+        if (writeTime == null || !writeTime.isDateTime() || expireTime == null || !expireTime.isDateTime()) {
+            return null;
+        }
+        Duration own = Duration.ofMillis(expireTime.asDateTime().getValue() - writeTime.asDateTime().getValue());
+        return own.compareTo(Write.MAX_EXPIRY) > 0 ? Write.MAX_EXPIRY : own;
     }
 
     private static Bson younger(Duration maxAge) {
