@@ -403,6 +403,14 @@ final class InternalCore<K, V> {
     private final AtomicReference<@Nullable ScheduledFuture<?>> connectTask = new AtomicReference<>();
     private volatile long notReachedWarned;
     private volatile boolean closed;
+    // taken by the first close alone: two closing at once both passed the check of closed, and both released the
+    // adapter's claim, the second perhaps a claim a new cache had taken in between (the fresh audit, 2026-12-23)
+    private final AtomicBoolean closing = new AtomicBoolean();
+    // the puts of AsyncCache held in L1 whose write is not done (PendingPut), by key, for containsKey alone: it must
+    // tell one from a load in flight without looking the future up through L1, which is an access (see containsKey).
+    // Entered before the future goes into L1, left once it completes; one overtaken or replaced meanwhile is told by
+    // its stage, or is no longer in L1
+    private final Map<InternalKey<K>, PendingPut<InternalValue<V>>> pendingPuts = new ConcurrentHashMap<>();
 
     @SuppressWarnings("java:S2637") // l1 is assigned in the try below, before anything can fail after it
     InternalCore(String name, Store store, Caffeine<InternalKey<K>, InternalValue<V>> caffeine,
@@ -523,6 +531,32 @@ final class InternalCore<K, V> {
         return hasher.wrap(key);
     }
 
+    // whether the key has a hash (wrap): a key of a map method taking any object (get, containsKey, remove) that has
+    // none is absent there, as Caffeine answers such a key, rather than the first use's error, which the typed methods
+    // keep (decided with the user 2026-12-23, the fresh audit). A hash provider for the key type may fail with a cast
+    @SuppressWarnings("unchecked")
+    boolean hashable(Object key) {
+        try {
+            hasher.wrap((K) key);
+            return true;
+        } catch (IllegalStateException | ClassCastException e) {
+            return false;
+        }
+    }
+
+    // a map method's answer for a key taking any object: the call's, or absent where the key has no hash, told only
+    // once the call failed, so that a key with one is hashed once
+    <T extends @Nullable Object> T orAbsent(Object key, Supplier<T> call, T absent) {
+        try {
+            return call.get();
+        } catch (IllegalStateException | ClassCastException e) {
+            if (!closed && !hashable(key)) {
+                return absent;
+            }
+            throw e;
+        }
+    }
+
     void checkOpen() {
         if (closed) {
             throw new IllegalStateException("The cache is closed");
@@ -534,7 +568,7 @@ final class InternalCore<K, V> {
         if (pendingRenewals != null) {
             pendingRenewals.close();
         }
-        if (closed) {
+        if (!closing.compareAndSet(false, true)) {
             return;
         }
         closed = true;
@@ -630,25 +664,38 @@ final class InternalCore<K, V> {
         // key once, in readThrough. Before, a quiet containsKey first and then Caffeine's getIfPresent: two lookups
         // per hit (2026-12-08, HitPathBenchmarkTest)
         CompletableFuture<InternalValue<V>> held = l1.asMap().get(internalKey);
-        if (held != null && recordStats) {
-            caffeineStats.recordHits(1);
-        }
         if (held != null) {
+            if (pendingPut(held)) {
+                countHit(recordStats);
+                return pendingValue(held);
+            }
             if (!held.isDone()) {
                 // a load in flight here: its value may already be in the store, seen by a reader before this one,
                 // so the store answers (Caffeine answers null, its load being invisible until it completes); counted
-                // already
+                // as Caffeine counts a key held
+                countHit(recordStats);
                 return readThrough(List.of(internalKey), false).get(internalKey);
             }
             if (held.isCompletedExceptionally()) {
+                countHit(recordStats);
                 return null;
             }
             InternalValue<V> confirmed = confirmOrDrop(internalKey, held);
             if (confirmed != null) {
+                countHit(recordStats);
                 return confirmed.value();
             }
+            // the copy dropped (the store holds another value, or none): counted once, by the read below, as a hit
+            // or a miss by what it finds. Counted a hit before the check, the call counted twice, a hit and the
+            // read's miss (the fresh audit, 2026-12-23)
         }
         return readThrough(List.of(internalKey), recordStats).get(internalKey);
+    }
+
+    private void countHit(boolean recordStats) {
+        if (recordStats) {
+            caffeineStats.recordHits(1);
+        }
     }
 
     /**
@@ -834,6 +881,12 @@ final class InternalCore<K, V> {
                     ? l1.getIfPresent(internalKey) : null;
             if (held == null) {
                 missing.add(internalKey);
+            } else if (pendingPut(held)) {
+                // as in getIfPresent: answered from the put's future
+                V value = pendingValue(held);
+                if (value != null) {
+                    result.put(internalKey.key(), value);
+                }
             } else if (!held.isDone()) {
                 // as in getIfPresent: a load in flight here, whose value may already be in the store; counted already
                 inFlight.add(internalKey);
@@ -1234,6 +1287,7 @@ final class InternalCore<K, V> {
     void put(K key, V value, @Nullable Duration duration) {
         InternalKey<K> internalKey = wrap(key);
         requireNonNull(value, "value cannot be null");
+        overtakePending(internalKey);
         // taken before the write: an invalidateAll() landing in between leaves the value untrusted
         int writeEpoch = epoch.get();
         reserve(internalKey);
@@ -1256,8 +1310,10 @@ final class InternalCore<K, V> {
         return absences != null && absences.getIfPresent(hash) != null;
     }
 
+    // only an absence a store read found: one the source alone found while the store did not answer is checked
+    // against the store once it answers (rememberAbsence)
     private boolean absenceTrusted(String hash) {
-        return remembered(hash) && feedUp();
+        return absences != null && Boolean.TRUE.equals(absences.getIfPresent(hash)) && feedUp();
     }
 
     private void forgetAbsence(String hash) {
@@ -1273,6 +1329,7 @@ final class InternalCore<K, V> {
         if (values.isEmpty()) {
             return;
         }
+        values.keySet().forEach(this::overtakePending);
         int writeEpoch = epoch.get();
         values.keySet().forEach(this::reserve);
         try {
@@ -1347,7 +1404,8 @@ final class InternalCore<K, V> {
     // a tombstone even where there is no value (asMap().remove(k) moves the version, so that a load in flight
     // conflicts, as Caffeine's remove discards a load in flight). The held copy is looked at quietly (heldQuietly), as
     // it decides nothing of Caffeine's policy: what the call does to it is Caffeine's (unchanged, or the write)
-    @SuppressWarnings("ReferenceEquality") // the same instance returned leaves the value unchanged, as in Caffeine
+    @SuppressWarnings({"ReferenceEquality", // the same instance returned leaves the value unchanged, as in Caffeine
+            "java:S1181"}) // an Error leaves the key dropped locally before it is rethrown
     Update<V> update(K key, Remapping<K, V> remapping, boolean alwaysWrite, Rule<V> unchanged) {
         InternalKey<K> internalKey = wrap(key);
         String hash = internalKey.hash();
@@ -1466,6 +1524,10 @@ final class InternalCore<K, V> {
                     current = read(internalKey);
                 } catch (StoreException e) {
                     throw failed(internalKey, newValue, e);
+                } catch (Error e) {
+                    // as for put (putValues): the write's outcome unknown, the copy goes
+                    dropOlder(internalKey, InternalVersion.ANYTHING);
+                    throw e;
                 }
             }
         } finally {
@@ -1725,8 +1787,19 @@ final class InternalCore<K, V> {
      */
     boolean containsKey(K key) {
         InternalKey<K> internalKey = wrap(key);
-        // read quietly: Caffeine's containsKey is no access of the entry
+        // read quietly: Caffeine's containsKey is no access of the entry. A future held but not ready is answered as
+        // Caffeine's synchronous view answers it (Async.isReady on its quiet lookup of the future): a put of AsyncCache
+        // pending by its own future, present once that completed (pendingPuts), anything else absent (a load in
+        // flight, a future completed with nothing). The map view's containsKey is as quiet and counts such a future,
+        // which heldQuietly does not. Answered by the store instead, a pending put answered the value it replaces (the
+        // fresh audit, 2026-12-23); the future looked up through the map view's get, the entry's age moved, which the
+        // parity test's policy showed
         InternalValue<V> held = heldQuietly(internalKey);
+        if (held == null && l1.asMap().containsKey(internalKey)) {
+            PendingPut<InternalValue<V>> pendingPut = pendingPuts.get(internalKey);
+            return pendingPut != null && !pendingPut.isDone() && !pendingPut.overtaken()
+                    && pendingValue(pendingPut) != null;
+        }
         if (held != null && confirmOrDrop(internalKey, held) != null) {
             return true;
         }
@@ -1756,6 +1829,7 @@ final class InternalCore<K, V> {
     @SuppressWarnings("java:S1181") // whatever fails, the key is dropped locally before it is rethrown
     void invalidate(K key) {
         InternalKey<K> internalKey = wrap(key);
+        overtakePending(internalKey);
         Map<String, Write> tombstone = new LinkedHashMap<>(Map.of(internalKey.hash(),
                 Write.tombstone(internalKey.hash(), clock.fresh())));
         InternalValue<V> before = heldQuietly(internalKey);
@@ -1801,6 +1875,7 @@ final class InternalCore<K, V> {
         if (internalKeys.isEmpty()) {
             return;
         }
+        internalKeys.forEach(this::overtakePending);
         Map<String, Write> tombstones = new LinkedHashMap<>();
         internalKeys.forEach(internalKey -> tombstones.put(internalKey.hash(),
                 Write.tombstone(internalKey.hash(), clock.fresh())));
@@ -1966,6 +2041,7 @@ final class InternalCore<K, V> {
     // duration: the time of these writes, instead of the store's expiry's (DistributedPolicy.VariableExpiry#put). An
     // expiry that tells creation from update decides on what each key holds (putDecided): the one documented exception
     // to a put reading nothing
+    @SuppressWarnings("java:S1181") // an Error leaves the keys dropped locally before it is rethrown
     private Map<String, Write> putValues(Map<InternalKey<K>, V> values, @Nullable Duration duration) {
         if (expiryDecides && duration == null) {
             try {
@@ -1976,6 +2052,10 @@ final class InternalCore<K, V> {
                     // as below
                     values.keySet().forEach(internalKey -> dropOlder(internalKey, InternalVersion.ANYTHING));
                 }
+                throw e;
+            } catch (Error e) {
+                // as below
+                values.keySet().forEach(internalKey -> dropOlder(internalKey, InternalVersion.ANYTHING));
                 throw e;
             }
         }
@@ -1995,6 +2075,12 @@ final class InternalCore<K, V> {
                 // at no version known: anything held goes, and nothing in flight installs (see invalidate)
                 values.keySet().forEach(internalKey -> dropOlder(internalKey, InternalVersion.ANYTHING));
             }
+            throw e;
+        } catch (Error e) {
+            // an Error (the heap full for a moment) after the write may have been sent: its outcome unknown, as
+            // invalidate takes it. Kept, the old copy stayed trusted where the write had landed (the fresh audit,
+            // 2026-12-23)
+            values.keySet().forEach(internalKey -> dropOlder(internalKey, InternalVersion.ANYTHING));
             throw e;
         }
         return writes;
@@ -2274,6 +2360,11 @@ final class InternalCore<K, V> {
         try {
             result = load(internalKey, singleLoader, owned, steps);
         } catch (RuntimeException | Error e) {
+            // the owned future fails too, and goes: left pending in L1, every later read of the key waited on it for
+            // good (the fresh audit, 2026-12-23; only an Error in the steps before the first hop gets here, as the
+            // steps fail their future instead of throwing)
+            owned.completeExceptionally(e);
+            l1.asMap().remove(internalKey, owned);
             release(internalKey);
             throw e;
         }
@@ -2323,24 +2414,28 @@ final class InternalCore<K, V> {
     // AsyncCache.getIfPresent: a held future at once, otherwise the synchronous path on the store executor
     CompletableFuture<@Nullable V> getIfPresentAsync(K key) {
         InternalKey<K> internalKey = wrap(key);
-        if (l1.asMap().containsKey(internalKey)) {
-            CompletableFuture<InternalValue<V>> held = l1.getIfPresent(internalKey);
-            if (held != null) {
-                if (!held.isDone()) {
-                    return unwrap(held);
-                }
-                InternalValue<V> value = held.isCompletedExceptionally() ? null : held.join();
-                // checked also while the guard is open, as its probe (see confirmOrDrop)
-                if (value != null && isTrusted(value)) {
-                    return unwrap(held);
-                }
-                if (value != null) {
-                    return supply(() -> {
-                        InternalValue<V> confirmed = confirmOrDrop(internalKey, held);
-                        return confirmed != null ? confirmed.value()
-                                : readThrough(List.of(internalKey)).get(internalKey);
-                    });
-                }
+        // counted as getIfPresent counts (see there): once, a hit where the held future answers, else by the read
+        CompletableFuture<InternalValue<V>> held = l1.asMap().get(internalKey);
+        if (held != null) {
+            if (!held.isDone()) {
+                countHit(true);
+                return unwrap(held);
+            }
+            InternalValue<V> value = held.isCompletedExceptionally() ? null : held.join();
+            // checked also while the guard is open, as its probe (see confirmOrDrop)
+            if (value != null && isTrusted(value)) {
+                countHit(true);
+                return unwrap(held);
+            }
+            if (value != null) {
+                return supply(() -> {
+                    InternalValue<V> confirmed = confirmOrDrop(internalKey, held);
+                    if (confirmed != null) {
+                        countHit(true);
+                        return confirmed.value();
+                    }
+                    return readThrough(List.of(internalKey)).get(internalKey);
+                });
             }
         }
         return supply(() -> readThrough(List.of(internalKey)).get(internalKey));
@@ -2457,7 +2552,7 @@ final class InternalCore<K, V> {
     void putAsync(K key, CompletableFuture<? extends @Nullable V> valueFuture) {
         InternalKey<K> internalKey = wrap(key);
         requireNonNull(valueFuture, "valueFuture cannot be null");
-        CompletableFuture<InternalValue<V>> owned = new PendingPut<>();
+        PendingPut<InternalValue<V>> owned = new PendingPut<>(valueFuture);
         // Caffeine counts no load for a future completed when put, but the held one is completed later
         boolean completedWhenPut = completedValue(valueFuture) != null;
         CompletableFuture<InternalValue<V>> previous = peek(internalKey);
@@ -2475,14 +2570,17 @@ final class InternalCore<K, V> {
         // not reserved while the future is pending, so that a future never completed holds no reservation: a removal
         // meanwhile drops it from L1 (dropOlder), a message leaves it (PendingPut, see apply). Reserved for the store
         // work once it completed, released whatever happens
+        pendingPuts.put(internalKey, owned);
+        owned.whenComplete((value, failure) -> pendingPuts.remove(internalKey, owned));
         l1.put(internalKey, owned);
         valueFuture.whenComplete((value, failure) -> {
             if (failure != null || value == null) {
                 onStoreExecutor(() -> {
                     reserve(internalKey);
+                    clearing.lockShared();
                     try {
                         // only while the put still stands here (see below)
-                        if (peek(internalKey) == owned) {
+                        if (peek(internalKey) == owned && owned.claim()) {
                             advance(new LinkedHashMap<>(Map.of(internalKey.hash(),
                                     Write.tombstone(internalKey.hash(), clock.fresh()))), false);
                         }
@@ -2491,6 +2589,8 @@ final class InternalCore<K, V> {
                         // the store is read again
                         asyncWriteLost(e);
                     } finally {
+                        clearing.unlockShared();
+                        owned.settle();
                         if (failure != null) {
                             owned.completeExceptionally(failure);
                         } else {
@@ -2502,13 +2602,20 @@ final class InternalCore<K, V> {
             } else {
                 onStoreExecutor(() -> {
                     reserve(internalKey);
+                    // the shared side of the clear lock, as the atomic methods hold it: this instance's invalidateAll
+                    // is never halfway while the write runs, so the write lands before its control row (and is hidden
+                    // by it), or finds the future gone from L1 after it
+                    clearing.lockShared();
                     int writeEpoch = epoch.get();
                     try {
-                        if (peek(internalKey) != owned) {
+                        if (peek(internalKey) != owned || !owned.claim()) {
                             // removed or replaced here while its future was pending (an invalidate, an invalidateAll,
                             // a later put): in Caffeine the future completing installs nothing then, and a reader that
                             // took the future before gets its value. Written anyway, the value came back after the
-                            // removal, here and everywhere (the audit by bug class, 2026-12-14, candidate A)
+                            // removal, here and everywhere (the audit by bug class, 2026-12-14, candidate A). A
+                            // removal under way when the future completed has overtaken it already (overtakePending):
+                            // L1 still holds the future until the removal's write applied, which the put's write,
+                            // made then, came after (the fresh audit, 2026-12-23)
                             if (completedWhenPut) {
                                 caffeineStats.skipLoadSuccess();
                             }
@@ -2533,6 +2640,8 @@ final class InternalCore<K, V> {
                     } catch (RuntimeException | Error e) {
                         owned.completeExceptionally(e);
                     } finally {
+                        clearing.unlockShared();
+                        owned.settle();
                         release(internalKey);
                     }
                 });
@@ -2540,9 +2649,66 @@ final class InternalCore<K, V> {
         });
     }
 
+    // before an unconditional write here (put, putAll, invalidate, invalidateAll of keys) takes its version: a put of
+    // AsyncCache pending for the key is overtaken, so that its write, once its future completes, is skipped; one whose
+    // write is on its way already is waited for, so that it lands first and this write after it, as the caller's order
+    // has it (the fresh audit, 2026-12-23). The conditional writes need none: the put's write refuses them, and they
+    // decide again on its value. The wait is the store call's, bounded by its timeout
+    private void overtakePending(InternalKey<K> internalKey) {
+        if (peek(internalKey) instanceof PendingPut<?> pendingPut && !pendingPut.overtake()) {
+            pendingPut.settled.join();
+        }
+    }
+
     // the future AsyncCache.put holds in L1, told apart from a load's by a message (apply): derived futures are plain
-    // ones (CompletableFuture#newIncompleteFuture), so only the held one is marked
+    // ones (CompletableFuture#newIncompleteFuture), so only the held one is marked. Its stage decides between its own
+    // store work and a write here that overtakes it (overtakePending), whichever comes first
     private static final class PendingPut<T> extends CompletableFuture<T> {
+
+        private static final int PENDING = 0;
+        private static final int WRITING = 1;
+        private static final int OVERTAKEN = 2;
+
+        // the caller's future, which reads answer from until the put's write completes this one (pendingValue)
+        private final CompletableFuture<?> source;
+        private final AtomicInteger stage = new AtomicInteger(PENDING);
+        // completed once the put's store work ended, written or skipped
+        private final CompletableFuture<@Nullable Void> settled = new CompletableFuture<>();
+
+        PendingPut(CompletableFuture<?> source) {
+            this.source = source;
+        }
+
+        // for the put's own store work: whether it may write
+        boolean claim() {
+            return stage.compareAndSet(PENDING, WRITING);
+        }
+
+        // for a write here: whether the put will write nothing; false while its write is on its way
+        boolean overtake() {
+            return stage.compareAndSet(PENDING, OVERTAKEN) || stage.get() == OVERTAKEN;
+        }
+
+        boolean overtaken() {
+            return stage.get() == OVERTAKEN;
+        }
+
+        void settle() {
+            settled.complete(null);
+        }
+    }
+
+    // a put of AsyncCache held here, its write not yet done (PendingPut): read as Caffeine reads it, from the put's own
+    // future, its value once completed and nothing before. The store still holds the value the put replaced, which
+    // read your writes forbids answering once put returned: answered, as a load in flight is, the synchronous reads
+    // gave the old value after the put (the fresh audit, 2026-12-23)
+    private static boolean pendingPut(@Nullable CompletableFuture<?> held) {
+        return held instanceof PendingPut<?> && !held.isDone();
+    }
+
+    @SuppressWarnings("unchecked") // the source of a PendingPut in L1 is the caller's future of V
+    private @Nullable V pendingValue(CompletableFuture<InternalValue<V>> held) {
+        return (V) completedValue(((PendingPut<?>) held).source);
     }
 
     /**
@@ -2579,7 +2745,9 @@ final class InternalCore<K, V> {
             forgetAbsence(hash);
         } else {
             remembered = remembered(hash);
-            if (remembered && feedUp()) {
+            // only an absence the store confirmed (absenceTrusted): one the source alone found while the store did not
+            // answer is checked below (found on Redis by the verification run, 2026-12-23: this path still trusted it)
+            if (remembered && absenceTrusted(hash)) {
                 stats.increment(Counter.NEGATIVE_HIT);
                 return CompletableFuture.completedFuture(LoadResult.absent());
             }
@@ -2660,7 +2828,7 @@ final class InternalCore<K, V> {
                         // absent here; the other instances keep theirs until the store is back
                     }
                 }
-                rememberAbsence(internalKey, owned, loadEpoch);
+                rememberAbsence(internalKey, owned, loadEpoch, true);
                 return CompletableFuture.completedFuture(LoadResult.absent());
             }
             // a load writes where the key holds no value: a creation. A refresh reads only for the version (refresh
@@ -2748,13 +2916,17 @@ final class InternalCore<K, V> {
     // unseen. Nothing either where Caffeine runs the load itself, whose future is not the load's own to check, or where
     // a gap passed during the load (the epoch moved on): its lost messages may have announced a write
     @SuppressWarnings("ReferenceEquality") // whether this very load's future is still held
+    // confirmed: found absent in the store too, not by the source alone while the store did not answer. An absence of
+    // the source alone was trusted as one the store confirmed while the feed delivered: where the store failed and the
+    // feed did not (a pool exhausted, the listening session apart), a value written elsewhere before stayed hidden,
+    // answered absent after the store answered again, until the absence expired (the fresh audit, 2026-12-23)
     private void rememberAbsence(InternalKey<K> internalKey, @Nullable CompletableFuture<InternalValue<V>> owned,
-                                 int loadEpoch) {
+                                 int loadEpoch, boolean confirmed) {
         if (absences == null || owned == null) {
             return;
         }
         String hash = internalKey.hash();
-        absences.put(hash, Boolean.TRUE);
+        absences.put(hash, confirmed);
         Reservation reservation = reservations.get(hash);
         if ((reservation != null && reservation.minimum() != Reservation.NONE) || peek(internalKey) != owned
                 || epoch.get() != loadEpoch) {
@@ -2764,8 +2936,8 @@ final class InternalCore<K, V> {
 
     // the store does not answer: misses go to the source alone, and the result is held but never trusted, so the
     // first read with the store back checks it (it carries the lowest version, so any message drops it). An absence is
-    // remembered as after a store read: served while the feed delivers, checked against the store otherwise, and
-    // cleared by the gap the feed reports when it resumes
+    // remembered unconfirmed, likewise: served while the store does not answer, checked against it once it answers,
+    // whether the feed delivers or not (the store and the feed fail apart, where the feed has a session of its own)
     private CompletableFuture<LoadResult<V>> sourceOnly(InternalKey<K> internalKey,
                                                         @Nullable AsyncSingleLoader<K, V> singleLoader,
                                                         @Nullable CompletableFuture<InternalValue<V>> owned,
@@ -2776,7 +2948,7 @@ final class InternalCore<K, V> {
         stats.increment(Counter.SOURCE_LOAD);
         return call(() -> singleLoader.load(internalKey.key())).thenApply(loaded -> {
             if (loaded == null) {
-                rememberAbsence(internalKey, owned, loadEpoch);
+                rememberAbsence(internalKey, owned, loadEpoch, false);
                 return LoadResult.absent();
             }
             return LoadResult.cached(valueAt(loaded, InternalVersion.UNCONFIRMED, UNCONFIRMED), Duration.ZERO);
@@ -2932,8 +3104,8 @@ final class InternalCore<K, V> {
                                                                                 AsyncBulkLoader<K, V> bulkLoader,
                                                                                 Executor steps) {
         Set<InternalKey<K>>[] missing = new Set[1];
-        BulkOutcome<K, V> outcome = new BulkOutcome<>(ConcurrentHashMap.newKeySet(), new ConcurrentHashMap<>(),
-                ConcurrentHashMap.newKeySet());
+        BulkOutcome<K, V> outcome = new BulkOutcome<>(ConcurrentHashMap.newKeySet(), ConcurrentHashMap.newKeySet(),
+                new ConcurrentHashMap<>(), ConcurrentHashMap.newKeySet());
         @Nullable CompletableFuture<Map<InternalKey<K>, InternalValue<V>>>[] owned = new CompletableFuture[1];
         CompletableFuture<Map<InternalKey<K>, InternalValue<V>>> future = l1.getAll(internalKeys, (keys, executor) -> {
             missing[0] = new LinkedHashSet<>(keys);
@@ -2964,7 +3136,9 @@ final class InternalCore<K, V> {
                         created.completeExceptionally(cause(failure));
                     } else {
                         outcome.absent().forEach(internalKey ->
-                                rememberAbsence(internalKey, keyFutures.get(internalKey), loadEpoch));
+                                rememberAbsence(internalKey, keyFutures.get(internalKey), loadEpoch, true));
+                        outcome.absentAtSource().forEach(internalKey ->
+                                rememberAbsence(internalKey, keyFutures.get(internalKey), loadEpoch, false));
                         loaded.forEach((internalKey, value) -> value.bind(internalKey));
                         outcome.uncached().forEach((internalKey, value) -> value.bind(internalKey));
                         created.complete(loaded);
@@ -2994,9 +3168,11 @@ final class InternalCore<K, V> {
     }
 
     // what a bulk load leaves to its caller besides the values to hold: the keys neither the store nor the source has
-    // a value for, to be remembered (negative caching); the keys whose loads gave up after repeated removals (see
+    // a value for, to be remembered (negative caching), and those the source alone has none for while the store did not
+    // answer, remembered unconfirmed (rememberAbsence); the keys whose loads gave up after repeated removals (see
     // attempt), with the last value loaded; and the keys whose values read from the store are due for a refresh
-    private record BulkOutcome<K, V>(Set<InternalKey<K>> absent, Map<InternalKey<K>, InternalValue<V>> uncached,
+    private record BulkOutcome<K, V>(Set<InternalKey<K>> absent, Set<InternalKey<K>> absentAtSource,
+                                     Map<InternalKey<K>, InternalValue<V>> uncached,
                                      Set<InternalKey<K>> stale) {
     }
 
@@ -3033,7 +3209,7 @@ final class InternalCore<K, V> {
                 Set<InternalKey<K>> unchecked = new LinkedHashSet<>(internalKeys);
                 unchecked.removeAll(checked);
                 return unchecked.isEmpty() ? CompletableFuture.completedFuture(new LinkedHashMap<>())
-                        : sourceOnly(unchecked, bulkLoader, outcome.absent());
+                        : sourceOnly(unchecked, bulkLoader, outcome.absentAtSource());
             }
             if (read.toLoad().isEmpty() || bulkLoader == null) {
                 return CompletableFuture.completedFuture(read.result());

@@ -16,6 +16,7 @@
 package io.github.oberhoff.distributedcaffeine;
 
 import io.github.oberhoff.distributedcaffeine.InternalCore.Unchanged;
+import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import org.jspecify.annotations.Nullable;
 
 import java.util.AbstractCollection;
@@ -30,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
@@ -73,7 +75,8 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
     @Override
     @SuppressWarnings("unchecked")
     public @Nullable CompletableFuture<V> get(Object key) {
-        CompletableFuture<V> inFlight = inFlight((K) requireNonNull(key));
+        // a key without a hash is absent (InternalCore#orAbsent); the synchronous map answers so too
+        CompletableFuture<V> inFlight = core.orAbsent(requireNonNull(key), () -> inFlight((K) key), null);
         return inFlight != null ? inFlight : completed(synchronous.get(key));
     }
 
@@ -82,13 +85,29 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
         return synchronous.containsKey(key);
     }
 
-    // does not wait for the future; the previous value is the one seen when called
+    // does not wait for the future; the previous value is the one seen when called: held here, else the store's, read
+    // without holding it. Read through get, the store's value was installed here and at once replaced by the put,
+    // which Caffeine's listener took for a replacement plain Caffeine does not report (the fresh audit, 2026-12-23)
     @Override
     public @Nullable CompletableFuture<V> put(K key, CompletableFuture<V> valueFuture) {
         requireNonNull(valueFuture, VALUE_FUTURE_CANNOT_BE_NULL);
-        CompletableFuture<V> previous = get(key);
+        CompletableFuture<V> previous = inFlight(key);
+        if (previous == null) {
+            InternalValue<V> held = core.l1().synchronous().policy().getIfPresentQuietly(core.wrap(key));
+            previous = held != null ? completed(held.value()) : stored(key);
+        }
         core.putAsync(key, valueFuture);
         return previous;
+    }
+
+    // the store's value, not held here; a store not answering is a miss, as for get
+    private @Nullable CompletableFuture<V> stored(K key) {
+        try {
+            StoredValue<V> stored = core.getFromStore(key);
+            return stored == null ? null : completed(stored.value());
+        } catch (StoreException e) {
+            return null;
+        }
     }
 
     @Override
@@ -114,13 +133,33 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
         if (inFlight != null) {
             return inFlight;
         }
-        return completed(synchronous.putIfAbsent(key, InternalCore.join(valueFuture)));
+        V value = joinedOrNull(valueFuture);
+        if (value == null) {
+            // a future completing with null or failing, which Caffeine holds and removes once it completes: absent
+            // afterwards, so nothing put, and the present value returned as Caffeine returns it. Joined, the null
+            // failed the synchronous putIfAbsent's check and the failure was rethrown (the fresh audit, 2026-12-23)
+            return get(key);
+        }
+        return completed(synchronous.putIfAbsent(key, value));
     }
 
     @Override
     public @Nullable CompletableFuture<V> replace(K key, CompletableFuture<V> valueFuture) {
         requireNonNull(valueFuture, VALUE_FUTURE_CANNOT_BE_NULL);
-        return completed(synchronous.replace(key, InternalCore.join(valueFuture)));
+        V value = joinedOrNull(valueFuture);
+        // as above: Caffeine replaces a present value by it and removes it once it completes, so the key goes, and the
+        // value replaced is returned (a removal of a key absent changes nothing visible)
+        return completed(value == null ? synchronous.remove(key) : synchronous.replace(key, value));
+    }
+
+    // the future's value once completed, waited for as the synchronous methods need it; null where it completes with
+    // null or fails
+    private static <V> @Nullable V joinedOrNull(CompletableFuture<V> valueFuture) {
+        try {
+            return InternalCore.join(valueFuture);
+        } catch (RuntimeException e) {
+            return null;
+        }
     }
 
     @Override
@@ -130,7 +169,11 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
         if (InternalCore.completedValue(oldValue) == null) {
             return false;
         }
-        return synchronous.replace(key, oldValue.join(), InternalCore.join(newValue));
+        V value = joinedOrNull(newValue);
+        // as above: a new value completing with null or failing removes the old one, as Caffeine's does once it
+        // completes
+        return value == null ? synchronous.remove(key, oldValue.join())
+                : synchronous.replace(key, oldValue.join(), value);
     }
 
     // like AsyncCache.get(key, function): does not wait, and completes with null when the value is absent, which
@@ -175,9 +218,23 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
     // without one. Nothing is counted where it returns null (a removal), throws, or hands back the future it was given
     // (found by the mutation sweep's parity operations, 2026-12-22: through the synchronous map, a removal counted as
     // a failed load and a merge onto an absent key as none)
+    // A computed future failing or completing with null removes the key, as Caffeine removes its entry once that
+    // future completes, counted as a failed load, and is what the call returns, as Caffeine returns it. Before, its
+    // failure was rethrown and the value it replaced kept (the fresh audit's follow-up, 2026-12-23). The future given
+    // is compared by identity, as in computedAsCaffeine
+    @SuppressWarnings("ReferenceEquality")
     private @Nullable CompletableFuture<V> computeAsCaffeine(K key, BiFunction<? super K,
             ? super @Nullable CompletableFuture<V>, ? extends @Nullable CompletableFuture<V>> remappingFunction) {
-        return completed(computedAsCaffeine(key, remappingFunction));
+        AtomicReference<@Nullable CompletableFuture<V>> endedEmpty = new AtomicReference<>();
+        V value = computedAsCaffeine(key, (k, current) -> {
+            CompletableFuture<V> computed = remappingFunction.apply(k, current);
+            // the last run decides (a run may repeat after a conflict)
+            endedEmpty.set(computed != null && computed != current && joinedOrNull(computed) == null
+                    ? computed : null);
+            return computed;
+        });
+        CompletableFuture<V> empty = endedEmpty.get();
+        return value == null && empty != null ? empty : completed(value);
     }
 
     // the value computeAsCaffeine settles on, without the future of it (replaceAll returns none). The future given is
@@ -191,7 +248,7 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
             if (computed == null || computed == given) {
                 return computed == null ? null : current;
             }
-            return core.<K, @Nullable V>countedAsLoad((ignored, unused) -> InternalCore.join(computed))
+            return core.<K, @Nullable V>countedAsLoad((ignored, unused) -> joinedOrNull(computed))
                     .apply(k, current);
         }, Unchanged.WRITE.always()).newValue();
     }
@@ -344,7 +401,10 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
             return InternalAsyncConcurrentMap.this.size();
         }
 
-        // by the value, as containsValue: the futures handed out are derived anew on every access
+        // by the value, as containsValue: the futures handed out are derived anew on every access. Looked up quietly,
+        // as Caffeine's entry set looks: through the map view it was a read of the entry (its access time, the
+        // Expiry's expireAfterRead, a refresh due), as the synchronous map's was until 2026-12-22 (the fresh audit,
+        // 2026-12-23)
         @Override
         @SuppressWarnings("unchecked")
         public boolean contains(Object entry) {
@@ -352,8 +412,8 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
                 return false;
             }
             Object expected = completedValue(e.getValue());
-            CompletableFuture<InternalValue<V>> held = local.get(core.wrap((K) e.getKey()));
-            InternalValue<V> heldValue = held == null ? null : InternalCore.completedValue(held);
+            InternalValue<V> heldValue = core.orAbsent(e.getKey(), () -> core.l1().synchronous().policy()
+                    .getIfPresentQuietly(core.wrap((K) e.getKey())), null);
             return expected != null && heldValue != null && expected.equals(heldValue.value());
         }
 
@@ -417,16 +477,18 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
         @Override
         @SuppressWarnings("unchecked")
         public boolean contains(Object key) {
-            return local.containsKey(core.wrap((K) requireNonNull(key)));
+            return core.orAbsent(requireNonNull(key), () -> local.containsKey(core.wrap((K) key)), false);
         }
 
         @Override
         @SuppressWarnings("unchecked")
         public boolean remove(Object key) {
             K k = (K) requireNonNull(key);
-            boolean held = contains(k);
-            core.invalidate(k);
-            return held;
+            return core.orAbsent(k, () -> {
+                boolean held = contains(k);
+                core.invalidate(k);
+                return held;
+            }, false);
         }
 
         // each key of the collection, held here or not, in one write. AbstractSet's would go through this set instead

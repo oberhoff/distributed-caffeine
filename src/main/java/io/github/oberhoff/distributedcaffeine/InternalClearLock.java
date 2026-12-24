@@ -16,6 +16,7 @@
 package io.github.oberhoff.distributedcaffeine;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
+import org.jspecify.annotations.Nullable;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -35,7 +36,10 @@ import java.util.concurrent.locks.ReentrantLock;
  * to 23 (JEP 491 lifted it in 24): the operations waiting for an {@code invalidateAll}, each for its store round trip,
  * would each hold a carrier. Shared holds are reentrant per thread (a remapping function may run an atomic operation on
  * another key); an exclusive holder waiting blocks new shared holders, but not a thread already holding the shared
- * side, so neither starves nor deadlocks the other. Waits are not interrupted: an interrupt is kept for the caller.
+ * side, so neither starves nor deadlocks the other. The exclusive holder is let in again at once, to either side: the
+ * user's removal listener on a direct executor runs inside {@code invalidateAll}'s clear of L1, on its thread, and an
+ * atomic operation it ran waited for that thread (the fresh audit, 2026-12-23). Waits are not interrupted: an
+ * interrupt is kept for the caller.
  *
  * @author Andreas Oberhoff
  */
@@ -56,6 +60,11 @@ final class InternalClearLock {
     private int writersWaiting;
     @GuardedBy("lock")
     private boolean writing;
+    // the thread holding the exclusive side, and how often (reentered from inside its own hold)
+    @GuardedBy("lock")
+    private @Nullable Thread writer;
+    @GuardedBy("lock")
+    private int writes;
 
     void lockShared() {
         Thread current = Thread.currentThread();
@@ -64,7 +73,8 @@ final class InternalClearLock {
         }
         lock.lock();
         try {
-            while (writing || writersWaiting > 0) {
+            // the exclusive holder enters at once (see above)
+            while (writer != current && (writing || writersWaiting > 0)) {
                 changed.awaitUninterruptibly();
             }
             readers++;
@@ -104,6 +114,10 @@ final class InternalClearLock {
         }
         lock.lock();
         try {
+            if (writer == Thread.currentThread()) {
+                writes++;
+                return;
+            }
             writersWaiting++;
             try {
                 while (writing || readers > 0) {
@@ -113,6 +127,8 @@ final class InternalClearLock {
                 writersWaiting--;
             }
             writing = true;
+            writer = Thread.currentThread();
+            writes = 1;
         } finally {
             lock.unlock();
         }
@@ -121,6 +137,10 @@ final class InternalClearLock {
     void unlockExclusive() {
         lock.lock();
         try {
+            if (--writes > 0) {
+                return;
+            }
+            writer = null;
             writing = false;
             changed.signalAll();
         } finally {

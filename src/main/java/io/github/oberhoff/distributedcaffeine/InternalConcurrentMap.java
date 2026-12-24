@@ -67,7 +67,7 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
     @Override
     @SuppressWarnings("unchecked")
     public @Nullable V get(Object key) {
-        return core.getIfPresent((K) requireNonNull(key), false);
+        return core.orAbsent(requireNonNull(key), () -> core.getIfPresent((K) key, false), null);
     }
 
     @Override
@@ -79,7 +79,7 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
     @Override
     @SuppressWarnings("unchecked")
     public boolean containsKey(Object key) {
-        return core.containsKey((K) requireNonNull(key));
+        return core.orAbsent(requireNonNull(key), () -> core.containsKey((K) key), false);
     }
 
     // atomic like the conditional methods, so the previous value is exact across instances
@@ -98,8 +98,8 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
     @SuppressWarnings("unchecked")
     public @Nullable V remove(Object key) {
         // always moves the version, also without a value: a load in flight then conflicts
-        return core.update((K) requireNonNull(key), (k, current) -> null, true, Unchanged.NOTHING.always())
-                .oldValue();
+        return core.orAbsent(requireNonNull(key), () -> core.update((K) key, (k, current) -> null, true,
+                Unchanged.NOTHING.always()).oldValue(), null);
     }
 
     @Override
@@ -133,8 +133,8 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
         if (value == null) {
             return false;
         }
-        V found = core.update((K) key, (k, current) -> value.equals(current) ? null : current,
-                Unchanged.NOTHING.always()).oldValue();
+        V found = core.orAbsent(key, () -> core.update((K) key, (k, current) -> value.equals(current) ? null
+                : current, Unchanged.NOTHING.always()).oldValue(), null);
         return value.equals(found);
     }
 
@@ -285,7 +285,7 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
         @Override
         @SuppressWarnings("unchecked")
         public boolean contains(Object key) {
-            return local.containsKey(core.wrap((K) requireNonNull(key)));
+            return core.orAbsent(requireNonNull(key), () -> local.containsKey(core.wrap((K) key)), false);
         }
 
         // true if this instance held the key; invalidated globally either way
@@ -293,9 +293,11 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
         @SuppressWarnings("unchecked")
         public boolean remove(Object key) {
             K k = (K) requireNonNull(key);
-            boolean held = contains(k);
-            core.invalidate(k);
-            return held;
+            return core.orAbsent(k, () -> {
+                boolean held = contains(k);
+                core.invalidate(k);
+                return held;
+            }, false);
         }
 
         // each key of the collection, held here or not, in one write. AbstractSet's would go through this set instead
@@ -369,7 +371,8 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
             }
             // quietly, as Caffeine's view looks: no access of the entry, so its expiry after access or read and the
             // eviction order stay as they were (found by the mutation sweep's parity operations, 2026-12-22)
-            InternalValue<V> held = core.l1().synchronous().policy().getIfPresentQuietly(core.wrap((K) e.getKey()));
+            InternalValue<V> held = core.orAbsent(e.getKey(), () -> core.l1().synchronous().policy()
+                    .getIfPresentQuietly(core.wrap((K) e.getKey())), null);
             return held != null && e.getValue().equals(held.value());
         }
 

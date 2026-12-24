@@ -111,7 +111,12 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
     public Optional<FixedExpiration<K, V>> expireAfterWrite() {
         core.checkOpen();
         InternalExpiry<K, V> emulated = emulated();
-        return emulated == null ? policy.expireAfterWrite().map(FixedExpirationView::new)
+        if (emulated == null) {
+            return policy.expireAfterWrite().map(FixedExpirationView::new);
+        }
+        // none where nothing bounds the copies' age (the maximum age for the store only, no expireAfterWrite set), as
+        // Caffeine shows none without one: shown, it was 292 years (the fresh audit, 2026-12-23)
+        return emulated.afterWrite() == InternalExpiry.NONE ? Optional.empty()
                 : Optional.of(new EmulatedExpirationView(emulated, false));
     }
 
@@ -132,7 +137,7 @@ final class InternalPolicy<K, V> implements Policy<K, V> {
     // policy shows expireVariably() and no fixed expiry, as Caffeine's does (found by the parity test given that
     // equivalent, 2026-12-22: expireAfterWrite() was shown, unbounded)
     private boolean perEntryOnly(InternalExpiry<K, V> expiry) {
-        return core.hasMaximumAgePerEntry() && !core.hasMaximumAge() && expiry.afterWrite() == Long.MAX_VALUE
+        return core.hasMaximumAgePerEntry() && !core.hasMaximumAge() && expiry.afterWrite() == InternalExpiry.NONE
                 && expiry.afterAccess() == InternalExpiry.NONE;
     }
 

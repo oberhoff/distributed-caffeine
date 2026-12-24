@@ -28,6 +28,8 @@ import com.github.benmanes.caffeine.cache.stats.StatsCounter;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.TimeUnit;
@@ -73,6 +75,8 @@ public final class CaffeineConfigurer<K, V> {
     // the expiry applied to the builder (once, so that the builder can build again; reset for every build), if any
     private @Nullable InternalExpiry<K, V> internalExpiry;
     private boolean expiryApplied;
+    // what the expiry was applied from (applyExpiry), so that a later build from other settings is refused
+    private @Nullable List<Object> expiryAppliedFrom;
 
     CaffeineConfigurer() {
     }
@@ -467,9 +471,10 @@ public final class CaffeineConfigurer<K, V> {
         return value.replace("_", "");
     }
 
-    // a duration as CaffeineSpec reads it: ISO-8601 (PT5M), or a number with the unit d, h, m or s, either case
+    // a duration as CaffeineSpec reads it: ISO-8601 (PT5M, +PT5M), or a number with the unit d, h, m or s, either case
     private static Duration duration(String value) {
-        if (value.startsWith("P") || value.startsWith("p")) {
+        // ISO-8601 wherever a p is, as Caffeine tells it (a sign may come first: +PT5M)
+        if (value.contains("P") || value.contains("p")) {
             return Duration.parse(value);
         }
         long amount = Long.parseLong(number(value.substring(0, value.length() - 1)));
@@ -520,9 +525,18 @@ public final class CaffeineConfigurer<K, V> {
     // without a maximum age for all values
     Caffeine<InternalKey<K>, InternalValue<V>> caffeine(Duration maximumAge, Duration unconfirmedMaximumAge,
                                                         boolean perEntry) {
+        List<Object> from = Arrays.asList(maximumAge, unconfirmedMaximumAge, perEntry, expireAfterWrite,
+                expireAfterAccess, expiry);
         if (!expiryApplied) {
             applyExpiry(maximumAge, unconfirmedMaximumAge, perEntry);
             expiryApplied = true;
+            expiryAppliedFrom = from;
+        } else if (!from.equals(expiryAppliedFrom)) {
+            // Caffeine's builder takes its expiry once, so a later build cannot apply other settings: refused, as
+            // ignored, a maximum age set after the first build left the copies of the next without one, served
+            // past their rows' end (the fresh audit, 2026-12-23)
+            throw new IllegalStateException("The expiry settings (the store's or the local ones) changed after this "
+                    + "builder built a cache, which a later build cannot apply: use a new builder");
         } else if (internalExpiry != null) {
             internalExpiry.reset();
         }
@@ -539,11 +553,16 @@ public final class CaffeineConfigurer<K, V> {
             // expireAfterWrite at the maximum age without one set, as the policy shows it, also after the maximum age
             // changed (lowered to it otherwise)
             internalExpiry = new InternalExpiry<>(maximumAge, unconfirmedMaximumAge, ticker,
-                    expireAfterWrite == null ? Long.MAX_VALUE : InternalExpiry.nanos(expireAfterWrite),
+                    expireAfterWrite == null ? InternalExpiry.NONE : InternalExpiry.nanos(expireAfterWrite),
                     expireAfterAccess == null ? InternalExpiry.NONE : InternalExpiry.nanos(expireAfterAccess));
             caffeine.expireAfter(internalExpiry);
         } else {
-            caffeine.expireAfterWrite(expireAfterWrite == null ? maximumAge : expireAfterWrite);
+            // no bound here (no maximum age, or one for the store only): Caffeine's own expiry as configured, none if
+            // none is. Set to the unbounded maximum age, L1 had a fixed expiry of 292 years, which its policy showed
+            // where Caffeine's shows none (the fresh audit, 2026-12-23)
+            if (expireAfterWrite != null) {
+                caffeine.expireAfterWrite(expireAfterWrite);
+            }
             if (expireAfterAccess != null) {
                 caffeine.expireAfterAccess(expireAfterAccess);
             }
