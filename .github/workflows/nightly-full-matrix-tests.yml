@@ -116,6 +116,8 @@ jobs:
           purpose: nightly
           # the groups' goals, one small test class for Surefire's providers
           goals: -DskipErrorProne test -Dtest=ShardedScenariosTest
+          # the oldest versions of the integrations (the job "Test integrations, oldest versions": keep in step)
+          more-goals: -DskipErrorProne test-compile -Dopentelemetry.version=1.15.0 -Dmicrometer.version=1.14.0 -Dspring.version=6.2.14
 
   group:
     name: ${{ matrix.name }}

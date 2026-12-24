@@ -18,6 +18,13 @@ inputs:
       The Maven arguments that resolve everything the workflow's jobs use: the goals of its heaviest job, with one small
       test class, so that Surefire's providers are resolved too
     required: true
+  more-goals:
+    description: >-
+      The Maven arguments of a second resolution, for a job whose properties pick other versions than the build's (the
+      nightly's integrations on their oldest versions), resolved into the same cache. Left to download them itself, that
+      job alone met Maven Central's rate limit (HTTP 429, the nightly of 2026-12-24)
+    required: false
+    default: ''
 
 outputs:
   key:
@@ -27,10 +34,17 @@ outputs:
 runs:
   using: composite
   steps:
+    # the goals in the key too, so that goals resolving more (more-goals added) fill a cache of their own instead of
+    # finding the one filled without them
     - name: Compute the key
       id: key
       shell: bash
-      run: echo "key=maven-${{ inputs.purpose }}-${{ runner.os }}-${{ hashFiles('**/pom.xml') }}" >> "$GITHUB_OUTPUT"
+      env:
+        GOALS: ${{ inputs.goals }}
+        MORE_GOALS: ${{ inputs.more-goals }}
+      run: |
+        goals=$(printf '%s|%s' "$GOALS" "$MORE_GOALS" | sha256sum | cut -c1-12)
+        echo "key=maven-${{ inputs.purpose }}-${{ runner.os }}-${{ hashFiles('**/pom.xml') }}-$goals" >> "$GITHUB_OUTPUT"
     - name: Restore the repository
       id: restore
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -42,22 +56,29 @@ runs:
       shell: bash
       env:
         GOALS: ${{ inputs.goals }}
+        MORE_GOALS: ${{ inputs.more-goals }}
       # word splitting on purpose: GOALS holds several arguments, none with spaces. Tried again only when the output
       # names a download that failed, after a pause: Maven Central not answering once stopped the whole nightly before
       # any test ran (2026-12-10, a plugin's descriptor not read), as every job waits for this one. A build that fails
       # otherwise (a test, a compile error) fails at once
       run: |
         log="$RUNNER_TEMP/maven-dependencies.log"
-        for attempt in 1 2 3; do
-          if mvn -B $GOALS 2>&1 | tee "$log"; then
-            exit 0
-          fi
-          if [ "$attempt" = 3 ] || ! grep -qE 'could not be resolved|Could not transfer|Failed to read artifact descriptor|Could not resolve' "$log"; then
-            exit 1
-          fi
-          echo "::warning::Downloading from Maven Central failed (attempt $attempt of 3), trying again in $((attempt * 60)) s"
-          sleep $((attempt * 60))
-        done
+        resolve() {
+          for attempt in 1 2 3; do
+            if mvn -B "$@" 2>&1 | tee "$log"; then
+              return 0
+            fi
+            if [ "$attempt" = 3 ] || ! grep -qE 'could not be resolved|Could not transfer|Failed to read artifact descriptor|Could not resolve' "$log"; then
+              return 1
+            fi
+            echo "::warning::Downloading from Maven Central failed (attempt $attempt of 3), trying again in $((attempt * 60)) s"
+            sleep $((attempt * 60))
+          done
+        }
+        resolve $GOALS || exit 1
+        if [ -n "$MORE_GOALS" ]; then
+          resolve $MORE_GOALS || exit 1
+        fi
     # reached only after a successful build: a failed one saves nothing
     - name: Save the repository
       if: steps.restore.outputs.cache-hit != 'true'
