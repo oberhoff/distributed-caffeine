@@ -23,6 +23,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
@@ -87,6 +88,18 @@ public abstract class AbstractContractTest {
         }
 
         /**
+         * Opens a store of the cache of that name (its discriminator) in the fixture's table, collection or keyspace,
+         * if the adapter has such a thing.
+         *
+         * @param name the name, any string
+         * @return the store, or {@code null} if not supported
+         * @throws IllegalArgumentException if the adapter refuses the name, before anything reaches the server
+         */
+        default @Nullable Store openStoreNamed(String name) {
+            return null;
+        }
+
+        /**
          * Whether the store applies the writes of a call of that size by assigning their versions (VISION.md,
          * "Versions applied as well as each store can"): an advance never refused, at a version the store
          * chooses above the stored one. Otherwise conditionally, at the versions proposed.
@@ -139,6 +152,22 @@ public abstract class AbstractContractTest {
     // no limit to what one maintenance call changes
     protected static final int ALL = Integer.MAX_VALUE;
 
+    // names a cache may be given that a server or a driver could take for another, cut, reject or read as syntax:
+    // case, accents (composed and not), spaces at the ends, dots, quotes, wildcards, characters outside Latin-1 and
+    // outside the BMP, NUL, unpaired surrogates (which UTF-8 lacks) beside the '?' they are replaced by, and long ones,
+    // of letters without a pattern, as a server may compress others below its limit
+    private static final List<String> NAMES = List.of("name", "Name", "näme", "na\u0308me", "name ", " name",
+            "na.me", "name.", "na:me", "na'me", "na\"me", "na`me", "na\\me", "na%", "na_e", "$name", "#name", "{name}",
+            "na\nme", "na\tme", "ő", "ű", "日本", "\ud83d\ude00", "\ud83d\ude01", "?", "\ud800",
+            "\udfff", "na\0me", "na", letters(100), letters(101), letters(200),
+            "日".repeat(200), letters(201), letters(1_000),
+            letters(5_000), letters(100_000));
+
+    private static String letters(int length) {
+        return new java.util.Random(1).ints(length, 'a', 'z' + 1)
+                .collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append).toString();
+    }
+
     // set before each test (@BeforeEach), the way JUnit sets up
     protected Fixture fixture;
     private final List<Store> stores = new ArrayList<>();
@@ -173,6 +202,32 @@ public abstract class AbstractContractTest {
         assumeTrue(store != null, "the fixture cannot open another cache");
         stores.add(store);
         return store;
+    }
+
+    // a store per name the adapter takes (NAMES), all open together; a name it refuses is left out, but it must take
+    // plain ones (skipped where the fixture has no names)
+    protected Map<String, Store> openNamed() {
+        Map<String, Store> named = new LinkedHashMap<>();
+        for (String name : NAMES) {
+            Store store;
+            try {
+                store = fixture.openStoreNamed(name);
+            } catch (IllegalArgumentException refused) {
+                continue;
+            }
+            assumeTrue(store != null, "the fixture has no names");
+            stores.add(store);
+            named.put(name, store);
+        }
+        assertThat(named).as("plain names").containsKeys("name", "Name", "na.me", "na_e", letters(100));
+        return named;
+    }
+
+    // a name as a failure shows it: short, and its characters told apart
+    protected static String shown(String name) {
+        String escaped = name.chars().limit(20).mapToObj(c -> c > ' ' && c < 127 ? String.valueOf((char) c)
+                : String.format("\\u%04x", c)).collect(java.util.stream.Collectors.joining());
+        return "name " + escaped + " (" + name.length() + " characters)";
     }
 
     // versions as the core proposes them (InternalVersion): the time in milliseconds since 2020 above 20 bits, each

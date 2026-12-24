@@ -71,6 +71,12 @@ abstract class RedisStoreContractTest extends StoreContractTest {
             }
 
             @Override
+            public Store openStoreNamed(String discriminator) {
+                return RedisAdapter.newBuilder(driver, name).withDiscriminator(discriminator).build()
+                        .createStore(TestStoreSettings.of(Format.BINARY, Format.BINARY));
+            }
+
+            @Override
             public Store openStoreOfAnotherCache() {
                 return other.createStore(TestStoreSettings.of(Format.BINARY, Format.BINARY));
             }

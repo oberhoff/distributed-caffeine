@@ -63,6 +63,12 @@ abstract class MongoStoreContractTest extends StoreContractTest {
             }
 
             @Override
+            public Store openStoreNamed(String name) {
+                return MongoAdapter.newBuilder(database.client, "contract", collection).withDiscriminator(name).build()
+                        .createStore(TestStoreSettings.of(Format.BINARY, Format.BINARY));
+            }
+
+            @Override
             public Store openStoreOfAnotherCache() {
                 return other.createStore(TestStoreSettings.of(Format.BINARY, Format.BINARY));
             }

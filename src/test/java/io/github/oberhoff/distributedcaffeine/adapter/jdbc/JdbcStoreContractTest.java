@@ -36,6 +36,11 @@ abstract class JdbcStoreContractTest extends StoreContractTest {
             }
 
             @Override
+            public Store openStoreNamed(String name) {
+                return JdbcTestDatabase.open(table, name);
+            }
+
+            @Override
             public Store openStoreOfAnotherCache() {
                 return JdbcTestDatabase.open(table, "other");
             }

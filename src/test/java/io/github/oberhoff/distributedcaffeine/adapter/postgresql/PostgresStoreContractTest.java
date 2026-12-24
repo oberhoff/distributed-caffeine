@@ -84,6 +84,16 @@ abstract class PostgresStoreContractTest extends StoreContractTest {
             }
 
             @Override
+            public Store openStoreNamed(String name) {
+                PostgresAdapter.Builder named = PostgresAdapter.newBuilder(database.dataSource, "contract", table)
+                        .withDiscriminator(name);
+                if (listening) {
+                    named.withListenerDataSource(database.listener);
+                }
+                return named.build().createStore(TestStoreSettings.of(Format.BINARY, Format.BINARY));
+            }
+
+            @Override
             public Store openStoreOfAnotherCache() {
                 return other.createStore(TestStoreSettings.of(Format.BINARY, Format.BINARY));
             }

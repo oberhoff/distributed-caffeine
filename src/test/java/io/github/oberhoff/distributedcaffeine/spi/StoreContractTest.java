@@ -1326,4 +1326,144 @@ public abstract class StoreContractTest extends AbstractContractTest {
 
         assertThat(theirs.read(List.of("h1"), LONG).get("h1").expiresAfter()).isLessThan(Duration.ofMinutes(2));
     }
+
+    // edge values, back exactly from every server (the fresh audit's extension 4, 2026-12-24)
+
+    // versions no double tells from their neighbors, up to the end of the range: written, read, matched and touched
+    // exactly
+    @Test
+    void contract1_the_largest_versions_are_told_from_their_neighbors() {
+        Store writer = open();
+        Store reader = open();
+        for (long proposed : new long[]{1, (1L << 53) + 1, (1L << 62) + 1, Long.MAX_VALUE - 2}) {
+            String hash = "v" + proposed;
+            long first = written(writer, ifMissing(Write.value(hash, bytes("k"), bytes("1"), proposed)));
+            assertVersion(reader, hash, first);
+            assertThat(applied(writer, ifVersion(Write.value(hash, bytes("k"), bytes("x"), proposed + 1), first + 1)))
+                    .as(hash + ": on the version above").isFalse();
+            assertThat(writer.touch(List.of(new Touch(hash, first + 1, LONG)))).as(hash + ": touch above").isZero();
+            assertThat(writer.touch(List.of(new Touch(hash, first, LONG)))).as(hash + ": touch").isEqualTo(1);
+
+            long second = written(writer, ifVersion(Write.value(hash, bytes("k"), bytes("2"), proposed + 1), first));
+            assertThat(second).as(hash + ": above").isGreaterThan(first);
+            assertVersion(reader, hash, second);
+            assertThat(applied(writer, ifVersion(Write.tombstone(hash, proposed + 1), first)))
+                    .as(hash + ": on the version below").isFalse();
+            assertThat(value(reader.read(List.of(hash), LONG).get(hash))).as(hash).isEqualTo("2");
+        }
+    }
+
+    private static void assertVersion(Store reader, String hash, long version) {
+        assertThat(reader.read(List.of(hash), LONG).get(hash).version()).as(hash).isEqualTo(version);
+        assertThat(reader.readVersions(List.of(hash), LONG).versions()).as(hash).containsEntry(hash, version);
+        assertThat(reader.scan(null, 100, LONG).rows()).as(hash + ": scanned")
+                .anyMatch(row -> row.hash().equals(hash) && row.version() == version);
+    }
+
+    @Test
+    void contract6_empty_and_large_keys_and_values_come_back_byte_for_byte() {
+        Store writer = open();
+        byte[] empty = new byte[0];
+        // together below half of MySQL 5.7's packet of 4 MB, as a driver may count a value twice (the adapter's README)
+        byte[] largeKey = new byte[1 << 18];
+        byte[] large = new byte[1 << 20];
+        new java.util.Random(1).nextBytes(largeKey);
+        new java.util.Random(2).nextBytes(large);
+        writer.write(List.of(Write.value("empty", empty, empty, nextVersion())));
+        writer.write(List.of(Write.value("large", largeKey, large, nextVersion())));
+
+        Store reader = open();
+        Map<String, Row> read = reader.read(List.of("empty", "large"), LONG);
+        Map<String, Row> scanned = reader.scan(null, 10, LONG).rows().stream()
+                .collect(Collectors.toMap(Row::hash, row -> row));
+        for (Map<String, Row> rows : List.of(read, scanned)) {
+            assertThat(rows).containsOnlyKeys("empty", "large");
+            assertThat(rows.get("empty").key()).isEqualTo(empty);
+            assertThat(rows.get("empty").value()).isEqualTo(empty);
+            assertThat(rows.get("large").key()).isEqualTo(largeKey);
+            assertThat(rows.get("large").value()).isEqualTo(large);
+        }
+    }
+
+    @Test
+    void contract7_a_duration_of_zero_expires_at_once_and_a_touch_with_it_shortens_nothing() {
+        Store writer = open();
+        long expired = written(writer, entry("zero", "v").expiring(Duration.ZERO));
+        long live = written(writer, entry("live", "v").expiring(LONG));
+
+        Map<String, Row> rows = writer.read(List.of("zero", "live"), Write.MAX_EXPIRY);
+        assertThat(rows.get("zero").state()).isEqualTo(State.EXPIRED);
+        assertThat(rows.get("zero").version()).isEqualTo(expired);
+        assertThat(writer.readVersions(List.of("zero", "live"), Write.MAX_EXPIRY).versions()).containsOnlyKeys("live");
+        assertThat(writer.touch(List.of(new Touch("zero", expired, LONG)))).as("too late").isZero();
+        assertThat(writer.touch(List.of(new Touch("live", live, Duration.ZERO)))).as("applied").isEqualTo(1);
+        assertExpiresAfter(writer.read(List.of("live"), LONG).get("live"), LONG);
+        assertThat(writer.read(List.of("live"), Duration.ZERO).get("live").state()).as("a maximum age of zero")
+                .isEqualTo(State.EXPIRED);
+
+        assertThat(writer.expire(Write.MAX_EXPIRY, nextVersion(), ALL)).as("the one past its own time").isEqualTo(1);
+        assertThat(writer.read(List.of("live"), LONG).get("live").state()).isEqualTo(State.VALUE);
+    }
+
+    // the bounds the core passes where none is set or the user's is larger than any (Write.MAX_EXPIRY), and the cut-off
+    // of an invalidateAllOlderThan of centuries: just before the epoch
+    @Test
+    void contract7_the_largest_bounds_remove_and_hide_nothing() {
+        Store writer = open();
+        writer.write(List.of(entry("a", "1"), entry("b", "2")));
+        writer.write(List.of(tombstone("a-tombstone")));
+        pause(5);
+
+        writtenControl(writer, Instant.EPOCH.minus(writer.clockAllowance()));
+
+        assertThat(writer.expire(Write.MAX_EXPIRY, nextVersion(), ALL)).as("expired").isZero();
+        assertThat(writer.pruneToSize(Long.MAX_VALUE, Duration.ZERO, ALL)).as("beyond the size").isZero();
+        assertThat(writer.pruneToSize(0, Write.MAX_EXPIRY, ALL)).as("older than the minimum age").isZero();
+        assertThat(writer.pruneTombstones(Write.MAX_EXPIRY, ALL)).as("tombstones").isZero();
+        Map<String, Row> rows = open().read(List.of("a", "b", "a-tombstone", Store.CONTROL_HASH), Write.MAX_EXPIRY);
+        assertThat(rows).hasSize(4);
+        assertThat(rows.get("a").state()).isEqualTo(State.VALUE);
+        assertThat(rows.get(Store.CONTROL_HASH).age()).as("the control row before them")
+                .isGreaterThan(rows.get("a").age());
+        assertThat(writer.countValues(Write.MAX_EXPIRY)).isEqualTo(2);
+        assertThat(writer.scan(null, 10, Write.MAX_EXPIRY).rows()).extracting(Row::hash).contains("a", "b");
+    }
+
+    // every name of a cache the adapter takes works and is its own: not cut, folded or replaced on the way to the
+    // server, by whichever call; a name the server cannot keep is refused when the adapter is built, not at a write
+    @Test
+    void contract6_caches_of_unusual_names_work_and_stay_apart() {
+        Map<String, Store> named = openNamed();
+        List<String> wrong = new ArrayList<>();
+        Map<String, Long> versions = new java.util.HashMap<>();
+        named.forEach((name, store) -> {
+            try {
+                versions.put(name, written(store, ifMissing(entry("h", "v" + name.hashCode() + name.length()))));
+            } catch (RuntimeException | AssertionError e) {
+                wrong.add(shown(name) + ": the write: " + e);
+            }
+        });
+        named.forEach((name, store) -> {
+            if (versions.containsKey(name)) {
+                try {
+                    Row row = store.read(List.of("h"), LONG).get("h");
+                    if (row == null || !value(row).equals("v" + name.hashCode() + name.length())) {
+                        wrong.add(shown(name) + ": read " + (row == null ? null : value(row)));
+                    }
+                    if (store.countValues(LONG) != 1 || store.scan(null, 10, LONG).rows().size() != 1) {
+                        wrong.add(shown(name) + ": more or less than its one value");
+                    }
+                } catch (RuntimeException e) {
+                    wrong.add(shown(name) + ": the reads: " + e);
+                }
+            }
+        });
+        assertThat(wrong).as("names failing or shared").isEmpty();
+
+        // one emptied, each of the others still whole
+        for (String name : named.keySet()) {
+            pause(2);
+            assertThat(named.get(name).pruneToSize(0, Duration.ZERO, ALL)).as(shown(name)).isEqualTo(1);
+        }
+    }
 }

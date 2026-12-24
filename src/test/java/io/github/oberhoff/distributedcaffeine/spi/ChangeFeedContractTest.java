@@ -624,4 +624,24 @@ public abstract class ChangeFeedContractTest extends AbstractContractTest {
         observer.await(m -> m.stream().anyMatch(x -> x.version() == marker), TIMEOUT);
         assertThat(observer.settle(QUIET)).allMatch(m -> "ours".equals(m.hash()));
     }
+
+    // the same for names a feed could cut, fold or join (AbstractContractTest#openNamed): each hears its own write only
+    @Test
+    void contract7_caches_of_unusual_names_hear_their_own_changes_only() {
+        Map<String, Store> named = openNamed();
+        Map<String, RecordingListener> observers = new java.util.LinkedHashMap<>();
+        named.forEach((name, store) -> {
+            RecordingListener observer = new RecordingListener();
+            subscribe(store, observer);
+            observers.put(name, observer);
+        });
+        Map<String, Change> written = new java.util.LinkedHashMap<>();
+        named.forEach((name, store) -> written.put(name,
+                new Change(Change.Kind.WRITTEN, "h", written(store, entry("h", "v")))));
+
+        written.forEach((name, change) -> {
+            observers.get(name).await(messages -> !messages.isEmpty(), TIMEOUT);
+            assertThat(observers.get(name).settle(QUIET)).as(shown(name)).isNotEmpty().allMatch(change::equals);
+        });
+    }
 }

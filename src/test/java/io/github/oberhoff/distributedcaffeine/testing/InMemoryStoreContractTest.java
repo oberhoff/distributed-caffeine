@@ -56,6 +56,11 @@ class InMemoryStoreContractTest extends StoreContractTest {
             }
 
             @Override
+            public Store openStoreNamed(String name) {
+                return database.openFeed(name);
+            }
+
+            @Override
             public Store openStoreOfAnotherCache() {
                 return database.openFeed("other");
             }

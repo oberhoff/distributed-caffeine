@@ -54,6 +54,11 @@ class ProposingPrimitiveStoreTests {
                 }
 
                 @Override
+                public Store openStoreNamed(String name) {
+                    return new ProposingPrimitiveStore(table, name);
+                }
+
+                @Override
                 public Store openStoreOfAnotherCache() {
                     return new ProposingPrimitiveStore(table, "other");
                 }

@@ -20,6 +20,7 @@ import io.github.oberhoff.distributedcaffeine.spi.Row;
 import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.spi.Write;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
@@ -115,7 +116,12 @@ public final class ProposingPrimitiveStore extends PrimitiveStore {
 
     private static @Nullable Duration expiresAfter(Stored stored) {
         Long expireTime = stored.expireTime();
-        return expireTime == null ? null : Duration.ofNanos((expireTime - stored.writeTime()) * 1_000);
+        if (expireTime == null) {
+            return null;
+        }
+        // at most the longest a write carries: a touch to it counts from later than the write
+        long micros = expireTime - stored.writeTime();
+        return micros >= Write.MAX_EXPIRY.toNanos() / 1_000 ? Write.MAX_EXPIRY : Duration.ofNanos(micros * 1_000);
     }
 
     private static @Nullable Long expireTime(long writeTime, @Nullable Duration expiresAfter) {
