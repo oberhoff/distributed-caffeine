@@ -471,7 +471,19 @@ down, so that what lies outside is a known gap with a reason, not an unknown. Th
   computes exactly where servers round, convert and lock; PIT judges only code that exists, never a guard missing.
   Five extensions follow the triage of tier 1, before the second round of the audit:
   1. the catalog derived from the code: the public API enumerated by reflection (the cache types, `asMap()` and its
-     views, `policy()`, synchronous and asynchronous), an operation no explorer drives failing the catalog's check;
+     views, `policy()`, synchronous and asynchronous), an operation no explorer drives failing the catalog's check.
+     Built 2026-12-24 as `InternalExplorationTest#every_method_of_the_api_against_a_write_elsewhere`: the parity test's
+     operations, which its recorder holds complete, reduced to the calls that each reach a method or a class of
+     argument no call before did, plus operations for `distributedPolicy()`, which Caffeine has none of; a method, a
+     view or a policy added fails it until an operation calls it. Each call runs under the settings that offer it, by
+     an instance holding the key, by one holding nothing, and by one whose copy was overwritten elsewhere with a gap
+     reported, in every order deviating at most twice from the default (about 119,000 runs in five seconds; three
+     times with the model checking). Judged: what it wrote (told by the store's commits), what it returned (nothing
+     older than the instance wrote or answered, nor, without a trusted copy, than the store when the call began, except
+     the local views, which show the copies as they are), and the explorer's checks between the steps and at rest. No
+     violation found. Five bugs planted, each leaving out the check of an untrusted copy in one path (`getAllPresent`,
+     `getAll`, the asynchronous `get` and `getAll`), each fail it; one passed at first, as the test's own read after
+     the call checked the copy before the asynchronous work got to it;
   2. differential testing against plain Caffeine over the whole API: random sequences, the asynchronous API, the views,
      stats and removal events included, compared step by step on one instance. Built 2026-12-24 in
      `CaffeineParityTest`: the methods were all called, but not with every kind of argument, so the check now also
@@ -8790,7 +8802,7 @@ unnamed:
 
 | Axis | Check | Taken from |
 |---|---|---|
-| Surfaces: every method of every type the instance hands out, with every class of argument | `CaffeineParityTest#every_method_the_instance_implements_is_called_by_an_operation`, `InternalCloseContractTest` | the compiled classes implementing Caffeine's and the JDK's interfaces; the declared types of their parameters; what each method without arguments hands out |
+| Surfaces: every method of every type the instance hands out, with every class of argument | `CaffeineParityTest#every_method_the_instance_implements_is_called_by_an_operation`, `InternalExplorationTest#every_method_of_the_api_against_a_write_elsewhere` (across instances), `InternalCloseContractTest` | the compiled classes implementing Caffeine's and the JDK's interfaces; the declared types of their parameters; what each method without arguments hands out |
 | Configurations: every option of the builder | `OracleConfigurationTest` | the builder's fluent methods: each Caffeine option in a parity pair, each option in a consistency oracle |
 | Situations: the faults and seams | `CatalogTest` (*Fault catalog* below) | the catalog's cells, each covered or excluded with a reason |
 | Code: every method of the core | `src/test/scripts/oracle-coverage.py run`, then `check` against `oracle-unreached.txt` | the oracles alone under JaCoCo, those reading the in-memory profile once per kind of store (jdbc, proposing, postgresql, mongodb, redis): a method no oracle reaches is listed with its reason, or the check fails |
