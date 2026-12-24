@@ -15,6 +15,7 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.CaffeineParityTest.Timing;
 import io.github.oberhoff.distributedcaffeine.catalog.Covers;
 import io.github.oberhoff.distributedcaffeine.catalog.Fault;
 import io.github.oberhoff.distributedcaffeine.catalog.Operation;
@@ -35,8 +36,11 @@ import io.github.oberhoff.distributedcaffeine.spec.Truth;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
 import com.github.benmanes.caffeine.cache.AsyncCache;
+import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.CacheLoader;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import org.jspecify.annotations.Nullable;
@@ -64,12 +68,15 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalLong;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.TreeSet;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import static java.util.Objects.requireNonNull;
@@ -519,6 +526,7 @@ class InternalExplorationTest {
                     return null;
                 })) {
                     run.wrote(instance);
+                    run.commits.put(value, run.truth.latest(TABLE, KEY_HASH));
                 }
                 run.read(instance);
             });
@@ -571,6 +579,18 @@ class InternalExplorationTest {
                 } catch (RuntimeException e) {
                     // a failure, as any call may meet
                 }
+            });
+        }
+
+        // the first instance's value overwritten elsewhere and a gap right after, in one step: the message of the write
+        // and the gap on their way, so that whatever the first instance does next may come before either, between
+        // them, or before the check of its copy
+        static Step overwrittenInAGap() {
+            return new Step(0, "overwritten elsewhere in a gap", (cache, run) -> {
+                run.instances.get(1).put(KEY, "<other>");
+                run.commits.put("<other>", run.truth.latest(TABLE, KEY_HASH));
+                run.fault = Injected.GAP;
+                Injected.GAP.inject(run.database);
             });
         }
 
@@ -976,6 +996,11 @@ class InternalExplorationTest {
 
     private static void explore(List<Step> steps, List<Injected> faults, ExhaustiveChoices choices,
                                 Errors errors) {
+        explore(steps, faults, choices, errors, Variant.PLAIN);
+    }
+
+    private static void explore(List<Step> steps, List<Injected> faults, ExhaustiveChoices choices,
+                                Errors errors, Variant variant) {
         List<String> violations = new ArrayList<>();
         long started = System.nanoTime();
         long depth = 0;
@@ -989,7 +1014,7 @@ class InternalExplorationTest {
             do {
                 assertThat(choices.runs()).as("explored to its end within " + MOST_RUNS + " runs")
                         .isLessThan(MOST_RUNS);
-                List<String> found = new Run(choices, faults, errors).go(steps);
+                List<String> found = new Run(choices, faults, errors, variant).go(steps);
                 depth = Math.max(depth, choices.toString().isEmpty() ? 0 : choices.toString().split(" ", -1).length);
                 if (!found.isEmpty()) {
                     violations.add(found + " (replay: " + choices + ")");
@@ -1004,8 +1029,216 @@ class InternalExplorationTest {
         assertThat(violations).as("violations, each with the choices that replay it").isEmpty();
     }
 
+    // the caches' settings: a variant of the parity test's, whether the store's expiry per entry decides, and whether
+    // the caches are asynchronous ones, driven through their synchronous view too (the API's methods)
+    private record Variant(Timing timing, boolean deciding, boolean async) {
+
+        private static final Variant PLAIN = new Variant(Timing.NONE, false, false);
+
+        // those the views of the policies need between them
+        static List<Variant> all() {
+            List<Variant> all = new ArrayList<>();
+            for (Timing timing : Timing.values()) {
+                all.add(new Variant(timing, false, true));
+            }
+            all.add(new Variant(Timing.NONE, true, true));
+            return all;
+        }
+    }
+
+    // an instance under exploration as the parity test's operations see it
+    private record ExploredSide(LoadingCache<String, String> sync, AsyncLoadingCache<String, String> async,
+                                SimulatedEnvironment environment) implements CaffeineParityTest.Side {
+
+        // at once, in a thread of its own: real time decides nothing in a run
+        @Override
+        public void soon(Runnable completion) {
+            new Thread(completion).start();
+        }
+
+        @Override
+        public boolean ticking() {
+            return true;
+        }
+    }
+
+    // one call of a method of the API, with the settings that offer it
+    private record Method(String description, CaffeineParityTest.Call call, Variant variant) {
+
+        @Override
+        public String toString() {
+            return description + " " + variant;
+        }
+    }
+
+    // the operations on what Caffeine has none of
+    private static List<CaffeineParityTest.Step> distributedOperations() {
+        return List.of(
+                distributed("distributedStats()", DistributedCache::distributedStats),
+                distributed("synchronizationState()", cache -> cache.distributedPolicy().synchronizationState()),
+                distributed("distributionMode()", cache -> cache.distributedPolicy().distributionMode()),
+                distributed("negativeCaching()", cache -> cache.distributedPolicy().negativeCaching()),
+                onStore("get", store -> store.get(KEY)),
+                onStore("getAll", store -> store.getAll(List.of(KEY))),
+                onStore("entries", store -> {
+                    try (Stream<Map.Entry<String, StoredValue<String>>> entries = store.entries()) {
+                        return entries.toList();
+                    }
+                }),
+                onStore("estimatedSize", DistributedPolicy.Store::estimatedSize),
+                onStore("estimatedSizeNow", DistributedPolicy.Store::estimatedSizeNow),
+                onStore("expireEverywhereAfterWrite", store -> store.expireEverywhereAfterWrite()
+                        .map(InternalExplorationTest::expiresAfterHalfAnHour)),
+                onStore("expireStoreOnlyAfterWrite", store -> store.expireStoreOnlyAfterWrite()
+                        .map(InternalExplorationTest::expiresAfterHalfAnHour)),
+                onStore("expireEverywhereAfterWrite zero", store -> store.expireEverywhereAfterWrite().map(expiry -> {
+                    expiry.setExpiresAfter(Duration.ZERO);
+                    return "set";
+                })),
+                onStore("expireStoreOnlyAfterWrite zero", store -> store.expireStoreOnlyAfterWrite().map(expiry -> {
+                    expiry.setExpiresAfter(Duration.ZERO);
+                    return "set";
+                })),
+                onStore("expireEverywhereVariably put", store -> store.expireEverywhereVariably().map(expiry -> {
+                    expiry.put(KEY, "timed", Duration.ofMinutes(30));
+                    return "put";
+                })),
+                onStore("expireEverywhereVariably put zero", store -> store.expireEverywhereVariably().map(expiry -> {
+                    expiry.put(KEY, "over", Duration.ZERO);
+                    return "put";
+                })),
+                onStore("maximumSize", store -> store.maximumSize().map(size -> {
+                    size.setMaximumSize(size.getMaximumSize() / 2);
+                    return "set";
+                })),
+                onStore("invalidateAllBeforeMark", store -> {
+                    store.invalidateAllBeforeMark(store.mark());
+                    return null;
+                }),
+                onStore("invalidateAllOlderThan", store -> {
+                    store.invalidateAllOlderThan(Duration.ofMinutes(1));
+                    return null;
+                }),
+                onStore("invalidateAllOlderThan zero", store -> {
+                    store.invalidateAllOlderThan(Duration.ZERO);
+                    return null;
+                }),
+                new CaffeineParityTest.Step("async.views", true, random -> new CaffeineParityTest.Named("async views",
+                        side -> List.of(((DistributedAsyncLoadingCache<String, String>) side.async())
+                                .distributedPolicy().distributionMode(), side.async().synchronous().estimatedSize()))),
+                new CaffeineParityTest.Step("stats", true, random -> new CaffeineParityTest.Named("stats()",
+                        side -> side.sync().stats())));
+    }
+
+    // the operations showing this instance's copies as they are, checked or not, as documented: the maps' iterations
+    // and their entries, and the policy's quiet reads
+    private static final Pattern LOCAL_VIEW = Pattern.compile(
+            "asMap\\(\\) (views|entry )|iterator\\(\\)|IfPresentQuietly");
+
+    // starts the names of the operations on the store's view
+    private static final String STORE_VIEW = "store().";
+
+    private static Object expiresAfterHalfAnHour(DistributedPolicy.FixedExpiry expiry) {
+        Duration before = expiry.getExpiresAfter();
+        expiry.setExpiresAfter(Duration.ofMinutes(30));
+        return before;
+    }
+
+    private static CaffeineParityTest.Step distributed(String name,
+            Function<DistributedCache<String, String>, @Nullable Object> call) {
+        return new CaffeineParityTest.Step(name, true, random -> new CaffeineParityTest.Named(name,
+                side -> call.apply((DistributedLoadingCache<String, String>) side.sync())));
+    }
+
+    private static CaffeineParityTest.Step onStore(String name,
+            Function<DistributedPolicy.Store<String, String>, @Nullable Object> call) {
+        return distributed(STORE_VIEW + name, cache -> call.apply(cache.distributedPolicy().store()));
+    }
+
+    // the calls explored: of the parity test's operations and those above, drawn for one key, each call that reaches a
+    // method or a class of argument no call before it did, by the recorder of the parity test
+    private static List<Method> methods(CaffeineParityTest.Recorder recorder) {
+        List<Method> methods = new ArrayList<>();
+        Random random = new CaffeineParityTest.OfOneKey(0, KEY);
+        for (Variant variant : Variant.all()) {
+            try (CaffeineParityTest.Pair pair = new CaffeineParityTest.Pair(CacheBackend.of(new InMemoryDatabase()), true,
+                    1, DistributionMode.INVALIDATE, true, variant.deciding(), variant.timing())) {
+                CaffeineParityTest.DistributedSide instance = pair.instances.get(0);
+                // the proxies implement the interfaces they are recorded as
+                @SuppressWarnings("unchecked")
+                CaffeineParityTest.Side side = new CaffeineParityTest.RecordedSide(
+                        (LoadingCache<String, String>) recorder.recorded("sync", DistributedLoadingCache.class,
+                                instance.sync()),
+                        (AsyncLoadingCache<String, String>) recorder.recorded("async",
+                                DistributedAsyncLoadingCache.class, instance.async()));
+                List<CaffeineParityTest.Step> operations = new ArrayList<>(distributedOperations());
+                operations.addAll(CaffeineParityTest.asyncOperations(true));
+                operations.addAll(CaffeineParityTest.syncOperations(true));
+                for (CaffeineParityTest.Step operation : operations) {
+                    for (int draw = 0; draw < 60; draw++) {
+                        instance.sync().put(KEY, "v1"); // an entry to work on, put behind the proxies
+                        CaffeineParityTest.Named named = operation.draw().apply(random);
+                        int reached = recorder.reached();
+                        CaffeineParityTest.outcome(named.call(), side);
+                        if (recorder.reached() > reached) {
+                            methods.add(new Method(named.description(), named.call(), variant));
+                        }
+                    }
+                }
+            }
+        }
+        return methods;
+    }
+
+    // Every method of the API (VISION.md, step 9c, the fresh audit's extension 1: the operations explored were chosen
+    // by hand, so that a method behaving unlike the one explored for its group went unseen). The caches, asMap() and
+    // its views, both policies, synchronous and asynchronous, with every class of argument their parameters have: each
+    // call by an instance holding the key's value, against a write elsewhere, and by one holding nothing. Every run
+    // deviating from the default order at most twice, three times with the model checking. Found by reflection what
+    // there is to call: a method, a view or a policy added fails here until an operation calls it
+    @Test
+    @Covers(operations = {Operation.READ, Operation.LOAD, Operation.BULK_LOAD, Operation.REFRESH, Operation.WRITE,
+            Operation.ATOMIC, Operation.INVALIDATE, Operation.INVALIDATE_ALL, Operation.REFILL, Operation.ASYNC})
+    void every_method_of_the_api_against_a_write_elsewhere() {
+        CaffeineParityTest.Recorder recorder = new CaffeineParityTest.Recorder();
+        List<Method> methods = methods(recorder);
+        assertThat(DistributedPolicy.class.getDeclaredClasses()).as("the distributed policy's views, recorded")
+                .filteredOn(view -> view.getDeclaredMethods().length > 0)
+                .allMatch(CaffeineParityTest.Recorder::records);
+        assertThat(recorder.unrecorded()).as("views no operation is handed").isEmpty();
+        assertThat(recorder.uncalled()).as("methods no operation explored calls").filteredOn(method ->
+                !NOT_EXPLORED.containsKey(method)).isEmpty();
+        assertThat(recorder.undrawn()).as("an argument's class no operation explored draws").isEmpty();
+
+        int deviations = Boolean.getBoolean("modelchecking") ? 3 : 2;
+        List<String> violated = new ArrayList<>();
+        for (Method method : methods) {
+            Step step = new Step(0, method.description(), (cache, run) -> run.method(method.description(), method.call()));
+            for (List<Step> steps : List.of(
+                    List.of(Step.put(0, "<own>"), step, Step.put(1, "<other>"), Step.read(0)),
+                    List.of(step, Step.put(1, "<other>"), Step.read(0)),
+                    List.of(Step.put(0, "<own>"), Step.overwrittenInAGap(), step, Step.read(0)))) {
+                try {
+                    explore(steps, List.of(), ExhaustiveChoices.deviatingAtMost(deviations), new Errors(),
+                            method.variant());
+                } catch (AssertionError e) {
+                    violated.add(method + ", " + steps.stream().map(Step::name).toList() + ": " + e.getMessage());
+                }
+            }
+        }
+        assertThat(violated).as("methods with violations").isEmpty();
+    }
+
+    // the methods no operation needs to explore, each with the reason
+    private static final Map<String, String> NOT_EXPLORED = Map.of(
+            "sync close()", "ends the instance (InternalCloseContractTest)",
+            "async close()", "ends the instance (InternalCloseContractTest)");
+
     // one run: its environment, store, instances and the specification's records of them
     private static final class Run {
+
+        // the caches' settings: the parity test's variants
+        private final Variant variant;
 
         private final ExhaustiveChoices choices;
         private final SimulatedEnvironment environment;
@@ -1028,6 +1261,10 @@ class InternalExplorationTest {
         private volatile long storeBehindMillis;
         // the first instance's asynchronous view on its core, made on first use (putLater, loadLater)
         private @Nullable AsyncCache<String, String> async;
+        // the commit of each value put (Step#put), to judge what a method returns
+        private final Map<String, Long> commits = new HashMap<>();
+        // the first instance as built, where the caches are asynchronous ones (Variant#async)
+        private final @Nullable AsyncLoadingCache<String, String> asyncLoading;
         // the scenario's last word on the key, in the order of the calls, while one instance alone writes it with
         // puts and invalidations (lastWordStored); per instance, the source's answers since the last write anywhere
         // (sourcedOnce)
@@ -1042,7 +1279,9 @@ class InternalExplorationTest {
         private @Nullable Long lostUpTo;
         private final List<List<String>> removals = List.of(new ArrayList<>(), new ArrayList<>());
 
-        Run(ExhaustiveChoices choices, List<Injected> faults, Errors errors) {
+        @SuppressWarnings("resource") // the instances are closed at the run's end (go), which closes their views' core
+        Run(ExhaustiveChoices choices, List<Injected> faults, Errors errors, Variant variant) {
+            this.variant = variant;
             this.choices = choices;
             this.faults = faults;
             this.errors = errors;
@@ -1056,8 +1295,17 @@ class InternalExplorationTest {
                     StoreProfile.REDIS);
             database.simulate(environment.forDatabase());
             database.observeCommits(truth);
-            this.instances = List.of(cache(database, environment, errors, announced.get(0), removals.get(0)),
-                    cache(database, environment, errors, announced.get(1), removals.get(1)));
+            if (variant.async()) {
+                DistributedAsyncLoadingCache<String, String> first = builder(database, environment, errors,
+                        announced.get(0), removals.get(0), variant).buildAsync(new Source(errors));
+                this.asyncLoading = first;
+                this.instances = List.of(first.synchronous(), builder(database, environment, errors, announced.get(1),
+                        removals.get(1), variant).buildAsync(new Source(errors)).synchronous());
+            } else {
+                this.asyncLoading = null;
+                this.instances = List.of(cache(database, environment, errors, announced.get(0), removals.get(0),
+                        variant), cache(database, environment, errors, announced.get(1), removals.get(1), variant));
+            }
             if (errors.hopsInCaller()) {
                 errors.readingSource(DistributedCaffeine.<String, String>newBuilder(settings -> database.openStore("read"))
                         .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
@@ -1070,7 +1318,8 @@ class InternalExplorationTest {
         // the steps of each instance in their order, interleaved with each other and with the pending work as the
         // choices take them; then the time moved on until everything is done, and the checks at rest
         List<String> go(List<Step> steps) {
-            refills = steps.stream().anyMatch(step -> step.name().equals("invalidateAllBeforeMark"));
+            refills = steps.stream().anyMatch(step -> step.name().contains("invalidateAllBeforeMark")
+                    || step.name().contains("invalidateAllOlderThan"));
             later = steps.stream().anyMatch(step -> step.name().startsWith("putLater")
                     || step.name().equals("loadLater"));
             try {
@@ -1209,6 +1458,93 @@ class InternalExplorationTest {
             return true;
         }
 
+        // a method of the API called on the first instance, whichever it is. What it wrote is told by the store: a
+        // commit of the key's row within the call is the instance's own, as nothing else runs meanwhile; a commit of
+        // the control row alone is an invalidateAll, a full one but in a refill. It may fail only as its operation
+        // makes it (intended): no fault is injected
+        void method(String description, CaffeineParityTest.Call call) {
+            InternalCore<String, String> core = core(0);
+            long row = truth.latest(TABLE, KEY_HASH);
+            long control = truth.latest(TABLE, Store.CONTROL_HASH);
+            boolean trusted = core.trustedVersion(KEY) != null;
+            Object result = null;
+            try {
+                result = call.apply(new ExploredSide(instances.get(0), requireNonNull(asyncLoading), environment));
+            } catch (RuntimeException e) {
+                intended(description, e);
+            }
+            long atLeast = trusted ? 0 : row;
+            returned(description, result, atLeast);
+            // its work may go on after the call: awaited by no one, so that the reservations it holds are its own
+            CompletableFuture<?> work = result instanceof CompletableFuture<?> future ? future
+                    : CompletableFuture.completedFuture(null);
+            refreshes.get(0).add(work.whenComplete((value, failure) -> {
+                if (failure != null) {
+                    intended(description, failure);
+                } else {
+                    fresh(description, String.valueOf(value), atLeast);
+                }
+            }));
+            if (truth.latest(TABLE, KEY_HASH) > row) {
+                gaps(0, core);
+                histories.get(0).wrote(KEY, truth.latest(TABLE, KEY_HASH));
+            } else if (truth.latest(TABLE, Store.CONTROL_HASH) > control && !refills) {
+                readNothing(0, "invalidated all");
+            }
+            // not while its work goes on: the read checks an untrusted copy, and hid that an asynchronous getAll did not
+            // (a deliberate bug the test missed, 2026-12-24); the scenario's own read comes at any point after
+            if (work.isDone()) {
+                read(0);
+            }
+        }
+
+        // The value a method returned, or replaced and returned, before its own write counts, is no older than what
+        // the instance wrote or answered before. It is told by the values put, which no operation uses. A future
+        // completing later is left to the check of its freshness, as the instance may answer something newer meanwhile
+        private void returned(String description, @Nullable Object result, long atLeast) {
+            Object value = result;
+            if (result instanceof CompletableFuture<?> future) {
+                value = future.isDone() && !future.isCompletedExceptionally() ? future.join() : null;
+            }
+            String shown = String.valueOf(value);
+            fresh(description, shown, atLeast);
+            commits.forEach((put, commit) -> {
+                if (shown.contains(put)) {
+                    gaps(0, core(0));
+                    String violation = description.startsWith(STORE_VIEW)
+                            ? histories.get(0).readFromStore(KEY, commit) : histories.get(0).answered(KEY, commit);
+                    if (violation != null) {
+                        violatedOnce(description + " returned " + shown + ": " + violation);
+                    }
+                }
+            });
+        }
+
+        // nor older than the store's commit when the call began, where the instance held no copy it trusts (after a gap):
+        // such a copy is checked first, by whichever method, also by one whose future completes later
+        private void fresh(String description, String shown, long atLeast) {
+            commits.forEach((put, commit) -> {
+                if (shown.contains(put) && commit < atLeast && !LOCAL_VIEW.matcher(description).find()) {
+                    violatedOnce(description + " returned " + shown + " of commit " + commit + " with no trusted copy, "
+                            + "the store at commit " + atLeast);
+                }
+            });
+        }
+
+        // the failures the operations are made of: a function, a source or a future failing (each an
+        // IllegalArgumentException), an argument refused, a null argument. Any other is a violation: taken for an
+        // answer, a method that never worked here would pass
+        private void intended(String description, Throwable failure) {
+            Throwable cause = failure;
+            while (cause instanceof CompletionException && cause.getCause() != null) {
+                cause = cause.getCause();
+            }
+            if (!(cause instanceof IllegalArgumentException)
+                    && !(cause instanceof NullPointerException && description.contains("null"))) {
+                violatedOnce(description + " failed: " + cause);
+            }
+        }
+
         // what the instance holds, read quietly
         private Map<String, String> held(int instance) {
             InternalCore<String, String> core = core(instance);
@@ -1307,6 +1643,10 @@ class InternalExplorationTest {
         private void removalCauses() {
             for (int instance = 0; instance < 2; instance++) {
                 for (String event : removals.get(instance)) {
+                    // a duration of zero, which only the API's methods are given (VarExpiration, VariableExpiry)
+                    if ((variant.timing() == Timing.VARIABLE || variant.deciding()) && event.startsWith(RemovalCause.EXPIRED.name())) {
+                        continue;
+                    }
                     if (!event.startsWith(RemovalCause.EXPLICIT.name()) && !event.startsWith(RemovalCause.REPLACED.name())) {
                         violatedOnce("removal event: instance " + instance + " reports " + event);
                     }
@@ -1330,7 +1670,7 @@ class InternalExplorationTest {
             noAssertionFailed();
             Map<String, @Nullable String> stored = new HashMap<>();
             try (DistributedLoadingCache<String, String> fresh = cache(database, environment, errors, new HashMap<>(),
-                    new ArrayList<>())) {
+                    new ArrayList<>(), variant)) {
                 stored.put(KEY, fresh.getIfPresent(KEY));
             }
             // a lost row relaxes convergence: a holder may keep the value the store forgot, no newer write existing
@@ -1413,7 +1753,7 @@ class InternalExplorationTest {
             }
             String stored;
             try (DistributedLoadingCache<String, String> fresh = cache(database, environment, errors, new HashMap<>(),
-                    new ArrayList<>())) {
+                    new ArrayList<>(), variant)) {
                 stored = fresh.getIfPresent(KEY);
             }
             if (!Objects.equals(stored, lastWord)) {
@@ -1468,10 +1808,36 @@ class InternalExplorationTest {
         }
     }
 
-    // its store recording the highest version delivered of each hash
     private static DistributedLoadingCache<String, String> cache(InMemoryDatabase database,
                                                                  SimulatedEnvironment environment, Errors errors,
-                                                                 Map<String, Long> announced, List<String> removals) {
+                                                                 Map<String, Long> announced, List<String> removals,
+                                                                 Variant variant) {
+        return builder(database, environment, errors, announced, removals, variant).build(new Source(errors));
+    }
+
+    // the source of every key's value, single and in bulk
+    private record Source(Errors errors) implements CacheLoader<String, String> {
+
+        @Override
+        public String load(String key) {
+            errors.source();
+            errors.sourceReads(); // a source that may read another cache: a store call of its own
+            return SOURCE_VALUE;
+        }
+
+        @Override
+        public Map<String, String> loadAll(Set<? extends String> keys) {
+            Map<String, String> loaded = new HashMap<>();
+            keys.forEach(key -> loaded.put(key, load(key)));
+            return loaded;
+        }
+    }
+
+    // its store recording the highest version delivered of each hash
+    private static DistributedCaffeine<String, String> builder(InMemoryDatabase database,
+                                                               SimulatedEnvironment environment, Errors errors,
+                                                               Map<String, Long> announced, List<String> removals,
+                                                               Variant variant) {
         return DistributedCaffeine.<String, String>newBuilder(settings -> new InternalCoreTest.DelegatingStore(
                         errors.wrap(database.openStore(TABLE))) {
                     @Override
@@ -1498,15 +1864,17 @@ class InternalExplorationTest {
                 })
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1)).withMaximumSize(1_000)
+                .withStore(store -> CaffeineParityTest.stored(store, variant.timing(), variant.deciding())
+                        .withMaximumSize(1_000)
                         .withExecutor(environment::hopOrRunHere))
-                .withCaffeine(caffeine -> caffeine.executor(Runnable::run).ticker(environment::nanoTime).recordStats()
-                        .removalListener((key, value, cause) -> removals.add(cause + " " + key + "=" + value)))
-                .withEnvironment(environment)
-                .build(key -> {
-                    errors.source();
-                    errors.sourceReads(); // a source that may read another cache: a store call of its own
-                    return SOURCE_VALUE;
-                });
+                .withCaffeine(caffeine -> {
+                    caffeine.executor(Runnable::run).recordStats().removalListener((key, value, cause) ->
+                            removals.add(cause + " " + key + "=" + value));
+                    if (variant.timing() == Timing.NONE) {
+                        return caffeine.ticker(environment::nanoTime);
+                    }
+                    return CaffeineParityTest.timed(caffeine, variant.timing(), environment::nanoTime);
+                })
+                .withEnvironment(environment);
     }
 }

@@ -22,6 +22,7 @@ import com.github.benmanes.caffeine.cache.Expiry;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.github.benmanes.caffeine.cache.Policy;
+import com.github.benmanes.caffeine.cache.Ticker;
 import com.github.benmanes.caffeine.cache.Weigher;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import io.github.oberhoff.distributedcaffeine.catalog.Covers;
@@ -38,6 +39,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.Serial;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -249,21 +251,22 @@ public class CaffeineParityTest {
     }
 
     // ---------------------------------------------------------------------------------------------------------------
-    // the operations: each draws its arguments, then runs on either side
+    // the operations: each draws its arguments, then runs on either side; also run by the explorer
+    // (InternalExplorationTest, every_method_of_the_api...), against writes elsewhere
 
-    private interface Call {
+    interface Call {
         @Nullable Object apply(Side side);
     }
 
     // local: views, sizes, quiet reads; compared for a single instance only
-    private record Step(String name, boolean local, Function<Random, Named> draw) {
+    record Step(String name, boolean local, Function<Random, Named> draw) {
     }
 
     // emptying: hands a future failing or completing with null, by which Caffeine replaces a value (REPLACED) and then
     // removes it, where the instance removes the value (EXPLICIT): weighed in VISION.md, the two causes compared alike
     // expiring: a key whose value was written to expire at once. The duration is the local copy's (DistributedPolicy),
     // the store's row stays, so it is removed after the step, for the next steps to find the key absent on both sides
-    private record Named(String description, Call call, boolean emptying, @Nullable String expiring) {
+    record Named(String description, Call call, boolean emptying, @Nullable String expiring) {
 
         Named(String description, Call call) {
             this(description, call, false);
@@ -282,8 +285,22 @@ public class CaffeineParityTest {
         return new Step(name, true, draw);
     }
 
+    // draws one key only, for the explorer's scenarios of a single key
+    static final class OfOneKey extends Random {
+
+        @Serial
+        private static final long serialVersionUID = 1L;
+
+        private final String key;
+
+        OfOneKey(long seed, String key) {
+            super(seed);
+            this.key = key;
+        }
+    }
+
     private static String key(Random random) {
-        return KEYS.get(random.nextInt(KEYS.size()));
+        return random instanceof OfOneKey one ? one.key : KEYS.get(random.nextInt(KEYS.size()));
     }
 
     private static String value(Random random) {
@@ -318,7 +335,7 @@ public class CaffeineParityTest {
     // compared as it is called
     @SuppressWarnings({"NullArgumentForNonNullParameter", "DataFlowIssue", "RedundantCollectionOperation",
             "SlowAbstractSetRemoveAll", "SuspiciousMethodCalls"})
-    private static List<Step> syncOperations(boolean withLocal) {
+    static List<Step> syncOperations(boolean withLocal) {
         List<Step> operations = new ArrayList<>(List.of(
                 // Cache / LoadingCache
                 global("getIfPresent", random -> {
@@ -704,7 +721,7 @@ public class CaffeineParityTest {
                     local("policy.fixed", random -> {
                         boolean write = random.nextBoolean();
                         String key = key(random);
-                        int method = random.nextInt(5);
+                        int method = random.nextInt(7);
                         long minutes = 20L + random.nextInt(21);
                         return new Named("policy() " + (write ? "expireAfterWrite" : "expireAfterAccess") + " method "
                                 + method + " for " + key + ", " + minutes + " min", side -> {
@@ -717,6 +734,9 @@ public class CaffeineParityTest {
                                                 .sorted().toList());
                                         case 3 -> expiration.youngest(entries -> entries.map(Map.Entry::getKey)
                                                 .sorted().toList());
+                                        // sorted: keys of one age have no order to compare (policyOf)
+                                        case 4 -> sorted(expiration.oldest(KEYS.size()).keySet());
+                                        case 5 -> sorted(expiration.youngest(KEYS.size()).keySet());
                                         default -> {
                                             expiration.setExpiresAfter(minutes, TimeUnit.MINUTES);
                                             yield "set";
@@ -847,7 +867,7 @@ public class CaffeineParityTest {
     // another type (FOREIGN) as above
     @SuppressWarnings({"FutureReturnValueIgnored", "RedundantCollectionOperation", "UndefinedEquals",
             "SuspiciousMethodCalls"})
-    private static List<Step> asyncOperations(boolean withLocal) {
+    static List<Step> asyncOperations(boolean withLocal) {
         List<Step> operations = new ArrayList<>(List.of(
                 global("async.getIfPresent", random -> {
                     String key = key(random);
@@ -1193,7 +1213,7 @@ public class CaffeineParityTest {
             "io.github.oberhoff.distributedcaffeine.InternalCore$1", "the store's pages as one iterator, inside the core");
 
     // a parity side whose caches record every call, theirs and their views'
-    private record RecordedSide(LoadingCache<String, String> sync, AsyncLoadingCache<String, String> async)
+    record RecordedSide(LoadingCache<String, String> sync, AsyncLoadingCache<String, String> async)
             implements Side {
 
         @Override
@@ -1204,7 +1224,7 @@ public class CaffeineParityTest {
 
     // wraps a cache and every view it hands out in a proxy that records each method called on it, by the view's role
     // (the path that handed it out), and the classes behind each role
-    private static final class Recorder {
+    static final class Recorder {
 
         // the views recorded: the role of each by the method handing it out from its parent's role, and its interface
         private static final Map<String, Class<?>> ROLES = new LinkedHashMap<>();
@@ -1228,6 +1248,14 @@ public class CaffeineParityTest {
             ROLES.put("sync.policy().eviction()", Policy.Eviction.class);
             ROLES.put("sync.policy().refreshAfterWrite()", Policy.FixedRefresh.class);
             ROLES.put("sync.policy().getEntryIfPresentQuietly()", Policy.CacheEntry.class);
+            // what Caffeine has none of, recorded by the explorer only
+            String store = "sync.distributedPolicy().store()";
+            ROLES.put("sync.distributedPolicy()", DistributedPolicy.class);
+            ROLES.put(store, DistributedPolicy.Store.class);
+            ROLES.put(store + ".expireEverywhereAfterWrite()", DistributedPolicy.FixedExpiry.class);
+            ROLES.put(store + ".expireStoreOnlyAfterWrite()", DistributedPolicy.FixedExpiry.class);
+            ROLES.put(store + ".expireEverywhereVariably()", DistributedPolicy.VariableExpiry.class);
+            ROLES.put(store + ".maximumSize()", DistributedPolicy.MaximumSize.class);
         }
 
         // what the instance can hand out: the caches and the interfaces of the roles
@@ -1297,6 +1325,21 @@ public class CaffeineParityTest {
                             ignored -> ConcurrentHashMap.newKeySet()).add(drawnClass);
                 }
             }
+        }
+
+        // how much is recorded so far: a call that raises it reached something no call before it did
+        int reached() {
+            return called.size() + drawn.values().stream().mapToInt(Set::size).sum();
+        }
+
+        // the views no operation was handed
+        List<String> unrecorded() {
+            return ROLES.keySet().stream().filter(role -> !interfaces.containsKey(role)).sorted().toList();
+        }
+
+        // whether a view of the type is recorded
+        static boolean records(Class<?> type) {
+            return ROLES.containsValue(type);
         }
 
         // per method and parameter called, the classes of its type no operation drew
@@ -1516,10 +1559,15 @@ public class CaffeineParityTest {
         return future.isDone() && !future.isCompletedExceptionally() && future.join() != null;
     }
 
-    private interface Side {
+    interface Side {
         LoadingCache<String, String> sync();
 
         AsyncLoadingCache<String, String> async();
+
+        // runs the completion of a future handed over pending, from another thread, while the call waits for it
+        default void soon(Runnable completion) {
+            CompletableFuture.delayedExecutor(20, TimeUnit.MILLISECONDS).execute(completion);
+        }
 
         // on the ticker both sides share, where times are compared exactly
         @SuppressWarnings("SameReturnValue") // the records' components answer false without one, unseen by the check
@@ -1561,7 +1609,7 @@ public class CaffeineParityTest {
         }
     }
 
-    private record DistributedSide(LoadingCache<String, String> sync,
+    record DistributedSide(LoadingCache<String, String> sync,
                                    @Nullable AsyncLoadingCache<String, String> asyncCache,
                                    InternalCore<String, String> core, AutoCloseable cache,
                                    boolean ticking) implements Side {
@@ -1572,11 +1620,11 @@ public class CaffeineParityTest {
         }
     }
 
-    private static final class Pair implements AutoCloseable {
+    static final class Pair implements AutoCloseable {
 
         private final CacheBackend backend;
         private final CaffeineSide caffeine;
-        private final List<DistributedSide> instances = new ArrayList<>();
+        final List<DistributedSide> instances = new ArrayList<>();
         private final Removals distributedRemovals = new Removals();
         // the policy variants' ticker, both sides', in nanoseconds; null in the others
         private final @Nullable AtomicLong ticker;
@@ -1649,27 +1697,14 @@ public class CaffeineParityTest {
                 DistributedCaffeine<String, String> distributed = DistributedCaffeine.newBuilder(adapter)
                         .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                                 .withValueSerializer(StringSerializer.ofString()))
-                        .withStore(store -> (deciding
-                                ? store.expireEverywhereAfter(DistributedExpiry.creating((key, value) ->
-                                        Duration.ofHours(1)))
-                                : timing == Timing.STORE_ONLY ? store.expireStoreOnlyAfterWrite(Duration.ofHours(1))
-                                : timing == Timing.UNBOUNDED ? store
-                                : store.expireEverywhereAfterWrite(Duration.ofHours(1)))
-                                .withPollInterval(Duration.ofMillis(10)).withMaximumSize(10_000))
+                        .withStore(store -> stored(store, timing, deciding).withPollInterval(Duration.ofMillis(10))
+                                .withMaximumSize(10_000))
                         .withDistributionMode(mode)
                         .withCaffeine(configurer -> {
                             CaffeineConfigurer<String, String> configured = configurer.recordStats()
                                     .executor(Runnable::run).removalListener((key, value, cause) ->
                                             distributedRemovals.add(cause + " " + key + "=" + value));
-                            return switch (timing) {
-                                case NONE -> configured;
-                                case FIXED, STORE_ONLY, UNBOUNDED -> fixed(configured, time);
-                                case SIZED -> fixed(configured, time).maximumWeight(MAXIMUM_WEIGHT).weigher(WEIGHER);
-                                case COUNTED -> fixed(configured, time).maximumSize(MAXIMUM_WEIGHT);
-                                case REFRESHING -> fixed(configured, time).refreshAfterWrite(REFRESH);
-                                case VARIABLE -> configured.ticker(java.util.Objects.requireNonNull(time)::get)
-                                        .expireAfter(VARIABLE_EXPIRY);
-                            };
+                            return timed(configured, timing, time == null ? null : time::get);
                         });
                 if (async) {
                     DistributedAsyncLoadingCache<String, String> cache = fromAsync
@@ -1864,7 +1899,7 @@ public class CaffeineParityTest {
     // ---------------------------------------------------------------------------------------------------------------
     // comparing
 
-    private static Object outcome(Call call, Side side) {
+    static Object outcome(Call call, Side side) {
         try {
             return normalize(call.apply(side));
         } catch (RuntimeException e) {
@@ -1924,11 +1959,37 @@ public class CaffeineParityTest {
         return shown;
     }
 
-    // the fixed expiries of the policy variants, on the distributed side
-    private static CaffeineConfigurer<String, String> fixed(CaffeineConfigurer<String, String> configurer,
-                                                          @Nullable AtomicLong time) {
-        return configurer.ticker(java.util.Objects.requireNonNull(time)::get).expireAfterWrite(WRITE_EXPIRY)
+    // the distributed side's settings of the variants, for the store: its maximum age
+    static StoreConfigurer<String, String> stored(StoreConfigurer<String, String> store, Timing timing,
+                                                  boolean deciding) {
+        if (deciding) {
+            return store.expireEverywhereAfter(DistributedExpiry.creating((key, value) -> Duration.ofHours(1)));
+        }
+        return switch (timing) {
+            case STORE_ONLY -> store.expireStoreOnlyAfterWrite(Duration.ofHours(1));
+            case UNBOUNDED -> store;
+            default -> store.expireEverywhereAfterWrite(Duration.ofHours(1));
+        };
+    }
+
+    // and for Caffeine: its expiries on the ticker given, its bounds and its refresh
+    static CaffeineConfigurer<String, String> timed(CaffeineConfigurer<String, String> configurer, Timing timing,
+                                                    @Nullable Ticker ticker) {
+        if (timing == Timing.NONE) {
+            return configurer;
+        }
+        CaffeineConfigurer<String, String> ticking = configurer.ticker(java.util.Objects.requireNonNull(ticker));
+        if (timing == Timing.VARIABLE) {
+            return ticking.expireAfter(VARIABLE_EXPIRY);
+        }
+        CaffeineConfigurer<String, String> fixed = ticking.expireAfterWrite(WRITE_EXPIRY)
                 .expireAfterAccess(ACCESS_EXPIRY);
+        return switch (timing) {
+            case SIZED -> fixed.maximumWeight(MAXIMUM_WEIGHT).weigher(WEIGHER);
+            case COUNTED -> fixed.maximumSize(MAXIMUM_WEIGHT);
+            case REFRESHING -> fixed.refreshAfterWrite(REFRESH);
+            default -> fixed;
+        };
     }
 
     private static List<Object> expirationsOf(LoadingCache<String, String> cache, Timing timing) {
@@ -2054,7 +2115,7 @@ public class CaffeineParityTest {
                 && side.sync().policy().getIfPresentQuietly(key) != null;
         CompletableFuture<String> handed = future(kind == 2 && updatesVariably ? 3 : kind, value);
         if (!handed.isDone()) {
-            CompletableFuture.delayedExecutor(20, TimeUnit.MILLISECONDS).execute(() -> handed.complete(value));
+            side.soon(() -> handed.complete(value));
         }
         Object result = operation.apply(handed);
         handed.exceptionally(failure -> null).join();

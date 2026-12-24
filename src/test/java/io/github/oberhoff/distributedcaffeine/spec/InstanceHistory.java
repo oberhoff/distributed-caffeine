@@ -107,9 +107,23 @@ public final class InstanceHistory {
      * @return the violation, {@code null} where there is none
      */
     public @Nullable String answered(String key, long commit) {
+        String violation = readFromStore(key, commit);
+        answered.merge(key, commit, Math::max);
+        return violation;
+    }
+
+    /**
+     * Checks an answer read from the store past the instance's copies ({@code distributedPolicy().store()}), as
+     * {@link #answered}, without noting it: it keeps nothing it reads (its contract), so the instance's own reads may
+     * answer an older copy until the message of the newer value arrives.
+     *
+     * @param key    the key
+     * @param commit the number of the commit that wrote the value read
+     * @return the violation, {@code null} where there is none
+     */
+    public @Nullable String readFromStore(String key, long commit) {
         Long ownWrite = written.get(key);
         Long before = answered.get(key);
-        answered.merge(key, commit, Math::max);
         if (ownWrite != null && commit < ownWrite && !relaxed(Guarantee.READ_YOUR_WRITES)) {
             return "read your writes: " + name + " answers for " + key + " a value of commit " + commit
                     + ", committed before its own write (commit " + ownWrite + ")";
