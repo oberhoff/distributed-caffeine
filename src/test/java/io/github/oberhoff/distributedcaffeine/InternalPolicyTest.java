@@ -88,6 +88,20 @@ class InternalPolicyTest {
         return closeable;
     }
 
+    // the store's maximum age raised to the longest at runtime: the policy keeps showing expireAfterWrite, which was
+    // there when the cache was built, as Caffeine's fixed policies never leave (the review, 2026-12-24)
+    @Test
+    @Covers(operations = Operation.READ)
+    void expireAfterWrite_stays_shown_with_the_maximum_age_raised_to_the_longest() {
+        DistributedCache<String, String> cache = track(builder().build());
+        assertThat(cache.policy().expireAfterWrite()).isPresent();
+
+        cache.distributedPolicy().store().expireEverywhereAfterWrite().orElseThrow()
+                .setExpiresAfter(Duration.ofSeconds(Long.MAX_VALUE));
+
+        assertThat(cache.policy().expireAfterWrite().orElseThrow().getExpiresAfter()).isGreaterThan(LONG);
+    }
+
     @Test
     @Covers(operations = Operation.READ)
     void quiet_reads_are_local_and_unwrapped() {

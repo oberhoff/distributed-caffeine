@@ -3155,6 +3155,87 @@ public class InternalCoreTest {
         assertThat(cache.distributedPolicy().store().getAll(List.of("k", "missing"))).containsOnlyKeys("k");
     }
 
+    // a message of the control row received before a gap may come after it (ChangeListener), with the version of an
+    // invalidateAll that a failover lost, above those of the new server: the ones after it still count (the review,
+    // 2026-12-24)
+    @Test
+    @Covers(operations = {Operation.INVALIDATE_ALL, Operation.APPLY_MESSAGE})
+    void an_invalidateAll_below_one_told_late_after_a_gap_still_counts() {
+        AtomicReference<ChangeListener> listener = new AtomicReference<>();
+        InMemoryDatabase database = new InMemoryDatabase(StoreProfile.MONGODB);
+        Adapter<String, String> listening = settings -> new DelegatingStore(database.openStore("cache")) {
+            @Override
+            public ChangeSubscription subscribe(ChangeListener told) {
+                listener.set(told);
+                return super.subscribe(told);
+            }
+        };
+        List<DistributedCache<String, String>> caches = new ArrayList<>();
+        Adapter<String, String> plain = settings -> database.openStore("cache");
+        for (Adapter<String, String> adapter : List.of(listening, plain)) {
+            DistributedCache<String, String> cache = DistributedCaffeine.newBuilder(adapter)
+                    .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                            .withValueSerializer(StringSerializer.ofString()))
+                    .withCaffeine(CaffeineConfigurer::recordStats).build();
+            closeables.add(cache);
+            caches.add(cache);
+        }
+        DistributedCache<String, String> holder = caches.get(0);
+        long lost = (System.currentTimeMillis() - 1_577_836_800_000L + 30_000) << 20; // half a minute ahead
+        // before the late message: a write after it would tell the other instance's clock of its version
+        holder.put("k", "v");
+        long applied = holder.distributedStats().invalidatedAllMessageCount();
+        requireNonNull(listener.get()).onGap();
+        listener.get().onChanges(List.of(new Change(Change.Kind.WRITTEN, Store.CONTROL_HASH, lost)));
+        await(() -> holder.distributedStats().invalidatedAllMessageCount() > applied);
+        pause(300); // the passes it started done, which would check the copy after the next invalidateAll
+        assertThat(holder.getIfPresent("k")).isEqualTo("v");
+
+        caches.get(1).invalidateAll();
+
+        await(() -> holder.getIfPresent("k") == null);
+    }
+
+    // a load in flight for a key the store holds may only be reading it: containsKey asks the store, as getIfPresent
+    // does, instead of denying the key (the review, 2026-12-24)
+    @Test
+    @Covers(operations = {Operation.READ, Operation.LOAD})
+    @SuppressWarnings("java:S5838") // containsKey is the point, not the shorter assertion
+    void containsKey_of_a_key_being_read_answers_from_the_store() throws Exception {
+        InMemoryDatabase database = new InMemoryDatabase();
+        CountDownLatch reading = new CountDownLatch(1);
+        CountDownLatch go = new CountDownLatch(1);
+        AtomicBoolean holding = new AtomicBoolean();
+        Adapter<String, String> slow = settings -> new DelegatingStore(database.openStore("cache")) {
+            @Override
+            public Map<String, Row> read(Collection<String> hashes, Duration maxAge) {
+                if (holding.compareAndSet(true, false)) {
+                    reading.countDown();
+                    try {
+                        assertThat(go.await(10, TimeUnit.SECONDS)).isTrue();
+                    } catch (InterruptedException e) {
+                        throw new IllegalStateException(e);
+                    }
+                }
+                return super.read(hashes, maxAge);
+            }
+        };
+        DistributedCache<String, String> cache = DistributedCaffeine.newBuilder(offered(slow))
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .build();
+        closeables.add(cache);
+        cache.put("k", "v");
+        ((InternalDistributedCache<String, String>) cache).core.l1().synchronous().invalidateAll();
+        holding.set(true);
+        CompletableFuture<String> load = CompletableFuture.supplyAsync(() -> cache.get("k", key -> "loaded"));
+        assertThat(reading.await(10, TimeUnit.SECONDS)).isTrue();
+
+        assertThat(cache.asMap().containsKey("k")).isTrue();
+        go.countDown();
+        assertThat(load.get(10, TimeUnit.SECONDS)).isEqualTo("v");
+    }
+
     // a store that delegates everything, its change feed and its scan too, for wrapping single methods in tests;
     // offered as an adapter would (offered), so that a delegate without a feed is polled through the wrapper
     static class DelegatingStore extends StorageOnlyStore implements ChangeFeed, ChangeScan {

@@ -42,6 +42,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The Redis change feed's concurrent code (RedisFeed) run on one thread against a fake of its driver, every step chosen
@@ -270,6 +271,52 @@ class RedisFeedExplorationTest {
         run.closeAll();
     }
 
+    // two caches lost on one reader; one resumed and reading, its read fails while the other's resume reads the
+    // position: the other is still lost, as its resume tells. It returned as resumed instead, with no connection to
+    // read from and nobody to tell it, so the cache trusted its copies (the review, 2026-12-24)
+    @Test
+    void a_loss_while_a_resume_reads_the_position_fails_that_resume() {
+        Run run = new Run(0);
+        run.steady = true;
+        Subscriber lost = run.subscribed("a");
+        run.fake.pending.remove(0).fail("the connection lost");
+        run.runTask();
+        Subscriber reading = run.subscribed("a");
+
+        run.fake.afterPosition = () -> {
+            run.fake.pending.remove(0).fail("the connection lost again");
+            run.runTask();
+        };
+        assertThatThrownBy(lost::resumeSubscription).isInstanceOfSatisfying(StoreException.class,
+                failure -> assertThat(failure.isRetryable()).isTrue());
+
+        assertThat(reading.lost).as("the other told").isTrue();
+        lost.resumeSubscription();
+        Stored after = run.write("a", "h1");
+        run.drain();
+        assertThat(lost.delivered).contains(after.serial());
+        reading.closeSubscription();
+        lost.closeSubscription();
+    }
+
+    // the server unseen when subscribing (that one call failing) and a failover before the first check: nothing tells
+    // whether the server the check sees is the one the position came from, so a gap (the review, 2026-12-24)
+    @Test
+    void a_server_unseen_when_subscribing_is_a_gap_at_the_first_check() {
+        Run run = new Run(0);
+        run.steady = true;
+        run.fake.serverUnseen = true;
+        Subscriber subscriber = run.subscribed("a");
+        run.fake.serverUnseen = false;
+        long before = run.tick;
+
+        subscriber.checkSubscription();
+        run.drain();
+
+        assertThat(subscriber.markedAfter(before)).as("a gap told").isTrue();
+        subscriber.closeSubscription();
+    }
+
     // an entry of a stream: its stream, ID, number, key and version (the entry's serial, unique across the run)
     private record Stored(String stream, String id, long number, String hash, long serial) {
     }
@@ -400,7 +447,28 @@ class RedisFeedExplorationTest {
         void resume() {
             Subscriber subscriber = pick(open());
             step("resume " + subscriber.index + (subscriber.lost ? " (lost)" : " (silent)"));
+            if (random.nextInt(3) == 0) {
+                // while it reads the stream's position, outside the reader's lock, the reader's threads go on: the read
+                // of the others answered or failing, an answer handled (the review, 2026-12-24)
+                fake.afterPosition = this::meanwhile;
+            }
             resume(subscriber);
+            fake.afterPosition = null;
+        }
+
+        private void meanwhile() {
+            for (int events = 1 + random.nextInt(3); events > 0; events--) {
+                if (!fake.pending.isEmpty() && random.nextBoolean()) {
+                    if (random.nextBoolean()) {
+                        step("meanwhile: a read failing");
+                        fake.pending.remove(random.nextInt(fake.pending.size())).fail("the connection lost");
+                    } else {
+                        answer();
+                    }
+                } else if (!fake.tasks.isEmpty()) {
+                    runTask();
+                }
+            }
         }
 
         void resume(Subscriber subscriber) {
@@ -717,6 +785,8 @@ class RedisFeedExplorationTest {
         final Set<Point> erring = EnumSet.noneOf(Point.class);
         // run once right after the next position read: a failover between a subscription's reads
         @Nullable Runnable afterPosition;
+        // whether the calls asking for the server fail, and only they
+        boolean serverUnseen;
         int openSessions;
         int openConnections;
         int connectionsOpened;
@@ -858,6 +928,10 @@ class RedisFeedExplorationTest {
                     return position;
                 }
                 if (script.equals(RedisScripts.SERVER)) {
+                    if (serverUnseen) {
+                        throw new RedisCommandException(RedisCommandException.Kind.UNAVAILABLE, "no answer",
+                                new IllegalStateException("no answer"));
+                    }
                     return ("server-" + server).getBytes(StandardCharsets.UTF_8);
                 }
                 throw new UnsupportedOperationException(script.toString());

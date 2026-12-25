@@ -16,12 +16,16 @@
 package io.github.oberhoff.distributedcaffeine.adapter.mongodb;
 
 import com.mongodb.MongoBulkWriteException;
+import com.mongodb.MongoWriteException;
 import com.mongodb.ServerAddress;
+import com.mongodb.WriteError;
 import com.mongodb.bulk.BulkWriteError;
 import com.mongodb.bulk.BulkWriteResult;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import org.bson.BsonDocument;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 import java.util.Set;
@@ -49,13 +53,31 @@ class MongoWriteErrorTest {
         assertThat(failure(121, 11602).isRefusal()).as("mixed").isTrue();
     }
 
+    // the same for a write outside a batch of the cache's rows (the cluster time's when a cache is built, a renewal, the
+    // expiry's): told by the driver as a plain write error, it failed the build as a store that cannot be used (the
+    // review, 2026-12-24)
+    @ParameterizedTest
+    @ValueSource(ints = {10107, 13435, 13436, 11602, 189, 91, 11600})
+    void a_single_write_failing_as_the_primary_steps_down_is_transient(int code) {
+        assertThat(MongoStore.isTransient(new MongoWriteException(new WriteError(code, "failed", new BsonDocument()),
+                new ServerAddress(), Set.of()))).isTrue();
+        assertThat(MongoStore.isTransient(bulk(List.of(new BulkWriteError(code, "failed", new BsonDocument(), 0)))))
+                .isTrue();
+        assertThat(MongoStore.isTransient(bulk(List.of(new BulkWriteError(code, "failed", new BsonDocument(), 0),
+                new BulkWriteError(121, "failed", new BsonDocument(), 1))))).as("mixed").isFalse();
+        assertThat(MongoStore.isTransient(bulk(List.of()))).as("no write error").isFalse();
+    }
+
+    private static MongoBulkWriteException bulk(List<BulkWriteError> errors) {
+        return new MongoBulkWriteException(BulkWriteResult.acknowledged(0, 0, 0, 0, List.of(), List.of()), errors,
+                null, new ServerAddress(), Set.of());
+    }
+
     private static StoreException failure(int... codes) {
         List<BulkWriteError> errors = new java.util.ArrayList<>();
         for (int index = 0; index < codes.length; index++) {
             errors.add(new BulkWriteError(codes[index], "failed", new BsonDocument(), index));
         }
-        MongoBulkWriteException e = new MongoBulkWriteException(BulkWriteResult.acknowledged(0, 0, 0, 0, List.of(),
-                List.of()), errors, null, new ServerAddress(), Set.of());
-        return MongoStore.failure("db.cache", e, errors);
+        return MongoStore.failure("db.cache", bulk(errors), errors);
     }
 }

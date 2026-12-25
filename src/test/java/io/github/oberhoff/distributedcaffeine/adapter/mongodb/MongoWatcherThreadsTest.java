@@ -85,6 +85,24 @@ class MongoWatcherThreadsTest {
         }
     }
 
+    // one cache's listener failing with an Error on a change has a gap, and the stream is not lost: taken for a failed
+    // read before, the caches after it never heard of the change, and where a resume had replaced the cursor meanwhile
+    // nobody was told anything (the review, 2026-12-24)
+    @Test
+    void an_error_out_of_a_listener_on_a_change_is_that_caches_gap_alone() {
+        Fake fake = new Fake();
+        Recorder failing = new Recorder();
+        Recorder other = new Recorder();
+        try (ChangeSubscription ignored = fake.subscribe("c", failing);
+             ChangeSubscription ignoredToo = fake.subscribe("c", other)) {
+            failing.errorsOnChanges.set(1);
+            fake.append();
+
+            await(() -> failing.gaps.get() > 0 && other.versions.contains(VERSION));
+            assertThat(failing.losses.get() + other.losses.get()).as("no loss").isZero();
+        }
+    }
+
     // a join whose widening the server refuses: the joining cache waited out the join's timeout, ten seconds, while the
     // watching thread tried the open again at once in every round, without a pause, and told every cache of a loss
     // each time
@@ -207,12 +225,16 @@ class MongoWatcherThreadsTest {
         final List<Long> versions = new CopyOnWriteArrayList<>();
         final AtomicInteger gaps = new AtomicInteger();
         final AtomicInteger losses = new AtomicInteger();
-        // how many of the next calls fail: onLost with an Error, onChanges with a RuntimeException
+        // how many of the next calls fail: onLost and onChanges with an Error, onChanges with a RuntimeException
         final AtomicInteger errorsOnLost = new AtomicInteger();
+        final AtomicInteger errorsOnChanges = new AtomicInteger();
         final AtomicInteger failuresOnChanges = new AtomicInteger();
 
         @Override
         public void onChanges(List<Change> changes) {
+            if (errorsOnChanges.getAndDecrement() > 0) {
+                throw new OutOfMemoryError("simulated: the heap full for a moment");
+            }
             if (failuresOnChanges.getAndDecrement() > 0) {
                 throw new IllegalStateException("simulated: the listener failed");
             }

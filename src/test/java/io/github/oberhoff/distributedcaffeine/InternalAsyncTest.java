@@ -34,6 +34,7 @@ import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
+import io.github.oberhoff.distributedcaffeine.testing.LogCapture;
 import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.jspecify.annotations.Nullable;
@@ -41,6 +42,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
@@ -1419,6 +1421,449 @@ class InternalAsyncTest {
             assertThat(map.entrySet().contains("k")).isFalse();
             assertThat(map.putIfAbsent("loading", CompletableFuture.completedFuture("put"))).isNotNull();
             pending.complete("loaded");
+        }
+    }
+
+    // the recurring review of 2026-12-24: the puts of AsyncCache against the other operations of their key
+
+    // a store whose next write waits once armed, for the caller to release it
+    private static final class Gate {
+
+        private final CountDownLatch reached = new CountDownLatch(1);
+        private final CountDownLatch open = new CountDownLatch(1);
+        private final AtomicBoolean armed = new AtomicBoolean();
+        private final boolean failing;
+
+        private Gate(boolean failing) {
+            this.failing = failing;
+        }
+
+        private Store wrap(Store store) {
+            return new DelegatingStore(store) {
+                @Override
+                public WriteResult write(Collection<Write> writes) {
+                    if (armed.compareAndSet(true, false)) {
+                        reached.countDown();
+                        awaitQuietly(open);
+                        if (failing) {
+                            throw new StoreException("refused", false);
+                        }
+                    }
+                    return super.write(writes);
+                }
+            };
+        }
+    }
+
+    // a stage of the user's on the put's future runs in the thread that wrote it: writing the same key there waited for
+    // that very write, for good, and every later write of the key and invalidateAll with it
+    @ParameterizedTest
+    @ValueSource(strings = {"put", "put after a refused write", "invalidate", "invalidateAll", "compute"})
+    @Covers(operations = {Operation.ASYNC, Operation.WRITE, Operation.INVALIDATE_ALL})
+    void a_stage_on_a_puts_future_may_write_the_same_key(String writing) throws Exception {
+        Gate gate = new Gate(writing.contains("refused"));
+        DistributedAsyncCache<String, String> cache = track(builder(gate::wrap).buildAsync());
+        gate.armed.set(true);
+        cache.put("k", CompletableFuture.completedFuture("v"));
+        CompletableFuture<Void> stage = requireNonNull(cache.getIfPresent("k")).thenAccept(value -> {
+            switch (writing) {
+                case "invalidate" -> cache.synchronous().invalidate("k");
+                case "invalidateAll" -> cache.synchronous().invalidateAll();
+                case "compute" -> cache.synchronous().asMap().compute("k", (key, current) -> current + " computed");
+                default -> cache.synchronous().put("k", "from the stage");
+            }
+        });
+        gate.open.countDown();
+
+        stage.get(10, TimeUnit.SECONDS);
+        assertThat(stored(cache, "k")).isEqualTo(switch (writing) {
+            case "invalidate", "invalidateAll" -> null;
+            case "compute" -> "v computed";
+            default -> "from the stage";
+        });
+        cache.synchronous().invalidateAll();
+        await(() -> core(cache).reservedKeys() == 0);
+    }
+
+    // an atomic method right after a put decides on the put's value, as on a plain map, whether or not the store
+    // executor has come to the put's write: on a single thread, waiting for it there would wait for itself
+    @ParameterizedTest
+    @ValueSource(strings = {"compute", "putIfAbsent", "remove", "replace", "the asynchronous compute"})
+    @Covers(operations = {Operation.ASYNC, Operation.ATOMIC})
+    void an_atomic_method_right_after_a_put_decides_on_its_value(String method) throws Exception {
+        List<Runnable> held = new CopyOnWriteArrayList<>();
+        AtomicBoolean holding = new AtomicBoolean();
+        DistributedAsyncCache<String, String> cache = track(builder(Function.identity())
+                .withStore(store -> store.withExecutor(task -> {
+                    if (holding.get()) {
+                        held.add(task);
+                    } else {
+                        userExecutor.execute(task);
+                    }
+                })).buildAsync());
+        cache.synchronous().put("k", "before");
+        holding.set(true);
+        cache.put("k", CompletableFuture.completedFuture("put"));
+
+        ConcurrentMap<String, String> map = cache.synchronous().asMap();
+        String answer = switch (method) {
+            case "compute" -> map.compute("k", (key, value) -> value + " computed");
+            case "putIfAbsent" -> map.putIfAbsent("k", "other");
+            case "remove" -> map.remove("k");
+            case "replace" -> map.replace("k", "replaced");
+            default -> cache.asMap().compute("k", (key, value) -> CompletableFuture.completedFuture(
+                    (value == null ? null : value.join()) + " computed")).get(10, TimeUnit.SECONDS);
+        };
+        holding.set(false);
+        held.forEach(Runnable::run);
+
+        boolean computes = method.contains("compute");
+        assertThat(answer).isEqualTo(computes ? "put computed" : "put");
+        await(() -> core(cache).reservedKeys() == 0);
+        assertThat(stored(cache, "k")).isEqualTo(computes ? "put computed" : switch (method) {
+            case "remove" -> null;
+            case "replace" -> "replaced";
+            default -> "put";
+        });
+    }
+
+    // two puts of a key, the first one's write slow: the second one's lands after it, also with a third put between
+    // them whose future never completes, and an invalidateAll after them waits for the one on its way
+    @ParameterizedTest
+    @ValueSource(strings = {"put", "put over a pending one", "invalidateAll over a pending one"})
+    @Covers(operations = {Operation.ASYNC, Operation.INVALIDATE_ALL})
+    void a_put_whose_write_is_slow_never_lands_after_a_later_write(String later) throws Exception {
+        Gate gate = new Gate(false);
+        DistributedAsyncCache<String, String> cache = track(builder(gate::wrap).buildAsync());
+        gate.armed.set(true);
+        cache.put("k", CompletableFuture.completedFuture("first"));
+        assertThat(gate.reached.await(10, TimeUnit.SECONDS)).isTrue();
+        if (later.contains("pending")) {
+            cache.put("k", new CompletableFuture<>());
+        }
+        CompletableFuture<Void> write = CompletableFuture.runAsync(() -> {
+            if (later.startsWith("put")) {
+                cache.put("k", CompletableFuture.completedFuture("second"));
+                requireNonNull(cache.getIfPresent("k")).join();
+            } else {
+                cache.synchronous().invalidateAll();
+            }
+        }, userExecutor);
+        pause(200); // long enough for the later write to land first, were it not waiting
+        gate.open.countDown();
+        write.get(10, TimeUnit.SECONDS);
+        await(() -> core(cache).reservedKeys() == 0);
+
+        assertThat(stored(cache, "k")).isEqualTo(later.startsWith("put") ? "second" : null);
+    }
+
+    // a put's write never waits for an invalidateAll: on a store executor of one thread, that wait held the load up
+    // which the invalidateAll waited for, inside an atomic operation
+    @Test
+    @Covers(operations = {Operation.ASYNC, Operation.ATOMIC, Operation.INVALIDATE_ALL})
+    void a_put_beside_an_invalidateAll_waiting_for_an_atomic_method_holds_no_store_thread() throws Exception {
+        ExecutorService single = Executors.newSingleThreadExecutor();
+        closeables.add(single::shutdownNow);
+        DistributedAsyncCache<String, String> cache = track(builder(Function.identity())
+                .withStore(store -> store.withExecutor(single)).buildAsync());
+        CountDownLatch inside = new CountDownLatch(1);
+        CountDownLatch go = new CountDownLatch(1);
+        CompletableFuture<?> compute = CompletableFuture.runAsync(() -> cache.asMap().compute("k", (key, value) -> {
+            inside.countDown();
+            awaitQuietly(go);
+            return cache.get("other", other -> "loaded");
+        }), userExecutor);
+        assertThat(inside.await(10, TimeUnit.SECONDS)).isTrue();
+        CompletableFuture<?> clear = CompletableFuture.runAsync(() -> cache.synchronous().invalidateAll(), userExecutor);
+        pause(200); // the invalidateAll waits for the compute
+        cache.put("z", CompletableFuture.completedFuture("z"));
+        pause(200); // the put's write on the only thread
+        go.countDown();
+
+        compute.get(10, TimeUnit.SECONDS);
+        clear.get(10, TimeUnit.SECONDS);
+    }
+
+    // a synchronous put that fails before anything is written leaves a put pending for the key as it is
+    @Test
+    @Covers(operations = {Operation.ASYNC, Operation.WRITE})
+    void a_put_whose_value_cannot_be_serialized_leaves_a_pending_put() {
+        Adapter<String, String> adapter = settings -> database.openStore("cache");
+        DistributedAsyncCache<String, String> cache = track(DistributedCaffeine.newBuilder(adapter)
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(new StringSerializer<>() {
+                    @Override
+                    public String serialize(String value) {
+                        if (value.equals("bad")) {
+                            throw new IllegalArgumentException(value);
+                        }
+                        return value;
+                    }
+
+                    @Override
+                    public String deserialize(String value) {
+                        return value;
+                    }
+                })).buildAsync());
+        CompletableFuture<String> pending = new CompletableFuture<>();
+        cache.put("k", pending);
+
+        DistributedCache<String, String> synchronous = cache.synchronous();
+        Map<String, String> oneBad = Map.of("k", "good", "l", "bad");
+        assertThatThrownBy(() -> synchronous.put("k", "bad")).isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> synchronous.putAll(oneBad)).isInstanceOf(RuntimeException.class);
+        pending.complete("pending");
+
+        await(() -> "pending".equals(stored(cache, "k")));
+        assertThat(cache.synchronous().getIfPresent("k")).isEqualTo("pending");
+    }
+
+    // a future failing with an Error is one failing, to the asynchronous map as to Caffeine's; and the key sets leave
+    // out a key without a hash, as remove does
+    @Test
+    @Covers(operations = {Operation.ASYNC, Operation.ATOMIC})
+    @SuppressWarnings({"SuspiciousMethodCalls", "CollectionIncompatibleType"}) // the foreign key is the point
+    void the_maps_take_an_error_in_a_future_and_a_foreign_key_as_caffeine() {
+        AsyncCache<String, String> caffeine = Caffeine.newBuilder().buildAsync();
+        DistributedAsyncCache<String, String> cache = cache();
+        for (AsyncCache<String, String> side : List.of(caffeine, cache)) {
+            side.synchronous().put("k", "v");
+            assertThat(side.asMap().compute("k", (key, value) ->
+                    CompletableFuture.failedFuture(new AssertionError("failed")))).isCompletedExceptionally();
+            assertThat(side.synchronous().getIfPresent("k")).isNull();
+
+            side.synchronous().put("k", "v");
+            assertThat(side.synchronous().asMap().keySet().removeAll(List.of("k", new Object()))).isTrue();
+            side.synchronous().put("k", "v");
+            assertThat(side.asMap().keySet().removeAll(List.of("k", new Object()))).isTrue();
+            assertThat(side.synchronous().getIfPresent("k")).isNull();
+        }
+    }
+
+    // a bulk load whose first step finds no thread (an Error out of the executor, not a refusal): its keys go, as a
+    // single load's do; left pending in L1, every later read of them waited for good
+    @Test
+    @Covers(operations = {Operation.ASYNC, Operation.BULK_LOAD})
+    void a_bulk_load_the_store_executor_has_no_thread_for_leaves_nothing_pending() throws Exception {
+        AtomicBoolean noThread = new AtomicBoolean();
+        DistributedAsyncLoadingCache<String, String> cache = track(builder(Function.identity())
+                .withStore(store -> store.withExecutor(task -> {
+                    if (noThread.compareAndSet(true, false)) {
+                        throw new InternalError("no thread");
+                    }
+                    userExecutor.execute(task);
+                })).buildAsync((key, executor) -> CompletableFuture.completedFuture("loaded")));
+        noThread.set(true);
+
+        assertThat(catchThrowable(() -> cache.getAll(List.of("k", "l")).get(10, TimeUnit.SECONDS)))
+                .hasRootCauseInstanceOf(InternalError.class);
+
+        assertThat(cache.get("k").get(10, TimeUnit.SECONDS)).isEqualTo("loaded");
+        assertThat(cache.getAll(List.of("k", "l")).get(10, TimeUnit.SECONDS)).hasSize(2);
+        await(() -> core(cache).reservedKeys() == 0);
+    }
+
+    // how a synchronous put fails, and whether a put pending for the key is written after it
+    enum LaterPut {
+        REFUSED, NOT_SENT,
+        // it may have applied after all, and the older value would replace it
+        UNKNOWN;
+
+        private StoreException failure() {
+            return this == REFUSED ? StoreException.refusal("too large", null, false, false)
+                    : new StoreException("no answer", this == UNKNOWN);
+        }
+    }
+
+    // a synchronous put that failed changed nothing, not the put pending for its key either: dropped, that one was lost
+    // with nobody told. Where it has to be, a warning tells
+    @ParameterizedTest
+    @EnumSource(LaterPut.class)
+    @Covers(operations = {Operation.ASYNC, Operation.WRITE})
+    void a_synchronous_put_that_fails_leaves_a_pending_put_unless_it_may_have_applied(LaterPut later) {
+        for (boolean all : new boolean[]{false, true}) {
+            AtomicReference<@Nullable StoreException> failing = new AtomicReference<>();
+            DistributedAsyncCache<String, String> cache = track(builder(new InMemoryDatabase(),
+                    store -> failingOnce(store, failing, () -> {
+                    })).buildAsync());
+            DistributedCache<String, String> synchronous = cache.synchronous();
+            synchronous.put("k", "before");
+            CompletableFuture<String> pending = new CompletableFuture<>();
+            Map<String, String> values = Map.of("k", "later", "l", "later");
+            try (LogCapture log = new LogCapture()) {
+                cache.put("k", pending);
+                StoreException failure = later.failure();
+                failing.set(failure);
+                assertThatThrownBy(() -> {
+                    if (all) {
+                        synchronous.putAll(values);
+                    } else {
+                        synchronous.put("k", "later");
+                    }
+                }).isSameAs(failure);
+                pending.complete("pending");
+
+                if (later != LaterPut.UNKNOWN) {
+                    await(() -> "pending".equals(stored(cache, "k")));
+                    assertThat(synchronous.getIfPresent("k")).isEqualTo("pending");
+                    assertThat(log.text()).doesNotContain("A pending AsyncCache.put was dropped");
+                } else {
+                    await(() -> core(cache).reservedKeys() == 0);
+                    pause(50);
+                    assertThat(stored(cache, "k")).isEqualTo("before");
+                    assertThat(log.text()).containsOnlyOnce("A pending AsyncCache.put was dropped");
+                }
+            }
+        }
+    }
+
+    // a pending put whose future completes while a later put is failing is skipped by then, and a warning tells; one a
+    // third put or an invalidate has replaced meanwhile is not lost, and nothing is told
+    @ParameterizedTest
+    @ValueSource(strings = {"completed", "put", "invalidate"})
+    @Covers(operations = {Operation.ASYNC, Operation.WRITE, Operation.INVALIDATE})
+    void a_pending_put_ended_while_a_later_put_fails(String meanwhile) {
+        AtomicReference<@Nullable StoreException> failing = new AtomicReference<>();
+        AtomicReference<Runnable> during = new AtomicReference<>(() -> {
+        });
+        DistributedAsyncCache<String, String> cache = track(builder(store ->
+                failingOnce(store, failing, () -> during.get().run())).buildAsync());
+        DistributedCache<String, String> synchronous = cache.synchronous();
+        CompletableFuture<String> pending = new CompletableFuture<>();
+        cache.put("k", pending);
+        CompletableFuture<String> held = requireNonNull(cache.getIfPresent("k"));
+        during.set(() -> {
+            switch (meanwhile) {
+                case "completed" -> {
+                    pending.complete("pending");
+                    // the readers that took the future before get its value
+                    assertThat(held.join()).isEqualTo("pending");
+                }
+                case "put" -> synchronous.put("k", "third");
+                default -> synchronous.invalidate("k");
+            }
+        });
+        try (LogCapture log = new LogCapture()) {
+            failing.set(StoreException.refusal("too large", null, false, false));
+            assertThatThrownBy(() -> synchronous.put("k", "later")).isInstanceOf(StoreException.class);
+            pending.complete("pending");
+            await(() -> core(cache).reservedKeys() == 0);
+            pause(50);
+
+            assertThat(stored(cache, "k")).isEqualTo(meanwhile.equals("put") ? "third" : null);
+            assertThat(log.text().contains("A pending AsyncCache.put was dropped"))
+                    .isEqualTo(meanwhile.equals("completed"));
+        }
+    }
+
+    // the store's next write, once armed, runs the step and fails without being applied
+    private static Store failingOnce(Store store, AtomicReference<@Nullable StoreException> failing, Runnable during) {
+        return new DelegatingStore(store) {
+            @Override
+            public WriteResult write(Collection<Write> writes) {
+                StoreException failure = failing.getAndSet(null);
+                if (failure != null) {
+                    during.run();
+                    throw failure;
+                }
+                return super.write(writes);
+            }
+        };
+    }
+
+    // Caffeine's synchronous view waits for the future of a put pending for the key, for however long; here for the
+    // operation timeout at most, and the method then decides on the store's value, its write replacing the put
+    @Test
+    @Covers(operations = {Operation.ASYNC, Operation.ATOMIC})
+    void an_atomic_method_waits_for_a_pending_put_for_the_operation_timeout() {
+        DistributedAsyncCache<String, String> cache = track(builder(Function.identity())
+                .withStore(store -> store.withOperationTimeout(Duration.ofSeconds(1))).buildAsync());
+        ConcurrentMap<String, String> map = cache.synchronous().asMap();
+        map.put("k", "before");
+        CompletableFuture<String> pending = new CompletableFuture<>();
+        cache.put("k", pending);
+
+        long began = System.nanoTime();
+        assertThat(map.compute("k", (key, value) -> value + "+")).isEqualTo("before+");
+        assertThat(Duration.ofNanos(System.nanoTime() - began)).isBetween(Duration.ofMillis(900), Duration.ofSeconds(8));
+
+        // a put pending for another key holds nobody up
+        cache.put("other", new CompletableFuture<>());
+        began = System.nanoTime();
+        assertThat(map.compute("k", (key, value) -> value + "+")).isEqualTo("before++");
+        assertThat(Duration.ofNanos(System.nanoTime() - began)).isLessThan(Duration.ofMillis(900));
+        pending.complete("pending");
+        await(() -> core(cache).reservedKeys() == 0);
+        pause(50);
+        assertThat(stored(cache, "k")).isEqualTo("before++");
+    }
+
+    // the put an atomic method waits for removed meanwhile: it waits no longer, and decides on the key being absent
+    @Test
+    @Covers(operations = {Operation.ASYNC, Operation.ATOMIC, Operation.INVALIDATE, Operation.INVALIDATE_ALL})
+    void an_atomic_method_waits_no_longer_for_a_pending_put_removed() throws Exception {
+        DistributedAsyncCache<String, String> cache = cache();
+        for (Runnable removal : List.<Runnable>of(() -> cache.synchronous().invalidate("k"),
+                () -> cache.synchronous().invalidateAll())) {
+            cache.synchronous().put("k", "before");
+            cache.put("k", new CompletableFuture<>());
+            CompletableFuture<String> merged = CompletableFuture.supplyAsync(() ->
+                    cache.synchronous().asMap().merge("k", "new", String::concat), userExecutor);
+            pause(100);
+            assertThat(merged).isNotDone();
+            removal.run();
+            assertThat(merged.get(5, TimeUnit.SECONDS)).isIn("new", "beforenew");
+            cache.synchronous().invalidateAll();
+        }
+    }
+
+    // puts of one key made faster than the store writes: those between the one being written and the last are replaced,
+    // not written one after the other, and none of them holds a store thread waiting for its turn
+    @Test
+    @Covers(operations = {Operation.ASYNC, Operation.WRITE})
+    void puts_of_one_key_during_a_write_are_written_once_with_the_last_value() throws Exception {
+        CountDownLatch writing = new CountDownLatch(1);
+        CountDownLatch go = new CountDownLatch(1);
+        AtomicInteger writes = new AtomicInteger();
+        ExecutorService threads = Executors.newCachedThreadPool();
+        closeables.add(threads::shutdownNow);
+        AtomicInteger working = new AtomicInteger();
+        DistributedAsyncCache<String, String> cache = track(builder(store -> new DelegatingStore(store) {
+            @Override
+            public WriteResult write(Collection<Write> written) {
+                writes.incrementAndGet();
+                writing.countDown();
+                awaitQuietly(go);
+                return super.write(written);
+            }
+        }).withStore(store -> store.withExecutor(task -> threads.execute(() -> {
+            working.incrementAndGet();
+            try {
+                task.run();
+            } finally {
+                working.decrementAndGet();
+            }
+        }))).buildAsync());
+        cache.put("k", CompletableFuture.completedFuture("v0"));
+        assertThat(writing.await(10, TimeUnit.SECONDS)).isTrue();
+        List<CompletableFuture<String>> held = new ArrayList<>();
+        for (int put = 1; put <= 20; put++) {
+            cache.put("k", CompletableFuture.completedFuture("v" + put));
+            held.add(requireNonNull(cache.getIfPresent("k")));
+        }
+        // the write on its way, the last put's waiting for it, and at most a task of the background now and then
+        await(() -> working.get() <= 2);
+        pause(100);
+        assertThat(working).hasValueLessThanOrEqualTo(3);
+        go.countDown();
+
+        await(() -> core(cache).reservedKeys() == 0);
+        assertThat(stored(cache, "k")).isEqualTo("v20");
+        assertThat(cache.synchronous().getIfPresent("k")).isEqualTo("v20");
+        assertThat(writes).hasValue(2);
+        // each reader gets the value of the put it read
+        for (int put = 1; put <= 20; put++) {
+            assertThat(held.get(put - 1).get(10, TimeUnit.SECONDS)).isEqualTo("v" + put);
         }
     }
 }
