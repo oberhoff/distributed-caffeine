@@ -38,7 +38,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
-import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.SQLNonTransientConnectionException;
 import java.sql.SQLRecoverableException;
 import java.sql.SQLTimeoutException;
@@ -1241,8 +1240,11 @@ final class JdbcStore extends PrimitiveStore {
         return table + "_new";
     }
 
+    // a row there already (1062, 1586), by the code: another constraint of the table (one the user added) has the same
+    // SQLState class and exception class, and taken for a duplicate, an insert it refuses was answered as "the row is
+    // there" and any other write tried again (JdbcDriverErrorTest, 2026-12-25)
     private static boolean isDuplicate(SQLException e) {
-        return e instanceof SQLIntegrityConstraintViolationException || sqlStateClass(e, "23");
+        return e.getErrorCode() == 1062 || e.getErrorCode() == 1586;
     }
 
     @Override
@@ -1446,6 +1448,11 @@ final class JdbcStore extends PrimitiveStore {
             return bounded(connection, kind, work);
         } catch (SQLException e) {
             throw classified(kind, e);
+        } catch (StoreException | Duplicate e) {
+            throw e;
+        } catch (RuntimeException e) {
+            // a driver failing unexpectedly: a store failure, not one of the caller's own, whatever became of a write
+            throw new StoreException(accessing() + " failed: " + e, e, kind != Kind.READ, false);
         }
     }
 
@@ -1641,7 +1648,7 @@ final class JdbcStore extends PrimitiveStore {
 
     // rolled back by the server, so certainly not applied, and worth another attempt: a deadlock (1213), a lock
     // wait timeout (1205; the store rolls back what the server left of the transaction), a write refused by a
-    // read-only server (1290: a primary demoted by a failover, or a replica reached before the address moved), a row
+    // read-only server (readOnly: a primary demoted by a failover, or a replica reached before the address moved), a row
     // changed after the transaction's snapshot (1020, MariaDB's innodb_snapshot_isolation; the store rolls back)
     static boolean rejected(SQLException e) {
         int code = e.getErrorCode();
@@ -1649,9 +1656,11 @@ final class JdbcStore extends PrimitiveStore {
                 || readOnly(e) || code == 1020;
     }
 
-    // refused by a read-only server: after a failover, as good as a primary that does not answer
+    // refused by a read-only server: after a failover, as good as a primary that does not answer. Told by the option
+    // set (1290), by the storage engine (1836) or by the session's transactions made read-only (1792)
     private static boolean readOnly(SQLException e) {
-        return e.getErrorCode() == 1290;
+        int code = e.getErrorCode();
+        return code == 1290 || code == 1836 || code == 1792;
     }
 
     // refused for what this call carries, or for room only writes need: a value too long or not valid for its column
