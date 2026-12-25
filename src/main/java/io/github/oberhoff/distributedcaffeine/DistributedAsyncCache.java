@@ -125,7 +125,10 @@ public interface DistributedAsyncCache<K, V> extends AsyncCache<K, V>, AutoClose
      * {@inheritDoc}
      * <p>
      * <b>Distributed Caffeine:</b> The value is written to the store once the future completes. If that write fails, no
-     * caller can be told: the key is left absent here, and the failure is logged.
+     * caller can be told: the key is left absent here, and the failure is logged. A later put of the key that fails
+     * leaves this one in place, unless the later value may have reached the store or the future completed meanwhile:
+     * then this one is dropped, which is logged too. The atomic methods ({@code compute}, {@code merge}, ...) wait for
+     * the future for at most the operation timeout, then decide on the value in the store.
      */
     @Override
     void put(K key, CompletableFuture<? extends @Nullable V> valueFuture);

@@ -113,11 +113,11 @@ final class InternalExpiry<K, V> implements Expiry<InternalKey<K>, InternalValue
 
     // expireAfterWrite as it applies: lowered to the maximum age. Without one set, it is the maximum age, or NONE where
     // there is none either. Then nothing bounds the copies' age, and the policy shows no expireAfterWrite, as Caffeine's
-    // without one does. NONE is told apart from one set as long as nanoseconds hold, which Caffeine shows
+    // without one does; one set at the start stays shown, raised to the longest since or not. NONE is told apart from one set as long as nanoseconds hold, which Caffeine shows
     long afterWrite() {
         long write = afterWrite;
         if (write == NONE) {
-            return maximumAge == Long.MAX_VALUE ? NONE : maximumAge;
+            return maximumAge == Long.MAX_VALUE && configuredMaximumAge == Long.MAX_VALUE ? NONE : maximumAge;
         }
         return Math.min(write, maximumAge);
     }

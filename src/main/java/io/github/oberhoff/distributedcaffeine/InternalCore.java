@@ -65,6 +65,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -274,6 +275,8 @@ final class InternalCore<K, V> {
     private final @Nullable InternalRenewals<K> renewals;
     // L1's expiry, if it is this library's (CaffeineConfigurer#caffeine): the policy shows its fixed durations
     private final @Nullable InternalExpiry<K, V> expiry;
+    // how long an atomic method waits for a pending put of AsyncCache (landPending)
+    private final Duration operationTimeout;
     private final Executor storeExecutor;
     // the store executor as the hop of a future's stage: a task it refuses runs as onStoreExecutor runs it, never
     // thrown. A refused hop was thrown into the thread completing the future before it (the source's, the user's), and
@@ -406,11 +409,15 @@ final class InternalCore<K, V> {
     // taken by the first close alone: two closing at once both passed the check of closed, and both released the
     // adapter's claim, the second perhaps a claim a new cache had taken in between (the fresh audit, 2026-12-23)
     private final AtomicBoolean closing = new AtomicBoolean();
-    // the puts of AsyncCache held in L1 whose write is not done (PendingPut), by key, for containsKey alone: it must
-    // tell one from a load in flight without looking the future up through L1, which is an access (see containsKey).
+    // the puts of AsyncCache held in L1 whose write is not done (PendingPut), by key, for containsKey and the
+    // atomic methods: they must tell one from a load in flight without looking the future up through L1, which is an
+    // access (see containsKey, landPending).
     // Entered before the future goes into L1, left once it completes; one overtaken or replaced meanwhile is told by
     // its stage, or is no longer in L1
     private final Map<InternalKey<K>, PendingPut<InternalValue<V>>> pendingPuts = new ConcurrentHashMap<>();
+    // every put of AsyncCache whose store work is not done, those replaced here by a later put of their key too, for
+    // invalidateAll, which overtakes them all
+    private final Set<PendingPut<InternalValue<V>>> unsettledPuts = ConcurrentHashMap.newKeySet();
 
     @SuppressWarnings("java:S2637") // l1 is assigned in the try below, before anything can fail after it
     InternalCore(String name, Store store, Caffeine<InternalKey<K>, InternalValue<V>> caffeine,
@@ -455,6 +462,7 @@ final class InternalCore<K, V> {
                 || distributedExpiry instanceof InternalDistributedExpiry.Creating
                 || distributedExpiry instanceof InternalDistributedExpiry.Accessing;
         this.expiry = expiry;
+        this.operationTimeout = requireNonNull(operationTimeout);
         this.storeExecutor = requireNonNull(storeExecutor);
         this.loader = loaders == null ? null : loaders.single();
         this.onClose = requireNonNull(onClose);
@@ -1287,14 +1295,13 @@ final class InternalCore<K, V> {
     void put(K key, V value, @Nullable Duration duration) {
         InternalKey<K> internalKey = wrap(key);
         requireNonNull(value, "value cannot be null");
-        overtakePending(internalKey);
         // taken before the write: an invalidateAll() landing in between leaves the value untrusted
         int writeEpoch = epoch.get();
         reserve(internalKey);
         try {
             InternalValue<V> before = heldQuietly(internalKey);
             long sentAt = currentTime();
-            Write written = requireNonNull(putValues(Map.of(internalKey, value), duration).get(internalKey.hash()));
+            Write written = requireNonNull(putValues(Map.of(internalKey, value), duration, true).get(internalKey.hash()));
             dropOutlived(internalKey, before, written.version());
             commit(internalKey, InternalValue.written(value, written.version(), writeEpoch, written, sentAt));
         } finally {
@@ -1329,14 +1336,13 @@ final class InternalCore<K, V> {
         if (values.isEmpty()) {
             return;
         }
-        values.keySet().forEach(this::overtakePending);
         int writeEpoch = epoch.get();
         values.keySet().forEach(this::reserve);
         try {
             Map<InternalKey<K>, @Nullable InternalValue<V>> before = new HashMap<>();
             values.keySet().forEach(internalKey -> before.put(internalKey, heldQuietly(internalKey)));
             long sentAt = currentTime();
-            Map<String, Write> written = putValues(values);
+            Map<String, Write> written = putValues(values, null, true);
             values.forEach((internalKey, value) -> {
                 Write write = requireNonNull(written.get(internalKey.hash()));
                 dropOutlived(internalKey, before.get(internalKey), write.version());
@@ -1426,6 +1432,7 @@ final class InternalCore<K, V> {
     Update<V> update(K key, Remapping<K, V> remapping, boolean alwaysWrite, Rule<V> unchanged) {
         InternalKey<K> internalKey = wrap(key);
         String hash = internalKey.hash();
+        landPending(internalKey);
         clearing.lockShared();
         reserve(internalKey);
         try {
@@ -1515,6 +1522,7 @@ final class InternalCore<K, V> {
                             if (applied != REFUSED) {
                                 dropOlder(internalKey, applied);
                                 dropOutlived(internalKey, before, applied);
+                                dropReplaced(internalKey);
                                 return Update.removed(current.value());
                             }
                         } else {
@@ -1529,6 +1537,7 @@ final class InternalCore<K, V> {
                                 // on its next read
                                 commit(internalKey, InternalValue.written(newValue, applied, current.epoch(), write,
                                         sentAt));
+                                dropReplaced(internalKey);
                                 return new Update<>(current.value(), newValue);
                             }
                         }
@@ -1692,11 +1701,14 @@ final class InternalCore<K, V> {
     // a write of AsyncCache.put that failed, value or removal: its caller has returned and cannot be told, so it is
     // logged, at most once a minute (an outage fails every one)
     private void asyncWriteLost(RuntimeException e) {
+        asyncPutLost("A write of AsyncCache.put failed and was dropped (its caller cannot be told", e.getMessage());
+    }
+
+    private void asyncPutLost(String what, @Nullable String why) {
         long now = environment.nanoTime();
         long last = asyncWriteLostWarned.get();
         if ((last == 0 || now - last > TimeUnit.MINUTES.toNanos(1)) && asyncWriteLostWarned.compareAndSet(last, now)) {
-            LOGGER.log(System.Logger.Level.WARNING, name + ": A write of AsyncCache.put failed and was dropped (its "
-                    + "caller cannot be told; logged at most once a minute): " + e.getMessage());
+            LOGGER.log(System.Logger.Level.WARNING, name + ": " + what + "; logged at most once a minute): " + why);
         }
     }
 
@@ -1806,16 +1818,16 @@ final class InternalCore<K, V> {
         InternalKey<K> internalKey = wrap(key);
         // read quietly: Caffeine's containsKey is no access of the entry. A future held but not ready is answered as
         // Caffeine's synchronous view answers it (Async.isReady on its quiet lookup of the future): a put of AsyncCache
-        // pending by its own future, present once that completed (pendingPuts), anything else absent (a load in
-        // flight, a future completed with nothing). The map view's containsKey is as quiet and counts such a future,
-        // which heldQuietly does not. Answered by the store instead, a pending put answered the value it replaces (the
-        // fresh audit, 2026-12-23); the future looked up through the map view's get, the entry's age moved, which the
-        // parity test's policy showed
+        // pending by its own future, present once that completed (pendingPuts). Answered by the store instead, a
+        // pending put answered the value it replaces (the fresh audit, 2026-12-23); the future looked up through the
+        // map view's get, the entry's age moved, which the parity test's policy showed. Any other future not ready is
+        // answered by the store, as getIfPresent does: a load in flight may only be reading a value the store has,
+        // and answered absent, a key put long ago was denied (the review, 2026-12-24)
         InternalValue<V> held = heldQuietly(internalKey);
-        if (held == null && l1.asMap().containsKey(internalKey)) {
-            PendingPut<InternalValue<V>> pendingPut = pendingPuts.get(internalKey);
-            return pendingPut != null && !pendingPut.isDone() && !pendingPut.overtaken()
-                    && pendingValue(pendingPut) != null;
+        PendingPut<InternalValue<V>> pendingPut = held == null ? pendingPuts.get(internalKey) : null;
+        if (pendingPut != null && !pendingPut.isDone() && pendingPut.stands()
+                && l1.asMap().containsKey(internalKey)) {
+            return pendingValue(pendingPut) != null;
         }
         if (held != null && confirmOrDrop(internalKey, held) != null) {
             return true;
@@ -1917,6 +1929,11 @@ final class InternalCore<K, V> {
         checkOpen();
         Write control = Write.value(Store.CONTROL_HASH, controlBytes(keySerializer.format()),
                 controlBytes(valueSerializer.format()), clock.fresh());
+        // the puts of AsyncCache made before it, as invalidate overtakes those of its key, so that none lands after the
+        // control row. Holding the clear lock for their writes instead made three wait for each other on a bounded
+        // store executor: the writes for this invalidateAll, it for an atomic operation, and that one's load for a
+        // thread (the review, 2026-12-24)
+        unsettledPuts.forEach(this::overtake);
         clearing.lockExclusive();
         // before the control row, not after it: a load checking the count before its write (writeLoaded) then sees it
         // moved unless that write is already on its way when the control row is written. A load that counted after it
@@ -1933,7 +1950,7 @@ final class InternalCore<K, V> {
             Map<String, Write> written = new LinkedHashMap<>(Map.of(Store.CONTROL_HASH, control));
             advance(written, false);
             // its own echo then clears nothing again (at the version the store applied it at)
-            controlVersion.accumulateAndGet(requireNonNull(written.get(Store.CONTROL_HASH)).version(), Math::max);
+            controlVersion.set(requireNonNull(written.get(Store.CONTROL_HASH)).version());
         } finally {
             // a load started before completes with an older epoch, so it is checked on its next read
             epoch.incrementAndGet();
@@ -2015,7 +2032,7 @@ final class InternalCore<K, V> {
             Map<String, Write> written = new LinkedHashMap<>(Map.of(Store.CONTROL_HASH, control));
             advance(written, false, writes -> store.writeControl(writes.iterator().next(), cutoff));
             // its own echo then revalidates nothing again (at the version the store applied it at)
-            controlVersion.accumulateAndGet(requireNonNull(written.get(Store.CONTROL_HASH)).version(), Math::max);
+            controlVersion.set(requireNonNull(written.get(Store.CONTROL_HASH)).version());
         } finally {
             // also after a failure, whose outcome may be unknown: checking every copy is always correct
             epoch.incrementAndGet();
@@ -2051,16 +2068,59 @@ final class InternalCore<K, V> {
     // version larger than every one this instance has seen, so that one write is enough unless a larger version is
     // stored already (see advance). With an unknown outcome the keys are dropped from L1 (ordering rule 5). Returns
     // the write applied per hash, at the version written
-    private Map<String, Write> putValues(Map<InternalKey<K>, V> values) {
-        return putValues(values, null);
-    }
-
     // duration: the time of these writes, instead of the store's expiry's (DistributedPolicy.VariableExpiry#put). An
     // expiry that tells creation from update decides on what each key holds (putDecided): the one documented exception
     // to a put reading nothing
+    // overtaking: a write here, which overtakes the puts of AsyncCache pending for its keys; not the pending put's own
+    // write, which would wait for itself. They are set aside while it runs, and dropped once it applied: one that failed
+    // leaves them standing, as it changed nothing (the review, 2026-12-24: the put before it was lost too, untold). Not
+    // where it may have applied after all: a pending put written then would land above the later one
+    @SuppressWarnings("java:S1181") // an Error drops them, the write's outcome unknown, before it is rethrown
+    private Map<String, Write> putValues(Map<InternalKey<K>, V> values, @Nullable Duration duration,
+                                         boolean overtaking) {
+        List<PendingPut<InternalValue<V>>> aside = new ArrayList<>(0);
+        Map<String, Write> written;
+        try {
+            written = writeValues(values, duration, () -> {
+                if (overtaking) {
+                    values.keySet().forEach(internalKey -> setAside(internalKey, aside));
+                }
+            });
+        } catch (RuntimeException e) {
+            // out of the user's expiry or serializer for one key: the others of a putAll may be applied already
+            endAside(aside, e instanceof StoreException failure ? !failure.isOutcomeUnknown() : values.size() == 1, e);
+            throw e;
+        } catch (Error e) {
+            endAside(aside, false, e);
+            throw e;
+        }
+        aside.forEach(this::drop);
+        return written;
+    }
+
+    // the puts set aside by a write that failed: standing again, or dropped, of which their callers cannot be told
+    private void endAside(List<PendingPut<InternalValue<V>>> aside, boolean notApplied, Throwable failure) {
+        for (PendingPut<InternalValue<V>> pendingPut : aside) {
+            if (notApplied && pendingPut.restore()) {
+                continue;
+            }
+            // not where another write here has overtaken it meanwhile, whose value replaces it as any later put's does
+            boolean lost = pendingPut.isLost();
+            drop(pendingPut);
+            if (lost) {
+                asyncPutLost("A pending AsyncCache.put was dropped because a later put of its key failed (its caller "
+                        + "cannot be told", failure.getMessage());
+            }
+        }
+    }
+
+    // setAside: run right before the values are written or, where the store's expiry decides on what each key holds,
+    // before that is read
     @SuppressWarnings("java:S1181") // an Error leaves the keys dropped locally before it is rethrown
-    private Map<String, Write> putValues(Map<InternalKey<K>, V> values, @Nullable Duration duration) {
+    private Map<String, Write> writeValues(Map<InternalKey<K>, V> values, @Nullable Duration duration,
+                                           Runnable setAside) {
         if (expiryDecides && duration == null) {
+            setAside.run();
             try {
                 // counted as conditional writes (putDecided), not as puts, which are the unconditional ones
                 return putDecided(values);
@@ -2084,6 +2144,7 @@ final class InternalCore<K, V> {
                     valueSerializer.serialize(value), clock.fresh()).expiring(storeDuration(duration));
             writes.put(internalKey.hash(), write);
         });
+        setAside.run();
         try {
             advance(writes, true);
             stats.add(Counter.PUT, writes.size());
@@ -2587,93 +2648,195 @@ final class InternalCore<K, V> {
         // not reserved while the future is pending, so that a future never completed holds no reservation: a removal
         // meanwhile drops it from L1 (dropOlder), a message leaves it (PendingPut, see apply). Reserved for the store
         // work once it completed, released whatever happens
+        // before anything else can find it
+        Runnable work = () -> writePending(internalKey, owned, valueFuture, completedWhenPut, updatedFrom);
+        owned.work = work;
+        unsettledPuts.add(owned);
         pendingPuts.put(internalKey, owned);
         owned.whenComplete((value, failure) -> pendingPuts.remove(internalKey, owned));
-        l1.put(internalKey, owned);
-        valueFuture.whenComplete((value, failure) -> {
-            if (failure != null || value == null) {
-                onStoreExecutor(() -> {
-                    reserve(internalKey);
-                    clearing.lockShared();
-                    try {
-                        // only while the put still stands here (see below)
-                        if (peek(internalKey) == owned && owned.claim()) {
-                            advance(new LinkedHashMap<>(Map.of(internalKey.hash(),
-                                    Write.tombstone(internalKey.hash(), clock.fresh()))), false);
-                        }
-                    } catch (RuntimeException e) {
-                        // the held future is removed anyway; the previous value may survive elsewhere, and here once
-                        // the store is read again
-                        asyncWriteLost(e);
-                    } finally {
-                        clearing.unlockShared();
-                        owned.settle();
-                        if (failure != null) {
-                            owned.completeExceptionally(failure);
-                        } else {
-                            completeAbsent(owned);
-                        }
-                        release(internalKey);
-                    }
-                });
-            } else {
-                onStoreExecutor(() -> {
-                    reserve(internalKey);
-                    // the shared side of the clear lock, as the atomic methods hold it: this instance's invalidateAll
-                    // is never halfway while the write runs, so the write lands before its control row (and is hidden
-                    // by it), or finds the future gone from L1 after it
-                    clearing.lockShared();
-                    int writeEpoch = epoch.get();
-                    try {
-                        if (peek(internalKey) != owned || !owned.claim()) {
-                            // removed or replaced here while its future was pending (an invalidate, an invalidateAll,
-                            // a later put): in Caffeine the future completing installs nothing then, and a reader that
-                            // took the future before gets its value. Written anyway, the value came back after the
-                            // removal, here and everywhere (the audit by bug class, 2026-12-14, candidate A). A
-                            // removal under way when the future completed has overtaken it already (overtakePending):
-                            // L1 still holds the future until the removal's write applied, which the put's write,
-                            // made then, came after (the fresh audit, 2026-12-23)
-                            if (completedWhenPut) {
-                                caffeineStats.skipLoadSuccess();
-                            }
-                            owned.complete(new InternalValue<>(value, InternalVersion.UNCONFIRMED, UNCONFIRMED)
-                                    .bind(internalKey));
-                            return;
-                        }
-                        long sentAt = currentTime();
-                        Write written = requireNonNull(putValues(Map.of(internalKey, value))
-                                .get(internalKey.hash()));
-                        if (completedWhenPut) {
-                            caffeineStats.skipLoadSuccess();
-                        }
-                        owned.complete(InternalValue.written(value, written.version(), writeEpoch, written, sentAt)
-                                .updating(updatedFrom).bind(internalKey));
-                    } catch (StoreException e) {
-                        // a write that failed, which the caller of put cannot be told: the key is absent here, as on
-                        // the other instances (or as written, if the outcome is unknown: read from the store), so
-                        // that readers waiting on it do not fail for a write, but load
-                        asyncWriteLost(e);
-                        completeAbsent(owned);
-                    } catch (RuntimeException | Error e) {
-                        owned.completeExceptionally(e);
-                    } finally {
-                        clearing.unlockShared();
-                        owned.settle();
-                        release(internalKey);
-                    }
-                });
-            }
-        });
+        // as l1.put, with the future it replaced: a put of the key made before, which writes nothing from now on, or
+        // whose write, on its way, this one's waits for
+        owned.follow(l1.asMap().put(internalKey, owned));
+        valueFuture.whenComplete((value, failure) -> onStoreExecutor(work));
     }
 
-    // before an unconditional write here (put, putAll, invalidate, invalidateAll of keys) takes its version: a put of
-    // AsyncCache pending for the key is overtaken, so that its write, once its future completes, is skipped; one whose
-    // write is on its way already is waited for, so that it lands first and this write after it, as the caller's order
-    // has it (the fresh audit, 2026-12-23). The conditional writes need none: the put's write refuses them, and they
-    // decide again on its value. The wait is the store call's, bounded by its timeout
+    // the store work of a put of AsyncCache whose future completed: on the store executor, or in the thread of an
+    // atomic method that needs its outcome (landPending), whichever claims it first. Its future in L1 completes last,
+    // once nothing waits for this write any more: the user's stages on it run in this thread, and one writing the same
+    // key waited for the write it ran in, for good (the review, 2026-12-24)
+    @SuppressWarnings({"ReferenceEquality", // the very future L1 holds
+            "java:S1181"}) // an error fails the held future too
+    private void writePending(InternalKey<K> internalKey, PendingPut<InternalValue<V>> owned,
+                              CompletableFuture<? extends @Nullable V> valueFuture, boolean completedWhenPut,
+                              long updatedFrom) {
+        Throwable failure = valueFuture.isCompletedExceptionally() ? failureOf(valueFuture) : null;
+        V value = failure == null ? valueFuture.join() : null;
+        // the wait comes before the claim, so that a put waiting for the write of an earlier one is still replaced by the
+        // next put, which then waits for that same write. The other way round, puts of one key made faster than the store
+        // writes were all written in turn, and each held a store thread until then: 158 in the timing of 2026-12-25
+        owned.awaitTurn();
+        boolean claimed = false;
+        while (!claimed) {
+            boolean here = peek(internalKey) == owned;
+            if (here && owned.claim()) {
+                claimed = true;
+            } else if (owned.skip(here)) {
+                break;
+            } else if (owned.isTaken()) {
+                return; // written or skipped by another thread, which completes the future
+            }
+            // else set aside by a write here that failed since (restore): looked at again
+        }
+        Runnable completion;
+        reserve(internalKey);
+        try {
+            if (!claimed) {
+                // removed or replaced here while its future was pending (an invalidate, an invalidateAll, a later put):
+                // in Caffeine the future completing installs nothing then, and a reader that took the future before
+                // gets its value. Written anyway, the value came back after the removal, here and everywhere (the audit
+                // by bug class, 2026-12-14, candidate A). A removal under way when the future completed has overtaken it
+                // already (overtakePending): L1 still holds the future until the removal's write applied, which the
+                // put's write, made then, came after (the fresh audit, 2026-12-23)
+                completion = () -> completePending(owned, value == null ? null
+                        : new InternalValue<>(value, InternalVersion.UNCONFIRMED, UNCONFIRMED).bind(internalKey),
+                        failure, completedWhenPut);
+            } else {
+                completion = landed(internalKey, owned, value, failure, completedWhenPut, updatedFrom);
+            }
+        } catch (RuntimeException | Error e) {
+            completion = () -> owned.completeExceptionally(e);
+        } finally {
+            unsettledPuts.remove(owned);
+            owned.settle();
+        }
+        try {
+            completion.run();
+        } finally {
+            release(internalKey);
+        }
+    }
+
+    // the write of a put of AsyncCache that claimed it, and how its future completes then
+    private Runnable landed(InternalKey<K> internalKey, PendingPut<InternalValue<V>> owned, @Nullable V value,
+                            @Nullable Throwable failure, boolean completedWhenPut, long updatedFrom) {
+        int writeEpoch = epoch.get();
+        try {
+            if (value == null) {
+                advance(new LinkedHashMap<>(Map.of(internalKey.hash(),
+                        Write.tombstone(internalKey.hash(), clock.fresh()))), false);
+                return () -> completePending(owned, null, failure, completedWhenPut);
+            }
+            long sentAt = currentTime();
+            Write written = requireNonNull(putValues(Map.of(internalKey, value), null, false)
+                    .get(internalKey.hash()));
+            return () -> completePending(owned, InternalValue.written(value, written.version(), writeEpoch, written,
+                    sentAt).updating(updatedFrom).bind(internalKey), null, completedWhenPut);
+        } catch (StoreException e) {
+            // a write that failed, which the caller of put cannot be told: the key is absent here, as on the other
+            // instances (or as written, if the outcome is unknown: read from the store), so that readers waiting on it
+            // do not fail for a write, but load. A removal that failed: the previous value may survive elsewhere, and
+            // here once the store is read again
+            asyncWriteLost(e);
+            return () -> completePending(owned, null, failure, false);
+        }
+    }
+
+    // the future of a put in L1 completed: with its value, as its own future failed, or with nothing
+    private void completePending(PendingPut<InternalValue<V>> owned, @Nullable InternalValue<V> value,
+                                 @Nullable Throwable failure, boolean completedWhenPut) {
+        if (failure != null) {
+            owned.completeExceptionally(failure);
+        } else if (value == null) {
+            completeAbsent(owned);
+        } else {
+            if (completedWhenPut) {
+                caffeineStats.skipLoadSuccess();
+            }
+            owned.complete(value);
+        }
+    }
+
+    private static Throwable failureOf(CompletableFuture<?> failed) {
+        return requireNonNull(failed.handle((value, failure) -> failure).join());
+    }
+
+    // before an unconditional write here (put, putAll, invalidate, invalidateAll) lands: a put of AsyncCache pending
+    // for the key is overtaken, so that its write, once its future completes, is skipped; one whose write is on its way
+    // already is waited for, so that it lands first and this write after it, as the caller's order has it (the fresh
+    // audit, 2026-12-23). The wait is the store call's, bounded by its timeout: a write on its way has its thread, and
+    // waits at most for an earlier one of the key, which has its own
     private void overtakePending(InternalKey<K> internalKey) {
-        if (peek(internalKey) instanceof PendingPut<?> pendingPut && !pendingPut.overtake()) {
-            pendingPut.settled.join();
+        if (peek(internalKey) instanceof PendingPut<InternalValue<V>> pendingPut) {
+            overtake(pendingPut);
+        }
+    }
+
+    private void overtake(PendingPut<InternalValue<V>> pendingPut) {
+        if (drop(pendingPut)) {
+            // the write of a put before it, still on its way
+            pendingPut.awaitEarlier();
+        } else {
+            pendingPut.awaitSettled();
+        }
+    }
+
+    // whether the put will write nothing from now on; false while its write is on its way
+    private boolean drop(PendingPut<InternalValue<V>> pendingPut) {
+        boolean dropped = pendingPut.drop();
+        if (dropped) {
+            unsettledPuts.remove(pendingPut);
+        }
+        return dropped;
+    }
+
+    // for a put or putAll (putValues): overtaken for as long as its write runs. One another put has set aside is dropped
+    private void setAside(InternalKey<K> internalKey, List<PendingPut<InternalValue<V>>> aside) {
+        if (peek(internalKey) instanceof PendingPut<InternalValue<V>> pendingPut) {
+            if (pendingPut.setAside()) {
+                aside.add(pendingPut);
+                pendingPut.awaitEarlier();
+            } else {
+                overtake(pendingPut);
+            }
+        }
+    }
+
+    // before an atomic method decides: a put of AsyncCache made here before it, its future completed but its write not,
+    // is written first, so that the method decides on its value, as on a plain map; decided on the store's, which the
+    // put replaces, one of the two writes was lost (the review, 2026-12-24). Written in this thread unless another is at
+    // it: waited for in the store executor's queue, a caller on that executor's only thread would wait for itself. A
+    // future not completed is waited for as Caffeine's synchronous view waits, but for the operation timeout at most,
+    // as nothing else bounds it: after it, the method decides on the store's value, and its write replaces the put
+    private void landPending(InternalKey<K> internalKey) {
+        long deadline = 0;
+        while (true) {
+            // looked up quietly (pendingPuts), as an atomic method changing nothing is no access of the entry
+            PendingPut<InternalValue<V>> pendingPut = pendingPuts.get(internalKey);
+            if (pendingPut == null || pendingPut.isDone() || !pendingPut.stands()) {
+                return;
+            }
+            if (pendingPut.source.isDone()) {
+                requireNonNull(pendingPut.work).run();
+                pendingPut.awaitSettled();
+                return;
+            }
+            if (deadline == 0) {
+                deadline = System.nanoTime() + operationTimeout.toNanos();
+            }
+            if (!pendingPut.awaitSource(deadline - System.nanoTime())) {
+                return;
+            }
+            // completed, or dropped by another write here, or replaced by another put: looked at again
+        }
+    }
+
+    // after an atomic method's write: a put it waited for in vain, which L1 holds no longer, writes nothing any more.
+    // Told now, not once its future completes: every later atomic method of the key would wait for it again
+    @SuppressWarnings("ReferenceEquality") // the very future L1 holds
+    private void dropReplaced(InternalKey<K> internalKey) {
+        PendingPut<InternalValue<V>> pendingPut = pendingPuts.get(internalKey);
+        if (pendingPut != null && peek(internalKey) != pendingPut) {
+            drop(pendingPut);
         }
     }
 
@@ -2684,13 +2847,22 @@ final class InternalCore<K, V> {
 
         private static final int PENDING = 0;
         private static final int WRITING = 1;
-        private static final int OVERTAKEN = 2;
+        // by a put here whose write runs: pending again if that fails, else dropped
+        private static final int ASIDE = 2;
+        // for good: overtaken by a write here, or skipped once its future completed
+        private static final int DROPPED = 3;
 
         // the caller's future, which reads answer from until the put's write completes this one (pendingValue)
         private final CompletableFuture<?> source;
         private final AtomicInteger stage = new AtomicInteger(PENDING);
+        // whether its store work skipped the write and completes its future, which one thread does
+        private final AtomicBoolean drops = new AtomicBoolean();
         // completed once the put's store work ended, written or skipped
         private final CompletableFuture<@Nullable Void> settled = new CompletableFuture<>();
+        // the put of the key made before this one whose write was on its way when this one replaced it
+        private final AtomicReference<@Nullable PendingPut<?>> earlier = new AtomicReference<>();
+        // its store work (writePending), set before another thread can find it
+        private @Nullable Runnable work;
 
         PendingPut(CompletableFuture<?> source) {
             this.source = source;
@@ -2701,17 +2873,96 @@ final class InternalCore<K, V> {
             return stage.compareAndSet(PENDING, WRITING);
         }
 
-        // for a write here: whether the put will write nothing; false while its write is on its way
-        boolean overtake() {
-            return stage.compareAndSet(PENDING, OVERTAKEN) || stage.get() == OVERTAKEN;
+        boolean setAside() {
+            return stage.compareAndSet(PENDING, ASIDE);
         }
 
-        boolean overtaken() {
-            return stage.get() == OVERTAKEN;
+        boolean restore() {
+            return stage.compareAndSet(ASIDE, PENDING);
+        }
+
+        // for a write here: whether the put will write nothing; false while its write is on its way
+        boolean drop() {
+            if (stage.compareAndSet(PENDING, DROPPED) || stage.compareAndSet(ASIDE, DROPPED)) {
+                settle();
+            }
+            return stage.get() == DROPPED;
+        }
+
+        // for the put's own store work: whether it writes nothing, as it stands here no longer or was overtaken
+        boolean skip(boolean here) {
+            return drops.compareAndSet(false, true) && (stage.get() == DROPPED || stage.compareAndSet(ASIDE, DROPPED)
+                    || (!here && stage.compareAndSet(PENDING, DROPPED)) || !drops.compareAndSet(true, false));
+        }
+
+        // for the put here that set it aside and failed: whether no other write here took its place
+        boolean isLost() {
+            return stage.get() == ASIDE || drops.get();
+        }
+
+        // whether its store work is done or being done, by whichever thread
+        boolean isTaken() {
+            return stage.get() == WRITING || drops.get();
+        }
+
+        // whether it has written or still may
+        boolean stands() {
+            return stage.get() <= WRITING;
+        }
+
+        // whether its future completed, or it was dropped, within the time
+        boolean awaitSource(long nanos) {
+            CompletableFuture<Object> either = CompletableFuture.anyOf(source, settled);
+            try {
+                either.get(nanos, TimeUnit.NANOSECONDS);
+            } catch (ExecutionException e) {
+                return true; // its future failed, which is completed
+            } catch (TimeoutException e) {
+                return false;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            } finally {
+                either.cancel(false); // else kept by the caller's future for as long as that is pending
+            }
+            return true;
         }
 
         void settle() {
             settled.complete(null);
+        }
+
+        void awaitSettled() {
+            settled.join();
+        }
+
+        // what this put replaced in L1: a put that wrote nothing yet never will, so that a key put again and again with
+        // futures that never complete keeps no chain of them
+        void follow(@Nullable CompletableFuture<?> replaced) {
+            if (replaced instanceof PendingPut<?> before) {
+                earlier.set(before.drop() ? before.earlier.get() : before);
+            }
+        }
+
+        // for the put's own store work: as awaitEarlier, but no longer than until it is dropped itself, as it writes
+        // nothing then, and would hold its thread for nothing
+        void awaitTurn() {
+            PendingPut<?> before = earlier.get();
+            if (before != null) {
+                CompletableFuture.anyOf(before.settled, settled).join();
+                if (before.settled.isDone()) {
+                    earlier.set(null);
+                }
+            }
+        }
+
+        // two puts of one key in flight: the earlier one's write, landing later, stayed (the review, 2026-12-24)
+        void awaitEarlier() {
+            PendingPut<?> before = earlier.get();
+            if (before != null) {
+                before.awaitSettled();
+                earlier.set(null);
+            }
         }
     }
 
@@ -3116,7 +3367,8 @@ final class InternalCore<K, V> {
         return join(getAllOrLoad(internalKeys, inline(bulkLoader), INLINE));
     }
 
-    @SuppressWarnings({"unchecked", "FutureReturnValueIgnored"}) // the callback completes the owned future
+    // the callback completes the owned future; whatever fails, the reservations are released before it is rethrown
+    @SuppressWarnings({"unchecked", "FutureReturnValueIgnored", "java:S1181"})
     private CompletableFuture<Map<InternalKey<K>, InternalValue<V>>> getAllOrLoad(List<InternalKey<K>> internalKeys,
                                                                                 AsyncBulkLoader<K, V> bulkLoader,
                                                                                 Executor steps) {
@@ -3147,7 +3399,16 @@ final class InternalCore<K, V> {
                     }
                 });
             }
-            loadAll(loading, bulkLoader, steps, outcome).whenComplete((loaded, failure) -> {
+            CompletableFuture<Map<InternalKey<K>, InternalValue<V>>> result;
+            try {
+                result = loadAll(loading, bulkLoader, steps, outcome);
+            } catch (RuntimeException | Error e) {
+                // as for a single load (runLoad): an Error before the first hop left the futures pending in L1
+                created.completeExceptionally(e);
+                loading.forEach(this::release);
+                throw e;
+            }
+            result.whenComplete((loaded, failure) -> {
                 try {
                     if (failure != null) {
                         created.completeExceptionally(cause(failure));
@@ -3443,10 +3704,13 @@ final class InternalCore<K, V> {
         if (!Store.CONTROL_HASH.equals(message.hash())) {
             return false;
         }
-        // the control row written: an invalidateAll, here or elsewhere; once per version since the last gap (see gap).
+        // the control row written: an invalidateAll, here or elsewhere; one told again at the version applied last is
+        // skipped. Only that very version, not every lower one: a message received before a gap may come after it
+        // (ChangeListener), and after a failover that set the store's sequence back, the version of one lost with the old
+        // server hid every later invalidateAll below it (the review, 2026-12-24). A lower one costs a pass.
         // Safe to skip one applied already: whatever L1 holds now was decided after that control row was written (a
         // message of an earlier write is older than what is held, and a read hides the rows written before it)
-        if (controlVersion.getAndAccumulate(message.version(), Math::max) >= message.version()) {
+        if (controlVersion.getAndSet(message.version()) == message.version()) {
             stats.increment(Counter.IGNORED_MESSAGE);
             return true;
         }

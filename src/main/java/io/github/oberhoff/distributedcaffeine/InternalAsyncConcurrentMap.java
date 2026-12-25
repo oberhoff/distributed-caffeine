@@ -180,11 +180,12 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
     }
 
     // the future's value once completed, waited for as the synchronous methods need it; null where it completes with
-    // null or fails
+    // null or fails, with an Error too, which join passes on as it is (the review, 2026-12-24)
+    @SuppressWarnings("java:S1181")
     private static <V> @Nullable V joinedOrNull(CompletableFuture<V> valueFuture) {
         try {
             return InternalCore.join(valueFuture);
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             return null;
         }
     }
@@ -522,12 +523,18 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
         }
 
         // each key of the collection, held here or not, in one write. AbstractSet's would go through this set instead
-        // where that is the smaller one, leaving the keys not held here in the store and on the other instances
+        // where that is the smaller one, leaving the keys not held here in the store and on the other instances. A key
+        // without a hash is in no cache: left out, as remove answers it absent (the review, 2026-12-24)
         @Override
         @SuppressWarnings("unchecked")
         public boolean removeAll(Collection<?> keys) {
             List<K> all = new ArrayList<>(keys.size());
-            keys.forEach(key -> all.add((K) requireNonNull(key)));
+            keys.forEach(key -> {
+                K k = (K) requireNonNull(key);
+                if (core.hashable(k)) {
+                    all.add(k);
+                }
+            });
             boolean held = all.stream().anyMatch(this::contains);
             core.invalidateAll(all);
             return held;

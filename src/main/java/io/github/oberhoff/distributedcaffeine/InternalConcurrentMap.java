@@ -301,12 +301,18 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
         }
 
         // each key of the collection, held here or not, in one write. AbstractSet's would go through this set instead
-        // where that is the smaller one, leaving the keys not held here in the store and on the other instances
+        // where that is the smaller one, leaving the keys not held here in the store and on the other instances. A key
+        // without a hash is in no cache: left out, as remove answers it absent (the review, 2026-12-24)
         @Override
         @SuppressWarnings("unchecked")
         public boolean removeAll(Collection<?> keys) {
             List<K> all = new ArrayList<>(keys.size());
-            keys.forEach(key -> all.add((K) requireNonNull(key)));
+            keys.forEach(key -> {
+                K k = (K) requireNonNull(key);
+                if (core.hashable(k)) {
+                    all.add(k);
+                }
+            });
             boolean held = all.stream().anyMatch(this::contains);
             core.invalidateAll(all);
             return held;

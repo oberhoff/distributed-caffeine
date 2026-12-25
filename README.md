@@ -576,7 +576,9 @@ optional, like the drivers; each integration's details say what it covers and wh
       `remove` whose value does not match) answer from the held value.
     * Writes and removals fail with the unchecked `StoreException` (`io.github.oberhoff.distributedcaffeine.spi`); a
       removal drops the local copy first. `store().get` and `store().getAll` fail too. `AsyncCache.put(key, future)`
-      cannot report the failure to its caller: the key is left absent, and the failure is logged.
+      cannot report the failure to its caller: the key is left absent, and the failure is logged. If a later put of the
+      key fails while the future is pending, the asynchronous put stays in place. It is dropped, and that is logged,
+      only if the later value may have reached the store or the future completed meanwhile.
     * Loads go on while writes fail because a loaded value comes from the source, so any instance can load it again,
       while a written value or a removal exists only in the cache: kept locally, it would be lost, or the other
       instances would serve the old value without an error.
