@@ -322,7 +322,7 @@ final class JdbcStore extends PrimitiveStore {
         } catch (SQLException e) {
             // a store not reached is worth another try, as in every operation; anything else is the setup's
             throw new StoreException("Creating the table " + table + " failed: " + e.getMessage(), e, false,
-                    connectionLost(e) && !refused(e));
+                    (connectionLost(e) || timedOut(e)) && !refused(e));
         }
     }
 
@@ -1522,7 +1522,8 @@ final class JdbcStore extends PrimitiveStore {
     static int bound(Connection connection, Duration timeout) throws SQLException {
         try {
             int previous = connection.getNetworkTimeout();
-            connection.setNetworkTimeout(Runnable::run, (int) Math.min(Integer.MAX_VALUE, timeout.toMillis()));
+            connection.setNetworkTimeout(Runnable::run,
+                    (int) Math.max(1, Math.min(Integer.MAX_VALUE, timeout.toMillis())));
             return previous;
         } catch (SQLFeatureNotSupportedException e) {
             return -1;

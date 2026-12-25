@@ -144,6 +144,7 @@ final class MongoStore implements Store, ChangeFeed {
     private static final String FIELD_DISCRIMINATOR = "_id.d";
     private static final int CHUNK = 1_000;
     private static final int DUPLICATE_KEY = 11000;
+    private static final String FAILED = " failed: ";
     // the codes a write fails with while its server is not, or no longer, the primary, or shuts down: the error
     // labels of the drivers' retryable writes, here reported per write of a batch (NotWritablePrimary,
     // NotPrimaryNoSecondaryOk, NotPrimaryOrSecondary, InterruptedDueToReplStateChange, PrimarySteppedDown,
@@ -377,10 +378,13 @@ final class MongoStore implements Store, ChangeFeed {
         Set<String> refused = new LinkedHashSet<>();
         for (int from = 0; from < sorted.size(); from += CHUNK) {
             List<Write> chunk = sorted.subList(from, Math.min(sorted.size(), from + CHUNK));
-            List<UpdateOneModel<BsonDocument>> models = new ArrayList<>(chunk.size());
-            chunk.forEach(write -> models.add(model(write)));
             try {
-                refused.addAll(run(Kind.BATCH, session -> conflicts(chunk, bulkWrite(session, chunk, models))));
+                refused.addAll(run(Kind.BATCH, session -> {
+                    // here, so that a value it cannot write fails the chunk as any other failure does
+                    List<UpdateOneModel<BsonDocument>> models = new ArrayList<>(chunk.size());
+                    chunk.forEach(write -> models.add(model(write)));
+                    return conflicts(chunk, bulkWrite(session, chunk, models));
+                }));
             } catch (StoreException e) {
                 throw from > 0 ? e.afterPartlyApplied() : e;
             }
@@ -544,9 +548,10 @@ final class MongoStore implements Store, ChangeFeed {
             try {
                 again = bulkWriteOnce(session, raced.stream().map(sorted::get).toList(),
                         raced.stream().map(models::get).toList());
-            } catch (StoreException e) {
+            } catch (MongoException | BSONException e) {
                 // the writes not raced applied, or conflicted, in the first round
-                throw raced.size() < sorted.size() ? e.afterPartlyApplied() : e;
+                StoreException failure = classified(Kind.BATCH, e);
+                throw raced.size() < sorted.size() ? failure.afterPartlyApplied() : failure;
             }
             outcome = merged(outcome, raced, again);
         }
@@ -608,7 +613,7 @@ final class MongoStore implements Store, ChangeFeed {
     // for a moment, retried. Taken for a refusal, a failover's writes failed at once, unretried, and the guard saw no
     // outage (the fresh audit, 2026-12-23)
     static StoreException failure(String location, MongoBulkWriteException e, List<BulkWriteError> failures) {
-        String message = "Writing to " + location + " failed: " + e.getMessage();
+        String message = "Writing to " + location + FAILED + e.getMessage();
         if (isStepDown(failures)) {
             return new StoreException(message, e, false, true);
         }
@@ -810,7 +815,6 @@ final class MongoStore implements Store, ChangeFeed {
     // one attempt, in a causally consistent session; the failure classified for the core, which retries (VISION.md,
     // "Write retries"). The driver retries single-document writes and reads once itself
     private <T> T run(Kind kind, Function<ClientSession, T> work) {
-        boolean write = kind != Kind.READ;
         try (ClientSession session = client.startSession(CAUSAL)) {
             BsonTimestamp latest = clusterTime.get();
             if (latest != null) {
@@ -819,28 +823,41 @@ final class MongoStore implements Store, ChangeFeed {
             T result = work.apply(session);
             clusterTime.advance(session.getOperationTime());
             return result;
-        } catch (StoreException e) {
-            throw e;
-        } catch (MongoTimeoutException e) {
+        } catch (RuntimeException e) {
+            throw classified(kind, e);
+        }
+    }
+
+    // a failed attempt, as the core is told
+    private StoreException classified(Kind kind, RuntimeException failure) {
+        boolean write = kind != Kind.READ;
+        String accessing = "Accessing " + location;
+        if (failure instanceof StoreException e) {
+            return e;
+        }
+        if (failure instanceof MongoTimeoutException e) {
             // waited its whole time already (for a server, a pooled connection, or the answer): another attempt
             // would most likely wait as long again. A write may have been applied if the answer was waited for, which
             // the driver's timeout does not tell apart from waiting for a server (measured), so it is unknown
-            throw new StoreException("Accessing " + location + " got no answer in time" + (write
+            return new StoreException(accessing + " got no answer in time" + (write
                     ? ", the outcome unknown" : "") + ": " + e.getMessage(), e, write, false);
-        } catch (MongoException e) {
-            boolean unknown = write && (mayHaveCommitted(e) || (kind == Kind.BATCH && mayBePartlyApplied(e)));
-            String message = "Accessing " + location + " failed" + (unknown ? ", the outcome unknown" : "") + ": "
-                    + e.getMessage();
-            throw refusedAlone(e) ? StoreException.refusal(message, e, unknown, isTransient(e))
-                    : new StoreException(message, e, unknown, isTransient(e));
-        } catch (BSONException e) {
-            // a document this store cannot read (written by hand or by another program), or one the driver does not
-            // send, larger than the server takes: that document alone
-            throw StoreException.refusal("Accessing " + location + " failed: " + e, e, false, false);
-        } catch (RuntimeException e) {
-            // the driver failing unexpectedly: a store failure, not one of the caller's own, whatever became of a write
-            throw new StoreException("Accessing " + location + " failed: " + e, e, write, false);
         }
+        if (failure instanceof MongoException e) {
+            boolean unknown = write && (mayHaveCommitted(e) || (kind == Kind.BATCH && mayBePartlyApplied(e)));
+            String message = accessing + " failed" + (unknown ? ", the outcome unknown" : "") + ": "
+                    + e.getMessage();
+            return refusedAlone(e) ? StoreException.refusal(message, e, unknown, isTransient(e))
+                    : new StoreException(message, e, unknown, isTransient(e));
+        }
+        if (failure instanceof BSONException) {
+            // a document this store cannot read (written by hand or by another program), or one the driver does not
+            // send, larger than the server takes: that document alone. Of a batch the driver split by its size, the
+            // parts before it have applied
+            return StoreException.refusal(accessing + FAILED + failure, failure,
+                    kind == Kind.BATCH, false);
+        }
+        // the driver failing unexpectedly: a store failure, not one of the caller's own, whatever became of a write
+        return new StoreException(accessing + FAILED + failure, failure, write, false);
     }
 
     static boolean isTransient(MongoException e) {

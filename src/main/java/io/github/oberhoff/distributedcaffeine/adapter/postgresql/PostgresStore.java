@@ -655,15 +655,15 @@ final class PostgresStore implements Store, ChangeFeed {
             requireNoTransaction(connection, table.name());
             int previousTimeout = bound(connection, timeout);
             try {
-                requirePrimary(connection);
                 boolean autoCommit = connection.getAutoCommit();
                 try {
+                    requirePrimary(connection);
                     T result = work.run(connection);
                     if (!autoCommit) {
                         connection.commit();
                     }
                     return result;
-                } catch (SQLException e) {
+                } catch (SQLException | RuntimeException e) {
                     if (!autoCommit) {
                         rollbackQuietly(connection);
                     }
@@ -721,6 +721,11 @@ final class PostgresStore implements Store, ChangeFeed {
             return new StoreException(accessing() + " got no answer within " + timeout.toMillis() + " ms"
                     + (write ? ", the outcome unknown" : "") + ": " + e.getMessage(), e, write, false);
         }
+        if (unavailable(e)) {
+            // the statement ended with the session, or was never begun: another attempt reaches the server restarted,
+            // or the primary after a failover (the audit's second round, 2026-12-25)
+            return new StoreException(accessing() + " was refused for now: " + e.getMessage(), e, false, true);
+        }
         if (connectionLost(e)) {
             return new StoreException(accessing() + " lost its connection" + (write
                     ? ", the outcome unknown" : "") + ": " + e.getMessage(), e, write, true);
@@ -748,7 +753,7 @@ final class PostgresStore implements Store, ChangeFeed {
      */
     static int bound(Connection connection, Duration timeout) throws SQLException {
         int previous = connection.getNetworkTimeout();
-        connection.setNetworkTimeout(Runnable::run, (int) Math.min(Integer.MAX_VALUE, timeout.toMillis()));
+        connection.setNetworkTimeout(Runnable::run, (int) Math.max(1, Math.min(Integer.MAX_VALUE, timeout.toMillis())));
         return previous;
     }
 
@@ -795,6 +800,18 @@ final class PostgresStore implements Store, ChangeFeed {
     private static boolean rejected(SQLException e) {
         String state = e.getSQLState();
         return "40P01".equals(state) || "40001".equals(state) || "55P03".equals(state);
+    }
+
+    // a server shutting down or starting up (operator intervention: admin_shutdown, crash_shutdown,
+    // cannot_connect_now), as during a restart, or a session it ended for idling (idle_session_timeout)
+    static boolean restarting(SQLException e) {
+        String state = e.getSQLState();
+        return "57P01".equals(state) || "57P02".equals(state) || "57P03".equals(state) || "57P05".equals(state);
+    }
+
+    // restarting, or a primary demoted under its connections (read_only_sql_transaction)
+    private static boolean unavailable(SQLException e) {
+        return restarting(e) || "25006".equals(e.getSQLState());
     }
 
     // the connection broke during the statement: it may have committed

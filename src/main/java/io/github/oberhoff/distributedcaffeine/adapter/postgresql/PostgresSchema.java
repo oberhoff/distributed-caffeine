@@ -67,15 +67,8 @@ final class PostgresSchema {
             // a store not reached is worth another try, as in every operation, and so is a server restarting or a
             // creation that collided with another; anything else is the setup's
             throw new StoreException("Checking table " + table + " failed: " + e.getMessage(), e, false,
-                    (PostgresStore.connectionLost(e) && !PostgresStore.refused(e)) || restarting(e) || collided(e));
+                    (PostgresStore.connectionLost(e) && !PostgresStore.refused(e)) || PostgresStore.restarting(e) || collided(e));
         }
-    }
-
-    // a server shutting down or starting up (operator intervention: admin_shutdown, crash_shutdown,
-    // cannot_connect_now, "the database system is starting up"), as during a restart: not reached yet
-    private static boolean restarting(SQLException e) {
-        String state = e.getSQLState();
-        return "57P01".equals(state) || "57P02".equals(state) || "57P03".equals(state);
     }
 
     // the table, its sequence or its schema created meanwhile by another start (duplicate_table, duplicate_schema,

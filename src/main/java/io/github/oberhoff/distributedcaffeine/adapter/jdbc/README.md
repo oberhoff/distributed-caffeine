@@ -120,6 +120,12 @@ had confirmed. The instances notice that another server answers (each poll reads
 distinct on every server that replicates) and check what they hold against the store, so they drop the lost writes as
 well. MySQL's semi-synchronous replication (`AFTER_SYNC`) loses no confirmed write.
 
+After a switchover that leaves the old primary running, close the connections to it, for example by having the failover
+tool kill them there. A connection left in the pool may still answer reads from the old primary. If that server lags
+behind, an instance may take an old value for the current one, usually for seconds, in rare cases until the key is
+written again or its copy expires. An expiry limits that time. A single server, or an old primary that stopped or
+restarted, is not affected.
+
 ## Access rights
 
 To create the table, the user needs the right `CREATE` on the database. On a table that exists already, `SELECT`,

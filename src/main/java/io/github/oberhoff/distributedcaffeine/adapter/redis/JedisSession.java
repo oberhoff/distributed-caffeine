@@ -123,28 +123,44 @@ final class JedisSession implements RedisSession {
             return nil(run(source, key, timeout, script.toString(),
                     objects -> objects.evalsha(sha, keyBytes, arguments)));
         } catch (RedisCommandException e) {
-            if (!(e.getCause() instanceof JedisNoScriptException)) {
+            // answered so also where it was sent again, to a server restarted, say (sentAgain)
+            Throwable answer = e.getCause();
+            boolean mayHaveRun = answer instanceof RedisCommandException;
+            if (answer instanceof RedisCommandException second) {
+                answer = second.getCause();
+            }
+            if (!(answer instanceof JedisNoScriptException)) {
                 throw e;
             }
-            // not cached on the server (a restart, a failover, SCRIPT FLUSH): loaded where the key is served (SCRIPT
-            // LOAD; Kvrocks caches no script EVAL runs, so EVAL alone would miss every time) and run by its SHA again;
-            // where loading is refused (a user without SCRIPT LOAD, a node taking none) or the script is still
-            // missing, sent in full
-            byte[] text = script.source().getBytes(StandardCharsets.UTF_8);
-            byte[] sampleKey = keyBytes.isEmpty() ? new byte[0] : keyBytes.get(0);
             try {
-                run(source, key, timeout, "SCRIPT LOAD " + script, objects -> objects.scriptLoad(text,
-                        sampleKey));
-                return nil(run(source, key, timeout, script.toString(),
-                        objects -> objects.evalsha(sha, keyBytes, arguments)));
+                return loadAndEval(script, keyBytes, arguments, key);
             } catch (RedisCommandException again) {
-                if (RedisCommandException.mayHaveRun(again)) {
-                    throw again;
-                }
+                throw mayHaveRun ? sentAgain(script.toString(), again) : again;
             }
-            return nil(run(source, key, timeout, script.toString(),
-                    objects -> objects.eval(text, keyBytes, arguments)));
         }
+    }
+
+    private @Nullable Object loadAndEval(RedisScript script, List<byte[]> keyBytes, List<byte[]> arguments,
+                                         @Nullable String key) {
+        byte[] sha = script.sha().getBytes(StandardCharsets.UTF_8);
+        // not cached on the server (a restart, a failover, SCRIPT FLUSH): loaded where the key is served (SCRIPT
+        // LOAD; Kvrocks caches no script EVAL runs, so EVAL alone would miss every time) and run by its SHA again;
+        // where loading is refused (a user without SCRIPT LOAD, a node taking none) or the script is still
+        // missing, sent in full
+        byte[] text = script.source().getBytes(StandardCharsets.UTF_8);
+        byte[] sampleKey = keyBytes.isEmpty() ? new byte[0] : keyBytes.get(0);
+        try {
+            run(source, key, timeout, "SCRIPT LOAD " + script, objects -> objects.scriptLoad(text,
+                    sampleKey));
+            return nil(run(source, key, timeout, script.toString(),
+                    objects -> objects.evalsha(sha, keyBytes, arguments)));
+        } catch (RedisCommandException again) {
+            if (RedisCommandException.mayHaveRun(again)) {
+                throw again;
+            }
+        }
+        return nil(run(source, key, timeout, script.toString(),
+                objects -> objects.eval(text, keyBytes, arguments)));
     }
 
     @Override
@@ -226,9 +242,19 @@ final class JedisSession implements RedisSession {
         Lease again = borrow(source, key, what);
         try {
             return run(again.connection(), bound, what, command, true);
+        } catch (RedisCommandException e) {
+            // the first may have run before its connection broke, whatever this one was answered (loading, moved, a
+            // replica by now): reported as refused, an atomic method's write that had applied was made a second time
+            // (the audit's second round, 2026-12-25)
+            throw sentAgain(what, e);
         } finally {
             again.giveBack();
         }
+    }
+
+    private static RedisCommandException sentAgain(String what, RedisCommandException e) {
+        return e.kind() == Kind.CONNECTION || e.kind() == Kind.TIMEOUT ? e : new RedisCommandException(Kind.CONNECTION,
+                what + " was sent again after its connection broke: " + e.getMessage(), e);
     }
 
     private static Lease borrow(Source source, @Nullable String key, String what) {

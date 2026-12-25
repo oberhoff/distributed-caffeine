@@ -424,11 +424,16 @@ final class MongoWatcher {
                     BsonDocument.parse("{operationType: {$in: ['insert', 'update', 'replace', 'drop', 'rename']}}")
                             .append("ns.coll", new BsonDocument("$in", names)),
                     BsonDocument.parse("{operationType: {$in: ['dropDatabase', 'invalidate']}}"))));
-            // whether an update wrote a value, kept as a flag before the value is projected out
+            // whether an update wrote a value, kept as a flag before the value is projected out: the field itself, or,
+            // for a value kept as native JSON, fields inside it (value.name), as the server reports what differs. Taken
+            // by the field alone, such an update was announced as a removal (the audit's second round, 2026-12-25)
             BsonDocument valueWritten = BsonDocument.parse("{$addFields: {updateDescription: {$cond: {"
                     + "if: {$eq: ['$operationType', 'update']}, else: '$$REMOVE', then: {$mergeObjects: ["
                     + "'$updateDescription', {updatedFields: {$mergeObjects: ['$updateDescription.updatedFields', {"
-                    + VALUE_WRITTEN + ": {$ne: [{$type: '$updateDescription.updatedFields.value'}, 'missing']}"
+                    + VALUE_WRITTEN + ": {$anyElementTrue: [{$map: {input: {$concatArrays: ["
+                    + "{$map: {input: {$objectToArray: {$ifNull: ['$updateDescription.updatedFields', {}]}}, "
+                    + "in: '$$this.k'}}, {$ifNull: ['$updateDescription.removedFields', []]}]}, "
+                    + "in: {$eq: [{$arrayElemAt: [{$split: ['$$this', '.']}, 0]}, 'value']}}}]}"
                     + "}]}}]}}}}}");
             // an update of the expiry time alone is a silent renewal (MongoStore#touch), not a change: passed over in
             // the server, so the watchers are not even sent it

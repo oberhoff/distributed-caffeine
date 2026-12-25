@@ -94,7 +94,7 @@ final class MongoSchema {
     // connection and then answers nothing (paused, or behind a network dropping every packet) blocks forever
     private static MongoDatabase bounded(MongoDatabase database, Duration timeout) {
         return database.getTimeout(TimeUnit.MILLISECONDS) != null ? database
-                : database.withTimeout(timeout.toMillis(), TimeUnit.MILLISECONDS);
+                : database.withTimeout(Math.max(1, timeout.toMillis()), TimeUnit.MILLISECONDS);
     }
 
     static void ensure(MongoClient client, MongoLocation location, boolean schemaReset, Duration timeout) {
@@ -202,7 +202,8 @@ final class MongoSchema {
         if (mongos) {
             Document sharded = bounded(client.getDatabase("config"), timeout).getCollection("collections")
                     .find(Filters.and(Filters.eq("_id", location.databaseName + "." + location.collectionName),
-                            Filters.ne("dropped", true))).first();
+                            // listed there too once moved to another shard, still whole (moveCollection, 8.0)
+                            Filters.ne("unsplittable", true), Filters.ne("dropped", true))).first();
             if (sharded != null) {
                 throw new StoreException("Collection " + location + " is sharded, which distributed-caffeine does "
                         + "not support", false);
