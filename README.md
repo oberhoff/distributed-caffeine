@@ -507,6 +507,11 @@ optional, like the drivers; each integration's details say what it covers and wh
   of `policy().expireVariably()`, and `invalidateAll()` or `asMap().clear()`.
 * **Eviction and expiry:** Caffeine's act on the instance's own copies, the store's maximum size on the store alone;
   only the store's expiry reaches every instance (see [Introduction](#introduction)).
+* **`asMap()` of an asynchronous cache, given a future that has not completed:** `putIfAbsent` and `replace` decide and
+  return at once, as Caffeine's do. The value is written once the future completes, unless the key was written or
+  removed in between. `compute`, `computeIfPresent` and `merge` wait for the future their function returns, since the
+  decision is made in the store. They wait for at most the operation timeout, then throw a `CompletionException` and
+  change nothing.
 * **Removal listener:** it reports only the copies of its own instance. With distribution, that includes a copy dropped
   or replaced because of a change made elsewhere; another instance evicting its own copy is not reported here.
 * **First reads:** an instance starts with an empty local cache and loads nothing ahead, so its first read of a key

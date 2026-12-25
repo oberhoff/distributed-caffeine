@@ -330,12 +330,12 @@ public final class DistributedCaffeine<K, V> {
 
     private DistributedAsyncLoadingCache<K, V> buildAsyncFrom(CacheLoader<? super K, V> loader) {
         validate(true);
-        return buildAsyncLoading(loader, overridesLoadAll(loader));
+        return buildAsyncLoading(loader, loadsInBulk(loader));
     }
 
     private DistributedAsyncLoadingCache<K, V> buildAsyncFromAsync(AsyncCacheLoader<? super K, V> loader) {
         validate(true);
-        return buildAsyncLoading(loader, overridesAsyncLoadAll(loader));
+        return buildAsyncLoading(loader, loadsInBulk(loader));
     }
 
     // the user's loader runs on Caffeine's executor, as in Caffeine (a CacheLoader's async methods run its
@@ -382,7 +382,9 @@ public final class DistributedCaffeine<K, V> {
     // no duration known before it runs; it is lowered per copy
     private void validateLocalExpiry(String name, @Nullable Duration duration) {
         Duration maximumAge = store().maximumAge();
-        if (duration != null && duration.compareTo(maximumAge) > 0) {
+        // without an expiry in the store none is too long, also one beyond what nanoseconds hold (Caffeine caps it)
+        if (duration != null && !maximumAge.equals(StoreConfigurer.UNBOUNDED_AGE)
+                && duration.compareTo(maximumAge) > 0) {
             throw new IllegalStateException(name + " (" + duration + ") is longer than expireEverywhereAfterWrite ("
                     + maximumAge + "), which decides how long a value is valid: shorten it, or use "
                     + "expireStoreOnlyAfterWrite for local copies meant to outlive the store's values");
@@ -425,11 +427,16 @@ public final class DistributedCaffeine<K, V> {
     // write older than that (two intervals with their jitter), so a row pruned is no write it may not know of, and the
     // atomic methods decide on its held copy (InternalCore#read)
     Duration pruneGrace(boolean polled) {
-        Duration window = store().pollInterval().multipliedBy(2).plus(InternalPollingStore.POLL_OVERLAP);
+        Duration window = capped(store().pollInterval()).multipliedBy(2).plus(InternalPollingStore.POLL_OVERLAP);
         Duration grace = polled && window.compareTo(InternalMaintenance.PRUNE_GRACE) > 0 ? window
                 : InternalMaintenance.PRUNE_GRACE;
-        Duration heard = store().heartbeatInterval().multipliedBy(3);
+        Duration heard = capped(store().heartbeatInterval()).multipliedBy(3);
         return store().maximumAgeForStoreOnly() && heard.compareTo(grace) > 0 ? heard : grace;
+    }
+
+    // an interval as long as Duration allows (never, in effect), so that a multiple of it still is a Duration
+    private static Duration capped(Duration interval) {
+        return interval.compareTo(StoreConfigurer.UNBOUNDED_AGE) > 0 ? StoreConfigurer.UNBOUNDED_AGE : interval;
     }
 
     private static <T> void configure(Configurer<T> configurer, T configured) {
@@ -488,10 +495,11 @@ public final class DistributedCaffeine<K, V> {
                     InternalStatsCounter.of(caffeine.isRecordingStats()),
                     () -> InternalClaims.release(adapter), connector, environment);
         } catch (RuntimeException | Error e) {
-            if (created != null) {
-                created.close();
+            try {
+                closeAfter(created, e);
+            } finally {
+                InternalClaims.release(adapter);
             }
-            InternalClaims.release(adapter);
             throw e;
         }
     }
@@ -504,8 +512,19 @@ public final class DistributedCaffeine<K, V> {
             Store distributing = distributing(created, name, executor);
             return new InternalCore.Connected(distributing, pruneGrace(distributing instanceof InternalPollingStore));
         } catch (RuntimeException e) {
-            created.close();
+            closeAfter(created, e);
             throw e;
+        }
+    }
+
+    // a store not used after all: a failure to close it is told with the one that led here, not instead of it
+    private static void closeAfter(@Nullable Store created, Throwable failure) {
+        if (created != null) {
+            try {
+                created.close();
+            } catch (RuntimeException e) {
+                failure.addSuppressed(e);
+            }
         }
     }
 
@@ -521,7 +540,7 @@ public final class DistributedCaffeine<K, V> {
             throw new IllegalStateException(adapter + " offers no change feed and no change scan, so it supports "
                     + "only DistributionMode.NONE, not " + distributionMode());
         }
-        if (store().pollInterval().multipliedBy(2).compareTo(store().heartbeatInterval()) > 0) {
+        if (capped(store().pollInterval()).multipliedBy(2).compareTo(store().heartbeatInterval()) > 0) {
             throw new IllegalStateException("The poll interval " + store().pollInterval() + " must be at most half "
                     + "the heartbeat interval " + store().heartbeatInterval()
                     + ", or the heartbeat takes the pause between polls for a silent feed");
@@ -541,10 +560,16 @@ public final class DistributedCaffeine<K, V> {
         }
     }
 
-    private static boolean overridesAsyncLoadAll(AsyncCacheLoader<?, ?> loader) {
+    // for the asynchronous cache: a CacheLoader's own asyncLoadAll calls its loadAll, so that only an override of either
+    // loads in bulk, whichever of the two types the loader was given as (the audit's second round, 2026-12-25)
+    private static boolean loadsInBulk(AsyncCacheLoader<?, ?> loader) {
+        if (loader instanceof CacheLoader<?, ?> synchronous && overridesLoadAll(synchronous)) {
+            return true;
+        }
+        Class<?> inheritedFrom = loader instanceof CacheLoader ? CacheLoader.class : AsyncCacheLoader.class;
         try {
             return loader.getClass().getMethod("asyncLoadAll", Set.class, Executor.class).getDeclaringClass()
-                    != AsyncCacheLoader.class;
+                    != inheritedFrom;
         } catch (NoSuchMethodException e) {
             return false;
         }

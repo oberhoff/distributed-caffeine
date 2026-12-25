@@ -28,12 +28,20 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.Spliterator;
+import java.util.Spliterators;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
@@ -42,9 +50,9 @@ import static java.util.Objects.requireNonNullElse;
  * The {@code asMap()} view of an asynchronous cache: the semantics of the synchronous view (see
  * {@link InternalConcurrentMap}) with futures as values. A future in flight in L1 is returned as it is; otherwise
  * the methods answer as the synchronous view does, waiting for the store where the answer is synchronous (a value or
- * a boolean), and the conditional methods wait for the futures they are given, since the condition is decided in
- * the store. {@code put} and {@code computeIfAbsent} do not wait for their futures. The views, sizes and iteration
- * show this instance's L1, loads in flight included, as in Caffeine.
+ * a boolean). {@code compute}, {@code computeIfPresent} and {@code merge} wait for the future their function returns,
+ * since the condition is decided in the store; no other method waits for a future it is given. The views, sizes and
+ * iteration show this instance's L1, loads in flight included, as in Caffeine.
  *
  * @param <K> the key type
  * @param <V> the value type
@@ -133,6 +141,18 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
         if (inFlight != null) {
             return inFlight;
         }
+        if (!valueFuture.isDone()) {
+            // decided and held at once (InternalCore#putIfAbsentAsync)
+            while (true) {
+                CompletableFuture<V> present = get(key);
+                if (present != null) {
+                    return present;
+                }
+                if (core.putIfAbsentAsync(key, valueFuture)) {
+                    return null;
+                }
+            }
+        }
         Deferred deferred = new Deferred(valueFuture);
         V value = joinedOrNull(valueFuture);
         if (value == null) {
@@ -151,6 +171,15 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
     @Override
     public @Nullable CompletableFuture<V> replace(K key, CompletableFuture<V> valueFuture) {
         requireNonNull(valueFuture, VALUE_FUTURE_CANNOT_BE_NULL);
+        if (!valueFuture.isDone()) {
+            // decided and held at once; onto another future not completed, as put replaces it
+            CompletableFuture<V> inFlight = inFlight(key);
+            if (inFlight != null) {
+                core.putAsync(key, valueFuture);
+                return inFlight;
+            }
+            return completed(core.replaceAsync(key, valueFuture, null));
+        }
         Deferred deferred = new Deferred(valueFuture);
         V value = joinedOrNull(valueFuture);
         // as above: Caffeine replaces a present value by it and removes it once it completes, so the key goes, and the
@@ -196,6 +225,9 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
         requireNonNull(newValue, "newValue cannot be null");
         if (InternalCore.completedValue(oldValue) == null) {
             return false;
+        }
+        if (!newValue.isDone()) {
+            return core.replaceAsync(key, newValue, oldValue.join()) != null;
         }
         Deferred deferred = new Deferred(newValue);
         V value = joinedOrNull(newValue);
@@ -253,47 +285,99 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
     // future completes, counted as a failed load, and is what the call returns, as Caffeine returns it. Before, its
     // failure was rethrown and the value it replaced kept (the fresh audit's follow-up, 2026-12-23). The future given
     // is compared by identity, as in computedAsCaffeine
-    @SuppressWarnings("ReferenceEquality")
     private @Nullable CompletableFuture<V> computeAsCaffeine(K key, BiFunction<? super K,
             ? super @Nullable CompletableFuture<V>, ? extends @Nullable CompletableFuture<V>> remappingFunction) {
-        AtomicReference<@Nullable CompletableFuture<V>> endedEmpty = new AtomicReference<>();
-        V value = computedAsCaffeine(key, (k, current) -> {
-            CompletableFuture<V> computed = remappingFunction.apply(k, current);
-            // the last run decides (a run may repeat after a conflict)
-            endedEmpty.set(computed != null && computed != current && joinedOrNull(computed) == null
-                    ? computed : null);
-            return computed;
-        });
-        CompletableFuture<V> empty = endedEmpty.get();
-        return value == null && empty != null ? empty : completed(value);
+        Computing computing = new Computing(remappingFunction);
+        V value = computing.run(key);
+        return value == null && computing.computed != null ? computing.computed : completed(value);
     }
 
-    // the value computeAsCaffeine settles on, without the future of it (replaceAll returns none). The future given is
-    // compared by identity: handed back, the remapping changed nothing
-    @SuppressWarnings("ReferenceEquality")
-    private @Nullable V computedAsCaffeine(K key, BiFunction<? super K,
-            ? super @Nullable CompletableFuture<V>, ? extends @Nullable CompletableFuture<V>> remappingFunction) {
-        return core.update(key, (k, current) -> {
-            CompletableFuture<V> given = completed(current);
-            CompletableFuture<V> computed = remappingFunction.apply(k, given);
-            if (computed == null || computed == given) {
-                return computed == null ? null : current;
+    // one compute: the function run inside the atomic operation, as the synchronous map runs it. A future it returns
+    // not completed is waited for outside, for the operation timeout at most, and then written if the value it was
+    // computed from still stands, or else the function runs again, as after a conflict. Waited for inside, it held the
+    // clear lock: an invalidateAll waited for the future too, and behind it every atomic method of the instance (the
+    // audit's second round, 2026-12-25)
+    private final class Computing {
+
+        private final BiFunction<? super K, ? super @Nullable CompletableFuture<V>,
+                ? extends @Nullable CompletableFuture<V>> function;
+        // the future of the last run, other than the one it was given; null where it returned none, or that one
+        private @Nullable CompletableFuture<V> computed;
+        // the value the last run computed from
+        private @Nullable V from;
+        // whether the last run's future is still to be waited for, or was
+        private boolean waiting;
+        private boolean waited;
+
+        Computing(BiFunction<? super K, ? super @Nullable CompletableFuture<V>,
+                ? extends @Nullable CompletableFuture<V>> function) {
+            this.function = function;
+        }
+
+        @SuppressWarnings("java:S2583") // waiting: set by the function's run (remap)
+        @Nullable V run(K key) {
+            long deadline = 0;
+            while (true) {
+                V value = core.update(key, this::remap, current -> waiting ? Unchanged.NOTHING : Unchanged.WRITE)
+                        .newValue();
+                if (!waiting) {
+                    return value;
+                }
+                deadline = deadline == 0 ? System.nanoTime() + core.operationTimeout().toNanos() : deadline;
+                awaitComputed(deadline - System.nanoTime());
+                waiting = false;
+                waited = true;
             }
-            return core.<K, @Nullable V>countedAsLoad((ignored, unused) -> joinedOrNull(computed))
-                    .apply(k, current);
-        }, Unchanged.WRITE.always()).newValue();
+        }
+
+        // the future given is compared by identity: handed back, the function changed nothing
+        @SuppressWarnings("ReferenceEquality")
+        private @Nullable V remap(K key, @Nullable V current) {
+            if (!waited || !Objects.equals(from, current)) {
+                waited = false;
+                waiting = false; // an earlier run of the same operation, on what was held, may have set it
+                CompletableFuture<V> given = completed(current);
+                CompletableFuture<V> returned = function.apply(key, given);
+                computed = returned == given ? null : returned;
+                if (computed == null) {
+                    return returned == null ? null : current;
+                }
+                from = current;
+                waiting = !computed.isDone();
+                if (waiting) {
+                    return current;
+                }
+            }
+            CompletableFuture<V> done = requireNonNull(computed);
+            return core.<K, @Nullable V>countedAsLoad((ignored, unused) -> joinedOrNull(done)).apply(key, current);
+        }
+
+        private void awaitComputed(long nanos) {
+            try {
+                requireNonNull(computed).get(nanos, TimeUnit.NANOSECONDS);
+            } catch (ExecutionException | CancellationException e) {
+                // completed: failed, which removes the key (joinedOrNull)
+            } catch (TimeoutException e) {
+                throw new CompletionException("The future computed did not complete within the operation timeout; "
+                        + "nothing was changed", e);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new CompletionException(e);
+            }
+        }
     }
 
     // the values held, as by the synchronous view; a load in flight is left alone, as it is written when it ends. The
     // default would ask for its future again and again, calling the function each time, until then
     @Override
+    @SuppressWarnings("FutureReturnValueIgnored") // each is waited for, and one failing removes its key
     public void replaceAll(BiFunction<? super K, ? super CompletableFuture<V>,
             ? extends CompletableFuture<V>> function) {
         requireNonNull(function, "function cannot be null");
         // each key as computeIfPresent, as Caffeine's asynchronous map replaces them, so counted as it counts them
         // (computeAsCaffeine; found by the parity operations, 2026-12-22: through the synchronous map, nothing)
         for (K key : synchronous.keySet()) {
-            computedAsCaffeine(key, (k, current) -> current == null ? null
+            computeAsCaffeine(key, (k, current) -> current == null ? null
                     : requireNonNull(function.apply(k, current)));
         }
     }
@@ -415,6 +499,25 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
         }
     }
 
+    // as InternalConcurrentMap#removeHeldIf; a load in flight has no value to compare, so it goes by its key
+    private boolean removeHeldIf(Predicate<? super Map.Entry<K, CompletableFuture<V>>> filter) {
+        boolean removed = false;
+        for (Map.Entry<K, CompletableFuture<V>> entry : new EntrySet()) {
+            // told before the filter runs: it may wait for the load
+            boolean inFlight = completedValue(entry.getValue()) == null;
+            if (!filter.test(entry)) {
+                continue;
+            }
+            if (inFlight) {
+                core.invalidate(entry.getKey());
+                removed = true;
+            } else {
+                removed |= remove(entry.getKey(), entry.getValue());
+            }
+        }
+        return removed;
+    }
+
     private final class EntrySet extends AbstractSet<Map.Entry<K, CompletableFuture<V>>> {
 
         @Override
@@ -425,6 +528,12 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
                     return new WriteThroughEntry(key, value);
                 }
             };
+        }
+
+        // the size counts what the iterator leaves out (expired, loading), so a stream must not take it for exact
+        @Override
+        public Spliterator<Map.Entry<K, CompletableFuture<V>>> spliterator() {
+            return Spliterators.spliteratorUnknownSize(iterator(), Spliterator.DISTINCT | Spliterator.NONNULL | Spliterator.CONCURRENT);
         }
 
         @Override
@@ -446,6 +555,12 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
             InternalValue<V> heldValue = core.orAbsent(e.getKey(), () -> core.l1().synchronous().policy()
                     .getIfPresentQuietly(core.wrap((K) e.getKey())), null);
             return expected != null && heldValue != null && expected.equals(heldValue.value());
+        }
+
+        @Override
+        public boolean removeIf(Predicate<? super Map.Entry<K, CompletableFuture<V>>> filter) {
+            requireNonNull(filter);
+            return removeHeldIf(filter);
         }
 
         // what the collection does not name by key and value goes; a load in flight, which it cannot name, stays
@@ -498,6 +613,12 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
                     return key;
                 }
             };
+        }
+
+        // the size counts what the iterator leaves out (expired, loading), so a stream must not take it for exact
+        @Override
+        public Spliterator<K> spliterator() {
+            return Spliterators.spliteratorUnknownSize(iterator(), Spliterator.DISTINCT | Spliterator.NONNULL | Spliterator.CONCURRENT);
         }
 
         @Override
@@ -558,6 +679,12 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
             };
         }
 
+        // the size counts what the iterator leaves out (expired, loading), so a stream must not take it for exact
+        @Override
+        public Spliterator<CompletableFuture<V>> spliterator() {
+            return Spliterators.spliteratorUnknownSize(iterator(), Spliterator.NONNULL | Spliterator.CONCURRENT);
+        }
+
         @Override
         public int size() {
             return InternalAsyncConcurrentMap.this.size();
@@ -574,14 +701,22 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
         @Override
         public boolean remove(Object value) {
             Object expected = completedValue(value);
-            Iterator<CompletableFuture<V>> iterator = iterator();
-            while (expected != null && iterator.hasNext()) {
-                if (expected.equals(completedValue(iterator.next()))) {
-                    iterator.remove();
+            if (expected == null) {
+                return false;
+            }
+            for (Map.Entry<K, CompletableFuture<V>> entry : new EntrySet()) {
+                if (expected.equals(completedValue(entry.getValue()))
+                        && InternalAsyncConcurrentMap.this.remove(entry.getKey(), entry.getValue())) {
                     return true;
                 }
             }
             return false;
+        }
+
+        @Override
+        public boolean removeIf(Predicate<? super CompletableFuture<V>> filter) {
+            requireNonNull(filter);
+            return removeHeldIf(entry -> filter.test(entry.getValue()));
         }
 
         @Override

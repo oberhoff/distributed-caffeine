@@ -137,9 +137,11 @@ final class InternalRenewals<K> {
             return;
         }
         InternalValue.Extension extension = copy.extending();
+        // before the entry is looked up as well: one found is sent later, and with this read's end then; the other way
+        // round it could have been sent in between, without it (the audit's second round, 2026-12-25)
+        copy.extend(until);
         Pending current = pending.get(key);
         Pending waiting = due.get(key);
-        copy.extend(until);
         if ((current != null && current.extension() == extension && current.duration() >= duration)
                 || (waiting != null && waiting.extension() == extension && waiting.duration() >= duration)) {
             return;

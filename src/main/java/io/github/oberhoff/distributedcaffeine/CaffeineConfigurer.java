@@ -102,7 +102,7 @@ public final class CaffeineConfigurer<K, V> {
      * @return this configurer
      */
     public CaffeineConfigurer<K, V> executor(Executor executor) {
-        caffeine.executor(executor);
+        caffeine.executor(InternalCore.outsideReservations(requireNonNull(executor)));
         this.executor = executor;
         return this;
     }

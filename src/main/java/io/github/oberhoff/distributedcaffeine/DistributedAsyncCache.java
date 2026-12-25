@@ -141,6 +141,13 @@ public interface DistributedAsyncCache<K, V> extends AsyncCache<K, V>, AutoClose
      * Writes and removals, also through the key, value and entry sets, go to the store and, with distribution, to every
      * instance; the atomic methods ({@code compute}, {@code merge}, ...) are atomic across instances. Sizes and
      * iteration cover only the copies of this instance.
+     * <p>
+     * With a future that has not completed, {@code putIfAbsent} and {@code replace} decide and return at once, as
+     * Caffeine's do; the value is written once the future completes, unless the key was written or removed in between.
+     * {@code compute}, {@code computeIfPresent} and {@code merge} wait for the future their function returns for at
+     * most the operation timeout, then throw a {@link java.util.concurrent.CompletionException} and change nothing.
+     * {@code remove(key, future)} and {@code replace(key, future, newFuture)} compare the values of completed futures
+     * and return {@code false} for a future that has not completed.
      */
     @Override
     ConcurrentMap<K, CompletableFuture<V>> asMap();

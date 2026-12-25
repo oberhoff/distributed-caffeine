@@ -283,31 +283,45 @@ public class DistributedCaffeineCacheManager extends CaffeineCacheManager implem
 
     @Override
     public void removeCache(String name) {
-        super.removeCache(name);
-        closeBuilt(name);
+        replacing(name, () -> super.removeCache(name));
     }
 
     @Override
     public void registerCustomCache(String name, Cache<Object, Object> cache) {
-        super.registerCustomCache(name, cache);
-        closeBuilt(name);
+        replacing(name, () -> super.registerCustomCache(name, cache));
     }
 
     @Override
     public void registerCustomCache(String name, AsyncCache<Object, Object> cache) {
-        super.registerCustomCache(name, cache);
-        closeBuilt(name);
+        replacing(name, () -> super.registerCustomCache(name, cache));
     }
 
     @Override
     public void resetCaches() {
+        Map<String, Runnable> before = Map.copyOf(built);
         super.resetCaches();
         // Spring drops the caches it created on demand, keeping only those fixed by name and the custom ones
         Set<String> kept = Set.copyOf(getCacheNames());
-        for (String name : Set.copyOf(built.keySet())) {
+        before.forEach((name, closer) -> {
             if (!kept.contains(name)) {
-                closeBuilt(name);
+                closeBuilt(name, closer);
             }
+        });
+    }
+
+    // the cache built for the name before the change is closed after it, and that one alone: a getCache in between
+    // builds the next, which Spring goes on serving (the audit's second round, 2026-12-25)
+    private void replacing(String name, Runnable change) {
+        Runnable closer = built.get(name);
+        change.run();
+        if (closer != null) {
+            closeBuilt(name, closer);
+        }
+    }
+
+    private void closeBuilt(String name, Runnable closer) {
+        if (built.remove(name, closer)) {
+            closer.run();
         }
     }
 

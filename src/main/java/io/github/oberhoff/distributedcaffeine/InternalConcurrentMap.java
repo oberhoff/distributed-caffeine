@@ -27,9 +27,12 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.Spliterator;
+import java.util.Spliterators;
 import java.util.concurrent.ConcurrentMap;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 import static java.util.Objects.requireNonNull;
 
@@ -265,6 +268,17 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
         }
     }
 
+    // the bulk removals of the values and the entries: each held entry the filter accepts, conditional on the value it
+    // saw, as Caffeine's views remove. Through the iterator, whose remove takes the key alone, a newer value written
+    // meanwhile, here or elsewhere, went unseen by the filter (the audit's second round, 2026-12-25)
+    private boolean removeHeldIf(Predicate<? super Map.Entry<K, V>> filter) {
+        boolean removed = false;
+        for (Map.Entry<K, V> entry : new EntrySet()) {
+            removed |= filter.test(entry) && remove(entry.getKey(), entry.getValue());
+        }
+        return removed;
+    }
+
     private final class KeySet extends AbstractSet<K> {
 
         @Override
@@ -275,6 +289,12 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
                     return key;
                 }
             };
+        }
+
+        // the size counts what the iterator leaves out (expired, loading), so a stream must not take it for exact
+        @Override
+        public Spliterator<K> spliterator() {
+            return Spliterators.spliteratorUnknownSize(iterator(), Spliterator.DISTINCT | Spliterator.NONNULL | Spliterator.CONCURRENT);
         }
 
         @Override
@@ -336,6 +356,12 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
             };
         }
 
+        // the size counts what the iterator leaves out (expired, loading), so a stream must not take it for exact
+        @Override
+        public Spliterator<V> spliterator() {
+            return Spliterators.spliteratorUnknownSize(iterator(), Spliterator.NONNULL | Spliterator.CONCURRENT);
+        }
+
         @Override
         public int size() {
             return InternalConcurrentMap.this.size();
@@ -344,6 +370,35 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
         @Override
         public boolean contains(Object value) {
             return containsValue(value);
+        }
+
+        @Override
+        public boolean remove(Object value) {
+            for (Map.Entry<K, V> entry : new EntrySet()) {
+                if (entry.getValue().equals(value)
+                        && InternalConcurrentMap.this.remove(entry.getKey(), entry.getValue())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        @Override
+        public boolean removeIf(Predicate<? super V> filter) {
+            requireNonNull(filter);
+            return removeHeldIf(entry -> filter.test(entry.getValue()));
+        }
+
+        @Override
+        public boolean removeAll(Collection<?> values) {
+            requireNonNull(values);
+            return removeHeldIf(entry -> values.contains(entry.getValue()));
+        }
+
+        @Override
+        public boolean retainAll(Collection<?> values) {
+            requireNonNull(values);
+            return removeHeldIf(entry -> !values.contains(entry.getValue()));
         }
 
         @Override
@@ -362,6 +417,12 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
                     return new WriteThroughEntry(key, value);
                 }
             };
+        }
+
+        // the size counts what the iterator leaves out (expired, loading), so a stream must not take it for exact
+        @Override
+        public Spliterator<Map.Entry<K, V>> spliterator() {
+            return Spliterators.spliteratorUnknownSize(iterator(), Spliterator.DISTINCT | Spliterator.NONNULL | Spliterator.CONCURRENT);
         }
 
         @Override
@@ -389,6 +450,18 @@ final class InternalConcurrentMap<K, V> extends AbstractMap<K, V> implements Con
                 return false;
             }
             return InternalConcurrentMap.this.remove(e.getKey(), e.getValue());
+        }
+
+        @Override
+        public boolean removeIf(Predicate<? super Map.Entry<K, V>> filter) {
+            requireNonNull(filter);
+            return removeHeldIf(filter);
+        }
+
+        @Override
+        public boolean retainAll(Collection<?> entries) {
+            requireNonNull(entries);
+            return removeHeldIf(entry -> !entries.contains(entry));
         }
 
         // each entry of the collection, also one not held here, as for the keys
