@@ -30,6 +30,7 @@ import io.github.oberhoff.distributedcaffeine.spi.ChangeScan;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
+import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spec.InstanceHistory;
 import io.github.oberhoff.distributedcaffeine.spec.Truth;
@@ -45,6 +46,7 @@ import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -64,12 +66,16 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.ExecutionException;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.Random;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.RejectedExecutionException;
@@ -240,6 +246,29 @@ class InternalExplorationTest {
 
         // the cache the source reads on every call, null for none (readingSource)
         private @Nullable DistributedCache<String, String> readBySource;
+
+        // what waits for a future put earlier waits in real time, for a step that comes only after it: until the
+        // operation timeout, whose passing is the one way on, in every run. Far longer all the same than a thread takes
+        // to start, which completes the futures of some methods (ExploredSide#soon)
+        private Duration operationTimeout = StoreSettings.DEFAULT_OPERATION_TIMEOUT;
+
+        // whether a run checks what a method of the API leaves (Run#methodWord), and what that is where plain Caffeine
+        // tells it
+        private boolean words;
+        private @Nullable Word word;
+
+        private void words(@Nullable Word word) {
+            this.words = true;
+            this.word = word;
+        }
+
+        void operationTimeout(Duration timeout) {
+            this.operationTimeout = timeout;
+        }
+
+        Duration operationTimeout() {
+            return operationTimeout;
+        }
 
         // every hop of a run also run at once in the caller, a choice at each
         void callerRuns() {
@@ -1229,6 +1258,152 @@ class InternalExplorationTest {
         assertThat(violated).as("methods with violations").isEmpty();
     }
 
+    // Every method of the API against what its own instance still has under way: a put of a future not completed, a
+    // refresh of a key held and of one not held, a load (2026-12-25: most findings of the audit's second round were two
+    // operations of one instance, and the scenarios above have one there). A method that waits for the user's future or
+    // for the load has no order to explore in the one thread of a run: such a pair ends its exploration, is counted,
+    // and belongs to InternalOverlapTest, whose operations have threads of their own
+    @Test
+    @Timeout(1_800)
+    @Covers(operations = {Operation.READ, Operation.LOAD, Operation.BULK_LOAD, Operation.REFRESH, Operation.WRITE,
+            Operation.ATOMIC, Operation.INVALIDATE, Operation.INVALIDATE_ALL, Operation.REFILL, Operation.ASYNC})
+    @SuppressWarnings({"ReferenceEquality", // the very step, whose like may come before it
+            "JavaPrintToLogpoint"}) // what could not be explored is part of the result
+    void every_method_of_the_api_against_work_of_its_own_instance() throws InterruptedException {
+        int deviations = Boolean.getBoolean("modelchecking") ? 3 : 2;
+        List<String> violated = new ArrayList<>();
+        Map<String, Set<String>> waiting = new TreeMap<>();
+        int known = 0;
+        for (Method method : methods(new CaffeineParityTest.Recorder())) {
+            Step step = new Step(0, method.description(), (cache, run) -> run.method(method.description(), method.call()));
+            Word word = Word.ofPlain(method.call());
+            known += word == null ? 0 : 1;
+            for (List<Step> steps : List.of(
+                    List.of(Step.putLater(), step, Step.read(0)),
+                    List.of(Step.put(0, "<own>"), Step.putLater(), step, Step.read(0)),
+                    List.of(Step.put(0, "<own>"), Step.refresh(), step, Step.read(0)),
+                    List.of(Step.refresh(), step, Step.read(0)),
+                    List.of(Step.loadLater(), step, Step.read(0)))) {
+                String under = steps.stream().takeWhile(one -> one != step).map(Step::name).toList().toString();
+                try {
+                    if (!exploreUnlessWaiting(steps, ExhaustiveChoices.deviatingAtMost(deviations), method.variant(),
+                            word)) {
+                        waiting.computeIfAbsent(under, ignored -> new TreeSet<>()).add(method.description());
+                    }
+                } catch (AssertionError e) {
+                    if ("future not completed".equals(e.getMessage())) { // the parity test's operation waits for it
+                        waiting.computeIfAbsent(under, ignored -> new TreeSet<>()).add(method.description());
+                    } else {
+                        violated.add(method + ", " + steps.stream().map(Step::name).toList() + ": " + e.getMessage());
+                    }
+                }
+            }
+        }
+        System.out.println("methods whose outcome plain Caffeine tells: " + known);
+        assertThat(known).as("methods whose outcome plain Caffeine tells").isGreaterThan(20);
+        waiting.forEach((under, methods) -> System.out.println("waiting for " + under + ": " + methods));
+        assertThat(violated).as("methods with violations").isEmpty();
+    }
+
+    // what a key holds in the end, null for nothing
+    private record Word(@Nullable String value) {
+
+        // what the method leaves on a plain Caffeine, or null where that depends on what it held, a future not
+        // completed among it, or where the method waits for that one
+        static @Nullable Word ofPlain(CaffeineParityTest.Call call) throws InterruptedException {
+            Word word = ofPlainHolding(call);
+            if (word == null) {
+                return null;
+            }
+            AsyncLoadingCache<String, String> plain = Caffeine.newBuilder().executor(Runnable::run)
+                    .buildAsync(key -> SOURCE_VALUE);
+            CompletableFuture<String> pending = new CompletableFuture<>();
+            plain.put(KEY, pending);
+            CompletableFuture<@Nullable Object> called = new CompletableFuture<>();
+            Thread caller = new Thread(() -> {
+                try {
+                    called.complete(call.apply(new ExploredSide(plain.synchronous(), plain, new SimulatedEnvironment(0))));
+                } catch (Throwable e) {
+                    called.completeExceptionally(e);
+                }
+            });
+            caller.start();
+            caller.join(500);
+            boolean waited = !called.isDone();
+            pending.complete("slow");
+            caller.join();
+            if (waited || called.isCompletedExceptionally()) {
+                return null;
+            }
+            CompletableFuture<String> left = plain.getIfPresent(KEY);
+            return word.equals(new Word(left == null ? null : left.handle((value, failure) -> value).join()))
+                    ? word : null;
+        }
+
+        private static @Nullable Word ofPlainHolding(CaffeineParityTest.Call call) {
+            Set<Word> words = new HashSet<>();
+            for (String held : List.of("", "<own>", "slow", SOURCE_VALUE)) {
+                AsyncLoadingCache<String, String> plain = Caffeine.newBuilder().executor(Runnable::run)
+                        .buildAsync(key -> SOURCE_VALUE);
+                if (!held.isEmpty()) {
+                    plain.synchronous().put(KEY, held);
+                }
+                try {
+                    Object result = call.apply(new ExploredSide(plain.synchronous(), plain, new SimulatedEnvironment(0)));
+                    if (result instanceof CompletableFuture<?> future) {
+                        future.handle((value, failure) -> null).get(10, TimeUnit.SECONDS);
+                    }
+                    CompletableFuture<String> left = plain.getIfPresent(KEY);
+                    words.add(new Word(left == null ? null : left.handle((value, failure) -> value)
+                            .get(10, TimeUnit.SECONDS)));
+                } catch (InterruptedException | ExecutionException | TimeoutException | RuntimeException e) {
+                    return null; // no method of Caffeine's, or one failing
+                }
+            }
+            return words.size() == 1 ? words.iterator().next() : null;
+        }
+    }
+
+    // false: a run of the exploration waits for something only a later step or task would bring, and is given up
+    private static boolean exploreUnlessWaiting(List<Step> steps, ExhaustiveChoices choices, Variant variant,
+                                                @Nullable Word word) throws InterruptedException {
+        PrintStream original = System.err;
+        CompletableFuture<@Nullable Void> explored = new CompletableFuture<>();
+        Errors errors = new Errors();
+        errors.operationTimeout(Duration.ofMillis(100));
+        errors.words(word);
+        Thread thread = new Thread(() -> {
+            try {
+                explore(steps, List.of(), choices, errors, variant);
+                explored.complete(null);
+            } catch (Throwable e) {
+                explored.completeExceptionally(e);
+            }
+        }, "exploring");
+        thread.setDaemon(true);
+        thread.start();
+        long runs = -1;
+        while (!explored.isDone()) {
+            thread.join(runs < 0 ? 100 : 500);
+            // parked, and still in the same run half a second later
+            boolean parked = thread.getState() == Thread.State.WAITING;
+            if (!explored.isDone() && parked && runs == choices.runs()) {
+                System.setErr(original); // which the exploration would have put back
+                return false;
+            }
+            runs = parked ? choices.runs() : -1;
+        }
+        try {
+            explored.join();
+        } catch (CompletionException e) {
+            if (e.getCause() instanceof AssertionError violation) {
+                throw violation;
+            }
+            throw e;
+        }
+        return true;
+    }
+
     // the methods no operation needs to explore, each with the reason
     private static final Map<String, String> NOT_EXPLORED = Map.of(
             "sync close()", "ends the instance (InternalCloseContractTest)",
@@ -1269,10 +1444,20 @@ class InternalExplorationTest {
         // puts and invalidations (lastWordStored); per instance, the source's answers since the last write anywhere
         // (sourcedOnce)
         private @Nullable String lastWord;
+        // what a method had written once it returned (methodWord), and whether a put's future was pending before it
+        private @Nullable Word written;
+        private boolean putPending;
+        // whether the method wrote or removed something, or put a future whose write comes later
+        private boolean removing;
         private final Set<Integer> writers = new HashSet<>();
         private boolean otherWrites;
         private boolean later;
         private final int[] sourced = new int[2];
+        // the methods that write nothing and leave a load in flight alone; any other is taken for a write
+        private static final Pattern READING = Pattern.compile("^(async )?(asMap\\(\\)( views| \\.|\\.)?)?"
+                + "(getIfPresent|getAllPresent|get\\(|getAll\\(|containsKey|containsValue|size|isEmpty|policy|stats|estimated)");
+        // the other methods called, each of which may overtake a load under way, whose source is asked once more then
+        private int overtaking;
         // per instance, the highest version delivered to it of each hash, and its removal events
         private final List<Map<String, Long>> announced = List.of(new HashMap<>(), new HashMap<>());
         // the version of the row a lost row fault deleted, null before (ROW_LOST)
@@ -1320,6 +1505,7 @@ class InternalExplorationTest {
         List<String> go(List<Step> steps) {
             refills = steps.stream().anyMatch(step -> step.name().contains("invalidateAllBeforeMark")
                     || step.name().contains("invalidateAllOlderThan"));
+            putPending = steps.stream().anyMatch(step -> step.name().startsWith("putLater"));
             later = steps.stream().anyMatch(step -> step.name().startsWith("putLater")
                     || step.name().equals("loadLater"));
             try {
@@ -1475,6 +1661,12 @@ class InternalExplorationTest {
             }
             long atLeast = trusted ? 0 : row;
             returned(description, result, atLeast);
+            removing = truth.latest(TABLE, KEY_HASH) > row || truth.latest(TABLE, Store.CONTROL_HASH) > control
+                    || description.startsWith("async put(");
+            if (errors.words && truth.latest(TABLE, KEY_HASH) > row && !description.startsWith("async ")
+                    && !(result instanceof CompletableFuture<?>)) {
+                written = storedNow();
+            }
             // its work may go on after the call: awaited by no one, so that the reservations it holds are its own
             CompletableFuture<?> work = result instanceof CompletableFuture<?> future ? future
                     : CompletableFuture.completedFuture(null);
@@ -1732,7 +1924,13 @@ class InternalExplorationTest {
                 lastWord = name.substring(name.indexOf(' ') + 1);
             } else if (name.equals("invalidate") || name.equals("invalidateAll")) {
                 lastWord = null;
+            } else if (name.equals("loadLater")) {
+                otherWrites = true;
+                return;
             } else if (!name.equals("read")) {
+                if (!READING.matcher(name).find()) {
+                    overtaking++;
+                }
                 otherWrites = true; // a load, a refresh, a putIfAbsent: the last word not the scenario's alone
                 return;
             } else {
@@ -1748,16 +1946,44 @@ class InternalExplorationTest {
         // by the audit by bug class, 2026-12-14, candidate A: "a pending put overtaken here writes once it completes",
         // then by this check with the fix taken back)
         private void lastWordStored() {
-            if (!later || fault != null || otherWrites || writers.size() != 1) {
+            Word word = methodWord();
+            if (word == null && (!later || fault != null || otherWrites || writers.size() != 1)) {
                 return;
             }
+            String said = word == null ? lastWord : word.value();
             String stored;
             try (DistributedLoadingCache<String, String> fresh = cache(database, environment, errors, new HashMap<>(),
                     new ArrayList<>(), variant)) {
                 stored = fresh.getIfPresent(KEY);
             }
-            if (!Objects.equals(stored, lastWord)) {
-                violatedOnce("the last word: the store holds " + stored + ", the last call said " + lastWord);
+            if (!Objects.equals(stored, said)) {
+                violatedOnce("the last word: the store holds " + stored + ", the last call said " + said);
+            }
+        }
+
+        // what a method called after work of its instance's own leaves, where it is known: what it leaves on a plain
+        // Caffeine whatever that held (Word#ofPlain), or what it had written once it returned, a put whose future was
+        // still pending being superseded by it. A load or a refresh gives way to it; removed, the key is loaded again
+        private @Nullable Word methodWord() {
+            if (!errors.words) {
+                return null;
+            }
+            Word word = errors.word != null ? errors.word : written;
+            if (word != null && word.value() == null && !removing) {
+                // a method that writes nothing leaves a put pending in place: one comparing the future held with its
+                // own (false for one not completed, DistributedAsyncCache#asMap), or one that waited for the put for
+                // the operation timeout and then decided on a store without a value (README, asMap())
+                return null;
+            }
+            return word != null && word.value() == null && !putPending ? null : word;
+        }
+
+        // the key's value in the store now, null where it has none
+        private Word storedNow() {
+            try (Store store = database.openStore(TABLE)) {
+                Row row = store.read(List.of(KEY_HASH), Duration.ofDays(1)).get(KEY_HASH);
+                byte[] value = row == null ? null : row.value();
+                return new Word(value == null ? null : new String(value, StandardCharsets.UTF_8));
             }
         }
 
@@ -1770,7 +1996,7 @@ class InternalExplorationTest {
                 return;
             }
             for (int instance = 0; instance < 2; instance++) {
-                if (sourced[instance] > 1) {
+                if (sourced[instance] > 1 + overtaking) {
                     violatedOnce("loads joined: instance " + instance + "'s source answered " + sourced[instance]
                             + " times since the last write");
                 }
@@ -1866,6 +2092,7 @@ class InternalExplorationTest {
                         .withValueSerializer(StringSerializer.ofString()))
                 .withStore(store -> CaffeineParityTest.stored(store, variant.timing(), variant.deciding())
                         .withMaximumSize(1_000)
+                        .withOperationTimeout(errors.operationTimeout())
                         .withExecutor(environment::hopOrRunHere))
                 .withCaffeine(caffeine -> {
                     caffeine.executor(Runnable::run).recordStats().removalListener((key, value, cause) ->

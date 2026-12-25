@@ -287,6 +287,17 @@ public final class InMemoryDatabase {
     }
 
     /**
+     * Lets go of what is kept for a failover to undo and for the checks, and of the tombstones, which a store purges
+     * once they are old: a test that measures the memory of the caches would measure these.
+     */
+    public void forgetThePast() {
+        synchronized (this) {
+            draws.clear();
+        }
+        tables.values().forEach(InMemoryTable::forgetThePast);
+    }
+
+    /**
      * Deletes a row silently, as a store evicting under memory pressure does (Redis with {@code maxmemory}): no
      * tombstone, no message, in every table.
      *

@@ -741,6 +741,13 @@ final class InMemoryTable {
         }
     }
 
+    // what the tests alone need (InMemoryDatabase#forgetThePast)
+    synchronized void forgetThePast() {
+        journal.clear();
+        ownEnds.clear();
+        rows.entrySet().removeIf(row -> maintained(row.getKey()) && row.getValue().state == State.TOMBSTONE);
+    }
+
     private void journal(String hash, @Nullable StoredRow previous) {
         committed(hash);
         remember(hash, previous);

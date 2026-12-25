@@ -26,6 +26,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * A TCP proxy that can stop carrying anything on the connections it holds without closing them, as a network that
@@ -53,6 +54,10 @@ public final class SilencingProxy implements AutoCloseable {
     private volatile long delayMillis;
     private volatile long requestDelayMillis;
     private volatile boolean silencingNew;
+    // the messages still carried before the one whose connection is closed in its place; negative: none is
+    private final AtomicInteger untilCut = new AtomicInteger(-1);
+    private volatile boolean cuttingOn;
+    private volatile boolean cut;
 
     /**
      * Starts a proxy on a free local port.
@@ -158,6 +163,30 @@ public final class SilencingProxy implements AutoCloseable {
         }
     }
 
+    /**
+     * Closes the connection a message is on instead of carrying it: after the given number of further messages,
+     * counted over every connection and both directions; that one alone, or every one from then on as well. Cut at a request, the server never sees it; at an answer, the
+     * server did what it was asked, and the client is not told.
+     *
+     * @param messages the messages still carried
+     * @param on       whether every message after it is cut as well
+     */
+    public void cutAfter(int messages, boolean on) {
+        cut = false;
+        cuttingOn = on;
+        untilCut.set(messages);
+    }
+
+    /**
+     * Cuts nothing from now on.
+     *
+     * @return whether a connection was cut since {@link #cutAfter(int, boolean)}
+     */
+    public boolean stopCutting() {
+        untilCut.set(-1);
+        return cut;
+    }
+
     private void accept() {
         while (!serverSocket.isClosed()) {
             try {
@@ -190,6 +219,10 @@ public final class SilencingProxy implements AutoCloseable {
         try (InputStream in = from.getInputStream(); OutputStream out = to.getOutputStream()) {
             int read;
             while ((read = in.read(buffer)) >= 0) {
+                if (untilCut.getAndUpdate(messages -> messages == 0 && cuttingOn ? 0 : Math.max(-1, messages - 1)) == 0) {
+                    cut = true;
+                    return; // both sides closed below
+                }
                 int allowed = budget.take(read);
                 long delay = delayMillis + (request && budget.startsRequest() ? requestDelayMillis : 0);
                 if (!request) {

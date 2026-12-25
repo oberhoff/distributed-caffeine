@@ -41,8 +41,9 @@ import static io.github.oberhoff.distributedcaffeine.testing.Topology.Tests.RUNS
  *
  * @author Andreas Oberhoff
  */
+// the tests are in the nested classes, which the rule does not see (it reports this class only now and then)
+@SuppressWarnings("java:S2187")
 class RedisIntegrationTest {
-
 
     @Nested
     @DisplayName("Redis 6.2.0")

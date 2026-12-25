@@ -17,6 +17,7 @@ package io.github.oberhoff.distributedcaffeine;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.LoadingCache;
 import io.github.oberhoff.distributedcaffeine.InternalCoreTest.DelegatingStore;
 import io.github.oberhoff.distributedcaffeine.catalog.Covers;
 import io.github.oberhoff.distributedcaffeine.catalog.Fault;
@@ -32,13 +33,16 @@ import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -56,9 +60,11 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
 import static java.util.Objects.requireNonNull;
@@ -77,13 +83,19 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * @author Andreas Oberhoff
  */
-@Timeout(900)
-@SuppressWarnings({"resource", // the views of a case's cache, closed with the case
+@Timeout(1_800)
+@SuppressWarnings({"ReferenceEquality", // IDLE and STORE_FAILED are the very objects
+        "resource", // the views of a case's cache, closed with the case
         "SameReturnValue", // done(): no answer, as an operation of its own kind
         "JavaPrintToLogpoint"}) // what was left out is part of the result
 class InternalOverlapTest {
 
     private static final String KEY = "k";
+    // of the operations on several keys
+    private static final String SECOND = "l";
+    private static final List<String> KEYS = List.of(KEY, SECOND);
+    // what a refresh loads
+    private static final String REFRESHED = "r";
     private static final String FAILED = "the future put failed";
     private static final String SKIPPED = "skipped: ";
     private static final String STORE_FAILED = "the store call failed";
@@ -97,9 +109,64 @@ class InternalOverlapTest {
         OTHER_INSTANCE
     }
 
+    // what the caches are built with: each keeps other state beside the values (an expiry's times, absences remembered,
+    // copies that outlive their rows), which an overlap may get wrong. None of the times is ever over here
+    enum Setup {
+        PLAIN, LOCAL_EXPIRY, EXPIRY_EVERYWHERE, NEGATIVE_CACHING,
+        // an instance told of its own writes
+        OWN_MESSAGES,
+        // these two need distribution
+        EXPIRY_IN_THE_STORE_ONLY, UPDATE;
+
+        private boolean offered(Where where) {
+            if (ONLY != null && !name().equals(ONLY)) {
+                return false;
+            }
+            return where == Where.OTHER_INSTANCE ? this != OWN_MESSAGES : (this != EXPIRY_IN_THE_STORE_ONLY && this != UPDATE);
+        }
+
+        private DistributionMode mode(Where where) {
+            return where == Where.SAME_INSTANCE && this != OWN_MESSAGES ? DistributionMode.NONE
+                    : this == UPDATE ? DistributionMode.UPDATE : DistributionMode.INVALIDATE;
+        }
+
+        private DistributedCaffeine<String, String> applied(DistributedCaffeine<String, String> builder) {
+            Duration hour = Duration.ofHours(1);
+            return switch (this) {
+                case PLAIN, OWN_MESSAGES, UPDATE -> builder;
+                case LOCAL_EXPIRY -> builder.withCaffeine(caffeine -> caffeine.expireAfterWrite(hour)
+                        .expireAfterAccess(hour).maximumSize(1_000));
+                case EXPIRY_EVERYWHERE -> builder.withStore(store -> store.expireEverywhereAfterWrite(hour));
+                case NEGATIVE_CACHING -> builder.withNegativeCaching(hour);
+                case EXPIRY_IN_THE_STORE_ONLY -> builder.withStore(store -> store.expireStoreOnlyAfterWrite(hour));
+            };
+        }
+    }
+
     // what an operation runs with: the value it writes and the hook its user function passes
     private record Context(DistributedAsyncCache<String, String> cache, String value, Runnable inside,
-                           CompletableFuture<String> pending) {
+                           CompletableFuture<String> pending, InMemoryDatabase database,
+                           AtomicReference<Supplier<@Nullable String>> refreshing) {
+
+        // the caches are built with a loader, for refreshes alone: the operations loading bring their own
+        private @Nullable Object refresh(@Nullable String loaded) {
+            refreshing.set(() -> {
+                inside.run();
+                return loaded;
+            });
+            return ((DistributedLoadingCache<String, String>) cache.synchronous()).refresh(KEY).join();
+        }
+
+        private Map<String, String> both() {
+            return Map.of(KEY, value, SECOND, value);
+        }
+
+        private Map<String, String> loadedFor(Iterable<? extends String> keys) {
+            inside.run();
+            Map<String, String> loaded = new HashMap<>();
+            keys.forEach(key -> loaded.put(key, value));
+            return loaded;
+        }
 
         private DistributedCache<String, String> sync() {
             return cache.synchronous();
@@ -171,7 +238,29 @@ class InternalOverlapTest {
         return new Operated(name, false, real, model);
     }
 
+    // on both keys at once. Not atomic across them, in Caffeine neither, so each key is judged by itself, by the model of
+    // the call for one key
+    private static final List<Operated> OF_SEVERAL_KEYS = List.of(
+            operated("getAllPresent(keys)", c -> c.sync().getAllPresent(KEYS), (m, v) -> m.getAllPresent(List.of(KEY))),
+            operated("getAll(keys, loader)", c -> c.sync().getAll(KEYS, c::loadedFor),
+                    (m, v) -> m.getAll(List.of(KEY), ks -> Map.of(KEY, v))),
+            operated("async.getAll(keys, loader)", c -> c.cache().getAll(KEYS, c::loadedFor).join(),
+                    (m, v) -> m.getAll(List.of(KEY), ks -> Map.of(KEY, v))),
+            operated("putAll(keys)", c -> done(() -> c.sync().putAll(c.both())), (m, v) -> done(() -> m.put(KEY, v))),
+            operated("invalidateAll(keys)", c -> done(() -> c.sync().invalidateAll(KEYS)),
+                    (m, v) -> done(() -> m.invalidate(KEY))));
+
+    // on every key there is, as the second key sees them: done to it as well, the answer being of both
+    private static final Set<String> OF_EVERY_KEY = Set.of("invalidateAll", "values().removeIf(initial)");
+
+    // what an operation on the first key does to the second
+    private static final Operated IDLE = operated("-", c -> "-", (m, v) -> "-");
+
     private static final List<Operated> OPERATIONS = List.of(
+            operated("refresh", c -> c.refresh(REFRESHED),
+                    (m, v) -> ((LoadingCache<String, String>) m).refresh(KEY).join()),
+            // finds nothing at the source, which removes the value
+            operated("refresh to nothing", c -> c.refresh(null), (m, v) -> done(() -> m.invalidate(KEY))),
             operated("getIfPresent", c -> c.sync().getIfPresent(KEY), (m, v) -> m.getIfPresent(KEY)),
             operated("get(loader)", c -> c.sync().get(KEY, k -> c.through(c.value())), (m, v) -> m.get(KEY, k -> v)),
             operated("getAll(loader)", c -> c.sync().getAll(List.of(KEY), ks -> Map.of(KEY, c.through(c.value()))),
@@ -229,6 +318,15 @@ class InternalOverlapTest {
             computing(Answer.LATER, Answer.LATER),
             computing(Answer.NOTHING, Answer.LATER),
             computing(Answer.HELD, Answer.LATER));
+
+    // not an operation, but as good as one while another is held: messages may have been lost, so that every copy is
+    // checked. Nothing of what the caches answer may change by it
+    private static final Operated GAP = operated("a gap", c -> done(c.database()::gap), (m, v) -> null);
+
+    private static List<Operated> others(Where where) {
+        return Stream.of(OPERATIONS, OF_SEVERAL_KEYS, where == Where.SAME_INSTANCE ? List.<Operated>of() : List.of(GAP))
+                .flatMap(List::stream).toList();
+    }
 
     private static @Nullable Object done(Runnable call) {
         call.run();
@@ -288,6 +386,30 @@ class InternalOverlapTest {
     // failing: the store call it is held at fails once let go
     private record Case(Operated held, int point, Operated other, boolean present, boolean reading, boolean failing) {
 
+        // as the second key sees it
+        private Case ofSecond() {
+            return new Case(ofSecond(held), point, ofSecond(other), present, reading, failing);
+        }
+
+        private static Operated ofSecond(Operated operated) {
+            return OF_SEVERAL_KEYS.contains(operated) || OF_EVERY_KEY.contains(operated.name()) ? operated : IDLE;
+        }
+
+        // with several keys, what an operation on every key answers is not of one of them: whether removeIf removed
+        // any. Left to the cases of one key
+        private Case unanswered() {
+            return new Case(unanswered(held), point, unanswered(other), present, reading, failing);
+        }
+
+        @SuppressWarnings("ReturnValueIgnored") // that is what it is about: called, not answered
+        private static Operated unanswered(Operated operated) {
+            return !OF_EVERY_KEY.contains(operated.name()) ? operated
+                    : new Operated(operated.name(), operated.pending(), operated.real(), (m, v) -> {
+                        operated.model().apply(m, v);
+                        return "-";
+                    });
+        }
+
         @Override
         public String toString() {
             return held.name() + " held at " + point + ", " + other.name() + " meanwhile, "
@@ -296,35 +418,47 @@ class InternalOverlapTest {
         }
     }
 
-    // more points than any operation passes: a case whose operation ends before its point tells nothing
-    private static final int POINTS = 7;
+    // more points than any operation passes: a case whose operation ends before its point tells nothing. None is held at
+    // the last one, or there may be more
+    private static final int POINTS = 14;
+    private static final String ENDED_BEFORE = "ended before the point";
+    // one setup alone, while working on this test
+    private static final @Nullable String ONLY = System.getProperty("tests.overlap.setup");
+
+    static Stream<Arguments> setups() {
+        return Arrays.stream(Where.values()).flatMap(where -> Arrays.stream(Setup.values())
+                .filter(setup -> setup.offered(where)).map(setup -> Arguments.of(where, setup)));
+    }
 
     @ParameterizedTest
-    @EnumSource(Where.class)
+    @MethodSource("setups")
     @Covers(operations = {Operation.ASYNC, Operation.READ, Operation.LOAD, Operation.BULK_LOAD, Operation.WRITE,
             Operation.ATOMIC, Operation.INVALIDATE, Operation.INVALIDATE_ALL})
-    void two_overlapping_operations_answer_as_one_after_the_other(Where where) throws Exception {
-        runAll(where, false);
+    void two_overlapping_operations_answer_as_one_after_the_other(Where where, Setup setup) throws Exception {
+        runAll(where, setup, false);
     }
 
     // the store call the held operation is held at fails, before it had its effect or after: the operation fails or
     // answers as it would, it took place or not, and the other one is as good as called alone or after it
     @ParameterizedTest
-    @EnumSource(Where.class)
+    @MethodSource("setups")
     @Covers(operations = {Operation.ASYNC, Operation.READ, Operation.LOAD, Operation.BULK_LOAD, Operation.WRITE,
             Operation.ATOMIC, Operation.INVALIDATE, Operation.INVALIDATE_ALL}, seams = Seam.STORE_CALL,
             faults = {Fault.FAILS, Fault.OUTCOME_UNKNOWN})
-    void an_operation_whose_store_call_fails_leaves_an_overlapping_one_alone(Where where) throws Exception {
-        runAll(where, true);
+    void an_operation_whose_store_call_fails_leaves_an_overlapping_one_alone(Where where, Setup setup) throws Exception {
+        runAll(where, setup, true);
     }
 
-    private static void runAll(Where where, boolean failing) throws Exception {
+    private static void runAll(Where where, Setup setup, boolean failing) throws Exception {
         // several per processor: a case mostly waits for what is held (62 s instead of 200, the same cases checked)
         ExecutorService runners = Executors.newFixedThreadPool(4 * Runtime.getRuntime().availableProcessors());
         List<Map.Entry<Case, Future<Ended>>> running = new ArrayList<>();
-        for (Operated held : OPERATIONS) {
-            for (int point = 0; point < POINTS; point++) {
-                for (Operated other : OPERATIONS) {
+        // point by point: an operation that reached none of its cases' points passes no further one
+        List<Operated> passing = new ArrayList<>(Stream.of(OPERATIONS, OF_SEVERAL_KEYS).flatMap(List::stream).toList());
+        for (int point = 0; point < POINTS && !passing.isEmpty(); point++) {
+            int before = running.size();
+            for (Operated held : passing) {
+                for (Operated other : others(where)) {
                     if (documented(new Case(held, point, other, true, true, failing), where)) {
                         continue;
                     }
@@ -334,11 +468,18 @@ class InternalOverlapTest {
                             if (readsOwnPut(overlap, where)) {
                                 continue;
                             }
-                            running.add(Map.entry(overlap, runners.submit(() -> run(overlap, where))));
+                            running.add(Map.entry(overlap, runners.submit(() -> run(overlap, where, setup))));
                         }
                     }
                 }
             }
+            Set<Operated> reached = new HashSet<>();
+            running.subList(before, running.size()).forEach(one -> {
+                if (!ENDED_BEFORE.equals(outcomeOf(one.getValue()).skipped())) {
+                    reached.add(one.getKey().held());
+                }
+            });
+            passing.retainAll(reached);
         }
         Map<String, List<String>> failures = new TreeMap<>();
         Map<String, Integer> skipped = new TreeMap<>();
@@ -356,11 +497,13 @@ class InternalOverlapTest {
             }
         }
         runners.shutdown();
-        System.out.println("OVERLAP " + where + (failing ? ", failing: " : ": ") + skipped.remove("null") + " cases, "
+        System.out.println("OVERLAP " + where + " " + setup + (failing ? ", failing: " : ": ") + skipped.remove("null") + " cases, "
                 + failures.size() + " pairs failing; skipped: " + skipped);
         System.out.println("OVERLAP held at a store call: " + atStore);
         failures.forEach((pair, all) -> all.forEach(one -> System.out.println("OVERLAP   " + one)));
         assertThat(failures).isEmpty();
+        assertThat(running).as("held at the last point, there may be more").noneMatch(one ->
+                one.getKey().point() == POINTS - 1 && outcomeOf(one.getValue()).skipped() == null);
         // what was left out shows here, not in a total
         assertThat(atStore).as("cases held at a store call").allSatisfy((name, cases) ->
                 assertThat(cases).as(name).isPositive());
@@ -375,7 +518,8 @@ class InternalOverlapTest {
         return where == Where.OTHER_INSTANCE && (overlap.other().name().startsWith("values()")
                 // an invalidateAll elsewhere racing a load or an atomic method: decided before it heard, its write
                 // lands after (VISION.md, "invalidateAll by the store's time": the race accepted)
-                || names.contains("invalidateAll"));
+                || (names.contains("invalidateAll") && names.stream().anyMatch(name -> name.contains("loader)")
+                || name.startsWith("refresh") || name.contains("map."))));
     }
 
     // a put of AsyncCache whose write has applied, its answer on the way, is read here as the put it is (its future's
@@ -397,29 +541,43 @@ class InternalOverlapTest {
         }
     }
 
-    private static Ended run(Case overlap, Where where) throws Exception {
+    private static Ended outcomeOf(Future<Ended> of) {
+        try {
+            return of.get();
+        } catch (InterruptedException | ExecutionException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static Ended run(Case overlap, Where where, Setup setup) throws Exception {
         Gate gate = new Gate();
-        String failure = run(overlap, where, gate);
+        String failure = run(overlap, where, setup, gate);
         return failure != null && failure.startsWith(SKIPPED) ? Ended.skipped(failure.substring(SKIPPED.length()))
                 : new Ended(failure, null, gate.atStore);
     }
 
     // null: as one of the orders
     @SuppressWarnings("FutureReturnValueIgnored") // closed in the background
-    private static @Nullable String run(Case overlap, Where where, Gate gate) throws Exception {
+    private static @Nullable String run(Case overlap, Where where, Setup setup, Gate gate)
+            throws Exception {
         ExecutorService threads = Executors.newCachedThreadPool(runnable -> {
             Thread thread = new Thread(runnable, "overlap");
             thread.setDaemon(true);
             return thread;
         });
         InMemoryDatabase database = new InMemoryDatabase();
-        DistributionMode mode = where == Where.SAME_INSTANCE ? DistributionMode.NONE : DistributionMode.INVALIDATE;
-        DistributedAsyncCache<String, String> one = open(database, gate, mode, threads);
+        AtomicReference<Supplier<@Nullable String>> refreshing = new AtomicReference<>(() -> REFRESHED);
+        AtomicReference<Supplier<@Nullable String>> refreshingElsewhere = where == Where.SAME_INSTANCE ? refreshing
+                : new AtomicReference<>(refreshing.get());
+        // the keys to judge: the second as well where an operation touches it
+        List<String> judged = OF_SEVERAL_KEYS.contains(overlap.held()) || OF_SEVERAL_KEYS.contains(overlap.other())
+                ? KEYS : List.of(KEY);
+        DistributedAsyncCache<String, String> one = open(database, gate, setup, where, threads, refreshing);
         DistributedAsyncCache<String, String> two = where == Where.SAME_INSTANCE ? one
-                : open(database, new Gate(), mode, threads);
+                : open(database, new Gate(), setup, where, threads, refreshingElsewhere);
         try {
             if (overlap.present()) {
-                one.synchronous().put(KEY, "i");
+                judged.forEach(key -> one.synchronous().put(key, "i"));
                 atRest(one);
             }
             CompletableFuture<String> heldPending = new CompletableFuture<>();
@@ -433,21 +591,22 @@ class InternalOverlapTest {
             gate.failing = overlap.failing();
             gate.point = waiting ? -1 : overlap.point() - (pending ? 1 : 0);
             Future<@Nullable Object> held = threads.submit(() ->
-                    overlap.held().real().apply(new Context(one, "a", gate::pass, heldPending)));
+                    overlap.held().real().apply(new Context(one, "a", gate::pass, heldPending, database,
+                            refreshing)));
             if (pending) {
                 ended(held);
             }
             if (!waiting) {
                 heldPending.complete("a");
                 if (!reached(gate, held, one)) {
-                    return SKIPPED + "ended before the point";
+                    return SKIPPED + ENDED_BEFORE;
                 }
             }
             Future<@Nullable Object> other = threads.submit(() ->
                     overlap.other().real().apply(new Context(two, "b", () -> {
-                    }, otherPending)));
+                    }, otherPending, database, refreshingElsewhere)));
             boolean read = false;
-            Object readValue = null;
+            Map<String, String> readValues = Map.of();
             boolean otherEnded = ended(other);
             if (overlap.reading()) {
                 if (!otherEnded || overlap.other().pending() || overlap.other().name().startsWith("async.put")) {
@@ -456,9 +615,13 @@ class InternalOverlapTest {
                 if (where == Where.OTHER_INSTANCE) {
                     pause(80); // its message delivered
                 }
-                Future<@Nullable Object> reader = threads.submit(() -> one.synchronous().getIfPresent(KEY));
+                Future<Map<String, String>> reader = threads.submit(() -> {
+                    Map<String, String> values = new HashMap<>();
+                    judged.forEach(key -> values.put(key, one.synchronous().getIfPresent(key)));
+                    return values;
+                });
                 read = ended(reader);
-                readValue = read ? reader.get() : null;
+                readValues = read ? reader.get() : Map.of();
             }
             gate.open.countDown();
             heldPending.complete("a");
@@ -483,46 +646,17 @@ class InternalOverlapTest {
                 }
                 return (held.isDone() ? "an" : "the other") + " operation throws " + e.getCause();
             }
-            List<@Nullable Object> answers = new ArrayList<>();
-            answers.add(heldAnswer);
-            answers.add(otherAnswer);
-            answers.add(read ? readValue : "-");
-            Set<List<@Nullable Object>> allowed = allowed(overlap, read);
-            givingWay(overlap, allowed);
-            handedALoad(overlap, allowed);
-            if (overlap.failing()) {
-                failing(overlap, read, allowed);
-            }
-            if (pending) {
-                // the synchronous view answers a future not completed as absent, in Caffeine too
-                for (int reader : overlap.other().name().equals("getIfPresent") ? new int[]{1, 2} : new int[]{2}) {
-                    if (answers.get(reader) == null) {
-                        for (List<@Nullable Object> outcome : List.copyOf(allowed)) {
-                            List<@Nullable Object> absent = new ArrayList<>(outcome);
-                            absent.set(reader, null);
-                            allowed.add(absent);
-                        }
-                    }
+            for (String key : judged) {
+                Case of = key.equals(KEY) ? overlap : overlap.ofSecond();
+                of = judged.size() > 1 ? of.unanswered() : of;
+                boolean several = judged.size() > 1;
+                String failure = judge(key, of, read, new ArrayList<>(Arrays.asList(
+                        of(key, of.held(), several, heldAnswer), of(key, of.other(), several, otherAnswer), read ? readValues.get(key) : "-")), one, two);
+                if (failure != null) {
+                    return (judged.size() > 1 ? "key " + key + ": " : "") + failure;
                 }
             }
-            // at rest: once a put of a future has written, and with distribution the messages arrived
-            List<@Nullable Object> outcome = List.of();
-            for (int attempt = 0; attempt < 100; attempt++) {
-                atRest(one);
-                atRest(two);
-                StoredValue<String> stored = one.distributedPolicy().store().get(KEY);
-                String left = stored == null ? null : stored.value();
-                String here = one.synchronous().getIfPresent(KEY);
-                String there = two.synchronous().getIfPresent(KEY);
-                outcome = new ArrayList<>(answers);
-                outcome.add(Objects.equals(left, here) && Objects.equals(left, there) ? left
-                        : "store " + left + ", here " + here + ", there " + there);
-                if (allowed.contains(outcome)) {
-                    return null;
-                }
-                pause(5);
-            }
-            return "[held, other, read, left] = " + outcome + ", allowed " + allowed;
+            return null;
         } finally {
             gate.open.countDown();
             CompletableFuture.runAsync(() -> {
@@ -533,14 +667,136 @@ class InternalOverlapTest {
         }
     }
 
+    // an operation's answer for one key, as the model of the call for one key gives it
+    private static @Nullable Object of(String key, Operated operated, boolean several, @Nullable Object answer) {
+        if (operated == IDLE || (several && OF_EVERY_KEY.contains(operated.name()) && answer != STORE_FAILED)) {
+            return "-";
+        }
+        return OF_SEVERAL_KEYS.contains(operated) && answer instanceof Map<?, ?> values
+                ? values.containsKey(key) ? Map.of(KEY, values.get(key)) : Map.of() : answer;
+    }
+
+    // null: what the two answered for the key, and what is left of it, is as in one of the orders
+    private static @Nullable String judge(String key, Case overlap, boolean read, List<@Nullable Object> answers,
+                                          DistributedAsyncCache<String, String> one,
+                                          DistributedAsyncCache<String, String> two) throws Exception {
+        Set<List<@Nullable Object>> allowed = allowed(overlap, read);
+        givingWay(overlap, allowed);
+        handedALoad(overlap, allowed);
+        refreshGivingWay(overlap, allowed);
+        foundNothing(overlap, allowed);
+        if (overlap.failing()) {
+            failing(overlap, read, allowed);
+        }
+        if (overlap.held().pending()) {
+            // the synchronous view answers a future not completed as absent, in Caffeine too
+            boolean several = overlap.other().name().equals("getAllPresent(keys)");
+            for (int reader : several || overlap.other().name().equals("getIfPresent") ? new int[]{1, 2}
+                    : new int[]{2}) {
+                Object nothing = several && reader == 1 ? Map.of() : null;
+                if (Objects.equals(answers.get(reader), nothing)) {
+                    for (List<@Nullable Object> outcome : List.copyOf(allowed)) {
+                        List<@Nullable Object> absent = new ArrayList<>(outcome);
+                        absent.set(reader, nothing);
+                        allowed.add(absent);
+                    }
+                }
+            }
+        }
+        // at rest: once a put of a future has written, and with distribution the messages arrived
+        List<@Nullable Object> outcome = List.of();
+        for (int attempt = 0; attempt < 100; attempt++) {
+            atRest(one);
+            atRest(two);
+            StoredValue<String> stored = one.distributedPolicy().store().get(key);
+            String left = stored == null ? null : stored.value();
+            String here = one.synchronous().getIfPresent(key);
+            String there = two.synchronous().getIfPresent(key);
+            outcome = new ArrayList<>(answers);
+            outcome.add(Objects.equals(left, here) && Objects.equals(left, there) ? left
+                    : "store " + left + ", here " + here + ", there " + there);
+            if (allowed.contains(outcome)) {
+                return null;
+            }
+            pause(5);
+        }
+        return "[held, other, read, left] = " + outcome + ", allowed " + allowed;
+    }
+
     // replace of the asynchronous map onto a load running answers that load's future. Its own value, where it reached
     // the store first, is what the load finds there and answers, as any load gives way to a value written meanwhile, so
     // that replace is handed its own; Caffeine's load answers what it loaded. Seen in one run of several under load
     private static void handedALoad(Case overlap, Set<List<@Nullable Object>> allowed) {
-        if (!overlap.present() && overlap.held().name().endsWith("(loader)")
+        if (!overlap.present() && (overlap.held().name().endsWith("loader)") || overlap.held().name().equals("refresh"))
                 && overlap.other().name().equals("async.map.replace(pending)")) {
-            Object loaded = overlap.held().name().startsWith("getAll") ? Map.of(KEY, "b") : "b";
+            Object loaded = overlap.held().name().contains("getAll(") ? Map.of(KEY, "b") : "b";
             allowed.add(new ArrayList<>(Arrays.asList(loaded, "b", "-", "b")));
+        }
+    }
+
+    // a refresh whose key is written or removed meanwhile answers what is left of that, its own value dropped (Javadoc of
+    // DistributedLoadingCache#refresh; Caffeine's answers the value it dropped); one that finds a load or the future of
+    // a put running answers what that ends with, as Caffeine's does. Both: as if the refresh had not been
+    private static void refreshGivingWay(Case overlap, Set<List<@Nullable Object>> allowed) {
+        List<Operated> operations = List.of(overlap.held(), overlap.other());
+        for (int refreshing = 0; refreshing < 2; refreshing++) {
+            Operated apart = operations.get(1 - refreshing);
+            if (!operations.get(refreshing).name().startsWith("refresh")) {
+                continue;
+            }
+            for (Operated writing : answering(apart)) {
+                Cache<String, String> model = model(overlap.present());
+                @Nullable Object[] answers = {null, null, "-", null};
+                answers[1 - refreshing] = writing.model().apply(model, refreshing == 0 ? "b" : "a");
+                String left = model.getIfPresent(KEY);
+                boolean both = apart.name().startsWith("refresh"); // one future, loaded by either's loader
+                if (Objects.equals(left, overlap.present() ? "i" : null) && !apart.name().startsWith("async.")
+                        && !both) {
+                    continue; // nothing written, so nothing to give way to
+                }
+                answers[refreshing] = left;
+                answers[3] = left;
+                allowed.add(new ArrayList<>(Arrays.asList(answers)));
+                if (overlap.reading()) {
+                    answers[2] = left;
+                    allowed.add(new ArrayList<>(Arrays.asList(answers)));
+                }
+            }
+        }
+    }
+
+    // a refresh that finds nothing at the source answers that, also where the value written meanwhile stays; who joins
+    // its load, the key not held, is answered nothing with it, and replace onto it is handed that. As in Caffeine
+    private static void foundNothing(Case overlap, Set<List<@Nullable Object>> allowed) {
+        List<Operated> operations = List.of(overlap.held(), overlap.other());
+        for (int refreshing = 0; refreshing < 2; refreshing++) {
+            if (operations.get(refreshing).name().equals("refresh to nothing")) {
+                for (List<@Nullable Object> outcome : List.copyOf(allowed)) {
+                    List<@Nullable Object> nothing = new ArrayList<>(outcome);
+                    nothing.set(refreshing, null);
+                    allowed.add(nothing);
+                }
+            }
+        }
+        if (overlap.other().name().startsWith("refresh") && overlap.reading() && overlap.present()) {
+            // Caffeine completes the refresh's future before it replaces the value, so that a read right after may still
+            // see the one before
+            for (List<@Nullable Object> outcome : List.copyOf(allowed)) {
+                List<@Nullable Object> early = new ArrayList<>(outcome);
+                early.set(2, "i");
+                allowed.add(early);
+            }
+        }
+        if (!overlap.held().name().equals("refresh to nothing")) {
+            return;
+        }
+        String name = overlap.other().name();
+        if (!overlap.present() && name.endsWith("loader)")) {
+            Object joined = name.contains("getAll(") ? Map.of() : null;
+            allowed.add(new ArrayList<>(Arrays.asList(null, joined, overlap.reading() ? null : "-", null)));
+        }
+        if (!overlap.present() && name.equals("async.map.replace(pending)")) {
+            allowed.add(new ArrayList<>(Arrays.asList(null, null, "-", "b")));
         }
     }
 
@@ -566,11 +822,18 @@ class InternalOverlapTest {
         Set<List<@Nullable Object>> others = new LinkedHashSet<>(allowed);
         String name = overlap.held().name();
         boolean put = name.equals("async.put(completed)") || overlap.held().pending();
-        boolean seenInFlight = put || name.endsWith("(loader)");
+        boolean seenInFlight = put || name.endsWith("loader)") || name.startsWith("refresh");
+        String inFlight = name.equals("refresh") ? REFRESHED : "a";
         // a future that failed takes the value before out of sight at once; where the removal it stands for could not
         // be written, that value is back with the next read of the store. Only for what changes nothing itself
         boolean backAgain = name.equals("async.put(failed)") && overlap.present()
-                && List.of("getIfPresent", "values().removeIf(initial)").contains(overlap.other().name());
+                && List.of("getIfPresent", "getAllPresent(keys)", "values().removeIf(initial)")
+                .contains(overlap.other().name());
+        boolean otherRefreshes = overlap.other().name().startsWith("refresh");
+        if (name.equals("refresh to nothing") && overlap.present() && otherRefreshes) {
+            // joined, answered nothing, and the removal not written: the value stays
+            allowed.add(new ArrayList<>(Arrays.asList(null, null, "-", "i")));
+        }
         for (Operated other : answering(overlap.other())) {
             Cache<String, String> model = model(overlap.present());
             List<@Nullable Object> alone = new ArrayList<>();
@@ -588,13 +851,14 @@ class InternalOverlapTest {
                 if (seenInFlight) {
                     // a value loaded or put as a future is answered before it is written, also to those who joined,
                     // and is gone again where it could not be written (README, "Failures"); the future put, handed out
-                    // by the asynchronous map, ends with nothing then
-                    boolean handedOut = put && overlap.other().name().startsWith("async.map.")
-                            && overlap.other().pending() && "a".equals(outcome.get(1));
+                    // by the asynchronous map or a refresh, ends with nothing then
+                    boolean handedOut = put && "a".equals(outcome.get(1))
+                            && ((overlap.other().name().startsWith("async.map.") && overlap.other().pending())
+                            || otherRefreshes);
                     List<@Nullable Object> gone = new ArrayList<>(answered);
                     gone.set(1, handedOut ? null : outcome.get(1));
                     allowed.add(new ArrayList<>(gone));
-                    if ("a".equals(outcome.get(3))) {
+                    if (inFlight.equals(outcome.get(3))) {
                         gone.set(3, overlap.present() ? "i" : null);
                         allowed.add(gone);
                     }
@@ -632,7 +896,8 @@ class InternalOverlapTest {
     }
 
     private static DistributedAsyncCache<String, String> open(InMemoryDatabase database, Gate gate,
-                                                              DistributionMode mode, ExecutorService threads) {
+                                                              Setup setup, Where where, ExecutorService threads,
+                                                              AtomicReference<Supplier<@Nullable String>> refreshing) {
         Adapter<String, String> adapter = settings -> new DelegatingStore(database.openStore("cache")) {
             @Override
             public Map<String, Row> read(Collection<String> hashes, Duration maxAge) {
@@ -649,12 +914,12 @@ class InternalOverlapTest {
                 return held(gate, () -> super.writeControl(control, before));
             }
         };
-        return DistributedCaffeine.newBuilder(InternalCoreTest.offered(adapter))
+        return setup.applied(DistributedCaffeine.newBuilder(InternalCoreTest.offered(adapter)))
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
                 .withStore(store -> store.withPollInterval(Duration.ofMillis(10)).withExecutor(threads))
-                .withDistributionMode(mode)
-                .buildAsync();
+                .withDistributionMode(setup.mode(where))
+                .buildAsync(key -> refreshing.get().get());
     }
 
     private static <T> T held(Gate gate, Supplier<T> call) {
@@ -713,7 +978,7 @@ class InternalOverlapTest {
     }
 
     private static Cache<String, String> model(boolean present) {
-        Cache<String, String> model = Caffeine.newBuilder().executor(Runnable::run).build();
+        Cache<String, String> model = Caffeine.newBuilder().executor(Runnable::run).build(key -> REFRESHED);
         if (present) {
             model.put(KEY, "i");
         }

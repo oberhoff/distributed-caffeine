@@ -702,7 +702,8 @@
                             </dependency>
                         </dependencies>
                         <configuration>
-                            <withHistory>true</withHistory>
+                            <!-- Surefire's has a placeholder only it fills in; the arguments needed are below -->
+                            <parseSurefireArgLine>false</parseSurefireArgLine>
                             <targetClasses>
                                 <param>io.github.oberhoff.distributedcaffeine.Internal*</param>
                             </targetClasses>
@@ -721,6 +722,10 @@
                                 <param>io.github.oberhoff.distributedcaffeine.InternalPropertyTest*</param>
                                 <param>io.github.oberhoff.distributedcaffeine.InternalPathParityTest*</param>
                                 <param>io.github.oberhoff.distributedcaffeine.InternalSlowCallTest*</param>
+                                <!-- minutes each: what survives is checked against them afterwards -->
+                                <param>io.github.oberhoff.distributedcaffeine.InternalOverlapTest*</param>
+                                <param>io.github.oberhoff.distributedcaffeine.InternalReentranceTest*</param>
+                                <param>io.github.oberhoff.distributedcaffeine.InternalEnduranceTest*</param>
                             </excludedTestClasses>
                             <jvmArgs>
                                 <jvmArg>-Djdk.attach.allowAttachSelf=true</jvmArg>

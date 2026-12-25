@@ -23,19 +23,34 @@ import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
+import io.github.oberhoff.distributedcaffeine.spi.Row;
+import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
+import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
+import io.github.oberhoff.distributedcaffeine.spi.Write;
+import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
 import io.github.oberhoff.distributedcaffeine.testing.Awaiting;
 import io.github.oberhoff.distributedcaffeine.testing.Calm;
 import io.github.oberhoff.distributedcaffeine.testing.SilencingProxy;
+import io.github.oberhoff.distributedcaffeine.testing.TestHashes;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
@@ -526,6 +541,162 @@ public abstract class AdapterConformanceTest {
         if (waitedForAConnection) {
             assertThat(other.getIfPresent("held")).as("not applied: " + failure).isEqualTo("before");
         }
+    }
+
+    // a store call, and the rows it needs before
+    private record Cut(String name, List<Write> before, List<Write> writes) {
+
+        // conditional on the versions the rows before were written at, some stores' own
+        private Cut on(WriteResult result) {
+            Map<String, Long> versions = new HashMap<>();
+            before.forEach(write -> versions.put(write.hash(), result.version(write)));
+            return new Cut(name, before, writes.stream().map(write -> {
+                Long version = versions.get(write.hash());
+                return write.isAdvance() || version == null ? write : write.at(version + 1).ifVersion(version);
+            }).toList());
+        }
+    }
+
+    private static String hash(String key) {
+        return TestHashes.of(key).toHex();
+    }
+
+    private static Write value(String hash, String value, long version) {
+        return Write.value(hash, hash.getBytes(StandardCharsets.UTF_8), value.getBytes(StandardCharsets.UTF_8), version);
+    }
+
+    // the kinds of writes, each on keys of its own
+    private static List<Cut> cuts(int step) {
+        String a = hash("a" + step);
+        String b = hash("b" + step);
+        String c = hash("c" + step);
+        List<Write> before = List.of(value(a, "before", 1), value(b, "before", 1));
+        return List.of(new Cut("a write", List.of(), List.of(value(a, "after", 2))),
+                new Cut("a write over a value", before, List.of(value(a, "after", 2))),
+                new Cut("a write if missing", List.of(), List.of(value(a, "after", 2).ifMissing())),
+                new Cut("a write on a version", before, List.of(value(a, "after", 2).ifVersion(1))),
+                new Cut("a removal", before, List.of(Write.tombstone(a, 2))),
+                new Cut("a removal on a version", before, List.of(Write.tombstone(a, 2).ifVersion(1))),
+                new Cut("a batch", before, List.of(value(a, "after", 2), value(b, "after", 2), value(c, "after", 2))),
+                new Cut("a batch on versions", before, List.of(value(a, "after", 2).ifVersion(1),
+                        value(b, "after", 2).ifVersion(1), value(c, "after", 2).ifMissing())));
+    }
+
+    // The connection closed at each message of each kind of store call in turn, from the first until the call ends
+    // before the one to cut: whatever the driver made of it (reported it, or sent the call again itself), the call tells
+    // what became of the write. Applied where it says so; not applied where it says that, or that the write was refused
+    // (nobody else writes); and worth another attempt where it failed. Once, which a driver may make good for by sending
+    // the call again, and from then on, so that it fails as well
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Covers(operations = {Operation.READ, Operation.WRITE, Operation.ATOMIC, Operation.INVALIDATE},
+            seams = Seam.STORE_CALL, faults = {Fault.FAILS, Fault.OUTCOME_UNKNOWN})
+    @SuppressWarnings("JavaPrintToLogpoint") // how many messages were cut is part of the result
+    void a_store_call_cut_off_at_any_message_tells_what_became_of_it(boolean on) throws Exception {
+        AdapterConformance store = track(conformance());
+        SilencingProxy proxy = proxy(store);
+        // once: time for a driver to send the call again (Redisson: after 1.5 s)
+        StoreSettings settings = new StoreSettings(Format.TEXT, Format.TEXT,
+                on ? SHORT : StoreSettings.DEFAULT_OPERATION_TIMEOUT);
+        // the same rows past the proxy
+        InetSocketAddress server = requireNonNull(store.server());
+        Store direct = track(store.through(server.getHostString(), server.getPort()).createStore(settings));
+        List<String> wrong = new ArrayList<>();
+        Map<String, Integer> cutOff = new TreeMap<>();
+        Map<String, Integer> outcomes = new TreeMap<>();
+        try (Store cut = store.through("127.0.0.1", proxy.port()).createStore(settings)) {
+            int kinds = cuts(0).size();
+            for (int kind = 0; kind < kinds; kind++) {
+                boolean cutting = true;
+                for (int message = 0; cutting; message++) {
+                    assertThat(message).as("messages of one call").isLessThan(60);
+                    Cut call = cuts(1_000 * kind + message).get(kind);
+                    if (!call.before().isEmpty()) {
+                        call = call.on(direct.write(call.before()));
+                    }
+                    // a connection cut by the case before is replaced first, not part of this case
+                    settled(cut);
+                    proxy.cutAfter(message, on);
+                    List<Write> writes = call.writes();
+                    List<String> told = told(writes, () -> cut.write(writes), on);
+                    told.forEach(what -> outcomes.merge(what, 1, Integer::sum));
+                    cutting = proxy.stopCutting();
+                    cutOff.merge(call.name(), cutting ? 1 : 0, Integer::sum);
+                    String what = call.name() + " cut off at message " + message + ": " + told;
+                    if (told.get(0).startsWith("wrong")) {
+                        wrong.add(what);
+                    }
+                    // where nothing was cut, everything applies: the case tells something
+                    if (!cutting && !told.stream().allMatch("applied"::equals)) {
+                        wrong.add(what + " without a cut");
+                    }
+                    Map<String, Row> rows = direct.read(writes.stream().map(Write::hash).toList(),
+                            Duration.ofHours(1));
+                    for (int index = 0; index < writes.size(); index++) {
+                        Write write = writes.get(index);
+                        String of = told.get(index);
+                        Row row = rows.get(write.hash());
+                        boolean applied = row != null && (write.isTombstone() ? row.value() == null
+                                : Arrays.equals(row.value(), write.value()));
+                        if (of.equals(applied ? "not applied" : "applied")) {
+                            wrong.add(what + ", but the write " + index + " " + (applied ? "applied" : "not applied"));
+                        }
+                    }
+                }
+            }
+            boolean cutting = true;
+            direct.write(List.of(value(hash("read"), "stored", 1)));
+            for (int message = 0; cutting; message++) {
+                settled(cut);
+                proxy.cutAfter(message, on);
+                try {
+                    Row row = cut.read(List.of(hash("read")), Duration.ofHours(1)).get(hash("read"));
+                    if (row == null || row.value() == null) {
+                        wrong.add("a read cut off at message " + message + " finds nothing");
+                    }
+                } catch (StoreException e) {
+                    if (e.isOutcomeUnknown() || (!on && !e.isRetryable()) || e.isRefusal()) {
+                        wrong.add("a read cut off at message " + message + ": " + e);
+                    }
+                }
+                cutting = proxy.stopCutting();
+                cutOff.merge("a read", cutting ? 1 : 0, Integer::sum);
+            }
+        }
+        System.out.println("CUT " + (on ? "from then on " : "once ") + cutOff + ", writes " + outcomes);
+        assertThat(wrong).isEmpty();
+        if (on) {
+            assertThat(outcomes).as("a write whose answer never came").containsKey("unknown");
+        }
+        assertThat(cutOff).as("messages cut").allSatisfy((name, cut) -> assertThat(cut).as(name).isPositive());
+    }
+
+    // of each write
+    private static List<String> told(List<Write> writes, Supplier<WriteResult> call, boolean on) {
+        String failed;
+        try {
+            WriteResult result = call.get();
+            return writes.stream().map(write -> result.isRefused(write) ? "not applied" : "applied").toList();
+        } catch (StoreException e) {
+            // cut off again and again, a driver may have waited its whole time, which is not worth another attempt
+            failed = (!on && !e.isRetryable()) || e.isRefusal() ? "wrong, not worth another attempt: " + e
+                    : e.isOutcomeUnknown() ? "unknown" : "not applied";
+        } catch (RuntimeException e) {
+            failed = "wrong, no store failure: " + e;
+        }
+        return Collections.nCopies(writes.size(), failed);
+    }
+
+    // calls answer again
+    private static void settled(Store store) {
+        assertThat(Awaiting.awaitUpTo(() -> {
+            try {
+                store.read(List.of(hash("settled")), Duration.ofHours(1));
+                return true;
+            } catch (StoreException e) {
+                return false;
+            }
+        }, CONNECT, Duration.ofMillis(20))).as("the store answers again").isTrue();
     }
 
     @Test
