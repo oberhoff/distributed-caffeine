@@ -53,6 +53,7 @@ final class InternalDistributedLoadingCache<K, V> extends InternalDistributedCac
     @Override
     public CompletableFuture<@Nullable V> refresh(K key) {
         InternalKey<K> internalKey = core.wrap(key);
+        core.hastenPut(internalKey);
         return InternalCore.unwrap(loading().synchronous().refresh(internalKey));
     }
 
@@ -62,6 +63,7 @@ final class InternalDistributedLoadingCache<K, V> extends InternalDistributedCac
         core.checkOpen();
         List<InternalKey<K>> internalKeys = new java.util.ArrayList<>();
         keys.forEach(key -> internalKeys.add(core.wrap(key)));
+        internalKeys.forEach(core::hastenPut);
         return loading().synchronous().refreshAll(internalKeys).thenApply(values -> {
             Map<K, V> result = new LinkedHashMap<>();
             values.forEach((internalKey, value) -> result.put(internalKey.key(), value.value()));

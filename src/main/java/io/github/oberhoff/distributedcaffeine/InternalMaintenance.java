@@ -40,6 +40,8 @@ final class InternalMaintenance {
     // 1.7 s, MongoDB 43 against 38 s; with 10,000 up to twice that), the longest batch below 5 s
     static final int EXPIRY_BATCH = 10_000;
     static final int PRUNE_BATCH = 100_000;
+    // 73 years: four times it still is a number of nanoseconds (schedule)
+    private static final Duration LONGEST_INTERVAL = Duration.ofNanos(Long.MAX_VALUE / 4);
 
     private InternalMaintenance() {
     }
@@ -66,7 +68,9 @@ final class InternalMaintenance {
     // returns it
     @SuppressWarnings("java:S1452")
     static ScheduledFuture<?> schedule(InternalEnvironment environment, Runnable task, Duration interval) {
-        long nanos = interval.toNanos();
+        // never, in effect: beyond it the nanoseconds overflow, failing the build, or below that the jitter does, a
+        // negative delay running the task without a pause (InternalExtremeSettingsTest, 2026-12-25)
+        long nanos = interval.compareTo(LONGEST_INTERVAL) > 0 ? LONGEST_INTERVAL.toNanos() : interval.toNanos();
         long jittered = nanos * 4 / 5 + environment.random(Math.max(1, nanos * 2 / 5));
         return environment.schedule(task, Duration.ofNanos(jittered));
     }

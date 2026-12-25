@@ -942,7 +942,7 @@ final class InternalCore<K, V> {
         checkOpen();
         List<InternalKey<K>> requested = wrapAll(keys);
         confirmOrDropAll(requested);
-        Map<InternalKey<K>, CompletableFuture<?>> puts = putsWaitedFor(requested);
+        Map<InternalKey<K>, CompletableFuture<?>> puts = putsWaitedFor(requested, true);
         Map<InternalKey<K>, InternalValue<V>> values = getAllOrLoad(requested, requireNonNull(bulkLoader));
         List<InternalKey<K>> toLoad = notWritten(puts, values);
         if (!toLoad.isEmpty()) {
@@ -2403,6 +2403,7 @@ final class InternalCore<K, V> {
                 if (new Owner(Thread.currentThread(), false).equals(loadOwners.get(internalKey))) {
                     throw new IllegalStateException("Recursive load of " + internalKey);
                 }
+                hasten(future, true);
                 InternalValue<V> awaited = awaitLoad(internalKey, future, singleLoader);
                 return awaited == null && isWriteFailed(future) ? getOrLoad(internalKey, singleLoader) : awaited;
             }
@@ -2582,6 +2583,7 @@ final class InternalCore<K, V> {
             return future;
         }
         if (!future.isDone() && future instanceof PendingPut) {
+            hasten(future, false);
             return future.thenCompose(written -> written == null && isWriteFailed(future)
                     ? getOrLoadAsync(internalKey, singleLoader) : future);
         }
@@ -2653,7 +2655,7 @@ final class InternalCore<K, V> {
                 })
                 : CompletableFuture.completedFuture(null);
         return checked.thenCompose(ignored -> {
-            Map<InternalKey<K>, CompletableFuture<?>> puts = putsWaitedFor(requested);
+            Map<InternalKey<K>, CompletableFuture<?>> puts = putsWaitedFor(requested, false);
             CompletableFuture<Map<InternalKey<K>, InternalValue<V>>> all =
                     getAllOrLoad(requested, bulkLoader, storeHop);
             return puts.isEmpty() ? all : all.thenCompose(values -> {
@@ -3023,6 +3025,29 @@ final class InternalCore<K, V> {
         }
     }
 
+    // before waiting for a put of AsyncCache whose future has completed: its store work started, in this thread or on the
+    // store executor, unless another thread is at it. Left to the callback on that future alone, a read made by a stage
+    // the user attached to it after the put waited for good: the stages of one future run in one thread, the last
+    // attached first, so that the callback waited for the stage (found by InternalReentranceTest, 2026-12-25)
+    private void hasten(CompletableFuture<?> held, boolean here) {
+        if (held instanceof PendingPut<?> put && !put.isDone() && put.source.isDone()) {
+            Runnable work = requireNonNull(put.work);
+            if (here) {
+                work.run();
+            } else {
+                onStoreExecutor(work);
+            }
+        }
+    }
+
+    // the same for a refresh, which Caffeine answers with the future held
+    void hastenPut(InternalKey<K> internalKey) {
+        PendingPut<InternalValue<V>> pendingPut = pendingPuts.get(internalKey);
+        if (pendingPut != null) {
+            hasten(pendingPut, false);
+        }
+    }
+
     // after an atomic method's write: the put it waited for in vain writes nothing any more. That one alone: a put made
     // while the method ran comes after it, as the method did not see its value (the audit's second round, 2026-12-25)
     private void supersede(@Nullable PendingPut<InternalValue<V>> waitedInVain) {
@@ -3281,14 +3306,27 @@ final class InternalCore<K, V> {
         long seen = row == null ? 0 : row.version();
         stats.increment(Counter.SOURCE_LOAD);
         return call(() -> singleLoader.load(internalKey.key())).thenComposeAsync(loaded -> {
+            if (fromSource) {
+                // not held when the refresh was called, so a value held by now was put here since: it stays, as in
+                // Caffeine, where the load's value enters only in place of its own future. The store was read only
+                // after the call, so that a value put before that read was taken for the one to replace, and lost to a
+                // refresh called before it (found by InternalExplorationTest, 2026-12-25). One put from here on is
+                // above the version read, which refuses the write
+                InternalValue<V> since = heldQuietly(internalKey);
+                if (since != null) {
+                    return CompletableFuture.completedFuture(LoadResult.cached(since, Duration.ZERO));
+                }
+            }
             if (loaded == null) {
                 if (fromSource && seen != 0) {
                     // a refresh finding nothing at the source removes the value, as Caffeine's refresh does; while
                     // the store does not answer, nothing is held here anyway (see asyncReload)
                     try {
-                        guard.write(() -> store.write(List.of(Write.tombstone(internalKey.hash(),
-                                clock.next(seen)).ifVersion(seen))));
-                        stats.increment(Counter.CONDITIONAL_WRITE);
+                        long removed = writeConditionally(Write.tombstone(internalKey.hash(), clock.next(seen))
+                                .ifVersion(seen));
+                        if (removed != REFUSED) {
+                            dropOlder(internalKey, removed, false); // as below
+                        }
                     } catch (StoreException e) {
                         // absent here; the other instances keep theirs until the store is back
                     }
@@ -3305,6 +3343,14 @@ final class InternalCore<K, V> {
             Written<V> written = writeLoaded(internalKey, loaded, seen, loadEpoch, loadClears, remaining);
             LoadResult<V> result = written.result();
             if (result != null) {
+                InternalValue<V> value = result.value;
+                if (fromSource && value != null) {
+                    // a refresh of a key not held is a load of Caffeine's own, whose value only enters L1 where its
+                    // future still is. A value put here meanwhile took that future's place before the row was read, and
+                    // so was written over: dropped, or without distribution no message ever told it is outdated (found
+                    // by InternalOverlapTest, 2026-12-25)
+                    dropOlder(internalKey, value.version(), false);
+                }
                 return CompletableFuture.completedFuture(result);
             }
             // starting over: read again, for the row the next decision is based on (a conflict reports no row)
@@ -3559,11 +3605,12 @@ final class InternalCore<K, V> {
     // several keys
 
     // the puts of AsyncCache a bulk load is about to wait for
-    private Map<InternalKey<K>, CompletableFuture<?>> putsWaitedFor(List<InternalKey<K>> internalKeys) {
+    private Map<InternalKey<K>, CompletableFuture<?>> putsWaitedFor(List<InternalKey<K>> internalKeys, boolean here) {
         Map<InternalKey<K>, CompletableFuture<?>> puts = new HashMap<>();
         for (InternalKey<K> internalKey : internalKeys) {
             PendingPut<InternalValue<V>> pendingPut = pendingPuts.get(internalKey);
             if (pendingPut != null) {
+                hasten(pendingPut, here);
                 puts.put(internalKey, pendingPut);
             }
         }
@@ -5116,8 +5163,14 @@ final class InternalCore<K, V> {
             return heldFuture(call(() -> reloader.reload(key.key(), oldValue.value())).thenApplyAsync(reloaded -> {
                 if (reloaded == null) {
                     try {
-                        writeConditionally(basedOn(Write.tombstone(key.hash(), clock.next(oldValue.version())),
-                                oldValue.version()));
+                        long removed = writeConditionally(basedOn(Write.tombstone(key.hash(),
+                                clock.next(oldValue.version())), oldValue.version()));
+                        if (removed != REFUSED) {
+                            // Caffeine removes only the very value the refresh started from: one held anew since at
+                            // the same version (a compute answering the value it was given) stayed, with no message
+                            // to correct it without distribution (found by InternalOverlapTest, 2026-12-25)
+                            dropOlder(key, removed, false);
+                        }
                     } catch (StoreException e) {
                         // removed here only; the other instances keep theirs until the store is back
                     }
