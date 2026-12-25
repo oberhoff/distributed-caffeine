@@ -335,9 +335,10 @@ down, so that what lies outside is a known gap with a reason, not an unknown. Th
   estimates, test accessors) left aside; every other one taken back once more against the guards PIT skipped (the
   property test at 10 seeds, the parity test at 2, the polling explorer at all its seeds; a script in the scratch
   space, not kept); what those miss read one by one: a mutant that could serve something stale or late or lose a
-  write gets a test or a reason, one that costs only extra work is left where the parity test does not see it. The
-  profile keeps PIT's history (`withHistory`) and runs the parity test at two seeds, so a later run over a changed
-  class takes minutes. The adapters' concurrent code is not mutated: its explorers and the takebacks of group D cover
+  write gets a test or a reason, one that costs only extra work is left where the parity test does not see it. A
+  later run mutates only the methods changed since a commit (`src/test/scripts/mutation-changed.py`; PIT's own history
+  needs a commercial plugin since 1.31), what survives checked against the slow systematic tests left out of it.
+  The adapters' concurrent code is not mutated: its explorers and the takebacks of group D cover
   it. **Found so far (2026-12-21 and 22)**, no consistency bug in the core: (1) `readThrough`'s drop of an older copy
   had no test: a load that read a key before another instance removed it, completing after a `getIfPresent` here had
   read the removal, was held and served, older than that answer, until the removal's message came
@@ -504,6 +505,29 @@ down, so that what lies outside is a known gap with a reason, not an unknown. Th
   it skipped every failing put of a future without a word, green among thousands of others, which taking the fix out
   showed: so *a systematic test proves what it checked*: every skipped case has its reason, and it fails where an
   operation was never held at a store call or a pair never checked.
+- *The test strategies extended* (decided with the user 2026-12-25, as findings still came by reading): each new
+  dimension proven by breaking what it guards, each systematic test complete within its dimensions, whatever a single
+  test covers already; a combination is left out only where it cannot run, counted and with its reason.
+  - *Extreme settings* (`InternalExtremeSettingsTest`): durations and sizes at their limits. Found: a maintenance
+    interval of forever failed the build, one beyond 73 years ran without a pause.
+  - *One table of driver errors* for all adapters (`DriverErrorContractTest`): the situation decides what the core is
+    told, not the database. Found on MariaDB/MySQL: two read-only errors told as failures for good, any violated
+    constraint taken for a duplicate, a driver's `RuntimeException` passed on as it was.
+  - *Overlaps under every setting* (`InternalOverlapTest`): local expiry, expiry everywhere and in the store only,
+    negative caching, own messages, `UPDATE`; refreshes, operations on several keys and a gap while one is held. Found:
+    without distribution, a refresh of a key not held left the instance another value than the store, for good; a
+    refresh finding nothing left an old copy where a compute had answered the same value.
+  - *A connection cut at every message* of every store call (`AdapterConformanceTest`), once and from then on: the call
+    tells whether its write was applied, was not, or may have been. No bug found.
+  - *Every call ends* (`InternalReentranceTest`): every operation run inside the user's functions of every other, 1,064
+    cases a mode. Found: a stage attached to a future after it was put, reading the same key, waited for good, as the
+    cache's own stage on that future waited for it.
+  - *Nothing piles up* (`InternalEnduranceTest`): after thousands of calls, some failing, every map and collection of
+    the library, found by reflection, is as small as after the first round, and so is the heap. No leak found.
+  - *Every method of the API against its own instance's work under way* (`InternalExplorationTest`): a put pending, a
+    refresh, a load, in every order; what is left in the end is what plain Caffeine leaves. Found: a refresh of a key
+    not held overwrote a put made after it. A method that waits for that work cannot run there, one thread doing
+    everything; those pairs are `InternalOverlapTest`'s.
 - *Why the method missed them, and what changes (decided with the user 2026-12-23):* the catalog was written from what
   was known, a cell counted as covered once one test touched it; the explorers run on the in-memory store, which
   computes exactly where servers round, convert and lock; PIT judges only code that exists, never a guard missing.
