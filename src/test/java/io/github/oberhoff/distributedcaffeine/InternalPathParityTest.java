@@ -1236,7 +1236,8 @@ class InternalPathParityTest {
         await(() -> "old".equals(cache(path.async()).getIfPresent(KEY)));
     }
 
-    // the asynchronous map's methods given futures: they wait for them, as the decision is made in the store
+    // the asynchronous map's methods given futures: compute and merge wait for them, as the decision is made in the
+    // store; replace decides at once and writes once its future completed
 
     static List<String> asyncMapMethodsGivenFutures() {
         return List.of("compute", "computeIfPresent", "merge", "replace", "replace(old)");
@@ -1256,7 +1257,7 @@ class InternalPathParityTest {
 
     @ParameterizedTest
     @MethodSource("asyncMapMethodsGivenFutures")
-    void an_asynchronous_map_method_waits_for_the_future_it_is_given(String name) {
+    void an_asynchronous_map_method_writes_the_value_of_the_future_it_is_given(String name) {
         DistributedCache<String, String> other = holdOldHereAndElsewhere(true);
         CompletableFuture<String> later = new CompletableFuture<>();
         background.execute(() -> {
@@ -1266,6 +1267,10 @@ class InternalPathParityTest {
 
         applyAsyncMapMethod(name, later);
 
+        if (name.startsWith("replace")) {
+            assertThat(later).as("not waited for").isNotDone();
+            await(() -> "new".equals(stored(true)));
+        }
         assertThat(stored(true)).as("written once it completed").isEqualTo("new");
         await(() -> "new".equals(held(true)));
         assertTheOtherCopy(other, "new");

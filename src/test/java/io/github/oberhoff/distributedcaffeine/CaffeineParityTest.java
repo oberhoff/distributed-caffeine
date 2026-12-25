@@ -61,6 +61,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.stream.Stream;
+import java.util.stream.StreamSupport;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -574,6 +575,15 @@ public class CaffeineParityTest {
                         return new Named("asMap().values().removeIf(" + value + ")",
                                 side -> side.sync().asMap().values().removeIf(value::equals));
                     }),
+                    local("map.entrySet.removeIf", random -> {
+                        String value = value(random);
+                        return new Named("asMap().entrySet().removeIf(" + value + ")",
+                                side -> side.sync().asMap().entrySet().removeIf(entry -> value.equals(entry.getValue())));
+                    }),
+                    local("map.streams", random -> new Named("asMap() views as streams", side -> List.of(
+                            sorted(streamed(side.sync().asMap().keySet())),
+                            sorted(streamed(side.sync().asMap().values())),
+                            entries(streamed(side.sync().asMap().entrySet()))))),
                     local("map.entrySet.remove", random -> {
                         String key = key(random);
                         String value = value(random);
@@ -935,7 +945,7 @@ public class CaffeineParityTest {
                     String value = value(random);
                     int kind = random.nextInt(6);
                     return new Named("async asMap().putIfAbsent(" + key + ", " + futureKind(kind, value) + ")",
-                            side -> withFuture(side, key, kind, value,
+                            side -> withFuture(side, key, kind, value, false,
                                     future -> side.async().asMap().putIfAbsent(key, future)), kind < 2);
                 }),
                 global("async.map.computeIfAbsent", random -> {
@@ -983,7 +993,7 @@ public class CaffeineParityTest {
                         return new Named("async asMap().replace(" + key + ", "
                                 + (expected < 3 ? "a future " + futureKind(expected, "none") : "its future") + ", "
                                 + futureKind(kind, value) + ")",
-                                side -> withFuture(side, key, kind, value, future -> side.async().asMap().replace(key,
+                                side -> withFuture(side, key, kind, value, false, future -> side.async().asMap().replace(key,
                                         expected < 3 ? future(expected, "none") : future(side, key), future)),
                                 kind < 2);
                     }),
@@ -992,7 +1002,7 @@ public class CaffeineParityTest {
                         String value = value(random);
                         int kind = random.nextInt(6);
                         return new Named("async asMap().replace(" + key + ", " + futureKind(kind, value) + ")",
-                                side -> withFuture(side, key, kind, value,
+                                side -> withFuture(side, key, kind, value, false,
                                         future -> side.async().asMap().replace(key, future)), kind < 2);
                     }),
                     local("async.map.merge", random -> {
@@ -1001,7 +1011,7 @@ public class CaffeineParityTest {
                         boolean remove = random.nextBoolean();
                         int kind = random.nextInt(6);
                         return new Named("async asMap().merge(" + key + ", " + futureKind(kind, value) + ", remove "
-                                + remove + ")", side -> withFuture(side, key, kind, value,
+                                + remove + ")", side -> withFuture(side, key, kind, value, true,
                                 future -> side.async().asMap().merge(key, future,
                                         (current, next) -> remove ? null : next)), kind < 2);
                     }),
@@ -1011,8 +1021,8 @@ public class CaffeineParityTest {
                         int kind = random.nextInt(6);
                         // a future of null or failed: the value removed (Named#emptying)
                         return new Named("async asMap().compute(" + key + ", r" + kind + ")",
-                                side -> withFuture(side, key, kind - 2, value, computed -> side.async().asMap()
-                                        .compute(key, (k, current) -> switch (kind) {
+                                side -> withFuture(side, key, kind - 2, value, true, computed -> side.async()
+                                        .asMap().compute(key, (k, current) -> switch (kind) {
                                             case 0 -> null;
                                             case 1 -> current; // unchanged
                                             default -> computed;
@@ -1052,6 +1062,20 @@ public class CaffeineParityTest {
                             return null;
                         });
                     }),
+                    local("async.map.removeIf", random -> {
+                        String value = value(random);
+                        boolean entries = random.nextBoolean();
+                        return new Named("async asMap()." + (entries ? "entrySet" : "values") + "().removeIf(" + value
+                                + ")", side -> entries
+                                ? side.async().asMap().entrySet().removeIf(entry ->
+                                        value.equals(InternalCore.completedValue(entry.getValue())))
+                                : side.async().asMap().values().removeIf(future ->
+                                        value.equals(InternalCore.completedValue(future))));
+                    }),
+                    local("async.map.streams", random -> new Named("async asMap() views as streams", side -> List.of(
+                            sorted(streamed(side.async().asMap().keySet())),
+                            streamed(side.async().asMap().values()).size(),
+                            streamed(side.async().asMap().entrySet()).size()))),
                     local("async.map.removeIfFuture", random -> {
                         String key = key(random);
                         return new Named("async asMap().remove(" + key + ", its future)",
@@ -2105,19 +2129,21 @@ public class CaffeineParityTest {
         };
     }
 
-    // hands a future of the given kind to the map's atomic operations. A pending one completes from another thread, as
-    // the instance waits for it (the store decides), where Caffeine returns at once (documented). None pending over a
+    // hands a future of the given kind to the map's atomic operations. A pending one completes once the call returned,
+    // or, for compute and merge, from another thread, as the instance waits for it (the store decides), where Caffeine
+    // returns at once (documented). None pending over a
     // held value under a variable expiry: Caffeine asks expireAfterCreate for the value it completes with, as the
     // future it held had no time yet, the instance expireAfterUpdate, as it replaces a value (weighed in VISION.md)
-    private static @Nullable Object withFuture(Side side, String key, int kind, String value,
+    private static @Nullable Object withFuture(Side side, String key, int kind, String value, boolean waitedFor,
                                                Function<CompletableFuture<String>, @Nullable Object> operation) {
         boolean updatesVariably = side.sync().policy().expireVariably().isPresent()
                 && side.sync().policy().getIfPresentQuietly(key) != null;
         CompletableFuture<String> handed = future(kind == 2 && updatesVariably ? 3 : kind, value);
-        if (!handed.isDone()) {
+        if (!handed.isDone() && waitedFor) {
             side.soon(() -> handed.complete(value));
         }
         Object result = operation.apply(handed);
+        handed.complete(value);
         handed.exceptionally(failure -> null).join();
         return result;
     }
@@ -2128,11 +2154,17 @@ public class CaffeineParityTest {
         return held != null ? held : CompletableFuture.completedFuture("held by no entry");
     }
 
+    // through the spliterator, as a stream reads a view
+    @SuppressWarnings("SimplifyStreamApiCallChains") // the spliterator is what is compared
+    private static <T> List<T> streamed(Collection<T> view) {
+        return StreamSupport.stream(view.spliterator(), false).toList();
+    }
+
     private static List<String> sorted(Collection<String> values) {
         return values.stream().sorted().toList();
     }
 
-    private static List<String> entries(Set<Map.Entry<String, String>> entries) {
+    private static List<String> entries(Collection<Map.Entry<String, String>> entries) {
         return entries.stream().map(entry -> entry.getKey() + "=" + entry.getValue()).sorted().toList();
     }
 

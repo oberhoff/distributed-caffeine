@@ -194,6 +194,19 @@ abstract class PostgresRetryTest {
         }
     }
 
+    // the server shutting down or starting up, a session ended for idling, a primary demoted: the next attempt reaches
+    // another session, or the primary (the audit's second round, 2026-12-25)
+    @Test
+    void a_server_unavailable_for_now_is_retryable_and_certainly_not_applied() {
+        try (Store store = store()) {
+            for (String state : List.of("57P01", "57P02", "57P03", "57P05", "25006")) {
+                failingStatements.set(1);
+                sqlState = state;
+                assertFailure(() -> store.write(List.of(WRITE)), false, true);
+            }
+        }
+    }
+
     @Test
     void other_errors_are_not_retryable() {
         try (Store store = store()) {

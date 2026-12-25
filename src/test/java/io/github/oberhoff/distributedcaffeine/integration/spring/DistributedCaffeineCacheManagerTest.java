@@ -57,6 +57,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
@@ -598,6 +599,29 @@ class DistributedCaffeineCacheManagerTest {
         manager.resetCaches();
         assertThatThrownBy(() -> reset.getIfPresent("k")).isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> current.getIfPresent("k")).isInstanceOf(IllegalStateException.class);
+    }
+
+    // a getCache between Spring's dropping a cache and its close builds the next one, which is served and stays open
+    @Test
+    void a_cache_built_while_another_of_its_name_is_dropped_stays_open() {
+        AtomicReference<Cache<Object, Object>> between = new AtomicReference<>();
+        DistributedCaffeineCacheManager manager = manager();
+        for (Consumer<String> dropping : List.<Consumer<String>>of(manager::removeCache,
+                name -> manager.resetCaches())) {
+            for (int round = 0; round < 200; round++) {
+                nativeCache(manager, "raced");
+                Thread getting = new Thread(() -> between.set(nativeCache(manager, "raced")));
+                getting.start();
+                dropping.accept("raced");
+                try {
+                    getting.join();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                assertThat(nativeCache(manager, "raced").getIfPresent("k")).isNull();
+            }
+        }
+        assertThat(between.get()).isNotNull();
     }
 
     @Test
