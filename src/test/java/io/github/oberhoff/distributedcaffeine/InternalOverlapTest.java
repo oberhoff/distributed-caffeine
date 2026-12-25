@@ -84,7 +84,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * @author Andreas Oberhoff
  */
 @Timeout(1_800)
-@SuppressWarnings({"ReferenceEquality", // IDLE and STORE_FAILED are the very objects
+@SuppressWarnings({"ReferenceEquality", // IDLE, GAP and STORE_FAILED are the very objects
         "resource", // the views of a case's cache, closed with the case
         "SameReturnValue", // done(): no answer, as an operation of its own kind
         "JavaPrintToLogpoint"}) // what was left out is part of the result
@@ -350,6 +350,8 @@ class InternalOverlapTest {
         private volatile boolean failing;
         // whether what is held at the point is a store call, not the user's function
         private volatile boolean atStore;
+        // whether that is a call made while a message is applied, after the held operation itself
+        private volatile boolean delivering;
         private final CompletableFuture<Boolean> failed = new CompletableFuture<>();
 
         // applied: whether the store call held had its effect already, so that its outcome is unknown to the caller
@@ -370,6 +372,8 @@ class InternalOverlapTest {
         private boolean held(boolean store) {
             if (point >= 0 && passed.getAndIncrement() == point) {
                 atStore = store;
+                delivering = StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
+                        frame.getClassName().endsWith(".InternalDelivery")));
                 reached.countDown();
                 try {
                     open.await(HANGING_SECONDS * 2, TimeUnit.SECONDS);
@@ -392,7 +396,8 @@ class InternalOverlapTest {
         }
 
         private static Operated ofSecond(Operated operated) {
-            return OF_SEVERAL_KEYS.contains(operated) || OF_EVERY_KEY.contains(operated.name()) ? operated : IDLE;
+            return operated == GAP || OF_SEVERAL_KEYS.contains(operated) || OF_EVERY_KEY.contains(operated.name())
+                    ? operated : IDLE;
         }
 
         // with several keys, what an operation on every key answers is not of one of them: whether removeIf removed
@@ -612,8 +617,13 @@ class InternalOverlapTest {
                 if (!otherEnded || overlap.other().pending() || overlap.other().name().startsWith("async.put")) {
                     return SKIPPED + "the other operation still running, nothing to read after";
                 }
+                if (gate.delivering) {
+                    // a copy is as old as the message not applied yet, for as long as the store takes to answer; what
+                    // is left in the end is checked without the read
+                    return SKIPPED + "held while a message is applied, the read before it";
+                }
                 if (where == Where.OTHER_INSTANCE) {
-                    pause(80); // its message delivered
+                    delivered(database, one);
                 }
                 Future<Map<String, String>> reader = threads.submit(() -> {
                     Map<String, String> values = new HashMap<>();
@@ -682,6 +692,7 @@ class InternalOverlapTest {
                                           DistributedAsyncCache<String, String> two) throws Exception {
         Set<List<@Nullable Object>> allowed = allowed(overlap, read);
         givingWay(overlap, allowed);
+        missedByAGap(overlap, allowed);
         handedALoad(overlap, allowed);
         refreshGivingWay(overlap, allowed);
         foundNothing(overlap, allowed);
@@ -727,7 +738,7 @@ class InternalOverlapTest {
     // the store first, is what the load finds there and answers, as any load gives way to a value written meanwhile, so
     // that replace is handed its own; Caffeine's load answers what it loaded. Seen in one run of several under load
     private static void handedALoad(Case overlap, Set<List<@Nullable Object>> allowed) {
-        if (!overlap.present() && (overlap.held().name().endsWith("loader)") || overlap.held().name().equals("refresh"))
+        if (!overlap.present() && (overlap.held().name().endsWith("loader)") || overlap.held().name().startsWith("refresh"))
                 && overlap.other().name().equals("async.map.replace(pending)")) {
             Object loaded = overlap.held().name().contains("getAll(") ? Map.of(KEY, "b") : "b";
             allowed.add(new ArrayList<>(Arrays.asList(loaded, "b", "-", "b")));
@@ -895,6 +906,21 @@ class InternalOverlapTest {
         }
     }
 
+    // a gap may have missed an invalidateAll: what a bulk load loaded meanwhile is answered and not kept, as it would
+    // be loaded key by key again otherwise (InternalCore#writeAll), and a refresh of a key held keeps the value held,
+    // which the store still has
+    private static void missedByAGap(Case overlap, Set<List<@Nullable Object>> allowed) {
+        if (overlap.other() != GAP) {
+            return;
+        }
+        boolean bulk = overlap.held().name().contains("getAll(");
+        if (bulk && !overlap.present()) {
+            allowed.add(new ArrayList<>(Arrays.asList(Map.of(KEY, "a"), null, overlap.reading() ? null : "-", null)));
+        } else if (overlap.held().name().equals("refresh") && overlap.present()) {
+            allowed.add(new ArrayList<>(Arrays.asList("i", null, overlap.reading() ? "i" : "-", "i")));
+        }
+    }
+
     private static DistributedAsyncCache<String, String> open(InMemoryDatabase database, Gate gate,
                                                               Setup setup, Where where, ExecutorService threads,
                                                               AtomicReference<Supplier<@Nullable String>> refreshing) {
@@ -951,6 +977,15 @@ class InternalOverlapTest {
             return true; // told where its answer is taken
         } catch (TimeoutException e) {
             return false;
+        }
+    }
+
+    // what was written so far heard of by the cache: not after a fixed time, which a busy machine takes longer than (80
+    // ms fell short in the continuous integration, 2026-12-25). Bounded, as what is held may keep a message waiting
+    private static void delivered(InMemoryDatabase database, DistributedAsyncCache<String, String> cache) {
+        InternalCore<String, String> core = InternalAsyncTest.core(cache);
+        for (int attempt = 0; attempt < 1_000 && !(database.isIdle() && core.isDelivered()); attempt++) {
+            pause(1);
         }
     }
 

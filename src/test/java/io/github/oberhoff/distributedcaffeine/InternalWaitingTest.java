@@ -57,6 +57,7 @@ import java.util.function.Consumer;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
+import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -443,7 +444,9 @@ class InternalWaitingTest {
              Store elsewhere = database.openStore("cache")) {
             cache.put("k", "v");
             Write put = stored.get();
-            elsewhere.touch(List.of(new Touch(put.hash(), put.version(), HOUR)));
+            // at the version the store applied, which may be one of its own (PostgreSQL)
+            long version = requireNonNull(elsewhere.read(List.of(put.hash()), HOUR).get(put.hash())).version();
+            assertThat(elsewhere.touch(List.of(new Touch(put.hash(), version, HOUR)))).as("renewed").isEqualTo(1);
             cache.refresh("k").join();
             assertThat(cache.getIfPresent("k")).isEqualTo("refreshed");
             assertThat(stored.get().expiresAfter()).isGreaterThan(Duration.ofMinutes(50));

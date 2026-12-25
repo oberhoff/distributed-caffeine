@@ -2789,18 +2789,14 @@ public class InternalCoreTest {
         DistributedCache<String, String> cache = plain();
         cache.put("k", "v");
         cache.invalidate("k"); // a tombstone in the store
+        // its message heard of: one arriving while the load runs drops the load on purpose, as it may be older than the
+        // removal, and the second get loads again (four nightly jobs and the continuous integration, up to 2026-12-25)
+        settle();
         AtomicInteger loads = new AtomicInteger();
         CountDownLatch loading = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
-        // who loaded, from where: a second load on GitHub's runners only (nightly 2026-12-24, four jobs, never locally
-        // in about 190 runs), so that the next failure names its path
-        Queue<String> callers = new ConcurrentLinkedQueue<>();
         Function<String, String> loader = key -> {
             loads.incrementAndGet();
-            callers.add(Thread.currentThread().getName() + " " + java.util.Arrays.stream(new Throwable().getStackTrace())
-                    .filter(frame -> frame.getClassName().startsWith("io.github.oberhoff.distributedcaffeine.Internal")
-                            && !frame.getClassName().contains("Test"))
-                    .limit(8).map(frame -> frame.getMethodName() + ":" + frame.getLineNumber()).toList());
             loading.countDown();
             await(() -> release.getCount() == 0);
             return "loaded";
@@ -2814,8 +2810,7 @@ public class InternalCoreTest {
 
         assertThat(first.get(20, TimeUnit.SECONDS)).isEqualTo("loaded");
         assertThat(second.get(20, TimeUnit.SECONDS)).isEqualTo("loaded");
-        assertThat(loads).as("one load, the second get joining it; loads by %s; %s", callers,
-                cache.distributedPolicy().synchronizationState()).hasValue(1);
+        assertThat(loads).as("one load, the second get joining it").hasValue(1);
     }
 
     // a refresh whose write a newer one elsewhere refused takes what the store holds now, read again; an invalidation

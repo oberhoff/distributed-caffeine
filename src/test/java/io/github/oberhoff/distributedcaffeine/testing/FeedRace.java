@@ -263,8 +263,9 @@ public final class FeedRace {
                     resume();
                 }
                 long beat = write(hash);
-                boolean arrived = Awaiting.awaitUpTo(() -> told.has(beat) || told.isMarkedSince(beat),
-                        DELIVERED_WITHIN, POLL);
+                // a loss told between the look above and the write is older than the write, and told all the same
+                boolean arrived = Awaiting.awaitUpTo(() -> told.has(beat) || told.isMarkedSince(beat)
+                        || told.isLost(), DELIVERED_WITHIN, POLL);
                 assertThat(arrived).as("cache %d: the write v%d delivered, or a gap or loss told", index, beat)
                         .isTrue();
                 if (told.has(beat)) {
@@ -333,9 +334,12 @@ public final class FeedRace {
         public synchronized void onChanges(List<Change> changes) {
             for (Change change : changes) {
                 Long before = newest.get(change.hash());
-                // while it resumes, what was delivered before may come again: a marker follows
-                if (!resuming && before != null && before > change.version() && broken == null
-                        && isWrittenSinceMarker(change.version())) {
+                // while it resumes, what was delivered before may come again: a marker follows. What was written before
+                // it had subscribed is not promised, and may come late, off a connection replaced meanwhile; nor is
+                // an order while it is lost, delivered to on a connection another cache got
+                long written = requireNonNull(writtenAt.get(change.version()));
+                if (!resuming && !lost && before != null && before > change.version() && broken == null
+                        && written > lastMarker && written > subscribedAt) {
                     broken = change + " after v" + before + ", no marker between";
                 }
                 newest.put(change.hash(), change.version());
