@@ -211,6 +211,15 @@ The rules every change follows, beside the frame of "Positioning and the complex
    counts as done, the code is searched for the same class (a review per class), each finding is shown by a test
    failing before its fix or dropped, and the deterministic simulation or an invariant every test checks is given a
    way to reach the class, so that the next one fails locally, in seconds, rather than on a runner days later.
+   **A review without the context, as a recurring step** (decided 2026-12-23): after every larger change of the main
+   code (a mechanism added or reworked, or some hundred lines since the last review), two or three reviewers on the
+   areas changed; before each release, six over all of `src/main`. A reviewer gets the diff since the last review, the
+   main sources, the READMEs, the SPI's Javadoc, the "Specification" and the bug classes, but not the tests, the
+   catalog, the ledger or *Weighed and deferred*, which would anchor them on what is known. They change nothing and
+   report at most ten findings each, with the scenario, the guarantee broken and how a test could show it. Each finding
+   is shown by a test failing before its fix, or weighed, or dropped with its reason; one that holds and that no
+   explorer would have found extends the catalog or an explorer until it does. Each round is noted under "Where the
+   gate stands" with the commits it covered, where the next one starts.
 8. **Documentation for users:** the READMEs name the level every time ("the store's …", "local (Caffeine's) …"),
    keep overviews free of method lists, say a thing once (in its own section), one point per sentence, the same words
    for the same thing in the READMEs and the Javadoc. Public Javadoc says what a method does, guarantees and throws,
@@ -535,7 +544,35 @@ down, so that what lies outside is a known gap with a reason, not an unknown. Th
      text (`StoreNames` in the SPI): 1 to 200 characters, not blank, no NUL, no unpaired surrogate, checked when the
      adapter is built;
   5. the review as a recurring step: two or three reviewers on the areas changed after every larger change, the six
-     areas before each release; each finding that holds extends the catalog.
+     areas before each release; each finding that holds extends the catalog. Built 2026-12-24 as a working rule ("How we
+     work on it", rule 7), and its first round run the same day: three reviewers on `a3c4b72..c996e1e`, 19 findings, 17
+     fixed (15 with a test failing first, one by reading, one tried as SQL on the servers), two weighed below. The next
+     round starts from the commit after these fixes:
+     - *`AsyncCache.put`, five findings in one mechanism, two of them from the first audit's own fix:* a stage of the
+       user's on the put's future writing the same key waited for the write it ran in, for good, and `invalidateAll`
+       with it; the put's write, holding the clear lock on a bounded store executor, an `invalidateAll` and a load
+       inside an atomic method waited for each other; the atomic methods decided on the value the put replaced; of two
+       puts the earlier one could land last; a put whose value could not be serialized dropped the pending one. One
+       design instead of five patches: the put's write takes no clear lock, `invalidateAll` overtakes the pending puts
+       as `invalidate` does; an atomic method writes a put completed before it decides, in its own thread; a put waits
+       for the earlier one's write on its way, and is itself replaced by the next while it waits (each written in turn,
+       puts of one key faster than the store held 158 store threads at once, where 6 had been enough); the future in L1 completes last, once nothing waits for the write;
+     - *the core besides:* `containsKey` denied a stored key while a load of it was in flight; an invalidateAll's
+       message received before a gap and applied after it hid the later ones of a server whose sequence a failover had
+       set back; a bulk load finding no thread left its keys pending; and three of parity (a computed future failing with
+       an `Error`, `keySet().removeAll` with a key without a hash, `policy().expireAfterWrite()` gone once the maximum
+       age was raised to the longest);
+     - *the feeds:* in Redis a cache counted as resumed though another's read had lost the connection meanwhile, a server
+       unseen when subscribing was no gap, and an `Error` before a read left it counted as in flight (by reading, no
+       test); in MongoDB a primary stepping down was taken for a refusal by the writes outside the batches, the first one
+       of a build among them, and an `Error` of a listener on a change was a loss of the stream;
+     - *MariaDB:* the bound of an insert's lock wait, decided once when the store was built, is compared by each
+       statement on whatever server runs it.
+
+     Why nothing here had found them: no oracle called a method while a put of the same instance was on its way. The
+     input is `InternalPendingPutParityTest` now, every method right after a put queued, on its way or calling it, which
+     finds all of the put's but the two needing a third party (`InternalAsyncTest`); and the Redis explorer lets its
+     reads fail and its answers be handled while a resume reads the position (the finding at seed 4,908).
 
 Open besides, from the steps of "Robustness" (checked 2026-12-21; steps 1, 2a, 6 and 9b closed then): step 3, hunt
 area 1, closed 2026-12-21 (a step forward of the store's clock, the fault `STORE_CLOCK_AHEAD`: fixed for a failover,
@@ -1339,6 +1376,12 @@ fixing it; taken up again when its reason changes):
 | Redis: a lost registration's resume racing a reader's split returns on the old reader, delivery resumed late, by the heartbeat (the sibling hunt, 2026-12-14) | very rare | consistency, bounded by the heartbeat | **fixed 2026-12-23** (named again by the fresh audit): the resume is sent on to the registration's new reader, read under the readers' lock, where the split moves it; the stress of extension 3 found two windows left, fixed 2026-12-24 (`RedisFeedRaceTest`, `RedisFeedExplorationTest#a_split_while_a_resume_reads_the_position…`) | — |
 | `update()` (the atomic map operations) retries without a bound while other instances keep winning the same key, holding the clear lock's shared side, so this instance's `invalidateAll` waits (fresh audit 2026-12-23) | unending contention on one key | liveness, of one caller | **weighed 2026-12-23, not built**: lock-free, each refusal means another write applied, as Caffeine's compute against a CAS; no caller waits for long in practice | a bound on the attempts, failing the call, which Caffeine's API has no answer for |
 | An old control row delivered to a fresh subscription, or again after a gap, clears L1 once more (fresh audit 2026-12-23) | a cache's start on a polled store, every gap | performance (one cold start) | **weighed 2026-12-23, not built**: the next control row after a gap must apply whatever its version, as a failover may set the store's sequence back; at the start L1 holds next to nothing | the control row's version read with the subscription, and kept over a gap only where the store's history is known unbroken |
+| An atomic method (`compute`, `putIfAbsent`, `remove`) on a key whose `AsyncCache.put` has a future not completed yet decided on the store's value, and its write replaced the put, whose value was lost; Caffeine's synchronous view waits for the future (the review, 2026-12-24) | normal operation, for a future pending at the call | parity, a lost write | **fixed 2026-12-24**: it waits, before it takes the clear lock, for the operation timeout at most, as nothing else bounds the wait; after that it decides as before. The asynchronous map's atomic methods wait too, where Caffeine's do not block (`InternalPendingPutParityTest`, `InternalAsyncTest#an_atomic_method_waits_for…`) | — |
+| A synchronous `put` the store refuses or does not answer dropped an `AsyncCache.put` pending for the key, with nobody told (the review, 2026-12-24) | an outage, or a value too large for the store | a lost write | **fixed 2026-12-24**: the pending put is set aside while the later one's write runs, and stands again if that failed without being applied. Dropped, with a warning, where the later value may have been applied (the older one would replace it) or where the future completed during the failing call | the put completed meanwhile written after the failure, for the length of one store call |
+| `refresh` right after an `AsyncCache.put` whose write is on its way joins it and answers its value; Caffeine loads anew (`InternalPendingPutParityTest`, 2026-12-24) | normal operation, for the length of one write | parity, the value as new as the put | **weighed 2026-12-24, not built**: as a refresh joins a load in flight | a load queued behind the put |
+| A cache built while the store stops answering between the store's creation and the subscription fails its build instead of starting without the store (the review, 2026-12-24) | rare (milliseconds of a start) | availability, told to the caller | **weighed 2026-12-24, not built** | the core built again on the stand-in after a retryable failure |
+| A heartbeat's message received before a silence and delivered in it ends it while the resume still fails: `SYNCHRONIZED` until the next beat is missed (the review, 2026-12-24) | very rare | consistency, bounded by about a heartbeat interval | **weighed 2026-12-24, not built** | the silence ended by a beat sent after the resume only |
+| JDBC: `Connection#close` throwing after a write committed might be told as not applied (the review, 2026-12-24, suspected) | never seen; HikariCP does not throw there | consistency | **weighed 2026-12-24, not verified** | the close's failure logged apart |
 | Tier 4 of the fresh audit, not verified (2026-12-23): `resumed()` marks the feed up before the gap's epoch moves; MongoDB's `fromNow` truncates below a millisecond, and an expiry applied in chunks reports a partly applied one as not applied; a feed's listener called once after `close()` returned; MariaDB/MySQL `NOW()` against `SYSDATE()` across a daylight-saving switch of a server not on UTC; a semi-synchronous replica stalling the polls; pruning by size before a steadily slow poll reached a row | each narrow: under a millisecond, after close, a clock switch, an overloaded replica | mostly consistency, each bounded (the maximum age, the next heartbeat, the next poll) | **weighed 2026-12-23, not built**: none in normal operation, each narrower than what tier 1 to 3 fixed; read again in the second round of the audit. Two more, an unknown outcome ended by an `Error` not announced by the polling and a close racing a Redis split, were shown and fixed with extension 3 (2026-12-24) | each a small fix once shown |
 | A closed cache answers a few `asMap()` calls (`remove(k, null)`, the views' `remove` and `contains` of a non-entry, the asynchronous `replace` and `remove` fast paths) with false instead of failing (fresh audit 2026-12-23) | a call on a closed cache | API, a closed cache's error | **weighed 2026-12-23, not built**: nothing stale is answered, the call would change nothing | a `checkOpen` on each fast path |
 
