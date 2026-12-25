@@ -608,7 +608,8 @@ final class MongoWatcher {
             }
         }
 
-        @SuppressWarnings("java:S3776") // one event, its kinds and the barriers among them
+        // one event, its kinds and the barriers among them; an Error of a listener stops neither the others nor the loop
+        @SuppressWarnings({"java:S3776", "java:S1181"})
         private void dispatch(ChangeStreamDocument<BsonDocument> event) {
             if (event.getNamespace() == null) {
                 return;
@@ -650,7 +651,9 @@ final class MongoWatcher {
                 registration.clusterTime.advance(time);
                 try {
                     registration.listener.onChanges(List.of(message));
-                } catch (RuntimeException e) {
+                } catch (RuntimeException | Error e) {
+                    // an Error too: passed on, it was taken for a failed read, dropped where a resume had replaced the
+                    // cursor meanwhile, and the listeners after this one were not told (the review, 2026-12-24)
                     // it missed the change: told of a gap, so that it checks what it holds (the audit by bug class,
                     // 2026-12-14, candidate D: "listener exceptions leave others untold"; the others are told on)
                     LOGGER.log(Level.WARNING, name() + ": A listener failed on a change event", e);

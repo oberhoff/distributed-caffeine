@@ -147,11 +147,13 @@ final class JdbcStore extends PrimitiveStore {
     // retryable and not applied, or at worst with its outcome unknown when the call's timeout comes first; never later
     // than one and a half timeouts. Half the timeout would refuse every write whose lock is released between the two,
     // which JdbcRetryTest#a_write_cut_off_while_waiting_for_a_lock_released_in_time_lands showed. On MariaDB by SET
-    // STATEMENT, in the same round trip, only where the session's own setting is longer: a shorter one (the pool's
-    // initial SQL) is kept, never raised (found by JdbcRetryTest#a_real_lock_wait_timeout…, 2026-12-23). MySQL takes no
+    // STATEMENT, in the same round trip, to the shorter of the two: a session's own shorter setting (the pool's initial
+    // SQL) is kept, never raised (found by JdbcRetryTest#a_real_lock_wait_timeout…, 2026-12-23). Compared by the
+    // statement on whatever server runs it, not once at the build: a failover may lead to a server with a longer
+    // setting (the review, 2026-12-24). MySQL takes no
     // such bound per statement (its SET_VAR hint refuses this variable, warning 3637): there the session's setting
     // bounds it, set by the pool's initial SQL (the adapter's README), warned of at the schema check where it is longer
-    // (lockWait); setting it around every insert would cost two round trips, and a transaction per insert one more and
+    // (checkLockWait); setting it around every insert would cost two round trips, and a transaction per insert one more and
     // a lock held by a session cut off
     private final String boundedInsert;
 
@@ -171,15 +173,13 @@ final class JdbcStore extends PrimitiveStore {
         this.timeoutSeconds = seconds(timeout);
         this.fresh = server.lateWritesRefusable() ? "TIMESTAMPDIFF(MICROSECOND, NOW(6), SYSDATE(6)) < "
                 + timeout.multipliedBy(3).dividedBy(2).toNanos() / 1_000 : null;
-        this.boundedInsert = boundedInsert(dialect, server.lockWaitSeconds(), lockWaitSeconds(timeout))
-                + INSERT.substring("INSERT ".length()).formatted(table);
+        this.boundedInsert = boundedInsert(dialect, lockWaitSeconds(timeout)) + INSERT.substring("INSERT ".length()).formatted(table);
     }
 
-    // the start of a bounded insert, up to INSERT (see boundedInsert): the session's lock wait where it is no longer
-    // than the bound
-    static String boundedInsert(Dialect dialect, long sessionSeconds, long boundSeconds) {
-        return dialect == Dialect.MARIADB && sessionSeconds > boundSeconds
-                ? "SET STATEMENT innodb_lock_wait_timeout = " + boundSeconds + " FOR INSERT " : "INSERT ";
+    // the start of a bounded insert, up to INSERT (see boundedInsert)
+    private static String boundedInsert(Dialect dialect, long boundSeconds) {
+        return dialect == Dialect.MARIADB ? "SET STATEMENT innodb_lock_wait_timeout = "
+                + "LEAST(@@innodb_lock_wait_timeout, " + boundSeconds + ") FOR INSERT " : "INSERT ";
     }
 
     // the longest lock wait an insert of this store may take (boundedInsert): the timeout's whole seconds, at least one
@@ -307,8 +307,7 @@ final class JdbcStore extends PrimitiveStore {
     // can refuse itself once it ran too long (JdbcStore#fresh): SYSDATE() read when evaluated, not fixed with the
     // statement as with --sysdate-is-now, and no statement-based binary log, which would replicate the statement and
     // have each replica decide anew
-    // lockWaitSeconds: the sessions' innodb_lock_wait_timeout (see boundedInsert)
-    record Server(String id, String version, boolean lateWritesRefusable, long lockWaitSeconds) {
+    record Server(String id, String version, boolean lateWritesRefusable) {
     }
 
     static Server ensure(DataSource dataSource, Dialect dialect, String table, String discriminator, Duration timeout) {
@@ -374,11 +373,13 @@ final class JdbcStore extends PrimitiveStore {
             }
         }
         boolean lateWritesRefusable = lateWritesRefusable(statement, name);
-        long lockWait = lockWait(statement, dialect, name, timeout);
+        if (dialect == Dialect.MYSQL) {
+            checkLockWait(statement, name, timeout);
+        }
         if (exists(connection, table)) {
             requireMarker(connection, dialect, table);
             checkIndex(connection, table, name);
-            return new Server(server, version, lateWritesRefusable, lockWait);
+            return new Server(server, version, lateWritesRefusable);
         }
         try {
             statement.execute(ddl(dialect, table));
@@ -390,7 +391,7 @@ final class JdbcStore extends PrimitiveStore {
                         + "). Where the user may not create tables, create it with:\n" + ddl(dialect, table), e, false);
             }
         }
-        return new Server(server, version, lateWritesRefusable, lockWait);
+        return new Server(server, version, lateWritesRefusable);
     }
 
     // whether a statement can tell how long it has run (Server#lateWritesRefusable): SYSDATE(6) moved on over a sleep
@@ -413,21 +414,19 @@ final class JdbcStore extends PrimitiveStore {
         }
     }
 
-    // the session's lock wait (see boundedInsert), the same on every connection of the pool, which sets it by its
-    // initial SQL; on MySQL, which takes no bound per statement, warned of where longer than the bound
-    private static long lockWait(Statement statement, Dialect dialect, String name, Duration timeout)
-            throws SQLException {
+    // warned of where the sessions' lock wait is longer than the bound of an insert (see boundedInsert): MySQL takes no
+    // bound per statement. The same on every connection of the pool, which sets it by its initial SQL
+    private static void checkLockWait(Statement statement, String name, Duration timeout) throws SQLException {
         try (ResultSet resultSet = statement.executeQuery("SELECT @@innodb_lock_wait_timeout")) {
             resultSet.next();
             long seconds = resultSet.getLong(1);
             long bound = lockWaitSeconds(timeout);
-            if (dialect == Dialect.MYSQL && seconds > bound) {
+            if (seconds > bound) {
                 LOGGER.log(System.Logger.Level.WARNING, "{0}: innodb_lock_wait_timeout is {1} s; a write of a new key "
                         + "held up by another session''s lock may commit up to that long after its call failed, later "
                         + "than the other caches'' polls can report it: set it to at most {2} s in the pool''s initial "
                         + "SQL (SET SESSION innodb_lock_wait_timeout = {2})", name, seconds, bound);
             }
-            return seconds;
         }
     }
 

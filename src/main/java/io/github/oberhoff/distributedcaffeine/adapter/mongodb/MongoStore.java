@@ -609,10 +609,14 @@ final class MongoStore implements Store, ChangeFeed {
     // outage (the fresh audit, 2026-12-23)
     static StoreException failure(String location, MongoBulkWriteException e, List<BulkWriteError> failures) {
         String message = "Writing to " + location + " failed: " + e.getMessage();
-        if (failures.stream().allMatch(error -> NOT_PRIMARY.contains(error.getCode()))) {
+        if (isStepDown(failures)) {
             return new StoreException(message, e, false, true);
         }
         return StoreException.refusal(message, e, false, false);
+    }
+
+    private static boolean isStepDown(List<BulkWriteError> failures) {
+        return !failures.isEmpty() && failures.stream().allMatch(error -> NOT_PRIMARY.contains(error.getCode()));
     }
 
     private static Set<Integer> upserted(BulkWriteResult result) {
@@ -844,7 +848,16 @@ final class MongoStore implements Store, ChangeFeed {
                 || e instanceof MongoNotPrimaryException || e instanceof MongoNodeIsRecoveringException
                 || e instanceof MongoWriteConcernException || e instanceof MongoExecutionTimeoutException
                 || e instanceof MongoConnectionPoolClearedException || e.hasErrorLabel("RetryableWriteError")
-                || e.hasErrorLabel("TransientTransactionError");
+                || e.hasErrorLabel("TransientTransactionError") || isSteppedDown(e);
+    }
+
+    // a write killed as the primary stepped down or the server shut down, which the driver reports as a plain write
+    // error, not as one of its exceptions for that: MongoDB 4 and 5 step down a primary that lost its majority and kill
+    // the operations running on it. For every write, not the batches alone (the review, 2026-12-24: the first write of
+    // a cache built then, the cluster time's, failed the build as a store that cannot be used)
+    private static boolean isSteppedDown(MongoException e) {
+        return NOT_PRIMARY.contains(e.getCode())
+                || (e instanceof MongoBulkWriteException bulk && isStepDown(bulk.getWriteErrors()));
     }
 
     // refused for what this call carries, or for room only writes need: a document too large (10334, 17419; the
@@ -866,7 +879,7 @@ final class MongoStore implements Store, ChangeFeed {
     // error, so only a batch is in doubt (2026-12-11). The label says that nothing of it was applied
     private static boolean mayBePartlyApplied(MongoException e) {
         return (e instanceof MongoNotPrimaryException || e instanceof MongoNodeIsRecoveringException
-                || e instanceof MongoExecutionTimeoutException) && !e.hasErrorLabel("NoWritesPerformed");
+                || e instanceof MongoExecutionTimeoutException || isSteppedDown(e)) && !e.hasErrorLabel("NoWritesPerformed");
     }
 
     // a client timeout (CSOT) bounds every batch of a read, not the read as a whole: it is there to notice a store that

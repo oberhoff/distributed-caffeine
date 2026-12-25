@@ -177,7 +177,7 @@ final class RedisFeed {
         // the server to compare with before the position: a failover between the two then shows at the next check
         // (another server than the one read here), with a gap. Read after it, as before, the position could be the old
         // server's, ahead of the new one's stream, and its server the new one: nothing told the two apart (the fresh
-        // audit, 2026-12-23). A store not answering leaves the server unseen, for the next check to see
+        // audit, 2026-12-23). A store not answering leaves the server unseen: the first one a check sees is a gap
         String server = store.server();
         // before registering, so that every later entry is above it
         Registration registration = new Registration(store, stream, keyspace, listener, store.position());
@@ -319,13 +319,14 @@ final class RedisFeed {
         // stream's on that server where it is ahead: a failover that lost the stream's tail onto a server whose clock
         // is behind gives a later entry a lost one's very ID and number, which a read after the old position passes
         // over, the entry after it following its number (found 2026-12-18 by RedisFeedExplorationTest). A store not
-        // answering leaves the server unseen, so that the next check looks again
+        // answering leaves the server unseen, so that the next check looks again. One unseen when subscribing is taken
+        // for another too: nothing tells whether a failover came in between (the review, 2026-12-24)
         @Override
         public void check() {
             String now = store.server();
             String before = server;
             if (now != null) {
-                if (before != null && !RedisStore.sameServer(before, now)) {
+                if (before == null || !RedisStore.sameServer(before, now)) {
                     try {
                         repositionTo = store.position();
                     } catch (StoreException e) {
@@ -531,17 +532,29 @@ final class RedisFeed {
             if (reposition) {
                 // lost: not delivered to until repositioned, so no read starts from the old position. Outside the
                 // lock: a round trip, through the cache's own session; throws if the store cannot answer
-                RedisFeed.Position at = registration.store.position();
-                synchronized (this) {
-                    registration.moveTo(at);
-                    registration.lost = false;
-                }
+                reposition(registration);
             } else if (behind) {
                 registration.listener.onGap();
             }
             // split since: the reader it moved to, which had nobody to read for while this one was lost
             // (RedisFeedExplorationTest#a_split_while_a_resume_reads_the_position…)
             with(registration).read();
+        }
+
+        // a lost subscription delivered to again, from the stream's position now
+        private void reposition(Registration registration) {
+            RedisFeed.Position at = registration.store.position();
+            synchronized (this) {
+                if (connection == null && !ended) {
+                    // the read of another subscription failed meanwhile, which told those delivering alone: still
+                    // lost. Returned as resumed, nothing was read for it, and it told nobody (the review,
+                    // 2026-12-24)
+                    throw new StoreException("The connection reading the changes was lost while resuming", null,
+                            false, true);
+                }
+                registration.moveTo(at);
+                registration.lost = false;
+            }
         }
 
         private static RedisFeed.@Nullable Position positionIfAnswering(RedisStore store) {
@@ -599,6 +612,7 @@ final class RedisFeed {
             long current;
             List<Registration> delivering;
             Map<String, String> afterIds = new LinkedHashMap<>();
+            AtomicBoolean handled = new AtomicBoolean();
             synchronized (this) {
                 if (ended || reading || connection == null) {
                     return;
@@ -607,12 +621,13 @@ final class RedisFeed {
                 if (delivering.isEmpty()) {
                     return;
                 }
-                reading = true;
-                used = connection;
-                current = generation;
                 // a stream read by several subscriptions from the oldest position, each taking what is after its own
                 delivering.forEach(registration -> afterIds.merge(registration.stream, registration.position.id(),
                         RedisFeed::older));
+                used = connection;
+                current = generation;
+                // last: an Error above leaves no read counted as in flight
+                reading = true;
             }
             CompletableFuture<Map<String, List<RedisStreamReader.Entry>>> answer;
             try {
@@ -625,7 +640,6 @@ final class RedisFeed {
                 // which never ended (found 2026-12-24 by RedisFeedExplorationTest)
                 answer = CompletableFuture.failedFuture(e);
             }
-            AtomicBoolean handled = new AtomicBoolean();
             answer.whenCompleteAsync((entries, failure) -> {
                 handled.set(true);
                 answered(used, current, delivering, entries, failure);

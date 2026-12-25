@@ -133,15 +133,8 @@ final class MongoSchema {
             // a store not reached is worth another try, as in every operation, and so is one changing its primary;
             // anything else is the setup's. The check writes only the marker (an upsert), so repeating it is safe
             throw new StoreException("Checking collection " + location + " failed: " + e.getMessage(), e, false,
-                    e instanceof MongoTimeoutException || MongoStore.isTransient(e) || interruptedByStepDown(e));
+                    e instanceof MongoTimeoutException || MongoStore.isTransient(e));
         }
-    }
-
-    // killed by the primary stepping down (InterruptedDueToReplStateChange, PrimarySteppedDown), which the driver
-    // reports for a write as a plain write error: MongoDB 4 and 5 step down a primary that lost its majority and kill
-    // the operations running on it
-    private static boolean interruptedByStepDown(MongoException e) {
-        return e.getCode() == 11602 || e.getCode() == 189;
     }
 
     // The documents of distributed-caffeine 0.7.x that a rolling update with withSchemaReset() leaves behind: written
