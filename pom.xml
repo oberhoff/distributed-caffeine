@@ -531,6 +531,7 @@
                             <ignoredUsedUndeclaredDependencies>
                                 <!-- Lettuce's and Redisson's: Netty's modules must stay at one version, theirs -->
                                 <dependency>io.netty:netty-common</dependency>
+                                <dependency>io.netty:netty-buffer</dependency>
                                 <!-- Testcontainers': declared here, its version would override Testcontainers' own -->
                                 <dependency>com.github.docker-java:docker-java-api</dependency>
                             </ignoredUsedUndeclaredDependencies>

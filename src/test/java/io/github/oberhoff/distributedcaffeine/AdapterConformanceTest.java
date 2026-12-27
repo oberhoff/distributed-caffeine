@@ -71,6 +71,10 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 @SuppressWarnings("resource") // every cache and hook a test opens is closed after it (@AfterEach)
 public abstract class AdapterConformanceTest {
 
+    // fewer places to cut a connection at, for the CI (-Dconformance.quick=true); all of them in the nightly. Redisson
+    // sends a call again after 1.5 s: with all of them its cuts alone took six minutes, and the Redis groups of the CI
+    // passed their 30 (2026-12-27)
+    private static final boolean QUICK = Boolean.getBoolean("conformance.quick");
     private static final Duration SHORT = Duration.ofSeconds(2);
     // at least twice the polled stores' poll interval (1 s), checked at build time
     private static final Duration BEAT = Duration.ofSeconds(2);
@@ -529,7 +533,7 @@ public abstract class AdapterConformanceTest {
         DistributedCache<String, String> cache = caches.get(0);
         put(cache, "held", "stored", CONNECT);
 
-        for (int bytes : List.of(0, 60, 250, 500, 1_000, 2_000)) {
+        for (int bytes : QUICK ? List.of(0, 250) : List.of(0, 60, 250, 500, 1_000, 2_000)) {
             proxy.silenceNewConnectionsAfter(bytes);
             proxy.closeOpenConnections();
             pause(1_000); // new ones begun
@@ -606,7 +610,8 @@ public abstract class AdapterConformanceTest {
 
     // how much of the message cut the client still reads: nothing, an answer's first characters (where the values it
     // announces are still missing), some of its values, all but its last byte
-    private static final List<Integer> PORTIONS = List.of(0, 4, 8, 13, 21, 34, Integer.MAX_VALUE);
+    private static final List<Integer> PORTIONS = QUICK ? List.of(0, 8)
+            : List.of(0, 4, 8, 13, 21, 34, Integer.MAX_VALUE);
 
     // the kinds of writes, each on keys of its own
     private static List<Cut> cuts(int step) {
@@ -646,7 +651,7 @@ public abstract class AdapterConformanceTest {
         InetSocketAddress server = requireNonNull(store.server());
         Store direct = track(store.through(server.getHostString(), server.getPort()).createStore(settings));
         // cut from then on, every call waits its whole time, and no second answer follows the one begun
-        List<Integer> portions = on ? List.of(0, 8) : PORTIONS;
+        List<Integer> portions = on ? QUICK ? List.of(0) : List.of(0, 8) : PORTIONS;
         List<String> wrong = new ArrayList<>();
         Map<String, Integer> cutOff = new TreeMap<>();
         Map<String, Integer> outcomes = new TreeMap<>();

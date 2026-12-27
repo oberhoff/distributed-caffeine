@@ -2,9 +2,10 @@
 # Copyright © 2023-2026 Dr. Andreas Oberhoff, licensed under the Apache License, Version 2.0
 #
 # The static checks before a state is called ready to commit (VISION.md, "How we work on it"), each local, without an
-# account anywhere: Error Prone (the build's, which test runs skip), SonarQube, and IntelliJ's inspections including
-# the global ones the editor shows only per file (unused declarations, a method that can be void, a class that can be
-# a record). The tests a change needs are run separately: which ones depends on the change.
+# account anywhere: Error Prone and the dependencies' check (the build's, which test runs skip), SonarQube, and
+# IntelliJ's inspections including the global ones the editor shows only per file (unused declarations, a method that
+# can be void, a class that can be a record). The tests a change needs are run separately: which ones depends on the
+# change.
 #
 # Usage: quality-checks.sh [-s] [-i]
 #   -s  without SonarQube        -i  without IntelliJ
@@ -36,6 +37,15 @@ if mvn -B -Djacoco.skip=true test-compile > "$work/errorprone.log" 2>&1; then
   echo "clean"
 else
   grep -E "(WARNING|ERROR).*\.java" "$work/errorprone.log" | sed 's#.*/src/#src/#' | head -40
+  found=1
+fi
+
+# the build's own check, at verify, which no test run reaches: a class used from a dependency only another one brings
+echo "== Dependencies"
+if mvn -B dependency:analyze-only@analyze-dependencies > "$work/dependencies.log" 2>&1; then
+  echo "clean"
+else
+  grep -E "ERROR" "$work/dependencies.log" | head -10
   found=1
 fi
 
