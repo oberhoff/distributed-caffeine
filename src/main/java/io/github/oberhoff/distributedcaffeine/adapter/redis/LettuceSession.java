@@ -15,11 +15,17 @@
  */
 package io.github.oberhoff.distributedcaffeine.adapter.redis;
 
+import io.lettuce.core.RedisFuture;
 import io.lettuce.core.RedisNoScriptException;
-import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.StreamMessage;
 import io.lettuce.core.XReadArgs;
 import io.lettuce.core.api.StatefulConnection;
+import io.lettuce.core.cluster.api.async.RedisClusterAsyncCommands;
+import io.lettuce.core.codec.ByteArrayCodec;
+import io.lettuce.core.output.CommandOutput;
+import io.lettuce.core.output.ObjectOutput;
+import io.lettuce.core.output.StreamReadOutput;
+import io.lettuce.core.protocol.CommandType;
 import org.jspecify.annotations.Nullable;
 
 import java.nio.charset.StandardCharsets;
@@ -59,8 +65,8 @@ final class LettuceSession implements RedisSession {
         byte[][] keyBytes = keys.stream().map(key -> key.getBytes(StandardCharsets.UTF_8)).toArray(byte[][]::new);
         byte[][] argumentBytes = arguments.toArray(byte[][]::new);
         try {
-            return commands.run(script.toString(), async -> async.evalsha(script.sha(),
-                    ScriptOutputType.OBJECT, keyBytes, argumentBytes));
+            return commands.run(script.toString(), async -> script(async, CommandType.EVALSHA,
+                    script.sha().getBytes(StandardCharsets.UTF_8), keyBytes, argumentBytes));
         } catch (RedisCommandException e) {
             if (!(e.getCause() instanceof RedisNoScriptException)) {
                 throw e;
@@ -73,16 +79,27 @@ final class LettuceSession implements RedisSession {
             try {
                 commands.run("SCRIPT LOAD " + script, Duration.ZERO, keyBytes.length == 0 ? null : keyBytes[0],
                         async -> async.scriptLoad(source));
-                return commands.run(script.toString(), async -> async.evalsha(script.sha(),
-                        ScriptOutputType.OBJECT, keyBytes, argumentBytes));
+                return commands.run(script.toString(), async -> script(async, CommandType.EVALSHA,
+                        script.sha().getBytes(StandardCharsets.UTF_8), keyBytes, argumentBytes));
             } catch (RedisCommandException again) {
                 if (RedisCommandException.mayHaveRun(again)) {
                     throw again;
                 }
             }
-            return commands.run(script.toString(), async -> async.eval(source,
-                    ScriptOutputType.OBJECT, keyBytes, argumentBytes));
+            return commands.run(script.toString(), async -> script(async, CommandType.EVAL, source, keyBytes,
+                    argumentBytes));
         }
+    }
+
+    // as Lettuce's own evalsha and eval, whose output is not safe to send again (LettuceCommand); like them, of the
+    // type the caller expects, as a script may answer nil
+    @SuppressWarnings("unchecked")
+    private static <T extends @Nullable Object> RedisFuture<T> script(RedisClusterAsyncCommands<byte[], byte[]> async,
+                                                                      CommandType type, byte[] script, byte[][] keys,
+                                                                      byte[][] arguments) {
+        return LettuceCommand.dispatch(async, type,
+                () -> (CommandOutput<byte[], byte[], T>) new ObjectOutput<>(ByteArrayCodec.INSTANCE),
+                args -> args.add(script).add(keys.length).addKeys(keys).addValues(arguments));
     }
 
     @Override
@@ -115,7 +132,7 @@ final class LettuceSession implements RedisSession {
         public Map<String, List<Entry>> read(Map<String, String> afterIds, Duration block, int count) {
             XReadArgs.StreamOffset<byte[]>[] offsets = offsets(afterIds, block);
             return entries(connection.run("XREAD", block, offsets[0].getName(),
-                    async -> async.xread(XReadArgs.Builder.block(block).count(count), offsets)));
+                    async -> xread(async, block, count, offsets)));
         }
 
         // without a thread waiting: Lettuce answers on its own threads, which the feed hands on to its own
@@ -124,11 +141,28 @@ final class LettuceSession implements RedisSession {
                                                                      int count) {
             XReadArgs.StreamOffset<byte[]>[] offsets = offsets(afterIds, block);
             return connection.readAsync(block, offsets[0].getName(),
-                            async -> async.xread(XReadArgs.Builder.block(block).count(count), offsets))
+                            async -> xread(async, block, count, offsets))
                     .thenApply(Reader::entries);
         }
 
-        // Lettuce's xread takes its offsets as generic varargs
+        // as Lettuce's own xread, whose output is not safe to send again (LettuceCommand)
+        private static RedisFuture<List<StreamMessage<byte[], byte[]>>> xread(
+                RedisClusterAsyncCommands<byte[], byte[]> async, Duration block, int count,
+                XReadArgs.StreamOffset<byte[]>[] offsets) {
+            return LettuceCommand.dispatch(async, CommandType.XREAD,
+                    () -> new StreamReadOutput<>(ByteArrayCodec.INSTANCE), args -> {
+                        XReadArgs.Builder.block(block).count(count).build(args);
+                        args.add("STREAMS");
+                        for (XReadArgs.StreamOffset<byte[]> offset : offsets) {
+                            args.addKey(offset.getName());
+                        }
+                        for (XReadArgs.StreamOffset<byte[]> offset : offsets) {
+                            args.add(offset.getOffset());
+                        }
+                    });
+        }
+
+        // Lettuce's offsets are generic, their array is not
         @SuppressWarnings("unchecked")
         private static XReadArgs.StreamOffset<byte[]>[] offsets(Map<String, String> afterIds, Duration block) {
             if (block.isNegative() || block.isZero()) {

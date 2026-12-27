@@ -93,6 +93,12 @@ source without a pool needs the driver's own timeouts for connecting and logging
 connections but answers nothing (paused, or behind a network dropping packets) may hold every connect, the build's
 included, beyond the operation timeout.
 
+With MySQL Connector/J, set `socketTimeout` in the JDBC URL, also with a pool, for example `socketTimeout=10000` for the
+default operation timeout. The driver has none by default. A connection that goes silent while it is being opened then
+blocks the pool for good: the pool opens no other one, and the cache stays `DEGRADED` until the application restarts. The
+cache replaces this timeout on every connection it borrows, while the application's own queries on the same pool are
+bounded by it.
+
 The network timeout bounds waiting for an answer, not sending: Java sockets have no write timeout, so a write too large
 for the socket's buffer, such as a large `putAll`, sent to a server that vanished without closing the connection (a
 crashed host, a cut network), waits until the operating system gives up (about 15 minutes on Linux,
