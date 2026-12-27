@@ -26,6 +26,9 @@ import java.sql.SQLNonTransientConnectionException;
 import java.sql.SQLTimeoutException;
 import java.sql.SQLTransientConnectionException;
 import java.time.Duration;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static java.util.Objects.requireNonNull;
 
 /**
  * The errors of MariaDB and MySQL, as the servers number them and the drivers report them.
@@ -74,24 +77,41 @@ class JdbcDriverErrorTest extends DriverErrorContractTest {
 
     @Override
     protected Store failing(Situation situation, Exception error) {
+        return new JdbcStore(dataSource(situation, error), JdbcStore.Dialect.MARIADB,
+                new JdbcStore.Server("1", "11.4.2-MariaDB", true), "cache", "d", Duration.ofSeconds(5));
+    }
+
+    @Override
+    protected Runnable opening(Situation situation, Exception error) {
+        return () -> JdbcStore.ensure(dataSource(situation, error), JdbcStore.Dialect.MARIADB, "cache", "d",
+                Duration.ofSeconds(5));
+    }
+
+    @Override
+    protected long networkTimeout(Duration operationTimeout) {
+        AtomicInteger set = new AtomicInteger();
+        try {
+            JdbcStore.bound(fake(Connection.class, (method, arguments) -> {
+                if (method.equals("setNetworkTimeout")) {
+                    set.set((int) requireNonNull(arguments[1]));
+                }
+                return null;
+            }), operationTimeout);
+        } catch (SQLException e) {
+            throw new IllegalStateException(e);
+        }
+        return set.get();
+    }
+
+    private DataSource dataSource(Situation situation, Exception error) {
         boolean connecting = situation == Situation.NOT_CONNECTED || situation == Situation.POOL_EXHAUSTED;
-        Connection connection = fake(Connection.class, (method, arguments) -> {
-            if (method.startsWith("execute")) {
-                throw error;
-            }
-            return switch (method) {
-                case "getAutoCommit" -> true;
-                case "isValid" -> situation != Situation.CONNECTION_LOST;
-                default -> null;
-            };
-        });
-        DataSource dataSource = fake(DataSource.class, (method, arguments) -> {
+        Connection connection = fake(Connection.class, (method, arguments) -> method.equals("isValid")
+                ? situation != Situation.CONNECTION_LOST : session(method, arguments, error));
+        return fake(DataSource.class, (method, arguments) -> {
             if (connecting && method.equals("getConnection")) {
                 throw error;
             }
             return method.equals("getConnection") ? connection : null;
         });
-        return new JdbcStore(dataSource, JdbcStore.Dialect.MARIADB, new JdbcStore.Server("1", "11.4.2-MariaDB", true),
-                "cache", "d", Duration.ofSeconds(5));
     }
 }

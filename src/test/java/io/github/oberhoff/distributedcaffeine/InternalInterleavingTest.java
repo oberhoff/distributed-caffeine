@@ -35,6 +35,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -55,6 +56,7 @@ import java.util.function.Function;
 class InternalInterleavingTest {
 
     private static final int INVOCATIONS = 500;
+    private static final int RENEWAL_INVOCATIONS = 10_000;
 
     // the runtime check of the hash library, once per JVM at the first build (InternalHasher#verify), hashes through
     // hash4j's VarHandles on byte arrays, which model checking does not support: done before the scenarios build
@@ -351,5 +353,44 @@ class InternalInterleavingTest {
 
     private static @Nullable String value(@Nullable StoredValue<String> stored) {
         return stored == null ? null : stored.value();
+    }
+
+    // a read at any moment of a renewal of the same copy, every interleaving Lincheck finds: the row lives until that
+    // read's end, sent by this renewal or by a later one. InternalRenewalsTest calls one
+    // after the other, and the overlap test holds operations at store calls, of which a read of a held copy makes none
+    // (the blind-spot measurement, 2026-12-26: no test noticed the read's end lost). Without the whole cache around it
+    // a run is short, so there are more of them; the lost end took more than a thousand to find
+    @Test
+    @Covers(operations = Operation.RENEWAL)
+    void a_read_during_a_renewal_is_never_lost() {
+        InternalKey<String> key = InternalRenewalsTest.key("hot");
+        long second = TimeUnit.SECONDS.toNanos(1);
+        long duration = 10 * second;
+        Lincheck.runConcurrentTest(RENEWAL_INVOCATIONS, () -> {
+            InternalRenewalsTest.Host host = new InternalRenewalsTest.Host();
+            InternalRenewals<String> renewals = new InternalRenewals<>(host, Duration.ofSeconds(10));
+            InternalValue<String> copy = InternalRenewalsTest.copy(host, Duration.ofNanos(duration));
+            renewals.extended(key, copy, duration, duration);
+            host.now = 4 * second; // due at the next check
+            long readUntil = 5 * second + duration;
+            Thread read = new Thread(() -> renewals.extended(key, copy, readUntil, duration));
+            // a thread of its own too: the one running the scenario is not interleaved with those it starts
+            Thread renewal = new Thread(() -> host.second(true));
+            read.start();
+            renewal.start();
+            try {
+                read.join();
+                renewal.join();
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+            for (int check = 0; check < 12; check++) {
+                host.second(true);
+            }
+            if (host.touchedUntil < readUntil) {
+                throw new IllegalStateException("the row ends " + (readUntil - host.touchedUntil) / second
+                        + " s before the read's end");
+            }
+        });
     }
 }

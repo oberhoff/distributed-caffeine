@@ -51,6 +51,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
@@ -58,6 +61,7 @@ import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -628,6 +632,45 @@ public abstract class AdapterConformanceTest {
                 new Cut("a batch", before, List.of(value(a, "after", 2), value(b, "after", 2), value(c, "after", 2))),
                 new Cut("a batch on versions", before, List.of(value(a, "after", 2).ifVersion(1),
                         value(b, "after", 2).ifVersion(1), value(c, "after", 2).ifMissing())));
+    }
+
+    // The store opened on a connection that is there already and whose server answers nothing any more: it ends, however
+    // short the timeout (one below a millisecond is none to a driver told 0, and the call would wait for good), and
+    // tells that another attempt is worth it, or a cache built at that moment would never start (that nothing noticed
+    // either was found by the blind-spot measurement, 2026-12-27)
+    @ParameterizedTest
+    @ValueSource(longs = {1, 1_000_000_000})
+    @Covers(operations = Operation.READ, seams = Seam.STORE_CALL, faults = Fault.SLOWER_THAN_WINDOW)
+    void a_store_opened_on_a_connection_gone_silent_ends_and_is_worth_another_attempt(long nanos) throws Exception {
+        AdapterConformance store = track(conformance());
+        SilencingProxy proxy = proxy(store);
+        Adapter<String, String> adapter = store.through("127.0.0.1", proxy.port());
+        try (Store open = adapter.createStore(new StoreSettings(Format.TEXT, Format.TEXT,
+                StoreSettings.DEFAULT_OPERATION_TIMEOUT))) {
+            // used a moment ago, so that a pool hands the connection out again without asking it first
+            open.read(List.of(hash("silent")), Duration.ofHours(1));
+            proxy.silenceOpenConnections();
+            AtomicBoolean opened = new AtomicBoolean();
+            CompletableFuture<@Nullable Throwable> ended = CompletableFuture.supplyAsync(() -> catchThrowable(() -> {
+                try (Store second = adapter.createStore(new StoreSettings(Format.TEXT, Format.TEXT,
+                        Duration.ofNanos(nanos)))) {
+                    opened.set(true);
+                    second.read(List.of(hash("silent")), Duration.ofHours(1));
+                }
+            }), task -> {
+                Thread thread = new Thread(task, "opening");
+                thread.setDaemon(true);
+                thread.start();
+            });
+            Throwable failure = ended.get(60, TimeUnit.SECONDS);
+            // no failure where the driver opened another connection in time
+            if (failure != null) {
+                assertThat(failure).isInstanceOfSatisfying(StoreException.class, told -> assertThat(
+                        opened.get() || told.isRetryable()).as("worth another attempt: " + told).isTrue());
+            }
+        } finally {
+            proxy.closeOpenConnections();
+        }
     }
 
     // The connection closed at each message of each kind of store call in turn, from the first until the call ends

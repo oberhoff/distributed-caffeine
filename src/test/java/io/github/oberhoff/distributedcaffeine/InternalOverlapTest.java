@@ -642,7 +642,17 @@ class InternalOverlapTest {
                 if (overlap.failing() && !gate.failed.get(HANGING_SECONDS, TimeUnit.SECONDS)) {
                     return SKIPPED + "held in the user's function, no store call to fail";
                 }
+                // An operation called before the put ends while the put waits for its value: the put came later, so its
+                // future stays what the cache holds, for every reader to join. What is left in the end shows nothing
+                // of it, the put writing its value all the same (the blind-spot measurement, 2026-12-26: two fixes of
+                // it taken out were noticed by no test). Not so an invalidateAll, which clears what is in flight
+                String hidden = where == Where.SAME_INSTANCE && !overlap.failing() && held.isDone() && otherEnded
+                        && !overlap.reading() && overlap.other().name().equals("async.put(pending)")
+                        && !overlap.held().name().equals("invalidateAll") && !stands(one) ? "a put waiting for its value is not what the cache holds" : null;
                 otherPending.complete("b");
+                if (hidden != null) {
+                    return hidden;
+                }
                 heldAnswer = overlap.failing() ? answerOrFailure(held) : held.get(HANGING_SECONDS, TimeUnit.SECONDS);
                 otherAnswer = other.get(HANGING_SECONDS, TimeUnit.SECONDS);
             } catch (TimeoutException e) {
@@ -675,6 +685,12 @@ class InternalOverlapTest {
                 threads.shutdownNow();
             }, threads);
         }
+    }
+
+    // the future of a put, not completed, is held
+    private static boolean stands(DistributedAsyncCache<String, String> cache) {
+        CompletableFuture<String> held = cache.asMap().get(KEY);
+        return held != null && !held.isDone();
     }
 
     // an operation's answer for one key, as the model of the call for one key gives it

@@ -23,12 +23,12 @@ import io.github.oberhoff.distributedcaffeine.spi.Touch;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -44,14 +44,17 @@ class InternalRenewalsTest {
     private static final long SECOND = TimeUnit.SECONDS.toNanos(1);
 
     // the core's part, by hand: checks and calls queued, the touches recorded, every touch applied
-    private static final class Host implements InternalRenewals.Host<String> {
+    static final class Host implements InternalRenewals.Host<String> {
 
         long now;
         // the next touch calls failing at once (the guard open), and how many
         int failing;
         final List<InternalValue.Extension> fellBack = new ArrayList<>();
-        final Deque<Runnable> checks = new ArrayDeque<>();
-        final Deque<Runnable> calls = new ArrayDeque<>();
+        // read and filled by two threads in InternalInterleavingTest
+        final Deque<Runnable> checks = new ConcurrentLinkedDeque<>();
+        final Deque<Runnable> calls = new ConcurrentLinkedDeque<>();
+        // the end the last touch gave its row
+        long touchedUntil;
         final List<List<String>> touched = new ArrayList<>();
 
         @Override
@@ -61,6 +64,7 @@ class InternalRenewalsTest {
                 throw new StoreException("the guard is open", true);
             }
             touched.add(touches.stream().map(Touch::hash).toList());
+            touchedUntil = now + touches.get(touches.size() - 1).expiresAfter().toNanos();
             return touches.size();
         }
 
@@ -130,12 +134,12 @@ class InternalRenewalsTest {
         }
     }
 
-    private static InternalKey<String> key(String name) {
+    static InternalKey<String> key(String name) {
         return new InternalHasher<String>(null).wrap(name);
     }
 
     // a copy of a row written now that lives the duration, installed now
-    private static InternalValue<String> copy(Host host, Duration lifetime) {
+    static InternalValue<String> copy(Host host, Duration lifetime) {
         InternalValue<String> copy = new InternalValue<>("v", 1, 0, Duration.ZERO, lifetime);
         copy.installed(host.now);
         return copy;

@@ -85,15 +85,26 @@ class MongoDriverErrorTest extends DriverErrorContractTest {
 
     @Override
     protected Store failing(Situation situation, Exception error) {
-        MongoClient client = fake(MongoClient.class, (method, arguments) -> {
-            // what reaches the server: the writes, and a find once it is read
-            if (Set.of("findOneAndUpdate", "bulkWrite", "updateOne", "iterator", "cursor", "forEach", "into", "first")
-                    .contains(method)) {
+        return new MongoStore(client(error), location(), Duration.ofSeconds(5));
+    }
+
+    @Override
+    protected Runnable opening(Situation situation, Exception error) {
+        return () -> MongoSchema.ensure(client(error), location(), false, Duration.ofSeconds(5));
+    }
+
+    private static MongoLocation location() {
+        return new MongoLocation("db", "cache", "d", Format.TEXT, Format.TEXT);
+    }
+
+    private static MongoClient client(Exception error) {
+        return fake(MongoClient.class, (method, arguments) -> {
+            // what reaches the server: the writes, a command, and a find once it is read
+            if (Set.of("findOneAndUpdate", "bulkWrite", "updateOne", "iterator", "cursor", "forEach", "into", "first",
+                    "runCommand").contains(method)) {
                 throw error;
             }
             return null;
         });
-        return new MongoStore(client, new MongoLocation("db", "cache", "d", Format.TEXT, Format.TEXT),
-                Duration.ofSeconds(5));
     }
 }

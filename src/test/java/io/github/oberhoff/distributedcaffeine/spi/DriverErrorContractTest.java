@@ -91,9 +91,17 @@ public abstract class DriverErrorContractTest {
     }
 
     private static final Write WRITE = write("h");
+    // whether opening a store is worth another attempt; the others cannot meet it (nothing of the user's is written)
+    private static final Map<Situation, Boolean> OPENING = Map.of(Situation.ROLLED_BACK, true, Situation.DEMOTED, true,
+            Situation.RESTARTING, true, Situation.CONNECTION_LOST, true, Situation.NOT_CONNECTED, true,
+            Situation.POOL_EXHAUSTED, true, Situation.NO_ANSWER, true, Situation.CREDENTIALS_REFUSED, false,
+            Situation.UNUSABLE, false);
 
     private final Map<Situation, List<Exception>> errors = new EnumMap<>(Situation.class);
     private final Set<Situation> impossible = EnumSet.noneOf(Situation.class);
+    // the fake SQL connection's state: whether it commits by itself, and whether a transaction is open on it
+    private boolean autoCommit = true;
+    private boolean transactionOpen;
 
     /**
      * Names the errors, by {@link #reported(Situation, Exception...)} and {@link #never(Situation, String)}.
@@ -105,6 +113,49 @@ public abstract class DriverErrorContractTest {
      * connecting.
      */
     protected abstract Store failing(Situation situation, Exception error);
+
+    /**
+     * Returns the opening of a store (its table or collection checked or created) with a driver failing as {@link
+     * #failing(Situation, Exception)} does.
+     */
+    protected abstract Runnable opening(Situation situation, Exception error);
+
+    /**
+     * Returns the network timeout in milliseconds a store with the given operation timeout sets on its connection, or 1
+     * where its driver takes none in milliseconds.
+     */
+    @SuppressWarnings("java:S1172") // for the adapters overriding it
+    protected long networkTimeout(Duration operationTimeout) {
+        return 1;
+    }
+
+    /**
+     * Returns what a fake SQL connection answers about its transaction, and its statements by failing with the error. No
+     * failure may leave a transaction open: the connection goes back to a pool of the user's, which may hand it out
+     * as it is, and the adapter would refuse it from then on as one inside a transaction of the caller (that nothing
+     * noticed where it was left open was found by the blind-spot measurement, 2026-12-27).
+     */
+    protected final @Nullable Object session(String method, @Nullable Object[] arguments, Exception error)
+            throws Exception {
+        if (method.startsWith("execute")) {
+            transactionOpen = !autoCommit;
+            throw error;
+        }
+        switch (method) {
+            case "getAutoCommit" -> {
+                return autoCommit;
+            }
+            case "setAutoCommit" -> {
+                autoCommit = Boolean.TRUE.equals(arguments[0]);
+                transactionOpen = false;
+            }
+            case "commit", "rollback" -> transactionOpen = false;
+            default -> {
+                // nothing about the transaction
+            }
+        }
+        return null;
+    }
 
     /**
      * Returns whether the drivers tell a connection never opened from one that broke. Where they do not, a write is told
@@ -145,6 +196,31 @@ public abstract class DriverErrorContractTest {
                         store -> store.write(List.of(WRITE, write("i"))))))));
     }
 
+    // What passes by itself is worth another attempt as a store is opened too, whatever the calls make of it: else a
+    // cache built at that moment is refused, and one started without its store waits minutes for its next attempt. What
+    // needs a person is told at once (found by this table, 2026-12-27: PostgreSQL, MariaDB and MySQL took a deadlock, a
+    // primary demoted and a server without a free connection for the setup's)
+    @TestFactory
+    Stream<DynamicTest> an_error_on_opening_the_store_is_tried_again_where_it_passes() {
+        errors();
+        return errors.entrySet().stream().filter(entry -> OPENING.containsKey(entry.getKey()))
+                .flatMap(entry -> entry.getValue().stream().map(error -> DynamicTest.dynamicTest(
+                        name(entry.getKey(), error, "opening"), () -> {
+                            connect(true);
+                            Throwable failure = catchThrowable(() -> opening(entry.getKey(), error).run());
+                            assertThat(failure).isInstanceOfSatisfying(StoreException.class, told ->
+                                    assertThat(told.isRetryable()).as("retryable: " + told)
+                                            .isEqualTo(OPENING.get(entry.getKey())));
+                            checkConnection(true);
+                        })));
+    }
+
+    // 0 is no timeout to a driver: the call would wait for good
+    @Test
+    void an_operation_timeout_below_a_millisecond_is_one() {
+        assertThat(networkTimeout(Duration.ofNanos(1))).isEqualTo(1);
+    }
+
     private static String name(Situation situation, Exception error, String call) {
         return situation + ", " + call + ": " + error;
     }
@@ -153,7 +229,26 @@ public abstract class DriverErrorContractTest {
         void on(Store store);
     }
 
+    // with connections that commit by themselves, and with ones that do not (a pool set up so)
     private void check(Situation situation, Exception error, boolean write, Call call) {
+        for (boolean committing : new boolean[]{true, false}) {
+            connect(committing);
+            checkTold(situation, error, write, call);
+            checkConnection(committing);
+        }
+    }
+
+    private void connect(boolean committing) {
+        autoCommit = committing;
+        transactionOpen = false;
+    }
+
+    private void checkConnection(boolean committing) {
+        assertThat(transactionOpen).as("a transaction left open, auto-commit " + committing).isFalse();
+        assertThat(autoCommit).as("auto-commit as it came").isEqualTo(committing);
+    }
+
+    private void checkTold(Situation situation, Exception error, boolean write, Call call) {
         Throwable failure;
         try (Store store = failing(situation, error)) {
             failure = catchThrowable(() -> call.on(store));

@@ -17,19 +17,27 @@ package io.github.oberhoff.distributedcaffeine;
 
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
+import io.github.oberhoff.distributedcaffeine.spi.Store;
+import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.StorageOnlyStore;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.UnaryOperator;
@@ -325,6 +333,82 @@ class DistributedCaffeineTest {
             assertThatThrownBy(builder::build).isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("no change feed").hasMessageContaining("DistributionMode.NONE");
             assertThat(closed).isTrue();
+        }
+    }
+
+    // each call a build makes to its store failing in turn, and the close it leads to failing as well: what the caller
+    // is told is why the build failed, the close's failure with it, not instead of it (no test noticed the difference:
+    // the blind-spot measurement, 2026-12-26)
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void a_build_failing_at_any_store_call_tells_why_also_where_the_close_fails(boolean error) {
+        int failedBuilds = 0;
+        for (int failing = 0; ; failing++) {
+            FailingCalls calls = new FailingCalls(failing, error ? new OutOfMemoryError("why") : new StoreException("why", false));
+            Adapter<String, String> failingStore = settings -> calls.of(new InMemoryDatabase().openStore("cache"));
+            DistributedCaffeine<String, String> builder = DistributedCaffeine.newBuilder(failingStore)
+                    .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                            .withValueSerializer(StringSerializer.ofString()))
+                    .withStore(store -> store.withExecutor(Runnable::run));
+            DistributedCache<String, String> built;
+            try {
+                built = builder.build();
+            } catch (RuntimeException | Error e) {
+                failedBuilds++;
+                assertThat(e).as("at call " + failing).isSameAs(calls.why);
+                assertThat(e.getSuppressed()).as("at call " + failing).containsExactly(calls.closing);
+                continue;
+            }
+            calls.over = true;
+            built.close();
+            if (!calls.failed) {
+                break; // the build makes no further call
+            }
+        }
+        assertThat(failedBuilds).as("builds failed").isPositive();
+    }
+
+    private static Class<?>[] interfaces(Object object) {
+        List<Class<?>> interfaces = new ArrayList<>();
+        for (Class<?> type = object.getClass(); type != null; type = type.getSuperclass()) {
+            interfaces.addAll(List.of(type.getInterfaces()));
+        }
+        return interfaces.stream().distinct().toArray(Class<?>[]::new);
+    }
+
+    // a store one of whose calls fails, and its close as well, until over
+    private static final class FailingCalls {
+
+        final Throwable why;
+        final StoreException closing = new StoreException("the close failed", false);
+        final AtomicInteger left;
+        volatile boolean failed;
+        volatile boolean over;
+
+        FailingCalls(int failing, Throwable why) {
+            this.left = new AtomicInteger(failing);
+            this.why = why;
+        }
+
+        Store of(Store store) {
+            return (Store) Proxy.newProxyInstance(Store.class.getClassLoader(),
+                    interfaces(store), (proxy, method, arguments) -> {
+                        boolean close = method.getName().equals("close") && method.getParameterCount() == 0;
+                        if (!over && !close && method.getDeclaringClass() != Object.class && left.getAndDecrement() == 0) {
+                            failed = true;
+                            throw why;
+                        }
+                        Object result;
+                        try {
+                            result = method.invoke(store, arguments);
+                        } catch (InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                        if (close && !over) {
+                            throw closing;
+                        }
+                        return result;
+                    });
         }
     }
 

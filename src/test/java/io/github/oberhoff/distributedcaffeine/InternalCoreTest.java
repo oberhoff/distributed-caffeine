@@ -86,6 +86,7 @@ import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.assumeWithin;
@@ -1736,8 +1737,10 @@ public class InternalCoreTest {
         closeables.add(first);
         assertThat(first.get("k")).isEqualTo("v1");
         pause(150);
-        DistributedLoadingCache<String, String> second =
-                builder(Duration.ofMillis(100)).build(key -> "v" + loads.incrementAndGet());
+        // without distribution: the load's own message may drop the copy before the write's answer is processed, once
+        // in 400 runs with polling (seen 2026-12-27)
+        DistributedLoadingCache<String, String> second = builder(Duration.ofMillis(100))
+                .withDistributionMode(DistributionMode.NONE).build(key -> "v" + loads.incrementAndGet());
         closeables.add(second);
 
         long started = System.nanoTime();
@@ -3273,5 +3276,71 @@ public class InternalCoreTest {
             return store instanceof DelegatingStore wrapper && !(wrapper.delegate instanceof ChangeFeed)
                     ? new ScanOnlyStore(wrapper) : store;
         };
+    }
+
+    // A load of the key completing at any moment while an older value is held: at the n-th time anybody asks whether
+    // it is done, for every n. Completed before it was replaced, its newer value stays: it was taken for a load found
+    // empty, and replaced, where it completed between two looks at it (found by InternalOverlapTest in one run of
+    // several, and by nothing else: the blind-spot measurement, 2026-12-26). And it was replaced where it completed
+    // after the last look (found by this test, 2026-12-27). Completing once it was replaced, its owner holds its value
+    // again (completeLoad), which this load without an owner leaves out
+    @Test
+    @Covers(operations = {Operation.LOAD, Operation.WRITE})
+    @SuppressWarnings("ReferenceEquality") // whether L1 holds this very future
+    void a_load_completing_between_any_two_looks_at_it_keeps_its_newer_value() {
+        int asked = 0;
+        List<String> lost = new ArrayList<>();
+        boolean completed = true;
+        for (int at = 0; completed; at++) {
+            InMemoryDatabase database = new InMemoryDatabase();
+            Adapter<String, String> adapter = settings -> database.openStore("cache");
+            DistributedCache<String, String> cache = DistributedCaffeine.newBuilder(adapter)
+                    .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                            .withValueSerializer(StringSerializer.ofString()))
+                    .withDistributionMode(DistributionMode.NONE).build();
+            closeables.add(cache);
+            InternalCore<String, String> core = ((InternalDistributedCache<String, String>) cache).core;
+            InternalKey<String> key = core.wrap("k");
+            InternalValue<String> newer = new InternalValue<>("newer", Long.MAX_VALUE >> 1, 0);
+            newer.bind(key);
+            CompletesWhenAsked load = new CompletesWhenAsked(newer, future -> core.l1().asMap().get(key) == future);
+            core.l1().asMap().put(key, load);
+            load.left.set(at);
+
+            cache.put("k", "older");
+
+            completed = load.left.get() < 0;
+            load.left.set(-1);
+            if (load.completedHeld && !"newer".equals(cache.policy().getIfPresentQuietly("k"))) {
+                lost.add("completed at look " + at);
+            }
+            asked = at;
+        }
+        assertThat(asked).as("looks").isGreaterThan(2);
+        assertThat(lost).isEmpty();
+    }
+
+    // a load's future that completes when it is asked for the n-th time whether it is done, after answering no
+    private static final class CompletesWhenAsked extends CompletableFuture<InternalValue<String>> {
+
+        final AtomicInteger left = new AtomicInteger(Integer.MAX_VALUE);
+        private final InternalValue<String> value;
+        private final Predicate<CompletableFuture<InternalValue<String>>> held;
+        private boolean completedHeld;
+
+        CompletesWhenAsked(InternalValue<String> value, Predicate<CompletableFuture<InternalValue<String>>> held) {
+            this.value = value;
+            this.held = held;
+        }
+
+        @Override
+        public boolean isDone() {
+            boolean done = super.isDone();
+            if (!done && left.getAndDecrement() == 0) {
+                completedHeld = held.test(this);
+                complete(value);
+            }
+            return done;
+        }
     }
 }

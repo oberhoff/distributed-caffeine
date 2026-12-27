@@ -37,6 +37,7 @@ import io.github.oberhoff.distributedcaffeine.testing.StoreProfile;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.Serial;
@@ -58,6 +59,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.stream.Stream;
@@ -99,6 +101,7 @@ public class CaffeineParityTest {
 
     // the description of the step inducing a gap (background), which never runs with its delivery held
     private static final String GAP = "[a gap]";
+    private static final String REVALIDATION = "[a revalidation of every copy]";
     private static final int STEPS = 150;
     private static final int SEEDS = Integer.getInteger("parity.seeds", 12); // more: -Dparity.seeds=100
     // "nul" loads null, "err" fails to load
@@ -123,10 +126,16 @@ public class CaffeineParityTest {
     // admission over hashes of other keys, so a bound reached would compare chance), and a refresh after write
     // shorter than a run, so that reads refresh
     enum Timing {
-        NONE, FIXED, VARIABLE, STORE_ONLY, UNBOUNDED, SIZED, COUNTED, REFRESHING;
+        NONE, PLAIN, FIXED, VARIABLE, STORE_ONLY, UNBOUNDED, SIZED, COUNTED, REFRESHING;
+
+        // without a ticker: the store's maximum age alone (NONE), or no expiry at all (PLAIN), where Caffeine holds its
+        // entries in another map (UnboundedLocalCache), whose refreshes fail where the other's skip over it
+        boolean timeless() {
+            return this == NONE || this == PLAIN;
+        }
 
         boolean fixed() {
-            return this != NONE && this != VARIABLE;
+            return !timeless() && this != VARIABLE;
         }
     }
 
@@ -199,6 +208,24 @@ public class CaffeineParityTest {
                 List<Step> operations = new ArrayList<>(asyncOperations(false));
                 operations.addAll(syncOperations(false));
                 pair.run(seed, operations, false);
+            }
+        }
+    }
+
+    // every operation from every state, not only as often as chance draws it: of some 150 operations, a random run comes
+    // to a view's retainAll about twice, mostly with too little held to tell its answer from a wrong one (the mutation
+    // run, 2026-12-27: views answering false for a change they made, noticed by no test)
+    // Also with a store executor running its tasks in the submitting thread, as Caffeine's executor may be: a refresh
+    // failed there as a recursive update, or hung, its load run under Caffeine's lock
+    @ParameterizedTest
+    @CsvSource({"false, NONE, false", "true, NONE, false", "true, PLAIN, true"})
+    void every_operation_behaves_as_caffeines_from_every_state(boolean async, Timing timing, boolean direct) {
+        List<Step> operations = new ArrayList<>(async ? asyncOperations(true) : List.of());
+        operations.addAll(syncOperations(true));
+        for (int i = 0; i < operations.size(); i++) {
+            try (Pair pair = new Pair(backend(), true, 1, DistributionMode.INVALIDATE, async, false, timing,
+                    direct)) {
+                pair.runFromEachState(i, operations.get(i));
             }
         }
     }
@@ -278,12 +305,46 @@ public class CaffeineParityTest {
         }
     }
 
+    // the first keys of the eviction's order: which ones where all are asked for, else only how many. Keys written or
+    // read in one call (replaceAll, putAll) come in the order of the map's iteration, which differs, so that a part
+    // of them compared chance (seed 59 of 60, 2026-12-27)
+    private static Object ordered(Collection<String> first, int limit) {
+        return limit == KEYS.size() ? List.copyOf(first) : first.size();
+    }
+
+    // an entry of a cache bounded by its number of entries weighs one
+    private static long weightOf(Map<String, String> entries, boolean weighted) {
+        return !weighted ? entries.size() : entries.entrySet().stream().mapToLong(entry -> WEIGHER.weigh(entry.getKey(), entry.getValue())).sum();
+    }
+
+    private static final String IN_FLIGHT = " in flight";
+
     private static Step global(String name, Function<Random, Named> draw) {
         return new Step(name, false, draw);
     }
 
     private static Step local(String name, Function<Random, Named> draw) {
         return new Step(name, true, draw);
+    }
+
+    // what is held before an operation: nothing, one key, one value per key, and one value under two keys
+    private static final List<Map<String, String>> STATES = List.of(Map.of(), Map.of("a", "v0"),
+            Map.of("a", "v0", "b", "v1", "c", "v2"), Map.of("a", "v0", "b", "v0", "c", "v1"));
+    // the arguments drawn per operation and state
+    private static final int DRAWS = 12;
+
+    // a step of its own before the state is put: the instance's own message of the invalidateAll may arrive after the put
+    // and drop the new copies, which costs a read of the store, documented, but is no state to start from
+    private static final Step EMPTIED = global("emptied", random -> new Named("[emptied]", side -> {
+        side.sync().invalidateAll();
+        return null;
+    }));
+
+    private static Step held(Map<String, String> state) {
+        return global("held", random -> new Named("[held " + new TreeMap<>(state) + "]", side -> {
+            side.sync().putAll(state);
+            return null;
+        }));
     }
 
     // draws one key only, for the explorer's scenarios of a single key
@@ -801,14 +862,14 @@ public class CaffeineParityTest {
                                         eviction.setMaximum(maximum);
                                         yield "set";
                                     }
-                                    case 5 -> List.copyOf(eviction.coldest(limit).keySet());
-                                    case 6 -> List.copyOf(eviction.coldestWeighted(limit * 2L).keySet());
-                                    case 7 -> eviction.coldest(entries -> entries.limit(limit)
-                                            .map(Map.Entry::getKey).toList());
-                                    case 8 -> List.copyOf(eviction.hottest(limit).keySet());
-                                    case 9 -> List.copyOf(eviction.hottestWeighted(limit * 2L).keySet());
-                                    case 10 -> eviction.hottest(entries -> entries.limit(limit)
-                                            .map(Map.Entry::getKey).toList());
+                                    case 5 -> ordered(eviction.coldest(limit).keySet(), limit);
+                                    case 6 -> weightOf(eviction.coldestWeighted(limit * 2L), eviction.isWeighted()) <= limit * 2L;
+                                    case 7 -> ordered(eviction.coldest(entries -> entries.limit(limit)
+                                            .map(Map.Entry::getKey).toList()), limit);
+                                    case 8 -> ordered(eviction.hottest(limit).keySet(), limit);
+                                    case 9 -> weightOf(eviction.hottestWeighted(limit * 2L), eviction.isWeighted()) <= limit * 2L;
+                                    case 10 -> ordered(eviction.hottest(entries -> entries.limit(limit)
+                                            .map(Map.Entry::getKey).toList()), limit);
                                     default -> eviction.weightedSize().orElse(-1) <= eviction.getMaximum();
                                 }).orElse("absent"));
                     }),
@@ -900,6 +961,23 @@ public class CaffeineParityTest {
                             side -> side.async().get(key, (k, executor) -> fail
                                     ? CompletableFuture.failedFuture(new IllegalArgumentException("async failed"))
                                     : CompletableFuture.completedFuture("af-" + k)));
+                }),
+                // answered while the load is in flight: each a hit, by the future held
+                global("async.getInFlight", random -> {
+                    String key = key(random);
+                    boolean all = random.nextBoolean();
+                    return new Named("async " + (all ? "getAll" : "getIfPresent") + "(" + key + ")" + IN_FLIGHT, side -> {
+                        side.sync().invalidate(key);
+                        CompletableFuture<String> loading = new CompletableFuture<>();
+                        CompletableFuture<String> first = side.async().get(key, (k, executor) -> loading);
+                        CompletableFuture<?> second = all ? side.async().getAll(List.of(key))
+                                : side.async().getIfPresent(key);
+                        loading.complete("loaded " + key);
+                        // not waited for here: the explorer runs the work behind them in this very thread
+                        return second == null ? first.thenApply(value -> List.of(String.valueOf(value), "none"))
+                                : first.thenCombine(second, (one, other) ->
+                                List.of(String.valueOf(one), String.valueOf(other)));
+                    });
                 }),
                 global("async.getAll", random -> {
                     List<String> keys = keys(random);
@@ -1200,7 +1278,7 @@ public class CaffeineParityTest {
         Recorder recorder = new Recorder();
         // one generator for every draw: generators of consecutive small seeds start alike, and missed variants
         Random random = new Random(0);
-        for (Timing timing : java.util.EnumSet.complementOf(java.util.EnumSet.of(Timing.NONE))) {
+        for (Timing timing : java.util.EnumSet.complementOf(java.util.EnumSet.of(Timing.NONE, Timing.PLAIN))) {
             try (Pair pair = new Pair(backend(), true, 1, DistributionMode.INVALIDATE, true, false, timing)) {
                 DistributedSide instance = pair.instances.get(0);
                 // the proxies implement the interfaces they are recorded as
@@ -1670,9 +1748,15 @@ public class CaffeineParityTest {
         // policy variants)
         Pair(CacheBackend backend, boolean bulkLoader, int instanceCount, DistributionMode mode, boolean async,
              boolean deciding, Timing timing) {
+            this(backend, bulkLoader, instanceCount, mode, async, deciding, timing, false);
+        }
+
+        // direct: the store executor runs its tasks in the submitting thread
+        Pair(CacheBackend backend, boolean bulkLoader, int instanceCount, DistributionMode mode, boolean async,
+             boolean deciding, Timing timing, boolean direct) {
             this.backend = backend;
             this.timing = timing;
-            this.ticker = timing == Timing.NONE ? null : new AtomicLong();
+            this.ticker = timing.timeless() ? null : new AtomicLong();
             AtomicLong time = ticker;
             Removals caffeineRemovals = new Removals();
             // expiring at the store's maximum age, as every copy of a distributed cache does (no step lasts that long)
@@ -1684,7 +1768,7 @@ public class CaffeineParityTest {
             } else if (deciding) {
                 // the store's expiry per entry, as Caffeine's equivalent: a lifetime from creation
                 builder.expireAfter(Expiry.creating((String key, String value) -> Duration.ofHours(1)));
-            } else {
+            } else if (timing != Timing.PLAIN) {
                 builder.expireAfterWrite(timing.fixed() ? WRITE_EXPIRY : Duration.ofHours(1));
             }
             if (timing.fixed()) {
@@ -1706,7 +1790,7 @@ public class CaffeineParityTest {
             // the policy variants' asynchronous pairs built from an AsyncCacheLoader, the others from a CacheLoader, so
             // that both of the builder's ways are compared (the first found unreached by the oracles' coverage,
             // 2026-12-22)
-            boolean fromAsync = async && timing != Timing.NONE;
+            boolean fromAsync = async && !timing.timeless();
             if (async) {
                 AsyncLoadingCache<String, String> cache = fromAsync
                         ? builder.buildAsync(AsyncLoader.of(caffeineLoader, bulkLoader))
@@ -1723,6 +1807,7 @@ public class CaffeineParityTest {
                                 .withValueSerializer(StringSerializer.ofString()))
                         .withStore(store -> stored(store, timing, deciding).withPollInterval(Duration.ofMillis(10))
                                 .withMaximumSize(10_000))
+                        .withStore(store -> direct ? store.withExecutor(Runnable::run) : store)
                         .withDistributionMode(mode)
                         .withCaffeine(configurer -> {
                             CaffeineConfigurer<String, String> configured = configurer.recordStats()
@@ -1747,18 +1832,34 @@ public class CaffeineParityTest {
         }
 
         void run(int seed, List<Step> operations, boolean compareLocal) {
-            Random random = new Random(seed);
             List<Step> drawn = new ArrayList<>(operations);
             if (ticker != null) {
                 drawn.addAll(background());
             }
+            run(seed, STEPS, (step, random) -> drawn.get(random.nextInt(drawn.size())), compareLocal);
+        }
+
+        // the operation from each state in turn, with arguments drawn anew each time
+        void runFromEachState(int seed, Step operation) {
+            // on a real database once per state: what the operations do is the core's, the same on each, and each step waits
+            // for the database's messages (12 draws took over five minutes a variant, 2026-12-27)
+            int draws = backend.inMemory() == null ? 1 : DRAWS;
+            run(seed, 3 * draws * STATES.size(), (step, random) -> switch (step % 3) {
+                case 0 -> EMPTIED;
+                case 1 -> held(STATES.get(step / 3 % STATES.size()));
+                default -> operation;
+            }, true);
+        }
+
+        private void run(int seed, int steps, BiFunction<Integer, Random, Step> next, boolean compareLocal) {
+            Random random = new Random(seed);
             List<String> history = new ArrayList<>();
             // delivery held back over the step before (policy variants): its comparisons wait for this step's
             boolean held = false;
             boolean emptied = false;
             int caffeineRemovalCount = 0;
             int distributedRemovalCount = 0;
-            for (int step = 0; step < STEPS; step++) {
+            for (int step = 0; step < steps; step++) {
                 boolean hold = false;
                 if (ticker != null) {
                     ticker.addAndGet(TimeUnit.MILLISECONDS.toNanos(MINIMUM_STEP_MILLIS
@@ -1767,14 +1868,19 @@ public class CaffeineParityTest {
                     // in-memory store: applied after a later call, as messages may be
                     hold = !held && backend.inMemory() != null && random.nextInt(5) == 0;
                 }
-                Step operation = drawn.get(random.nextInt(drawn.size()));
+                Step operation = next.apply(step, random);
                 Named named = operation.draw.apply(random);
+                if (named.description.endsWith(IN_FLIGHT) && backend.inMemory() == null) {
+                    continue; // a database's messages cannot be held back (during)
+                }
                 boolean expires = timing == Timing.VARIABLE && named.expiring != null;
-                if (named.description.equals(GAP) || expires) {
+                if (named.description.equals(GAP) || named.description.equals(REVALIDATION) || expires) {
                     // a gap waits until the instance has counted it, which a held delivery would never let happen
                     // (found 2026-12-10: every policy variant on a feed profile hung there): it holds nothing, and a
                     // delivery still held from the step before goes on first; so does a value expiring at once, removed
-                    // at the end of its step
+                    // at the end of its step; and so does a revalidation, done before the next step: where its check of
+                    // a copy meets that step's write, in the store and not yet here, it drops the copy, and the write
+                    // is a create for Caffeine: EXPLICIT for REPLACED, and the lifetime of a create (found 2026-12-27)
                     hold = false;
                     if (held) {
                         java.util.Objects.requireNonNull(backend.inMemory()).resumeDelivery();
@@ -1793,11 +1899,19 @@ public class CaffeineParityTest {
                     emptied = false;
                 }
                 emptied |= named.emptying;
-                if (hold) {
+                refreshToNothing();
+                // the messages of a step that reads while its own load is in flight wait until it is done: the load's
+                // own one, or the removal's before it, may drop the load from L1 before the read finds it there, which
+                // costs a second load, as documented
+                boolean during = named.description.endsWith(IN_FLIGHT) && backend.inMemory() != null && !held;
+                if (hold || during) {
                     java.util.Objects.requireNonNull(backend.inMemory()).pauseDelivery();
                 }
                 Object expected = outcome(named.call, caffeine);
                 Object actual = outcome(named.call, instance);
+                if (during && !hold) {
+                    java.util.Objects.requireNonNull(backend.inMemory()).resumeDelivery();
+                }
                 String differs = Parity.result(expected, actual);
                 if (differs != null) {
                     fail(differs + "\n" + where);
@@ -1851,7 +1965,7 @@ public class CaffeineParityTest {
         // copy (an invalidateAll that keeps every value, as no row is an hour old), and a gap where the store has a feed
         private List<Step> background() {
             return List.of(
-                    global("background.revalidation", random -> new Named("[a revalidation of every copy]",
+                    global("background.revalidation", random -> new Named(REVALIDATION,
                             side -> {
                                 if (side instanceof DistributedSide distributed) {
                                     distributed.core().invalidateAllOlderThan(Duration.ofHours(1));
@@ -1882,6 +1996,21 @@ public class CaffeineParityTest {
         private boolean reportsGaps() {
             InMemoryDatabase database = backend.inMemory();
             return database == null || database.profile().changes() != StoreProfile.Changes.SCAN;
+        }
+
+        // The refresh of the key the source has no value for, once due, run before the step. Started by the step's own
+        // read, it removes the key while the step decides: an atomic method decides on the store after its read, so
+        // that putIfAbsent found the value or, the refresh being faster, nothing and put its own. Both are orders of
+        // the two, where Caffeine decides in the read itself (seed 59, 2026-12-27)
+        private void refreshToNothing() {
+            boolean due = caffeine.sync().policy().refreshAfterWrite().map(refresh -> refresh.ageOf("nul")
+                    .filter(age -> age.compareTo(refresh.getRefreshesAfter()) >= 0).isPresent()).orElse(false);
+            if (due) {
+                Call read = side -> side.sync().getIfPresent("nul");
+                outcome(read, caffeine);
+                instances.forEach(instance -> outcome(read, instance));
+                settleLocally();
+            }
         }
 
         // a step whose delivery is held back: every future of L1 settled and timed by Caffeine (the store's
@@ -1991,7 +2120,7 @@ public class CaffeineParityTest {
         }
         return switch (timing) {
             case STORE_ONLY -> store.expireStoreOnlyAfterWrite(Duration.ofHours(1));
-            case UNBOUNDED -> store;
+            case UNBOUNDED, PLAIN -> store;
             default -> store.expireEverywhereAfterWrite(Duration.ofHours(1));
         };
     }
@@ -1999,7 +2128,7 @@ public class CaffeineParityTest {
     // and for Caffeine: its expiries on the ticker given, its bounds and its refresh
     static CaffeineConfigurer<String, String> timed(CaffeineConfigurer<String, String> configurer, Timing timing,
                                                     @Nullable Ticker ticker) {
-        if (timing == Timing.NONE) {
+        if (timing.timeless()) {
             return configurer;
         }
         CaffeineConfigurer<String, String> ticking = configurer.ticker(java.util.Objects.requireNonNull(ticker));

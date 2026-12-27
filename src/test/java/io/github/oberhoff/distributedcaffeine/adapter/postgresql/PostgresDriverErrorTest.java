@@ -27,6 +27,9 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.SQLTransientConnectionException;
 import java.time.Duration;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static java.util.Objects.requireNonNull;
 
 /**
  * The errors of PostgreSQL, as its driver reports them.
@@ -68,20 +71,44 @@ class PostgresDriverErrorTest extends DriverErrorContractTest {
 
     @Override
     protected Store failing(Situation situation, Exception error) {
+        DataSource dataSource = dataSource(situation, error);
+        return new PostgresStore(dataSource, dataSource, table(), Duration.ofSeconds(5));
+    }
+
+    @Override
+    protected Runnable opening(Situation situation, Exception error) {
+        return () -> PostgresSchema.ensure(dataSource(situation, error), table(), false, Duration.ofSeconds(5));
+    }
+
+    @Override
+    protected long networkTimeout(Duration operationTimeout) {
+        AtomicInteger set = new AtomicInteger();
+        try {
+            PostgresStore.bound(fake(Connection.class, (method, arguments) -> {
+                if (method.equals("setNetworkTimeout")) {
+                    set.set((int) requireNonNull(arguments[1]));
+                }
+                return null;
+            }), operationTimeout);
+        } catch (SQLException e) {
+            throw new IllegalStateException(e);
+        }
+        return set.get();
+    }
+
+    private static PostgresTable table() {
+        return new PostgresTable("public", "cache", "d", Format.TEXT, Format.TEXT);
+    }
+
+    private DataSource dataSource(Situation situation, Exception error) {
         boolean connecting = situation == Situation.NOT_CONNECTED || situation == Situation.POOL_EXHAUSTED;
-        Connection connection = fake(Connection.class, (method, arguments) -> {
-            if (method.startsWith("execute")) {
-                throw error;
-            }
-            return (method.equals("getAutoCommit") || method.equals("isValid")) ? true : null;
-        });
-        DataSource dataSource = fake(DataSource.class, (method, arguments) -> {
+        Connection connection = fake(Connection.class, (method, arguments) ->
+                method.equals("isValid") ? true : session(method, arguments, error));
+        return fake(DataSource.class, (method, arguments) -> {
             if (connecting && method.equals("getConnection")) {
                 throw error;
             }
             return method.equals("getConnection") ? connection : null;
         });
-        return new PostgresStore(dataSource, dataSource, new PostgresTable("public", "cache", "d", Format.TEXT,
-                Format.TEXT), Duration.ofSeconds(5));
     }
 }

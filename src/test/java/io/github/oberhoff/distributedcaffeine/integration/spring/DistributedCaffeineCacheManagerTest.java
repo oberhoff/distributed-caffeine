@@ -624,6 +624,38 @@ class DistributedCaffeineCacheManagerTest {
         assertThat(between.get()).isNotNull();
     }
 
+    // the same at exactly that moment, which the race above never met (the measurement of 2026-12-27): the next cache
+    // stays open, and the manager still knows it, or it would never be closed
+    @Test
+    void a_cache_built_right_as_another_of_its_name_is_dropped_is_closed_on_shutdown_only() {
+        AtomicReference<@Nullable Runnable> dropped = new AtomicReference<>();
+        DistributedCaffeineCacheManager manager = new DistributedCaffeineCacheManager(this::builder) {
+            @Override
+            public Collection<String> getCacheNames() {
+                // asked for the names left once Spring dropped the others, before they are closed. Copied, as Spring
+                // gives a view of them, where the next one would show up
+                Collection<String> names = List.copyOf(super.getCacheNames());
+                Runnable meanwhile = dropped.getAndSet(null);
+                if (meanwhile != null) {
+                    meanwhile.run();
+                }
+                return names;
+            }
+        };
+        closeables.add(manager::destroy);
+        Cache<Object, Object> first = nativeCache(manager, "raced");
+        AtomicReference<Cache<Object, Object>> next = new AtomicReference<>();
+        dropped.set(() -> next.set(nativeCache(manager, "raced")));
+
+        manager.resetCaches();
+
+        assertThatThrownBy(() -> first.getIfPresent("k")).isInstanceOf(IllegalStateException.class);
+        assertThat(next.get().getIfPresent("k")).as("open").isNull();
+        Cache<Object, Object> served = next.get();
+        manager.destroy();
+        assertThatThrownBy(() -> served.getIfPresent("k")).isInstanceOf(IllegalStateException.class);
+    }
+
     @Test
     void the_caches_are_closed_on_shutdown() {
         DistributedCaffeineCacheManager manager = manager();

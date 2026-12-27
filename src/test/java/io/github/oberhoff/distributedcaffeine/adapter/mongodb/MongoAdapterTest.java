@@ -15,8 +15,12 @@
  */
 package io.github.oberhoff.distributedcaffeine.adapter.mongodb;
 
+import com.mongodb.MongoCommandException;
+import com.mongodb.ServerAddress;
 import com.mongodb.WriteConcern;
+import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoDatabase;
 import io.github.oberhoff.distributedcaffeine.CaffeineConfigurer;
 import io.github.oberhoff.distributedcaffeine.DistributedAsyncLoadingCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCache;
@@ -46,6 +50,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -54,7 +60,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.function.IntFunction;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
@@ -814,5 +822,95 @@ abstract class MongoAdapterTest {
         String tooLong = "c".repeat(260);
         assertThatThrownBy(() -> MongoAdapter.newBuilder(database.client, "a", tooLong))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("255 bytes");
+    }
+
+    // what a failed batch says is true, wherever it fails: every bulk write a batch of several chunks makes failing in
+    // turn (a chunk's first one, and the one again for what lost a race or is refused), a value that cannot be written
+    // at each place, and one too large behind others that fill a message. Always a StoreException, and never told as
+    // not applied where a row was written: three such answers were wrong until the audit's second round, and taking
+    // out their fixes was noticed by no test (the blind-spot measurement, 2026-12-26)
+    @Test
+    void a_batch_failing_at_any_part_never_tells_a_written_row_as_not_applied() {
+        List<Write> refused = new ArrayList<>();
+        for (int i = 0; i < 2_500; i += 100) {
+            refused.add(Write.value("h%04d".formatted(i), new byte[]{1}, new byte[]{1}, 1L << 50));
+        }
+        for (int failing = 1; ; failing++) {
+            FailingBulkWrites writes = new FailingBulkWrites();
+            String fresh = collection + "_parts" + failing;
+            Store store = track(MongoAdapter.newBuilder(writes.wrapped(database.client, MongoClient.class), "adapter", fresh)
+                    .build().createStore(TestStoreSettings.of(Format.BINARY, Format.BINARY)));
+            store.write(refused); // these are refused in the batch: a second round for each chunk
+            writes.untilFailure.set(failing);
+            boolean failed = failsTruthfully(store, batch(2_500, i -> new byte[]{2}), "bulk write " + failing);
+            if (!failed) {
+                assertThat(failing).as("three chunks, each in more than one round").isGreaterThan(6);
+                break;
+            }
+        }
+        for (int broken : new int[]{0, 999, 1_000, 2_499}) {
+            Store store = track(MongoAdapter.newBuilder(database.client, "adapter", collection + "_json" + broken).build()
+                    .createStore(TestStoreSettings.of(Format.BINARY, Format.JSON)));
+            assertThat(failsTruthfully(store, batch(2_500, i -> (i == broken ? "{broken" : "1")
+                    .getBytes(StandardCharsets.UTF_8)), "broken value " + broken)).isTrue();
+        }
+        Store store = track(MongoAdapter.newBuilder(database.client, "adapter", collection + "_large").build()
+                .createStore(TestStoreSettings.of(Format.BINARY, Format.BINARY)));
+        assertThat(failsTruthfully(store, batch(6, i -> new byte[(i == 5 ? 17 : 12) << 20]), "a value too large"))
+                .isTrue();
+    }
+
+    private static List<Write> batch(int size, IntFunction<byte[]> value) {
+        List<Write> batch = new ArrayList<>();
+        for (int i = 0; i < size; i++) {
+            // in the order of their hashes, in which the store writes them
+            batch.add(Write.value("h%04d".formatted(i), new byte[]{1}, value.apply(i), 1_000));
+        }
+        return batch;
+    }
+
+    // whether the batch failed; its failure checked against what is stored afterwards
+    private static boolean failsTruthfully(Store store, List<Write> batch, String where) {
+        try {
+            store.write(batch);
+            return false;
+        } catch (StoreException e) { // any other exception fails the test
+            long applied = store.readVersions(batch.stream().map(Write::hash).toList(), LONG).versions().values()
+                    .stream().filter(version -> version == 1_000).count();
+            if (applied > 0) {
+                assertThat(e.isOutcomeUnknown())
+                        .as(where + ": " + applied + " rows written, told as not applied").isTrue();
+            }
+            return true;
+        }
+    }
+
+    // a client whose collections fail one bulk write, before it is sent
+    private static final class FailingBulkWrites {
+
+        final AtomicInteger untilFailure = new AtomicInteger();
+
+        @SuppressWarnings("ReferenceEquality") // what equals of a proxy means
+        <T> T wrapped(T target, Class<T> type) {
+            return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type},
+                    (proxy, method, arguments) -> {
+                        if (method.getName().equals("equals")) {
+                            return proxy == arguments[0];
+                        }
+                        if (method.getName().equals("bulkWrite") && untilFailure.decrementAndGet() == 0) {
+                            throw new MongoCommandException(BsonDocument.parse(
+                                    "{ok: 0, code: 2, codeName: 'BadValue', errmsg: 'injected'}"), new ServerAddress());
+                        }
+                        Object result;
+                        try {
+                            result = method.invoke(target, arguments);
+                        } catch (InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                        return result instanceof MongoDatabase inner ? wrapped(inner, MongoDatabase.class)
+                                : result instanceof MongoCollection<?> inner ? wrapped(inner, MongoCollection.class)
+                                : result;
+                    }));
+        }
     }
 }

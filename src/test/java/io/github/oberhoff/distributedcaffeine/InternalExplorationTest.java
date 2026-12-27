@@ -63,6 +63,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -1067,7 +1068,8 @@ class InternalExplorationTest {
         // those the views of the policies need between them
         static List<Variant> all() {
             List<Variant> all = new ArrayList<>();
-            for (Timing timing : Timing.values()) {
+            // without an expiry at all, the same methods as with the store's alone
+            for (Timing timing : EnumSet.complementOf(EnumSet.of(Timing.PLAIN))) {
                 all.add(new Variant(timing, false, true));
             }
             all.add(new Variant(Timing.NONE, true, true));
@@ -1203,6 +1205,8 @@ class InternalExplorationTest {
                 List<CaffeineParityTest.Step> operations = new ArrayList<>(distributedOperations());
                 operations.addAll(CaffeineParityTest.asyncOperations(true));
                 operations.addAll(CaffeineParityTest.syncOperations(true));
+                // three calls in one: the rules here are for one, and each of them is explored by its own operation
+                operations.removeIf(operation -> operation.name().equals("async.getInFlight"));
                 for (CaffeineParityTest.Step operation : operations) {
                     for (int draw = 0; draw < 60; draw++) {
                         instance.sync().put(KEY, "v1"); // an entry to work on, put behind the proxies

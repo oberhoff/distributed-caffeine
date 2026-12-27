@@ -496,7 +496,9 @@ jobs:
         # no failIfNoSpecifiedTests=false: a group whose pattern matches no test (a typo, or a branch without these
         # tests) fails instead of passing with nothing tested. Single quotes: in double quotes bash expands the nested
         # class names ($Mongo_4_*) as variables and every group runs the whole test class
-        run: mvn -B -DskipErrorProne test '-Dtest=${{ matrix.tests }}' ${{ matrix.flags }}
+        # no coverage: nobody reads it here, and its probes are switch points to Lincheck, which spent its runs on them
+        # (a race it finds in 3,000 runs without them it did not find in 20,000 with them)
+        run: mvn -B -DskipErrorProne -Djacoco.skip=true test '-Dtest=${{ matrix.tests }}' ${{ matrix.flags }}
       - name: Report failed tests
         # a job that reaches its timeout counts as canceled, not failed
         if: failure() || cancelled()

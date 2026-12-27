@@ -17,6 +17,8 @@ package io.github.oberhoff.distributedcaffeine.adapter.redis;
 
 import io.github.oberhoff.distributedcaffeine.spi.DriverErrorContractTest;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
+import io.github.oberhoff.distributedcaffeine.spi.StoreSettings;
+import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.lettuce.core.RedisBusyException;
 import io.lettuce.core.RedisCommandExecutionException;
 import io.lettuce.core.RedisCommandTimeoutException;
@@ -111,15 +113,28 @@ class RedisDriverErrorTest {
 
         @Override
         protected Store failing(Situation situation, Exception error) {
-            RedisSession session = fake(RedisSession.class, (method, arguments) ->
-                    method.equals("eval") ? run(error) : null);
-            RedisDriver driver = new RedisDriver(session) {
+            RedisSession session = session(error);
+            return new RedisStore(driver(session), session, new RedisKeys("cache", "d"), "Redis");
+        }
+
+        @Override
+        protected Runnable opening(Situation situation, Exception error) {
+            return () -> RedisAdapter.newBuilder(driver(session(error)), "cache").build()
+                    .createStore(new StoreSettings(Format.TEXT, Format.TEXT, TIMEOUT));
+        }
+
+        private RedisSession session(Exception error) {
+            return fake(RedisSession.class, (method, arguments) ->
+                    method.equals("eval") || method.equals("server") ? run(error) : null);
+        }
+
+        private static RedisDriver driver(RedisSession session) {
+            return new RedisDriver(session) {
                 @Override
                 RedisSession open(Duration timeout) {
                     return session;
                 }
             };
-            return new RedisStore(driver, session, new RedisKeys("cache", "d"), "Redis");
         }
     }
 
