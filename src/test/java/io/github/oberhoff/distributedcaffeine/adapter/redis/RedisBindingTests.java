@@ -493,6 +493,49 @@ abstract class RedisBindingTests {
         assertThat(eventually(() -> reader.read(key, "0-0", Duration.ofMillis(100), 10))).isEmpty();
     }
 
+    // cut off at each of its messages, before it and at some places inside it (in a length, a stream's name, an entry's
+    // ID, a field), the read answers the entries as they are, sent again by the library, or fails: never entries put
+    // together from the beginning of one answer and the whole of the next. The feed would take such a one for a change
+    // (found 2026-12-26 for scripts by a nightly, and the same here by reading Lettuce)
+    @Test
+    void a_read_cut_off_in_the_middle_answers_the_entries_or_fails() throws Exception {
+        SilencingProxy proxy = proxy();
+        String key = freshKey();
+        RedisSession direct = session();
+        for (String value : List.of("first", "second", "third")) {
+            direct.eval(ADD, List.of(key), List.of(bytes(value)));
+        }
+        List<RedisStreamReader.Entry> stored = track(direct.openReader()).read(key, "0-0", Duration.ofMillis(100), 10);
+        assertThat(stored).hasSize(3);
+        RedisStreamReader reader = track(session(throughProxy(proxy), TIMEOUT).openReader());
+
+        List<String> wrong = new ArrayList<>();
+        int cuts = 0;
+        for (int portion : List.of(0, 3, 6, 9, 15, 22, 30, 40, 55, 75, 100, Integer.MAX_VALUE)) {
+            boolean cutting = true;
+            for (int message = 0; cutting; message++) {
+                assertThat(eventually(() -> reader.read(key, "0-0", Duration.ofMillis(100), 10))).isEqualTo(stored);
+                proxy.cutAfter(message, portion, false);
+                String what = "message " + message + ", " + portion + " bytes of it read: ";
+                try {
+                    List<RedisStreamReader.Entry> read = reader.readAsync(Map.of(key, "0-0"), Duration.ofMillis(100), 10)
+                            .get(TIMEOUT.toSeconds() * 2, TimeUnit.SECONDS).getOrDefault(key, List.of());
+                    if (!read.equals(stored)) {
+                        wrong.add(what + read);
+                    }
+                } catch (ExecutionException e) {
+                    if (!(e.getCause() instanceof RedisCommandException)) {
+                        wrong.add(what + e.getCause());
+                    }
+                }
+                cutting = proxy.stopCutting();
+                cuts += cutting ? 1 : 0;
+            }
+        }
+        assertThat(wrong).isEmpty();
+        assertThat(cuts).as("a request and an answer cut each time").isGreaterThanOrEqualTo(2 * 12);
+    }
+
     @Test
     void a_server_that_cannot_be_reached_is_a_connection_failure() throws Exception {
         SilencingProxy proxy = proxy();

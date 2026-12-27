@@ -53,10 +53,13 @@ public final class SilencingProxy implements AutoCloseable {
     private final Set<Budget> budgets = ConcurrentHashMap.newKeySet();
     private volatile long delayMillis;
     private volatile long requestDelayMillis;
-    private volatile boolean silencingNew;
+    // the bytes a connection accepted from now on still carries before it is silent; negative: it is not silenced
+    private volatile long silencingNewAfter = -1;
     // the messages still carried before the one whose connection is closed in its place; negative: none is
     private final AtomicInteger untilCut = new AtomicInteger(-1);
     private volatile boolean cuttingOn;
+    // how much of that message is carried still before its connection is closed
+    private volatile int cutPortion;
     private volatile boolean cut;
 
     /**
@@ -123,7 +126,24 @@ public final class SilencingProxy implements AutoCloseable {
      * @param silencing whether new connections are silenced
      */
     public void silenceNewConnections(boolean silencing) {
-        silencingNew = silencing;
+        silencingNewAfter = silencing ? 0 : -1;
+    }
+
+    /**
+     * Silences every connection accepted from now on after the given number of bytes, in the middle of logging in or of
+     * what a driver asks a new session, until {@link #silenceNewConnections(boolean)} carries new ones again.
+     *
+     * @param bytes the bytes still carried per connection
+     */
+    public void silenceNewConnectionsAfter(long bytes) {
+        silencingNewAfter = bytes;
+    }
+
+    /**
+     * Closes every open connection; new ones are carried.
+     */
+    public void closeOpenConnections() {
+        retarget(targetHost, targetPort);
     }
 
     /**
@@ -165,14 +185,17 @@ public final class SilencingProxy implements AutoCloseable {
 
     /**
      * Closes the connection a message is on instead of carrying it: after the given number of further messages,
-     * counted over every connection and both directions; that one alone, or every one from then on as well. Cut at a request, the server never sees it; at an answer, the
-     * server did what it was asked, and the client is not told.
+     * counted over every connection and both directions; that one alone, or every one from then on as well. Cut at a
+     * request, the server never sees it; at an answer, the server did what it was asked, and the client is not told, or
+     * reads the beginning of it where a portion of the message is carried first.
      *
      * @param messages the messages still carried
+     * @param portion  the bytes carried of the message cut (at most all but its last); 0 for none
      * @param on       whether every message after it is cut as well
      */
-    public void cutAfter(int messages, boolean on) {
+    public void cutAfter(int messages, int portion, boolean on) {
         cut = false;
+        cutPortion = portion;
         cuttingOn = on;
         untilCut.set(messages);
     }
@@ -180,7 +203,7 @@ public final class SilencingProxy implements AutoCloseable {
     /**
      * Cuts nothing from now on.
      *
-     * @return whether a connection was cut since {@link #cutAfter(int, boolean)}
+     * @return whether a connection was cut since {@link #cutAfter(int, int, boolean)}
      */
     public boolean stopCutting() {
         untilCut.set(-1);
@@ -202,8 +225,9 @@ public final class SilencingProxy implements AutoCloseable {
                 sockets.add(server);
                 clients.add(client);
                 Budget budget = new Budget();
-                if (silencingNew) {
-                    budget.limit(0);
+                long bytes = silencingNewAfter;
+                if (bytes >= 0) {
+                    budget.limit(bytes);
                 }
                 budgets.add(budget);
                 executor.execute(() -> pump(client, server, budget, true));
@@ -220,6 +244,11 @@ public final class SilencingProxy implements AutoCloseable {
             int read;
             while ((read = in.read(buffer)) >= 0) {
                 if (untilCut.getAndUpdate(messages -> messages == 0 && cuttingOn ? 0 : Math.max(-1, messages - 1)) == 0) {
+                    int portion = Math.min(cutPortion, read - 1);
+                    if (portion > 0) {
+                        out.write(buffer, 0, portion);
+                        out.flush();
+                    }
                     cut = true;
                     return; // both sides closed below
                 }

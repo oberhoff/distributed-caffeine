@@ -205,7 +205,9 @@ final class JdbcTestDatabase implements AutoCloseable {
     static HikariDataSource pool(String host, int port, @Nullable String password) {
         JdbcTestDatabase database = get();
         HikariConfig config = TestPools.mysqlConfig();
-        config.setJdbcUrl(url(database.driver, host, port));
+        // as the README advises: without it, MySQL Connector/J waits for good on a connection silent while it is opened,
+        // and the pool with it
+        config.setJdbcUrl(url(database.driver, host, port) + "&socketTimeout=5000");
         config.setUsername(database.container.getUsername());
         config.setPassword(password != null ? password : database.container.getPassword());
         config.setMaximumPoolSize(2);

@@ -842,6 +842,11 @@ public class InternalCoreTest {
                 .withCaffeine(caffeine -> caffeine.executor(Runnable::run).removalListener((key, value, cause) -> {
                     DistributedCache<String, String> target = self.get();
                     if (target != null && key != null && !key.startsWith("after ")) {
+                        if (operation.equals("invalidateAll")) {
+                            // inside the call, before it waited out the store clock's allowance: written at the time of
+                            // the control row, on a clock counting in milliseconds (Dragonfly's), it would be hidden
+                            pause(20);
+                        }
                         // an atomic operation, which takes the clear lock's shared side; a plain put does not
                         target.asMap().putIfAbsent("after " + key, cause.name());
                         written.add(key);

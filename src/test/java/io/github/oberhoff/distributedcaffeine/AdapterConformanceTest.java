@@ -505,6 +505,45 @@ public abstract class AdapterConformanceTest {
                 Duration.ofMillis(50))).as("a change reaches it again").isTrue();
     }
 
+    // The same while connections open: an instance reconnecting as the network stops carrying anything, at any point of
+    // logging in and of what the driver asks a new session. Whoever opens the connection (the adapter, the driver, a
+    // pool) must give it up, or no other is ever opened (found 2026-12-26 by a nightly: MySQL Connector/J without a
+    // socket timeout, HikariCP waiting for it for good)
+    @Test
+    @Covers(operations = {Operation.HEARTBEAT, Operation.RESUME}, seams = Seam.FEED, faults = Fault.LOSS)
+    @Produces(faults = Fault.LOSS)
+    void an_instance_whose_new_connections_went_silent_is_calm_once_they_are_carried() throws IOException {
+        AdapterConformance store = track(conformance());
+        SilencingProxy proxy = proxy(store);
+        SilencingProxy others = proxy(store);
+        List<DistributedCache<String, String>> caches = new ArrayList<>();
+        for (SilencingProxy through : List.of(proxy, others, others)) {
+            caches.add(track(DistributedCaffeine.newBuilder(store.running("127.0.0.1", through.port()))
+                    .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                            .withValueSerializer(StringSerializer.ofString()))
+                    .withStore(settings -> settings.withOperationTimeout(SHORT)
+                            .withHeartbeatInterval(Calm.HEARTBEAT))
+                    .withCaffeine(CaffeineConfigurer::recordStats)
+                    .build()));
+        }
+        DistributedCache<String, String> cache = caches.get(0);
+        put(cache, "held", "stored", CONNECT);
+
+        for (int bytes : List.of(0, 60, 250, 500, 1_000, 2_000)) {
+            proxy.silenceNewConnectionsAfter(bytes);
+            proxy.closeOpenConnections();
+            pause(1_000); // new ones begun
+            proxy.silenceNewConnections(false);
+
+            // it writes and hears of a change again
+            put(cache, "held", "own " + bytes, CONNECT);
+            put(caches.get(1), "held", "after " + bytes, CONNECT);
+            assertThat(Awaiting.awaitUpTo(() -> ("after " + bytes).equals(cache.getIfPresent("held")), CONNECT,
+                    Duration.ofMillis(50))).as("silent after " + bytes + " bytes").isTrue();
+        }
+        Calm.returnsTo(caches, CONNECT, () -> "");
+    }
+
     // a write answered later than its timeout (a network or a server slow for a moment), its request reaching the
     // server after the timeout too: its outcome unknown, as the explorer's write applied and its answer lost (VISION.md,
     // "Phase 4, the work list", item 2), and once the delay is over every cache agrees with the store, whichever value
@@ -565,6 +604,10 @@ public abstract class AdapterConformanceTest {
         return Write.value(hash, hash.getBytes(StandardCharsets.UTF_8), value.getBytes(StandardCharsets.UTF_8), version);
     }
 
+    // how much of the message cut the client still reads: nothing, an answer's first characters (where the values it
+    // announces are still missing), some of its values, all but its last byte
+    private static final List<Integer> PORTIONS = List.of(0, 4, 8, 13, 21, 34, Integer.MAX_VALUE);
+
     // the kinds of writes, each on keys of its own
     private static List<Cut> cuts(int step) {
         String a = hash("a" + step);
@@ -583,7 +626,8 @@ public abstract class AdapterConformanceTest {
     }
 
     // The connection closed at each message of each kind of store call in turn, from the first until the call ends
-    // before the one to cut: whatever the driver made of it (reported it, or sent the call again itself), the call tells
+    // before the one to cut, before the message and inside it (PORTIONS): whatever the driver made of it (reported it, or
+    // sent the call again itself, the beginning of an answer already read), the call tells
     // what became of the write. Applied where it says so; not applied where it says that, or that the write was refused
     // (nobody else writes); and worth another attempt where it failed. Once, which a driver may make good for by sending
     // the call again, and from then on, so that it fails as well
@@ -601,28 +645,33 @@ public abstract class AdapterConformanceTest {
         // the same rows past the proxy
         InetSocketAddress server = requireNonNull(store.server());
         Store direct = track(store.through(server.getHostString(), server.getPort()).createStore(settings));
+        // cut from then on, every call waits its whole time, and no second answer follows the one begun
+        List<Integer> portions = on ? List.of(0, 8) : PORTIONS;
         List<String> wrong = new ArrayList<>();
         Map<String, Integer> cutOff = new TreeMap<>();
         Map<String, Integer> outcomes = new TreeMap<>();
         try (Store cut = store.through("127.0.0.1", proxy.port()).createStore(settings)) {
             int kinds = cuts(0).size();
-            for (int kind = 0; kind < kinds; kind++) {
+            for (int at = 0; at < kinds * portions.size(); at++) {
+                int kind = at / portions.size();
+                int portion = portions.get(at % portions.size());
                 boolean cutting = true;
                 for (int message = 0; cutting; message++) {
                     assertThat(message).as("messages of one call").isLessThan(60);
-                    Cut call = cuts(1_000 * kind + message).get(kind);
+                    Cut call = cuts(1_000 * at + message).get(kind);
                     if (!call.before().isEmpty()) {
                         call = call.on(direct.write(call.before()));
                     }
                     // a connection cut by the case before is replaced first, not part of this case
                     settled(cut);
-                    proxy.cutAfter(message, on);
+                    proxy.cutAfter(message, portion, on);
                     List<Write> writes = call.writes();
                     List<String> told = told(writes, () -> cut.write(writes), on);
                     told.forEach(what -> outcomes.merge(what, 1, Integer::sum));
                     cutting = proxy.stopCutting();
                     cutOff.merge(call.name(), cutting ? 1 : 0, Integer::sum);
-                    String what = call.name() + " cut off at message " + message + ": " + told;
+                    String what = call.name() + " cut off at message " + message + ", " + portion + " bytes of it read: "
+                            + told;
                     if (told.get(0).startsWith("wrong")) {
                         wrong.add(what);
                     }
@@ -644,23 +693,30 @@ public abstract class AdapterConformanceTest {
                     }
                 }
             }
-            boolean cutting = true;
             direct.write(List.of(value(hash("read"), "stored", 1)));
-            for (int message = 0; cutting; message++) {
-                settled(cut);
-                proxy.cutAfter(message, on);
-                try {
-                    Row row = cut.read(List.of(hash("read")), Duration.ofHours(1)).get(hash("read"));
-                    if (row == null || row.value() == null) {
-                        wrong.add("a read cut off at message " + message + " finds nothing");
+            Row stored = requireNonNull(direct.read(List.of(hash("read")), Duration.ofHours(1)).get(hash("read")));
+            for (int portion : portions) {
+                boolean cutting = true;
+                for (int message = 0; cutting; message++) {
+                    settled(cut);
+                    proxy.cutAfter(message, portion, on);
+                    String what = "a read cut off at message " + message + ", " + portion + " bytes of it read";
+                    try {
+                        Row row = cut.read(List.of(hash("read")), Duration.ofHours(1)).get(hash("read"));
+                        if (row == null || !Arrays.equals("stored".getBytes(StandardCharsets.UTF_8), row.value())
+                                || row.version() != stored.version()) {
+                            wrong.add(what + " finds " + row);
+                        }
+                    } catch (StoreException e) {
+                        if (e.isOutcomeUnknown() || (!on && !e.isRetryable()) || e.isRefusal()) {
+                            wrong.add(what + ": " + e);
+                        }
+                    } catch (RuntimeException e) {
+                        wrong.add(what + ", no store failure: " + e);
                     }
-                } catch (StoreException e) {
-                    if (e.isOutcomeUnknown() || (!on && !e.isRetryable()) || e.isRefusal()) {
-                        wrong.add("a read cut off at message " + message + ": " + e);
-                    }
+                    cutting = proxy.stopCutting();
+                    cutOff.merge("a read", cutting ? 1 : 0, Integer::sum);
                 }
-                cutting = proxy.stopCutting();
-                cutOff.merge("a read", cutting ? 1 : 0, Integer::sum);
             }
         }
         System.out.println("CUT " + (on ? "from then on " : "once ") + cutOff + ", writes " + outcomes);
@@ -685,6 +741,44 @@ public abstract class AdapterConformanceTest {
             failed = "wrong, no store failure: " + e;
         }
         return Collections.nCopies(writes.size(), failed);
+    }
+
+    // The same inside what arrives by itself: a connection of the reading instance cut at a message on the way to it (a
+    // change, or whatever its adapter sends or asks for meanwhile), its beginning read already. The instance ends with
+    // the value written, delivered again or found by the check after a gap or a loss, and never with an older one or
+    // anything misread
+    @Test
+    @Covers(operations = Operation.APPLY_MESSAGE, seams = Seam.MESSAGE, faults = {Fault.LOST, Fault.LOSS})
+    void a_change_cut_off_in_the_middle_reaches_the_instance_all_the_same() throws IOException {
+        AdapterConformance store = track(conformance());
+        SilencingProxy proxy = proxy(store);
+        DistributedCache<String, String> writer = other(store);
+        DistributedCache<String, String> reader = build(store.running("127.0.0.1", proxy.port()));
+        put(writer, "held", "start", CONNECT);
+        assertThat(Awaiting.awaitUpTo(() -> "start".equals(reader.get("held", key -> "start")), CONNECT,
+                Duration.ofMillis(20))).as("held").isTrue();
+
+        List<String> wrong = new ArrayList<>();
+        for (int message = 0; message < 4; message++) {
+            for (int portion : PORTIONS) {
+                String value = "value " + message + " " + portion;
+                proxy.cutAfter(message, portion, false);
+                put(writer, "held", value, CONNECT);
+                boolean arrived = Awaiting.awaitUpTo(() -> {
+                    try {
+                        // loaded where it was dropped: from the store, which has it
+                        return value.equals(reader.get("held", key -> "loaded"));
+                    } catch (StoreException e) {
+                        return false; // the call's own connection cut
+                    }
+                }, CONNECT, Duration.ofMillis(20));
+                if (!arrived) {
+                    wrong.add(value + ": " + reader.getIfPresent("held"));
+                }
+            }
+        }
+        proxy.stopCutting();
+        assertThat(wrong).isEmpty();
     }
 
     // calls answer again
