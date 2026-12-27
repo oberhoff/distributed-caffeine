@@ -195,13 +195,16 @@ The rules every change follows, beside the frame of "Positioning and the complex
 6. **Before a change is done:** it compiles once with Error Prone (`-Werror`), the Javadoc builds, SonarQube reports no
    issue (a false positive suppressed with `@SuppressWarnings("java:S…")` and a reason), and IntelliJ's inspections are
    clean, the global ones included (unused declarations across the project and the like), which only a run over the
-   whole project reports, not a check of the files changed. `src/test/scripts/quality-checks.sh` runs the three locally,
+   whole project reports, not a check of the files changed. Also every dependency used is declared (a client's
+   transitive one failed the continuous integration on 2026-12-27). `src/test/scripts/quality-checks.sh` runs them locally,
    without an account anywhere: SonarQube as a local server (the `sonarqube:community` image) whose default Java profile
    is set to "Sonar way comprehensive" (the server's own default has fewer than half its rules and misses most of what
    the IDE's SonarQube plugin shows), IntelliJ headless next to an open IDE, in directories of its own. No configuration
    of these tools lives in the repository; the findings accepted as known are listed in the script, each with its
    reason.
-7. **Testing:** while working, the affected tests on the latest image of each store; the nightly full matrix on GitHub
+7. **Testing:** while working, only the tests covering the change; before a commit, up to about 15 minutes: the
+   affected tests on the latest image of each store, and changed in-memory tests on every store profile; everything runs
+   in the nightly. The nightly full matrix on GitHub
    is the reference run, and local matrix runs fill the gaps of a change that needs them before the nightly. Each
    nightly's first-attempt failures go into the ledger ("Open work", Robustness, *Nightly failures*) before any is
    investigated; a race seen only on GitHub's runners is looped locally under conditions close to theirs
@@ -530,6 +533,34 @@ down, so that what lies outside is a known gap with a reason, not an unknown. Th
     everything; those pairs are `InternalOverlapTest`'s.
   - *On every store profile before the commit:* the overlap test, written on the default profile alone, failed on the
     postgresql one in the continuous integration, its model wrong for a store with a feed.
+- *Which fixes would nobody miss? (measured 2026-12-25 to 27)* Two measurements: 41 fixes of the last weeks taken out
+  one at a time against every test, and the changes PIT makes to the core that its tests do not notice, run once more
+  against the slow systematic ones. What nothing noticed got a test where it could give a wrong value or a call without
+  an end, and its reason in *Weighed and deferred* otherwise (decided with the user). Each test below fails without its
+  fix:
+  - *Every operation from every state* (`CaffeineParityTest#every_operation_behaves_as_caffeines_from_every_state`): a
+    random run comes to a view's `retainAll` about twice, mostly with too little held to tell a wrong answer. Also
+    without any expiry, where Caffeine keeps its entries in another map, and with a store executor running its tasks in
+    the submitting thread, which was forbidden until then: a refresh ran its load under Caffeine's lock and failed as a
+    recursive update, or hung. Now such a task, and only it, runs on a thread of its own (`InternalCore#outsideCaffeine`).
+  - *A load completing at every look at it* (`InternalCoreTest#a_load_completing_between_any_two_looks…`), instead of
+    waiting for the interleaving: the overlap test had met it once in several runs, sixteen Lincheck scenarios never.
+    It found the fix incomplete: a load completing between the last look and its replacement still lost its newer value
+    to an older one. Now looked at once more after the replacement, which made the look before unnecessary.
+  - *No driver error leaves a transaction open* (`DriverErrorContractTest`): every error also on connections without
+    auto-commit.
+  - *Every driver error on opening the store too* (the same table, for all adapters). Found: PostgreSQL, MariaDB and
+    MySQL took what passes by itself (a deadlock, a primary demoted, no free connection) for the setup's: a cache built
+    at that moment was refused, and one started without its store waited five minutes for its next attempt.
+  - *A store opened on a connection gone silent* (`AdapterConformanceTest`): it ends, also with a timeout below a
+    millisecond, which a driver told 0 takes for none, and tells that another attempt is worth it.
+  - *A batch failing at any part* (`MongoAdapterTest`), *a build failing at any store call* (`DistributedCaffeineTest`),
+    *a read during a renewal* (`InternalInterleavingTest`), and in `InternalOverlapTest` that a put waiting for its value
+    stays held while an earlier operation ends.
+  - Two lessons on proofs: a test passes without the fix until it is seen to fail without it (the comparison with
+    Caffeine did so twice, once for want of a cache without an expiry); and a measurement counts only the suites that
+    ran (a MongoDB topology skipped the adapter's own). Model checking runs without JaCoCo, whose probes Lincheck takes
+    for points to switch threads at and spends its runs on.
 - *Why the method missed them, and what changes (decided with the user 2026-12-23):* the catalog was written from what
   was known, a cell counted as covered once one test touched it; the explorers run on the in-memory store, which
   computes exactly where servers round, convert and lock; PIT judges only code that exists, never a guard missing.
@@ -1452,6 +1483,11 @@ fixing it; taken up again when its reason changes):
 | A loader overriding `asyncReload` or `asyncLoad` beside the synchronous method is not asked for a refresh by it, and `reload` runs on the store executor (the audit, 2026-12-25) | loaders written that way | Caffeine parity | **weighed 2026-12-25, not built**: the synchronous methods, which every `CacheLoader` has, are used throughout | the overriding looked up as for bulk loads |
 | Smaller, read, not run (the audit, 2026-12-25): MySQL Group Replication, a gap's check running before the new primary applied its backlog; JDBC, a reserved word accepted as a table name and failing in SQL; the counter of lost messages going back by one; a key of 2^30 characters overflowing the hasher's buffer size | each narrow or by configuration | mixed | **weighed 2026-12-25, not built** | - |
 | Spring: a `null` cached with the `JacksonSerializer` as the value serializer is read back as an empty object, not as Spring's marker (the audit, 2026-12-25; read, not run) | that serializer and `setAllowNullValues(true)` | integration | **weighed 2026-12-25, not built**: the default serializers keep the marker | a value serializer of the manager's wrapping the user's |
+
+| MongoDB: without the retry for a command that cannot be split over shards, a cache whose collection moved to another shard refuses to start; no test notices it taken out (the measurement of 2026-12-27, run on two shards) | a sharded cluster, right after a move | availability, that build | **weighed 2026-12-27, no test**: no wrong value and no call without an end; the move at that moment is the balancer's | a collection moved by the test while a cache is built |
+| A value landed in the store right as its key is looked at locally: without the check for it, one read of the store more; no test notices it taken out (2026-12-27) | rare | a read of the store | **weighed 2026-12-27, no test**: never a wrong value | - |
+| Redis: a command refused for want of rights, or unknown to the server, counts as a refusal of this call alone, so that the store guard never opens, as it does for SQL (2026-12-25) | a misconfigured server | speed while nothing works | **weighed 2026-12-27, not built**: every call fails at once, and says why | told as unusable, as for SQL |
+| Redis: the clients do not tell a connection never opened from one that broke, so such a write counts as of unknown outcome and is not tried again (2026-12-25) | an unreachable server | availability, that call | **weighed 2026-12-27, not built**: the safe side | told by the clients |
 
 *Open:* none (the heartbeat's exact versions built 2026-12-09, see History).
 
