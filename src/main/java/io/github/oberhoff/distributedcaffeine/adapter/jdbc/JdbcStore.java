@@ -309,20 +309,33 @@ final class JdbcStore extends PrimitiveStore {
     record Server(String id, String version, boolean lateWritesRefusable) {
     }
 
+    @SuppressWarnings("java:S1141") // the statement's failure is told apart from the connection's
     static Server ensure(DataSource dataSource, Dialect dialect, String table, String discriminator, Duration timeout) {
         try (Connection connection = dataSource.getConnection()) {
             int previousTimeout = bound(connection, timeout);
             try (Statement statement = connection.createStatement()) {
                 statement.setQueryTimeout(seconds(timeout));
                 return ensure(connection, statement, dialect, table, name(dialect, table, discriminator), timeout);
+            } catch (SQLException e) {
+                throw notOpened(table, e, passes(e, broken(connection)));
             } finally {
                 unbound(connection, previousTimeout);
             }
         } catch (SQLException e) {
-            // a store not reached is worth another try, as in every operation; anything else is the setup's
-            throw new StoreException("Creating the table " + table + " failed: " + e.getMessage(), e, false,
-                    (connectionLost(e) || timedOut(e)) && !refused(e));
+            throw notOpened(table, e, passes(e, false));
         }
+    }
+
+    // what passes by itself is worth another try, as in every operation: the store not reached or not answering in
+    // time, a primary demoted (read-only), a statement rolled back for another one's sake. The last two were taken for
+    // the setup's until 2026-12-27: a cache built at that moment was refused, one started without its store waited
+    // minutes (DriverErrorContractTest). Anything else is the setup's
+    private static boolean passes(SQLException e, boolean broken) {
+        return !refused(e) && (broken || connectionLost(e) || timedOut(e) || rejected(e));
+    }
+
+    private static StoreException notOpened(String table, SQLException e, boolean retryable) {
+        return new StoreException("Creating the table " + table + " failed: " + e.getMessage(), e, false, retryable);
     }
 
     private static Server ensure(Connection connection, Statement statement, Dialect dialect, String table, String name,
@@ -1596,14 +1609,14 @@ final class JdbcStore extends PrimitiveStore {
             return classified(kind, e, false, false);
         }
         boolean waitedOut = elapsedNanos >= timeout.toNanos();
-        return classified(kind, e, waitedOut, !waitedOut && !valid(connection));
+        return classified(kind, e, waitedOut, !waitedOut && broken(connection));
     }
 
-    private static boolean valid(Connection connection) {
+    private static boolean broken(Connection connection) {
         try {
-            return connection.isValid(1);
+            return !connection.isValid(1);
         } catch (SQLException ignored) {
-            return false;
+            return true;
         }
     }
 

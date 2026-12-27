@@ -64,10 +64,10 @@ final class PostgresSchema {
                 PostgresStore.unbound(connection, previousTimeout);
             }
         } catch (SQLException e) {
-            // a store not reached is worth another try, as in every operation, and so is a server restarting or a
-            // creation that collided with another; anything else is the setup's
+            // what passes by itself is worth another try, as in every operation, and so is a creation that collided with
+            // another; anything else is the setup's
             throw new StoreException("Checking table " + table + " failed: " + e.getMessage(), e, false,
-                    (PostgresStore.connectionLost(e) && !PostgresStore.refused(e)) || PostgresStore.restarting(e) || collided(e));
+                    PostgresStore.passes(e) || collided(e));
         }
     }
 

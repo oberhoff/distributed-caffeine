@@ -804,7 +804,7 @@ final class PostgresStore implements Store, ChangeFeed {
 
     // a server shutting down or starting up (operator intervention: admin_shutdown, crash_shutdown,
     // cannot_connect_now), as during a restart, or a session it ended for idling (idle_session_timeout)
-    static boolean restarting(SQLException e) {
+    private static boolean restarting(SQLException e) {
         String state = e.getSQLState();
         return "57P01".equals(state) || "57P02".equals(state) || "57P03".equals(state) || "57P05".equals(state);
     }
@@ -812,6 +812,16 @@ final class PostgresStore implements Store, ChangeFeed {
     // restarting, or a primary demoted under its connections (read_only_sql_transaction)
     private static boolean unavailable(SQLException e) {
         return restarting(e) || "25006".equals(e.getSQLState());
+    }
+
+    // whether an error met while the store is opened passes by itself: the store not reached (also a pool whose
+    // connections are all in use, and a server with no connection left, too_many_connections), a restart, a primary
+    // demoted, or a statement rolled back for another one's sake. The last ones were taken for the setup's until
+    // 2026-12-27: a cache built at that moment was refused, one started without its store waited minutes
+    // (DriverErrorContractTest)
+    static boolean passes(SQLException e) {
+        return !refused(e) && (e instanceof SQLTransientConnectionException || "53300".equals(e.getSQLState())
+                || connectionLost(e) || unavailable(e) || rejected(e));
     }
 
     // the connection broke during the statement: it may have committed
