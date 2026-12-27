@@ -847,10 +847,6 @@ final class InternalCore<K, V> {
                     // that operation would have superseded it, so its value replaces this one (commit)
                     return;
                 }
-            } else if (currentValue == null && completedValue(current) != null) {
-                // completed since it was looked at: looked at again, or its value, the newer one maybe, was taken for
-                // an empty future and replaced (InternalOverlapTest, one run of several)
-                continue;
             } else if (currentValue != null && InternalVersion.atLeast(currentValue.version(), value.version())) {
                 return;
             }
@@ -868,6 +864,14 @@ final class InternalCore<K, V> {
             }
             value.succeeding(byItself != null && byItself.version() == InternalVersion.UNCONFIRMED ? byItself : null);
             if (l1.asMap().replace(internalKey, current, fresh)) {
+                // a load may have completed since it was looked at, its owner still seeing its future held and so not
+                // holding the value again (completeLoad): its value, the newer one maybe, is put back here
+                // (InternalOverlapTest, one run of several). One completing from now on is seen replaced by its owner,
+                // which does it
+                InternalValue<V> completed = currentValue == null ? completedValue(current) : null;
+                if (completed != null && !InternalVersion.atLeast(value.version(), completed.version())) {
+                    installNow(internalKey, completed, false, false);
+                }
                 return;
             }
             value.succeeding(null);
@@ -5367,7 +5371,7 @@ final class InternalCore<K, V> {
     // Caffeine's lock of the key: no store call may run there, which the guard asserts (InternalStoreGuard), so that
     // every test fails where one does. One did on 2026-12-14: a refresh's whole load ran there, and completed before
     // Caffeine had put its future into L1, an invalidation meanwhile lost for good. A task handed to the store
-    // executor runs elsewhere, also where an executor runs it at once (onStoreExecutor)
+    // executor runs elsewhere, also where an executor runs it at once (outsideCaffeine)
     private static final ThreadLocal<Boolean> IN_CAFFEINE = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
     // whether this thread runs one of Caffeine's calls into the core (IN_CAFFEINE)
@@ -5375,17 +5379,17 @@ final class InternalCore<K, V> {
         return IN_CAFFEINE.get();
     }
 
-    // the task as run outside Caffeine's calls into the core, by an executor that runs it at once included
-    private static Runnable outsideCaffeine(Runnable task) {
+    // the task as run outside Caffeine's calls into the core. An executor that runs it in the submitting thread
+    // (Runnable::run, a pool with CallerRunsPolicy while it is full) would run it under Caffeine's lock, where changing
+    // L1 fails as a recursive update or waits for this very thread for good: then on a thread of its own. Everywhere
+    // else it runs where the executor runs it, as with Caffeine's own executor (found by the interleaving test's
+    // refresh of a key not held, 2026-12-27)
+    private Runnable outsideCaffeine(Runnable task) {
         return () -> {
-            boolean inside = IN_CAFFEINE.get();
-            IN_CAFFEINE.remove();
-            try {
+            if (!insideCaffeine()) {
                 task.run();
-            } finally {
-                if (inside) {
-                    IN_CAFFEINE.set(Boolean.TRUE);
-                }
+            } else if (environment.refusedOnOwnThread(task)) {
+                throw new RejectedExecutionException("No thread to run a task on outside Caffeine's lock");
             }
         };
     }

@@ -233,15 +233,16 @@ public final class StoreConfigurer<K, V> {
 
     /**
      * Sets the executor for the store calls of the asynchronous caches and of the background work, such as virtual
-     * threads on Java 21 or later; a synchronous cache calls the store on the calling thread. It must run each task on
-     * another thread than the submitting one (not {@code Runnable::run}). Owned and closed by the caller.
-     * Optional: a pool of daemon threads by default. Once {@code distributedPolicy().store().estimatedSize()} was
-     * called, the count of the store's values runs on it too, one at a time, for up to the operation timeout ({@link
-     * #withOperationTimeout(Duration)}): an executor with very few threads waits for it meanwhile. The renewals of
-     * values read under {@link DistributedExpiry#expireAfterRead} run on it too, one call at a time: an executor so
-     * busy that they wait longer than their margin delays them, and the values may then end early. A task the executor
-     * refuses, as one with a bounded queue does while it is full, runs on a thread of its own instead, so the cache keeps
-     * working and the bound may be exceeded under load.
+     * threads on Java 21 or later; a synchronous cache calls the store on the calling thread. One that runs tasks in
+     * the submitting thread ({@code Runnable::run}, or a pool with {@code CallerRunsPolicy} while it is full) makes
+     * that thread wait for the store, also in an asynchronous cache; a refresh is then started on a thread of its own.
+     * Owned and closed by the caller. Optional: a pool of daemon threads by default. Once {@code
+     * distributedPolicy().store().estimatedSize()} was called, the count of the store's values runs on it too, one at a
+     * time, for up to the operation timeout ({@link #withOperationTimeout(Duration)}): an executor with very few
+     * threads waits for it meanwhile. The renewals of values read under {@link DistributedExpiry#expireAfterRead} run
+     * on it too, one call at a time: an executor so busy that they wait longer than their margin delays them, and the
+     * values may then end early. A task the executor refuses, as one with a bounded queue does while it is full, runs
+     * on a thread of its own instead, so the cache keeps working and the bound may be exceeded under load.
      *
      * @param executor the executor
      * @return this configurer
