@@ -842,7 +842,7 @@ final class InternalCore<K, V> {
                 continue;
             }
             if (!current.isDone()) {
-                if (!overInFlight || (current instanceof PendingPut<?> pendingPut && pendingPut.stands())) {
+                if (!overInFlight || (isStanding(current) && !isLandedBelow(current, value.version()))) {
                     // a put of AsyncCache still to write, or writing: it came after this value's operation decided, or
                     // that operation would have superseded it, so its value replaces this one (commit)
                     return;
@@ -2389,6 +2389,15 @@ final class InternalCore<K, V> {
         return held instanceof PendingPut<?> pendingPut && !pendingPut.isDone() && pendingPut.stands();
     }
 
+    // a put of AsyncCache whose write is done, its future not yet, at a version older than the given one: the write or
+    // removal here that has this version waited for that write only (overtake), so it came after it, and the future
+    // goes as a finished copy would. Kept as one still to write, a read right after an invalidate or a put answered the
+    // value from before it, where the put's thread was held up in between (found 2026-12-28)
+    private static boolean isLandedBelow(@Nullable CompletableFuture<?> held, long version) {
+        return held instanceof PendingPut<?> pendingPut && pendingPut.landedAt != PendingPut.NOT_LANDED
+                && !InternalVersion.atLeast(pendingPut.landedAt, version);
+    }
+
     // single key: the owner of the load runs it in its own thread, outside Caffeine's lock
 
     // a future of L1 completes with null where nothing was found (see joinHeld)
@@ -2840,7 +2849,13 @@ final class InternalCore<K, V> {
             owned.settle();
         }
         try {
+            // a seam for the tests: a write here that waited for this one goes on from the settling above, before the
+            // future completes (isLandedBelow)
+            environment.failurePoint("a put's write done, its future not");
             completion.run();
+        } catch (Error e) {
+            owned.completeExceptionally(e); // else every reader of the key waited on it for good
+            throw e;
         } finally {
             release(internalKey);
         }
@@ -2865,6 +2880,7 @@ final class InternalCore<K, V> {
                 if (removed != null) {
                     // as invalidate's: a read begun before it must not hold what it read
                     dropOlder(internalKey, removed.version());
+                    owned.landedAt = removed.version();
                 }
                 return () -> completePending(owned, null, failure, completedWhenPut);
             }
@@ -2882,6 +2898,7 @@ final class InternalCore<K, V> {
             InternalValue<V> landed = InternalValue.written(value, written.version(), writeEpoch, written, sentAt)
                     .updating(updatedFrom).bind(internalKey);
             applied(internalKey, written.version());
+            owned.landedAt = written.version();
             return () -> {
                 completePending(owned, landed, null, completedWhenPut);
                 if (completedValue(peek(internalKey)) != landed) {
@@ -3072,6 +3089,7 @@ final class InternalCore<K, V> {
         private static final int ASIDE = 2;
         // for good: overtaken by a write here, or skipped once its future completed
         private static final int DROPPED = 3;
+        private static final long NOT_LANDED = -1;
 
         // the caller's future, which reads answer from until the put's write completes this one (pendingValue)
         private final CompletableFuture<?> source;
@@ -3090,6 +3108,8 @@ final class InternalCore<K, V> {
         private volatile @Nullable T replaced;
         // completed with nothing as its write failed, not as its future had no value: a load waiting on it loads
         private volatile boolean writeFailed;
+        // the version its write or removal applied at, set before it settles (isLandedBelow)
+        private volatile long landedAt = NOT_LANDED;
 
         PendingPut(CompletableFuture<?> source) {
             this.source = source;
@@ -4183,8 +4203,8 @@ final class InternalCore<K, V> {
             // by nothing
             if (!heldAtLeast(internalKey, version)) {
                 CompletableFuture<InternalValue<V>> current = peek(internalKey);
-                while (current != null && !isStanding(current)
-                        && ((inFlightToo && !current.isDone()) || isOlder(current, version))
+                while (current != null && (isLandedBelow(current, version) || (!isStanding(current)
+                        && ((inFlightToo && !current.isDone()) || isOlder(current, version))))
                         && !l1.asMap().remove(internalKey, current)) {
                     current = peek(internalKey);
                 }
