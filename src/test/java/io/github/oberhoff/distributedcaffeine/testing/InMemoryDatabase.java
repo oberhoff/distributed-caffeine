@@ -734,6 +734,12 @@ public final class InMemoryDatabase {
         return wallClock();
     }
 
+    // how far the store's clock is behind the steady one just now by the steps so far (negative: ahead); none for a
+    // monotonic clock, which no step moves
+    synchronized long behindMicros() {
+        return profile.clock() == StoreProfile.Clock.MONOTONIC ? 0 : stepBackMicros;
+    }
+
     private long wallClock() {
         long micros = clockMicros.getAsLong() - stepBackMicros;
         return profile.clock() == StoreProfile.Clock.MILLIS ? Math.floorDiv(micros, 1_000) * 1_000 : micros;

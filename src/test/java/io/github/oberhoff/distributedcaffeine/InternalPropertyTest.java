@@ -1585,6 +1585,18 @@ public class InternalPropertyTest {
             return maximumPending;
         }
 
+        // the simulation's: a real thread here would work beside the one the simulation runs on, its time moving on
+        // meanwhile, and no run would be the same twice (CI, 2026-12-28)
+        @Override
+        public boolean refusedOnOwnThread(Runnable task) {
+            return simulated.refusedOnOwnThread(task);
+        }
+
+        @Override
+        public void failurePoint(String where) {
+            simulated.failurePoint(where);
+        }
+
         @Override
         public long nanoTime() {
             return simulated.nanoTime();

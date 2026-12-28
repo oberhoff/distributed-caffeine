@@ -51,10 +51,10 @@ interface InternalEnvironment {
     long random(long bound);
 
     // runs the task on a thread of its own, where the store executor refused it or failed to start a thread for it
-    // (InternalExecutors); true where none can be started either, the task refused
-    default boolean refusedOnOwnThread(Runnable task) {
-        return InternalExecutors.runOnOwnThread(task) == null;
-    }
+    // (InternalExecutors), or was to run it inside Caffeine's lock (InternalCore#outsideCaffeine); true where none can
+    // be started either, the task refused. No default: an environment wrapping a simulated one and missing it would
+    // start real threads in the simulation
+    boolean refusedOnOwnThread(Runnable task);
 
     // A point where the JVM may throw an Error where the code expects an exception (the heap full for a moment): the
     // real one does at any allocation, so nothing happens here. A simulation throws one at the points its choices
@@ -107,6 +107,11 @@ interface InternalEnvironment {
         @Override
         public long random(long bound) {
             return ThreadLocalRandom.current().nextLong(bound);
+        }
+
+        @Override
+        public boolean refusedOnOwnThread(Runnable task) {
+            return InternalExecutors.runOnOwnThread(task) == null;
         }
     }
 }

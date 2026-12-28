@@ -81,6 +81,10 @@ final class InMemoryTable {
     // never writes; each as {its own end before, after, the write time before, after, the control row's write time or
     // -1}, by hash, until taken
     private final List<Map.Entry<String, long[]>> laterEnds = new ArrayList<>();
+    // by hash, how far the store's clock was behind the steady one when the row's own end was set (noteLaterEnd)
+    private final Map<String, Long> behindAtEnd = new HashMap<>();
+    // two clocks right to the millisecond may differ by this much on whether a value has ended
+    private static final long CLOCK_RESOLUTION_MICROS = 2_000;
     // an own time this long or longer ends practically never (Write#MAX_EXPIRY, kept less a read's age by an update, or
     // a row written without one, as InternalPropertyTest's version fault does): no later end extends it
     private static final long NEVER_MICROS = Write.MAX_EXPIRY.toNanos() / 1_000 / 2;
@@ -234,11 +238,16 @@ final class InMemoryTable {
 
     // a value written over a row that still holds a value live by its own time (not past it, not hidden by an
     // invalidateAll; a maximum age for all is not known here, and the variant checked sets none): an update, noted
-    // where it ends later than the value it replaced, none counting as unbounded
+    // where it ends later than the value it replaced, none counting as unbounded. Live by the steady clock too, which
+    // the instances count by: a value ended there is rightly created anew, also where the store's clock, set back by
+    // a failover since, still takes it for live
     private void noteLaterEnd(String hash, @Nullable StoredRow replaced, @Nullable Long end, long writeTime) {
         if (replaced != null && replaced.state == State.VALUE && replaced.expiresAtMicros != null && !hidden(replaced)
                 && replaced.expiresAtMicros - replaced.writeTimeMicros < NEVER_MICROS
-                && writeTime < replaced.expiresAtMicros && (end == null || end > replaced.expiresAtMicros)) {
+                && writeTime < replaced.expiresAtMicros
+                && writeTime + database.behindMicros() < replaced.expiresAtMicros - CLOCK_RESOLUTION_MICROS
+                        + behindAtEnd.getOrDefault(hash, 0L)
+                && (end == null || end > replaced.expiresAtMicros)) {
             StoredRow control = rows.get(Store.CONTROL_HASH);
             laterEnds.add(Map.entry(hash, new long[] {replaced.expiresAtMicros, end == null ? Long.MAX_VALUE : end,
                     replaced.writeTimeMicros, writeTime, control == null ? -1 : control.writeTimeMicros}));
@@ -432,6 +441,7 @@ final class InMemoryTable {
                     long writeTime = database.nextWriteTime();
                     Long end = expiresAt(write, writeTime);
                     noteLaterEnd(write.hash(), current, end, writeTime);
+                    behindAtEnd.put(write.hash(), database.behindMicros());
                     journal(write.hash(), rows.put(write.hash(), new StoredRow(requireNonNull(write.key()),
                             write.value(), State.VALUE, version, writeTime, end)));
                     messages.add(new Change(Change.Kind.WRITTEN, write.hash(), version));
@@ -458,6 +468,7 @@ final class InMemoryTable {
                 if (current.expiresAtMicros != null) {
                     long renewed = now + touch.expiresAfter().toNanos() / 1_000;
                     if (renewed > current.expiresAtMicros) {
+                        behindAtEnd.put(touch.hash(), database.behindMicros());
                         journal(touch.hash(), rows.put(touch.hash(), new StoredRow(current.key, current.value,
                                 current.state, current.version, current.writeTimeMicros, renewed,
                                 current.announceMicros)));

@@ -2660,6 +2660,11 @@ public class InternalCoreTest {
         }
 
         @Override
+        public boolean refusedOnOwnThread(Runnable task) {
+            return InternalEnvironment.REAL.refusedOnOwnThread(task);
+        }
+
+        @Override
         public void failurePoint(String where) {
             atFailurePoint.accept(where);
         }
