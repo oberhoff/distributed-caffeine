@@ -17,6 +17,7 @@ package io.github.oberhoff.distributedcaffeine;
 
 import com.github.benmanes.caffeine.cache.AsyncCache;
 import com.github.benmanes.caffeine.cache.AsyncCacheLoader;
+import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Expiry;
 import com.github.benmanes.caffeine.cache.RemovalCause;
@@ -42,6 +43,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -1694,6 +1696,69 @@ class InternalAsyncTest {
         await(() -> core(cache).reservedKeys() == 0);
 
         assertThat(stored(cache, "k")).isEqualTo(later.startsWith("put") ? "second" : null);
+    }
+
+    // a put's write done but its future not completed yet, its thread held up right there: what is written or removed
+    // here then came after it, and every read from then on answers so, not the put's value (found 2026-12-28)
+    @ParameterizedTest
+    @CsvSource({"invalidate, true", "invalidate several, true", "invalidateAll, true", "put, true", "putAll, true",
+            "async put, true", "remove, true", "replace, true", "merge, true", "compute to nothing, true",
+            "invalidate, false", "invalidateAll, false", "put, false", "putAll, false", "async put, false",
+            "putIfAbsent, false", "merge, false"})
+    @Covers(operations = {Operation.ASYNC, Operation.WRITE, Operation.ATOMIC, Operation.INVALIDATE,
+            Operation.INVALIDATE_ALL, Operation.READ})
+    void a_put_landed_but_not_completed_hides_no_later_write(String later, boolean value) throws Exception {
+        CountDownLatch landed = new CountDownLatch(1);
+        CountDownLatch go = new CountDownLatch(1);
+        AtomicBoolean armed = new AtomicBoolean();
+        DistributedAsyncCache<String, String> cache = track(builder(Function.identity())
+                .withEnvironment(new InternalCoreTest.TestEnvironment(Duration.ZERO, where -> {
+                    if (where.equals("a put's write done, its future not") && armed.compareAndSet(true, false)) {
+                        landed.countDown();
+                        awaitQuietly(go);
+                    }
+                })).buildAsync());
+        Cache<String, String> synchronous = cache.synchronous();
+        ConcurrentMap<String, String> map = synchronous.asMap();
+        synchronous.put("k", "before");
+        armed.set(true);
+        cache.put("k", CompletableFuture.completedFuture(value ? "first" : null));
+        assertThat(landed.await(10, TimeUnit.SECONDS)).isTrue();
+
+        String expected = "second";
+        try {
+            switch (later) {
+                case "invalidate" -> synchronous.invalidate("k");
+                case "invalidate several" -> synchronous.invalidateAll(List.of("k", "other"));
+                case "invalidateAll" -> synchronous.invalidateAll();
+                case "put" -> synchronous.put("k", "second");
+                case "putAll" -> synchronous.putAll(Map.of("k", "second", "other", "o"));
+                case "async put" -> cache.put("k", CompletableFuture.completedFuture("second"));
+                case "remove" -> assertThat(map.remove("k")).isEqualTo("first");
+                case "replace" -> assertThat(map.replace("k", "second")).isEqualTo("first");
+                case "putIfAbsent" -> assertThat(map.putIfAbsent("k", "second")).isNull();
+                case "merge" -> expected = map.merge("k", "second", String::concat);
+                case "compute to nothing" -> map.compute("k", (key, held) -> null);
+                default -> throw new IllegalArgumentException(later);
+            }
+            if (later.startsWith("invalidate") || later.equals("remove") || later.equals("compute to nothing")) {
+                expected = null;
+            } else if (later.equals("merge")) {
+                assertThat(expected).isEqualTo(value ? "firstsecond" : "second");
+            }
+            assertThat(synchronous.getIfPresent("k")).as("read at once").isEqualTo(expected);
+            assertThat(cache.getIfPresent("k").get(5, TimeUnit.SECONDS)).as("read asynchronously")
+                    .isEqualTo(expected);
+            assertThat(synchronous.getAllPresent(List.of("k"))).as("read in bulk")
+                    .isEqualTo(expected == null ? Map.of() : Map.of("k", expected));
+            assertThat(map.containsKey("k")).as("contained").isEqualTo(expected != null);
+        } finally {
+            go.countDown();
+        }
+
+        await(() -> core(cache).reservedKeys() == 0);
+        assertThat(synchronous.getIfPresent("k")).as("once the put completed").isEqualTo(expected);
+        assertThat(stored(cache, "k")).isEqualTo(expected);
     }
 
     // a put's write never waits for an invalidateAll: on a store executor of one thread, that wait held the load up

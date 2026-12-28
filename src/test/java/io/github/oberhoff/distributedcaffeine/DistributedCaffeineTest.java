@@ -42,6 +42,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.UnaryOperator;
 
+import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -126,6 +127,9 @@ class DistributedCaffeineTest {
         cache.put("k1", "v1");
         cache.put("k2", "v2");
         cache.invalidate("k1");
+        // told by the thread that removed the copy: on a store with a feed maybe the one applying the invalidation's
+        // own message, still at it when the call returns
+        await(() -> !removed.isEmpty());
         assertThat(removed).containsExactly("k1=v1:EXPLICIT");
 
         cache.close();
@@ -135,6 +139,7 @@ class DistributedCaffeineTest {
         try (DistributedCache<String, String> again = builder.build()) {
             assertThat(again.get("k2", key -> "loaded")).isEqualTo("v2");
             again.invalidate("k2");
+            await(() -> removed.size() > 1);
             assertThat(removed).containsExactly("k1=v1:EXPLICIT", "k2=v2:EXPLICIT");
         }
     }

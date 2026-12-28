@@ -98,7 +98,8 @@ class InternalPendingPutParityTest {
     void every_method_right_after_a_put_answers_as_caffeine(PutsWrite write) throws Exception {
         List<String> differing = new ArrayList<>();
         for (Map.Entry<String, CaffeineParityTest.Call> method : methods().entrySet()) {
-            String difference = difference(method.getValue(), write);
+            String difference = difference(method.getValue(), write,
+                    method.getKey().endsWith(CaffeineParityTest.IN_FLIGHT));
             if (difference != null && JOINING.stream().noneMatch(method.getKey()::startsWith)) {
                 differing.add(method.getKey() + ": " + difference);
             }
@@ -121,8 +122,11 @@ class InternalPendingPutParityTest {
         return methods;
     }
 
-    // how the method differs from Caffeine's, or null
-    private static @Nullable String difference(CaffeineParityTest.Call method, PutsWrite write) throws Exception {
+    // how the method differs from Caffeine's, or null. withoutMessages: held back until it answered, as in the parity
+    // test: the instance's own may drop the load the method reads during, which costs a second one, as documented
+    // (the nightly of 2026-12-28, on a store with a feed)
+    private static @Nullable String difference(CaffeineParityTest.Call method, PutsWrite write,
+                                               boolean withoutMessages) throws Exception {
         AsyncLoadingCache<String, String> caffeine = Caffeine.newBuilder().executor(Runnable::run)
                 .expireAfterWrite(Duration.ofHours(1)).buildAsync(key -> "loaded " + key);
         caffeine.synchronous().put(KEY, "before");
@@ -176,6 +180,10 @@ class InternalPendingPutParityTest {
                     ((InternalDistributedAsyncLoadingCache<String, String>) cache).core;
             cache.synchronous().put(KEY, "before");
             await(() -> core.reservedKeys() == 0);
+            if (withoutMessages) {
+                await(database::isIdle);
+                database.pauseDelivery();
+            }
             slow.set(write == PutsWrite.ON_ITS_WAY || write == PutsWrite.CALLING);
             holding.set(write == PutsWrite.QUEUED);
             CompletableFuture<Object> answer;
@@ -202,6 +210,8 @@ class InternalPendingPutParityTest {
                 answered = answer.get(5, TimeUnit.SECONDS);
             } catch (TimeoutException e) {
                 return "no answer within 5 s";
+            } finally {
+                database.resumeDelivery();
             }
             if (!answered.equals(expected)) {
                 return "answered " + answered + ", Caffeine " + expected;

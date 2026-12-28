@@ -317,7 +317,8 @@ public class CaffeineParityTest {
         return !weighted ? entries.size() : entries.entrySet().stream().mapToLong(entry -> WEIGHER.weigh(entry.getKey(), entry.getValue())).sum();
     }
 
-    private static final String IN_FLIGHT = " in flight";
+    // a step reading while its own load is in flight, during which messages are to be held back (run)
+    static final String IN_FLIGHT = " in flight";
 
     private static Step global(String name, Function<Random, Named> draw) {
         return new Step(name, false, draw);

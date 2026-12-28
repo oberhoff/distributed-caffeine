@@ -1118,6 +1118,8 @@ public class InternalCoreTest {
         return cache;
     }
 
+    // a test reading a value within it says so (assumeWithin): one write of a store stalling for a second is enough to
+    // end the value before the read (MySQL 26, nightly 2026-12-28)
     private static final Duration SHORT = Duration.ofSeconds(2);
 
     // durations by key: "short..." the short one, any other an hour
@@ -1135,7 +1137,9 @@ public class InternalCoreTest {
         writer.put("short", "s");
         writer.put("long", "l");
         pause(1_000);
-        assertThat(reader.get("short", key -> "loaded")).as("from the store").isEqualTo("s");
+        String read = reader.get("short", key -> "loaded");
+        assumeWithin(written, SHORT, "the short value");
+        assertThat(read).as("from the store").isEqualTo("s");
         assertThat(reader.get("long", key -> "loaded")).isEqualTo("l");
 
         // the row's time: two seconds after the write, not after the read (which would be three)
@@ -1155,23 +1159,31 @@ public class InternalCoreTest {
         DistributedCache<String, String> renewed = perEntry((key, value) -> SHORT);
         renewed.put("w", "1");
         // a lifetime from the first write (README, "Store"): the creation time in the value, carried over by compute
+        long started = System.nanoTime();
         long start = System.currentTimeMillis();
         DistributedCache<String, String> created = perEntry((key, value) -> Duration.ofMillis(
                 Long.parseLong(value.substring(0, value.indexOf('|'))) + SHORT.toMillis()
                         - System.currentTimeMillis()));
         created.asMap().compute("c", (key, old) -> (old == null ? start : Long.parseLong(old.substring(0,
                 old.indexOf('|')))) + "|1");
-        assertThat(created.policy().getIfPresentQuietly("c")).as("held after the write").isEqualTo(start + "|1");
+        String held = created.policy().getIfPresentQuietly("c");
+        assumeWithin(started, SHORT, "the value created");
+        assertThat(held).as("held after the write").isEqualTo(start + "|1");
         pause(1_200);
+        long rewritten = System.nanoTime();
         renewed.put("w", "2");
         created.asMap().compute("c", (key, old) -> (old == null ? System.currentTimeMillis() : Long.parseLong(
                 old.substring(0, old.indexOf('|')))) + "|2");
-        assertThat(created.policy().getIfPresentQuietly("c")).as("its creation time carried over")
-                .isEqualTo(start + "|2");
+        held = created.policy().getIfPresentQuietly("c");
+        assumeWithin(started, SHORT, "the value created");
+        assertThat(held).as("its creation time carried over").isEqualTo(start + "|2");
         pause(1_200);
 
-        assertThat(renewed.distributedPolicy().store().get("w")).as("renewed by the rewrite").isNotNull();
-        assertThat(renewed.policy().getIfPresentQuietly("w")).isEqualTo("2");
+        StoredValue<String> stored = renewed.distributedPolicy().store().get("w");
+        held = renewed.policy().getIfPresentQuietly("w");
+        assumeWithin(rewritten, SHORT, "the value rewritten");
+        assertThat(stored).as("renewed by the rewrite").isNotNull();
+        assertThat(held).isEqualTo("2");
         assertThat(created.distributedPolicy().store().get("c")).as("at its creation time").isNull();
         assertThat(created.policy().getIfPresentQuietly("c")).as("the copy too").isNull();
     }
@@ -1216,11 +1228,14 @@ public class InternalCoreTest {
     void a_lifetime_from_creation_is_kept_by_updates_through_a_copy_and_through_a_read() {
         DistributedCache<String, String> holder = deciding(DistributedExpiry.creating((key, value) -> SHORT));
         DistributedCache<String, String> other = deciding(DistributedExpiry.creating((key, value) -> SHORT));
+        long started = System.nanoTime();
         holder.put("k", "1");
         pause(1_000);
         holder.put("k", "2");
         other.put("k", "3");
-        assertThat(other.policy().getIfPresentQuietly("k")).isEqualTo("3");
+        String held = other.policy().getIfPresentQuietly("k");
+        assumeWithin(started, SHORT, "the value created");
+        assertThat(held).isEqualTo("3");
         pause(1_500);
 
         assertThat(other.distributedPolicy().store().get("k")).as("ended two seconds after its creation").isNull();
@@ -1478,11 +1493,15 @@ public class InternalCoreTest {
                         .expireEverywhereAfter(recording(calls, SHORT)))
                 .buildAsync();
         closeables.add(cache);
+        long started = System.nanoTime();
         cache.put("k", CompletableFuture.completedFuture("1"));
-        await(() -> "1".equals(valueIn(cache.synchronous().distributedPolicy().store().get("k"))));
+        await(() -> "1".equals(valueIn(cache.synchronous().distributedPolicy().store().get("k")))
+                || System.nanoTime() - started >= SHORT.toNanos());
         pause(1_000);
         cache.put("k", CompletableFuture.completedFuture("2"));
-        await(() -> "2".equals(valueIn(cache.synchronous().distributedPolicy().store().get("k"))));
+        await(() -> "2".equals(valueIn(cache.synchronous().distributedPolicy().store().get("k")))
+                || System.nanoTime() - started >= SHORT.toNanos());
+        assumeWithin(started, SHORT, "the value created");
 
         assertThat(calls).hasSize(2);
         assertThat(calls.get(0)).isEqualTo("create k");
@@ -2627,7 +2646,7 @@ public class InternalCoreTest {
 
     // the real environment with a wall clock ahead by the given time, as another machine's, and a step run at the core's
     // failure points (InternalEnvironment#failurePoint), given their name
-    private record TestEnvironment(Duration ahead, Consumer<String> atFailurePoint) implements InternalEnvironment {
+    record TestEnvironment(Duration ahead, Consumer<String> atFailurePoint) implements InternalEnvironment {
 
         private TestEnvironment(Duration ahead) {
             this(ahead, where -> {
