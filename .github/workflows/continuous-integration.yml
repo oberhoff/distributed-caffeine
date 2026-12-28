@@ -109,9 +109,11 @@ jobs:
           # longest group. Only the first group runs the whole build (Error Prone and NullAway, javadoc, packaging);
           # the others compile without Error Prone and stop after the tests. Together the groups cover every test of a
           # single run, the integration tests on the latest image of each store (-DrunsOnGitHub)
-          # the in-memory tests in four groups: A with the whole build, B, C and D with the longest classes (B about 20
-          # min, C about 13: the parity test, 8, and the explorer, 5; D the operations overlapping and the long run). A reached its 30 minutes on 2026-12-23, the
-          # explorers writing 300 MB of the core's log, dropped since
+          # the in-memory tests in five groups: A with the whole build, the others with the longest classes (B about 20
+          # min, C the parity test, 16, D the operations overlapping and the long run, 18, E the explorer, 13). A
+          # reached its 30 minutes on 2026-12-23, the explorers writing 300 MB of the core's log, dropped since; C on
+          # 2026-12-28, holding E's class too: the parity test runs every operation from every state since, each step
+          # waiting for a poll on this profile (jdbc)
           - name: Test in-memory A
             goal: clean verify
             tests: "!%regex[.*(IntegrationTest|jmh_generated|InternalPathParityTest|InternalPropertyTest|CaffeineParityTest|InternalExplorationTest|InternalOverlapTest|InternalReentranceTest|InternalEnduranceTest).*]"
@@ -120,14 +122,18 @@ jobs:
             tests: "InternalPathParityTest,InternalPropertyTest"
           - name: Test in-memory C
             goal: -DskipErrorProne test
-            tests: "CaffeineParityTest,InternalExplorationTest"
+            tests: "CaffeineParityTest"
           - name: Test in-memory D
             goal: -DskipErrorProne test
             tests: "InternalOverlapTest,InternalReentranceTest,InternalEnduranceTest"
+          - name: Test in-memory E
+            goal: -DskipErrorProne test
+            tests: "InternalExplorationTest"
           # the same on a store with a feed of its own: the default profile (jdbc) is polled, so without these the
           # feed's paths in the core waited for the nightly, and a regression there went unseen for two days while
-          # GitHub skipped the scheduled nightlies (2026-12-10). Split as above: A holding C's classes took 29 of its
-          # 30 min on this profile (2026-12-23)
+          # GitHub skipped the scheduled nightlies (2026-12-10). Split as above, C and E in one: the parity test
+          # waits for no poll here, both together take about 20 min. A holding C's classes took 29 of its 30 min on
+          # this profile (2026-12-23)
           - name: Test in-memory A, postgresql
             goal: -DskipErrorProne test
             tests: "!%regex[.*(IntegrationTest|jmh_generated|InternalPathParityTest|InternalPropertyTest|CaffeineParityTest|InternalExplorationTest|InternalOverlapTest|InternalReentranceTest|InternalEnduranceTest).*]"
