@@ -557,6 +557,11 @@ down, so that what lies outside is a known gap with a reason, not an unknown. Th
   - *A batch failing at any part* (`MongoAdapterTest`), *a build failing at any store call* (`DistributedCaffeineTest`),
     *a read during a renewal* (`InternalInterleavingTest`), and in `InternalOverlapTest` that a put waiting for its value
     stays held while an earlier operation ends.
+  - *The changes to the core nothing noticed* (2026-12-28, of 65 still applying): 23 are noticed now, 15 of them by new
+    tests (`InternalAsyncTest`, `InternalCoreTest`, `InternalDistributionTest`): a load in flight removed through the
+    asynchronous map's views, a replace by a future not completed meeting an `invalidateAll` or a row the store let go
+    of, a stage on a put's future waiting for a refresh, a copy replaced while it is invalidated, a put written over by a
+    refresh before it was held. No fault of the library was found by them. The other 42 are in *Weighed and deferred*.
   - Two lessons on proofs: a test passes without the fix until it is seen to fail without it (the comparison with
     Caffeine did so twice, once for want of a cache without an expiry); and a measurement counts only the suites that
     ran (a MongoDB topology skipped the adapter's own). Model checking runs without JaCoCo, whose probes Lincheck takes
@@ -1486,6 +1491,8 @@ fixing it; taken up again when its reason changes):
 
 | MongoDB: without the retry for a command that cannot be split over shards, a cache whose collection moved to another shard refuses to start; no test notices it taken out (the measurement of 2026-12-27, run on two shards) | a sharded cluster, right after a move | availability, that build | **weighed 2026-12-27, no test**: no wrong value and no call without an end; the move at that moment is the balancer's | a collection moved by the test while a cache is built |
 | A value landed in the store right as its key is looked at locally: without the check for it, one read of the store more; no test notices it taken out (2026-12-27) | rare | a read of the store | **weighed 2026-12-27, no test**: never a wrong value | - |
+| 42 changes to the core that no test notices (the mutation sweep, 2026-12-28), by what they cost: the numbers of the stats, what a listener or a log line tells, and the jitter (12); a copy's local times, or its row not renewed (10); a read of the store or a load more (5); a second safeguard where the first one holds: an absence forgotten twice, a put's store work started twice, a closed cache noticed one call later (13); a call failing with the error of a load that failed at that very moment (1), a pending put not waited for in the moment its future completes (1) | rare | as said | **weighed 2026-12-28, no tests**: none gives a wrong value for good or a call without an end | a report of one |
+| A replace by a future not completed gives way where the row expired and was marked so by the maintenance meanwhile, with the maximum age for the store only: the value is not written (2026-12-28) | a future pending for longer than what was left of the maximum age | that write | **weighed 2026-12-28, not built**: the next read loads; told apart only by handing the row's state on to every decision | a report of one |
 | Redis: a command refused for want of rights, or unknown to the server, counts as a refusal of this call alone, so that the store guard never opens, as it does for SQL (2026-12-25) | a misconfigured server | speed while nothing works | **weighed 2026-12-27, not built**: every call fails at once, and says why | told as unusable, as for SQL |
 | Redis: the clients do not tell a connection never opened from one that broke, so such a write counts as of unknown outcome and is not tried again (2026-12-25) | an unreachable server | availability, that call | **weighed 2026-12-27, not built**: the safe side | told by the clients |
 
