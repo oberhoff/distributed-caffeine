@@ -143,7 +143,11 @@ class InternalRefillTest {
         DistributedPolicy.Mark mark = refiller.distributedPolicy().store().mark();
         refiller.putAll(Map.of("a", "new", "b", "new"));
         long before = revalidated(refiller);
+        // its own message held back until the call has returned: one overtaking the call (a feed's, on a slow runner) is
+        // not known for its own yet and starts a second pass, which checks the copies left once more
+        database.pauseDelivery();
         refiller.distributedPolicy().store().invalidateAllBeforeMark(mark);
+        database.resumeDelivery();
         settle(refiller);
 
         assertThat(refiller.policy().getIfPresentQuietly("a")).as("still held").isEqualTo("new");

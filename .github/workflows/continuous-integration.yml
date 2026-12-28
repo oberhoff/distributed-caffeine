@@ -98,14 +98,15 @@ jobs:
     needs: [ changes, dependencies ]
     if: needs.changes.outputs.tested != 'true'
     runs-on: ubuntu-latest
-    # a group takes about 5-7 min: a hanging test ends here, not after GitHub's six hours
-    timeout-minutes: 30
+    # a group takes about 12-24 min, longer on a slow runner (30 until 2026-12-28, which canceled groups that were only
+    # slow): a hanging test ends here, not after GitHub's six hours
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           # one runner per group, as in the nightly full matrix (nightly-full-matrix-tests.yml), so the store suites
-          # neither wait for nor disturb each other, and groups of about 5-7 min each, as a run takes as long as its
+          # neither wait for nor disturb each other, and groups of about 12-24 min each, as a run takes as long as its
           # longest group. Only the first group runs the whole build (Error Prone and NullAway, javadoc, packaging);
           # the others compile without Error Prone and stop after the tests. Together the groups cover every test of a
           # single run, the integration tests on the latest image of each store (-DrunsOnGitHub)

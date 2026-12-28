@@ -2058,7 +2058,8 @@ final class InternalCore<K, V> {
         try {
             Map<String, Write> written = new LinkedHashMap<>(Map.of(Store.CONTROL_HASH, control));
             advance(written, false, writes -> store.writeControl(writes.iterator().next(), cutoff));
-            // its own echo then revalidates nothing again (at the version the store applied it at)
+            // its own echo then revalidates nothing again (at the version the store applied it at); one that came
+            // before this line starts a second pass, a read of the copies more and never a wrong value
             controlVersion.set(requireNonNull(written.get(Store.CONTROL_HASH)).version());
         } finally {
             // also after a failure, whose outcome may be unknown: checking every copy is always correct

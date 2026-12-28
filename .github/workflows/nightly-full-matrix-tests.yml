@@ -124,9 +124,10 @@ jobs:
     needs: [ changes, dependencies ]
     if: needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
-    # most jobs take up to about 25 min, half as long again on a slow runner, a hanging test ending here; a job naming a
-    # timeout of its own (interleavings A) gets that
-    timeout-minutes: ${{ matrix.timeout || 45 }}
+    # most jobs take up to about 40 min, half as long again on a slow runner, a hanging test ending here (45 until
+    # 2026-12-28, which PostgreSQL 9 reached with every test passed); a job naming a timeout of its own (interleavings A)
+    # gets that
+    timeout-minutes: ${{ matrix.timeout || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -139,7 +140,7 @@ jobs:
           # release, "latest" the newest its image tag names. A failed job names its part, and "Re-run failed jobs"
           # repeats only that one; the setup and compiling cost about 30 s per job. The experiments (-Dexperiments) and
           # the managed Redis services (-Dredis.external) stay manual
-          # model checking: the interleavings by method, E every method that A to D leave, so that a new one runs
+          # model checking: the interleavings by method, E every method that the others leave, so that a new one runs
           # without a change here. A method takes about 3-7 min on GitHub's runners (500 invocations; their speed varies
           # by a factor of two), a_load_finding_* six times that (3,000), so its job alone has a longer bound. The
           # linearizability classes in three shards each, a third of their Lincheck scenarios per job
@@ -149,7 +150,11 @@ jobs:
             flags: -Dmodelchecking=true
             timeout: 75
           - name: Test model checking, interleavings B
-            tests: "InternalInterleavingTest#a_load_racing_a_*"
+            tests: "InternalInterleavingTest#a_load_racing_a_write_*"
+            flags: -Dmodelchecking=true
+          # the rest of a_load_racing_a_*: one job until 2026-12-28, 37 min and more
+          - name: Test model checking, interleavings F
+            tests: "InternalInterleavingTest#a_load_racing_a_*,!InternalInterleavingTest#a_load_racing_a_write_*"
             flags: -Dmodelchecking=true
           - name: Test model checking, interleavings C
             tests: "InternalInterleavingTest#two_*"
@@ -209,18 +214,20 @@ jobs:
           - name: Test in-memory
             tests: "!%regex[.*(IntegrationTest|jmh_generated|InternalPropertyTest|InternalExplorationTest|InternalOverlapTest|InternalReentranceTest|InternalEnduranceTest).*]"
             flags: -Dhasher.sequences=100000
-            timeout: 60
           - name: Test in-memory, proposing, properties
             tests: "InternalPropertyTest"
             flags: -Dinmemory.profile=proposing
           - name: Test in-memory, proposing, orders and overlaps
             tests: "InternalExplorationTest,InternalOverlapTest,InternalReentranceTest,InternalEnduranceTest"
             flags: -Dinmemory.profile=proposing
-          # with the reference adapter on PrimitiveStore (ProposingPrimitiveStoreTests), which runs on this profile only
           - name: Test in-memory, proposing
-            tests: "!%regex[.*(IntegrationTest|jmh_generated|InternalPropertyTest|InternalExplorationTest|InternalOverlapTest|InternalReentranceTest|InternalEnduranceTest).*]"
+            tests: "!%regex[.*(IntegrationTest|jmh_generated|InternalPropertyTest|InternalExplorationTest|InternalOverlapTest|InternalReentranceTest|InternalEnduranceTest|ProposingPrimitiveStoreTests).*]"
             flags: -Dinmemory.profile=proposing
-            timeout: 60
+          # the reference adapter on PrimitiveStore, on this profile only: by its nested classes ($*), as the job above
+          # (which held it until 2026-12-28) ran them twice, each by itself and all by the class around them
+          - name: Test in-memory, proposing, reference adapter
+            tests: "ProposingPrimitiveStoreTests$*"
+            flags: -Dinmemory.profile=proposing
           - name: Test in-memory, postgresql, properties
             tests: "InternalPropertyTest"
             flags: -Dinmemory.profile=postgresql
@@ -230,7 +237,6 @@ jobs:
           - name: Test in-memory, postgresql
             tests: "!%regex[.*(IntegrationTest|jmh_generated|InternalPropertyTest|InternalExplorationTest|InternalOverlapTest|InternalReentranceTest|InternalEnduranceTest).*]"
             flags: -Dinmemory.profile=postgresql
-            timeout: 60
           - name: Test in-memory, mongodb, properties
             tests: "InternalPropertyTest"
             flags: -Dinmemory.profile=mongodb
@@ -240,7 +246,6 @@ jobs:
           - name: Test in-memory, mongodb
             tests: "!%regex[.*(IntegrationTest|jmh_generated|InternalPropertyTest|InternalExplorationTest|InternalOverlapTest|InternalReentranceTest|InternalEnduranceTest).*]"
             flags: -Dinmemory.profile=mongodb
-            timeout: 60
           - name: Test in-memory, redis, properties
             tests: "InternalPropertyTest"
             flags: -Dinmemory.profile=redis
@@ -250,7 +255,6 @@ jobs:
           - name: Test in-memory, redis
             tests: "!%regex[.*(IntegrationTest|jmh_generated|InternalPropertyTest|InternalExplorationTest|InternalOverlapTest|InternalReentranceTest|InternalEnduranceTest).*]"
             flags: -Dinmemory.profile=redis
-            timeout: 60
           - name: Test in-memory, redis-hostile, properties
             tests: "InternalPropertyTest"
             flags: -Dinmemory.profile=redis-hostile
@@ -260,7 +264,6 @@ jobs:
           - name: Test in-memory, redis-hostile
             tests: "!%regex[.*(IntegrationTest|jmh_generated|InternalPropertyTest|InternalExplorationTest|InternalOverlapTest|InternalReentranceTest|InternalEnduranceTest).*]"
             flags: -Dinmemory.profile=redis-hostile
-            timeout: 60
           - name: Test in-memory, postgresql-stepping, properties
             tests: "InternalPropertyTest"
             flags: -Dinmemory.profile=postgresql-stepping
@@ -270,7 +273,6 @@ jobs:
           - name: Test in-memory, postgresql-stepping
             tests: "!%regex[.*(IntegrationTest|jmh_generated|InternalPropertyTest|InternalExplorationTest|InternalOverlapTest|InternalReentranceTest|InternalEnduranceTest).*]"
             flags: -Dinmemory.profile=postgresql-stepping
-            timeout: 60
           # the integrations compiled and tested against the oldest versions their READMEs name, as OpenTelemetry's
           # library guide advises (the build itself uses the latest); the Spring tests but the metrics provider's,
           # which needs Spring Boot 4 and so Spring 7
