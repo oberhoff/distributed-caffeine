@@ -938,6 +938,145 @@ class InternalAsyncTest {
         assertThat(stored(cache, "k7")).as("written after the source answered").isEqualTo("v-k7");
     }
 
+    // a load in flight in the asynchronous map's views, which has no value to compare: removed by its key where the filter
+    // takes it, left where a collection cannot name it (the mutation sweep, 2026-12-28)
+    @Test
+    @Covers(operations = {Operation.ASYNC, Operation.INVALIDATE, Operation.LOAD})
+    void a_load_in_flight_is_removed_by_a_filter_and_kept_by_a_collection() {
+        CompletableFuture<String> source = new CompletableFuture<>();
+        DistributedAsyncLoadingCache<String, String> cache = loading((key, executor) -> source);
+        cache.put("held", CompletableFuture.completedFuture("v"));
+        await(() -> stored(cache, "held") != null);
+        CompletableFuture<@Nullable String> load = cache.get("k");
+
+        List<Map.Entry<String, CompletableFuture<String>>> nothing = List.of();
+        assertThat(cache.asMap().entrySet().retainAll(nothing)).as("the held one goes").isTrue();
+        assertThat(cache.asMap().keySet()).containsExactly("k");
+
+        assertThat(cache.asMap().entrySet().removeIf(entry -> true)).isTrue();
+        assertThat(cache.asMap().keySet()).isEmpty();
+        source.complete("loaded");
+        assertThat(load).succeedsWithin(Duration.ofSeconds(10));
+    }
+
+    // a put whose future L1 lost to an older value meanwhile: its own, newer one is held once written. Without
+    // distribution, no message would ever tell the older one is outdated (the mutation sweep, 2026-12-28)
+    @Test
+    @Covers(operations = {Operation.ASYNC, Operation.WRITE})
+    void a_pending_put_replaced_here_by_an_older_value_is_held_once_written() {
+        DistributedAsyncCache<String, String> cache = track(builder(Function.identity())
+                .withDistributionMode(DistributionMode.NONE).buildAsync());
+        InternalKey<String> key = core(cache).wrap("k");
+        cache.synchronous().put("k", "older");
+        CompletableFuture<InternalValue<String>> older = requireNonNull(core(cache).l1().asMap().get(key));
+        CompletableFuture<String> value = new CompletableFuture<>();
+        cache.put("k", value);
+        core(cache).l1().asMap().put(key, older);
+
+        value.complete("newer");
+
+        await(() -> "newer".equals(stored(cache, "k")) && core(cache).reservedKeys() == 0);
+        assertThat(held(cache)).isEqualTo("newer");
+    }
+
+    // a replace by a future not completed is written once it completes, where what it replaces still stands. Hidden
+    // meanwhile by an invalidateAll elsewhere, not heard of yet, it does not: the row keeps its version, so only what the
+    // read answers tells (the mutation sweep, 2026-12-28)
+    @Test
+    @Covers(operations = {Operation.ASYNC, Operation.ATOMIC})
+    @Covers(operations = Operation.INVALIDATE_ALL, seams = Seam.MESSAGE, faults = Fault.REORDERED)
+    void a_replace_by_a_pending_future_gives_way_to_an_invalidate_all_not_heard_of() {
+        DistributedAsyncCache<String, String> cache = cache();
+        DistributedAsyncCache<String, String> other = cache();
+        cache.synchronous().put("k", "old");
+        await(() -> database.isIdle() && core(cache).isQuiescent());
+        CompletableFuture<String> value = new CompletableFuture<>();
+        database.pauseDelivery();
+        assertThat(cache.asMap().replace("k", value)).succeedsWithin(Duration.ofSeconds(10)).isEqualTo("old");
+
+        other.synchronous().invalidateAll();
+        value.complete("new");
+
+        InternalKey<String> key = core(cache).wrap("k");
+        await(() -> {
+            CompletableFuture<InternalValue<String>> held = core(cache).l1().asMap().get(key);
+            return (held == null || held.isDone()) && core(cache).reservedKeys() == 0;
+        });
+        assertThat(stored(other, "k")).as("removed by the invalidateAll").isNull();
+    }
+
+    // but with the maximum age for the store only, a row the store let go of meanwhile is no removal: written
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Covers(operations = {Operation.ASYNC, Operation.ATOMIC}, seams = Seam.STORE_STATE, faults = Fault.ROW_LOST)
+    void a_replace_by_a_pending_future_is_written_where_the_store_let_go_of_the_row(boolean deleted) {
+        InMemoryDatabase wall = new InMemoryDatabase(StoreProfile.POSTGRESQL); // whose clock can be moved
+        DistributedAsyncCache<String, String> cache = track(DistributedCaffeine.newBuilder(
+                        InternalCoreTest.offered((Adapter<String, String>) settings -> wall.openStore("cache")))
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withStore(store -> store.expireStoreOnlyAfterWrite(LONG)).buildAsync());
+        cache.synchronous().put("k", "old");
+        CompletableFuture<String> value = new CompletableFuture<>();
+        assertThat(cache.asMap().replace("k", value)).succeedsWithin(Duration.ofSeconds(10)).isEqualTo("old");
+
+        if (deleted) {
+            wall.evict(core(cache).hashOf("k"));
+        } else {
+            wall.stepClockForward(LONG.multipliedBy(2));
+        }
+        value.complete("new");
+
+        await(() -> "new".equals(stored(cache, "k")));
+    }
+
+    // a stage on a put's future, attached after the put and so run before the cache's own: a refresh waited for there
+    // starts the put's store work itself. Left to the cache's stage, which waits for this one, both waited for good
+    @ParameterizedTest
+    @ValueSource(strings = {"refresh", "refreshAll", "get", "getAll"})
+    @Covers(operations = {Operation.ASYNC, Operation.REFRESH, Operation.READ})
+    void a_stage_on_a_pending_puts_future_may_wait_for_the_key(String waiting) {
+        DistributedAsyncLoadingCache<String, String> cache = loading((key, executor) ->
+                CompletableFuture.completedFuture("loaded"));
+        CompletableFuture<String> value = new CompletableFuture<>();
+        cache.put("k", value);
+        CompletableFuture<@Nullable Object> stage = value.thenApply(completed -> switch (waiting) {
+            case "refresh" -> cache.synchronous().refresh("k").join();
+            case "refreshAll" -> cache.synchronous().refreshAll(List.of("k")).join();
+            case "get" -> cache.get("k").join();
+            default -> cache.getAll(List.of("k")).join();
+        });
+
+        userExecutor.execute(() -> value.complete("v"));
+
+        assertThat(stage).succeedsWithin(Duration.ofSeconds(10));
+    }
+
+    // reads of puts whose futures are not completed: answered with these futures, no thread waiting for one
+    @Test
+    @Covers(operations = {Operation.ASYNC, Operation.READ})
+    void asynchronous_reads_of_pending_puts_hold_no_store_executor_thread() {
+        CountingExecutor storeExecutor = new CountingExecutor();
+        DistributedAsyncLoadingCache<String, String> cache = track(builder(Function.identity())
+                .withStore(store -> store.withExecutor(storeExecutor))
+                .buildAsync((key, executor) -> CompletableFuture.completedFuture("loaded")));
+        CompletableFuture<String> value = new CompletableFuture<>();
+        List<CompletableFuture<?>> reads = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            cache.put("k" + i, value);
+            reads.add(cache.get("k" + i));
+            reads.add(cache.getIfPresent("k" + i));
+            reads.add(cache.getAll(List.of("k" + i)));
+        }
+
+        await(() -> storeExecutor.running.get() == 0);
+        assertThat(reads).noneMatch(CompletableFuture::isDone);
+
+        value.complete("v");
+        assertThat(CompletableFuture.allOf(reads.toArray(CompletableFuture[]::new)))
+                .succeedsWithin(Duration.ofSeconds(10));
+    }
+
     @Test
     void pending_asynchronous_bulk_loads_and_reloads_hold_no_store_executor_thread() throws Exception {
         CountingExecutor storeExecutor = new CountingExecutor();

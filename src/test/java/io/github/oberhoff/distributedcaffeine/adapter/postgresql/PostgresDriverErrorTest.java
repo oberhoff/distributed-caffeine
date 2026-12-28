@@ -27,6 +27,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.SQLTransientConnectionException;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static java.util.Objects.requireNonNull;
@@ -78,6 +79,13 @@ class PostgresDriverErrorTest extends DriverErrorContractTest {
     @Override
     protected Runnable opening(Situation situation, Exception error) {
         return () -> PostgresSchema.ensure(dataSource(situation, error), table(), false, Duration.ofSeconds(5));
+    }
+
+    @Override
+    protected List<Exception> refusedOnConnecting() {
+        return List.of(sql("password authentication failed for user", "28P01"), sql("database does not exist", "3D000"),
+                new SQLTransientConnectionException("Connection is not available", "08001",
+                        sql("password authentication failed for user", "28P01")));
     }
 
     @Override

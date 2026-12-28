@@ -121,6 +121,14 @@ public abstract class DriverErrorContractTest {
     protected abstract Runnable opening(Situation situation, Exception error);
 
     /**
+     * Returns the errors by which connecting tells the user, the password or the database refused, also behind a pool's
+     * timeout; none where the store's opening does not connect.
+     */
+    protected List<Exception> refusedOnConnecting() {
+        return List.of();
+    }
+
+    /**
      * Returns the network timeout in milliseconds a store with the given operation timeout sets on its connection, or 1
      * where its driver takes none in milliseconds.
      */
@@ -213,6 +221,18 @@ public abstract class DriverErrorContractTest {
                                             .isEqualTo(OPENING.get(entry.getKey())));
                             checkConnection(true);
                         })));
+    }
+
+    // Refused for good while connecting, though told like a connection not opened: a person is needed, so told at once.
+    // Taken for what passes, a wrong password had the cache wait for its store (the breakages of 2026-12-28)
+    @TestFactory
+    Stream<DynamicTest> credentials_refused_on_opening_the_store_are_told_at_once() {
+        return refusedOnConnecting().stream().map(error -> DynamicTest.dynamicTest(error.toString(), () -> {
+            connect(true);
+            assertThat(catchThrowable(() -> opening(Situation.NOT_CONNECTED, error).run()))
+                    .isInstanceOfSatisfying(StoreException.class, told ->
+                            assertThat(told.isRetryable()).as("retryable: " + told).isFalse());
+        }));
     }
 
     // 0 is no timeout to a driver: the call would wait for good

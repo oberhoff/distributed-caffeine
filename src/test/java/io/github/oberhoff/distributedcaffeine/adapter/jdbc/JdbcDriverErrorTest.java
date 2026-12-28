@@ -26,6 +26,7 @@ import java.sql.SQLNonTransientConnectionException;
 import java.sql.SQLTimeoutException;
 import java.sql.SQLTransientConnectionException;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static java.util.Objects.requireNonNull;
@@ -85,6 +86,13 @@ class JdbcDriverErrorTest extends DriverErrorContractTest {
     protected Runnable opening(Situation situation, Exception error) {
         return () -> JdbcStore.ensure(dataSource(situation, error), JdbcStore.Dialect.MARIADB, "cache", "d",
                 Duration.ofSeconds(5));
+    }
+
+    @Override
+    protected List<Exception> refusedOnConnecting() {
+        return List.of(sql("Access denied for user", "28000", 1045), sql("Unknown database", "42000", 1049),
+                new SQLTransientConnectionException("Connection is not available", "08001",
+                        sql("Access denied for user", "28000", 1045)));
     }
 
     @Override

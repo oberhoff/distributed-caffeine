@@ -2498,7 +2498,7 @@ public class InternalCoreTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"put", "invalidate", "compute", "putAll", "invalidateAll", "computeToNothing"})
+    @ValueSource(strings = {"put", "invalidate", "compute", "putAll", "invalidateAll", "computeToNothing", "remove"})
     @Covers(operations = {Operation.WRITE, Operation.INVALIDATE, Operation.ATOMIC}, seams = Seam.STORE_STATE,
             faults = Fault.ROW_LOST)
     @Covers(operations = {Operation.WRITE, Operation.INVALIDATE, Operation.ATOMIC}, seams = Seam.CLOCK,
@@ -2538,6 +2538,10 @@ public class InternalCoreTest {
             case "computeToNothing" -> {
                 here.asMap().compute("k", (key, current) -> null);
                 assertThat(here.getIfPresent("k")).as("after its own compute to nothing").isNull();
+            }
+            case "remove" -> {
+                here.asMap().remove("k");
+                assertThat(here.getIfPresent("k")).as("after its own remove").isNull();
             }
             default -> {
                 here.put("k", "own");
@@ -3318,6 +3322,99 @@ public class InternalCoreTest {
         }
         assertThat(asked).as("looks").isGreaterThan(2);
         assertThat(lost).isEmpty();
+    }
+
+    // A copy replaced by another outdated one at any moment of an invalidate: at the n-th time anybody asks whether its
+    // future is done, for every n. None of them stays (the mutation sweep, 2026-12-28)
+    @Test
+    @Covers(operations = {Operation.INVALIDATE, Operation.WRITE})
+    void an_invalidate_leaves_no_outdated_copy_put_in_place_of_the_one_it_found() {
+        int asked = 0;
+        List<String> left = new ArrayList<>();
+        boolean replaced = true;
+        for (int at = 0; replaced; at++) {
+            InMemoryDatabase database = new InMemoryDatabase();
+            DistributedCache<String, String> cache = DistributedCaffeine.newBuilder(
+                            (Adapter<String, String>) settings -> database.openStore("cache"))
+                    .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                            .withValueSerializer(StringSerializer.ofString()))
+                    .withDistributionMode(DistributionMode.NONE).build();
+            closeables.add(cache);
+            InternalCore<String, String> core = ((InternalDistributedCache<String, String>) cache).core;
+            InternalKey<String> key = core.wrap("k");
+            cache.put("k", "outdated");
+            InternalValue<String> outdated = requireNonNull(core.l1().synchronous().getIfPresent(key));
+            cache.put("k", "outdated too");
+            CompletableFuture<InternalValue<String>> other = requireNonNull(core.l1().asMap().get(key));
+            AtomicInteger looks = new AtomicInteger(Integer.MAX_VALUE);
+            CompletableFuture<InternalValue<String>> held = new CompletableFuture<>() {
+                @Override
+                public boolean isDone() {
+                    boolean done = super.isDone();
+                    if (looks.getAndDecrement() == 0) {
+                        core.l1().asMap().replace(key, this, other);
+                    }
+                    return done;
+                }
+            };
+            held.complete(outdated);
+            core.l1().asMap().put(key, held);
+            looks.set(at);
+
+            cache.invalidate("k");
+
+            replaced = looks.get() < 0;
+            looks.set(-1);
+            String remains = cache.policy().getIfPresentQuietly("k");
+            if (remains != null) {
+                left.add("replaced at look " + at + ": " + remains);
+            }
+            asked = at;
+        }
+        assertThat(asked).as("looks").isGreaterThan(1);
+        assertThat(left).isEmpty();
+    }
+
+    // a refresh of a key not held writes over a put here that is in the store and not yet in L1, and the put holds its
+    // value before the refresh has its answer: dropped then. Without distribution, no message would ever tell it is
+    // outdated (the mutation sweep, 2026-12-28)
+    @Test
+    @Covers(operations = {Operation.REFRESH, Operation.WRITE})
+    void a_put_a_refresh_wrote_over_before_it_was_held_is_not_held() {
+        InMemoryDatabase database = new InMemoryDatabase();
+        CountDownLatch putStored = new CountDownLatch(1);
+        CountDownLatch refreshStored = new CountDownLatch(1);
+        CountDownLatch putHeld = new CountDownLatch(1);
+        AtomicInteger writes = new AtomicInteger();
+        Adapter<String, String> adapter = settings -> new DelegatingStore(database.openStore("cache")) {
+            @Override
+            public WriteResult write(Collection<Write> written) {
+                WriteResult result = super.write(written);
+                int nth = writes.incrementAndGet();
+                if (nth == 1) {
+                    putStored.countDown();
+                    awaitQuietly(refreshStored);
+                } else if (nth == 2) {
+                    refreshStored.countDown();
+                    awaitQuietly(putHeld);
+                }
+                return result;
+            }
+        };
+        DistributedLoadingCache<String, String> cache = DistributedCaffeine.newBuilder(offered(adapter))
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withDistributionMode(DistributionMode.NONE).build(key -> "refreshed");
+        closeables.add(cache);
+        CompletableFuture<Void> put = CompletableFuture.runAsync(() -> cache.put("k", "put"));
+        awaitQuietly(putStored);
+
+        CompletableFuture<String> refresh = cache.refresh("k");
+        assertThat(put).succeedsWithin(Duration.ofSeconds(10));
+        putHeld.countDown();
+
+        assertThat(refresh).succeedsWithin(Duration.ofSeconds(10)).isEqualTo("refreshed");
+        assertThat(cache.getIfPresent("k")).isEqualTo("refreshed");
     }
 
     // a load's future that completes when it is asked for the n-th time whether it is done, after answering no

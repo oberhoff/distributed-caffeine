@@ -24,6 +24,8 @@ import io.github.oberhoff.distributedcaffeine.catalog.Operation;
 import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.Row;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
@@ -122,6 +124,54 @@ public class InternalDistributionTest {
     private void settle() {
         await(() -> backend.isIdle() && closeables.stream().allMatch(closeable ->
                 !(closeable instanceof InternalDistributedCache<?, ?> cache) || cache.core.isQuiescent()));
+    }
+
+    // Caffeine's executor refusing its tasks: run by the thread that has them, as Caffeine does, also those of a copy
+    // dropped under a lock of the core's own, which are handed over after it (the mutation sweep, 2026-12-28)
+    @Test
+    @Covers(operations = Operation.APPLY_MESSAGE, seams = Seam.EXECUTOR_HOP, faults = Fault.REFUSED)
+    void a_refused_executor_loses_no_removal_event_of_a_message() {
+        List<String> events = new java.util.concurrent.CopyOnWriteArrayList<>();
+        DistributedCache<String, String> writer = plain();
+        DistributedCache<String, String> holder = track(builder(Function.identity())
+                .withCaffeine(caffeine -> caffeine.executor(task -> {
+                    throw new java.util.concurrent.RejectedExecutionException("refused");
+                }).removalListener((key, value, cause) -> events.add(key + "=" + value))).build());
+        writer.put("k", "old");
+        assertThat(holder.getIfPresent("k")).isEqualTo("old");
+
+        writer.put("k", "new");
+
+        await(() -> events.equals(List.of("k=old")));
+        assertThat(holder.getIfPresent("k")).isEqualTo("new");
+        holder.invalidate("k");
+        await(() -> events.equals(List.of("k=old", "k=new")));
+    }
+
+    // a subscription lost while it is being made, before the cache has it to resume: resumed all the same. Else the cache
+    // hears nothing, and asks the store on every read, until its heartbeats are missed (the mutation sweep, 2026-12-28)
+    @Test
+    @Covers(operations = Operation.RESUME, seams = Seam.FEED, faults = Fault.GAP)
+    void a_subscription_lost_while_it_is_made_is_resumed() {
+        InMemoryDatabase database = new InMemoryDatabase(StoreProfile.REDIS);
+        CacheBackend feed = CacheBackend.of(database);
+        DistributedCache<String, String> writer = track(builder(feed, Function.identity()).build());
+        DistributedCache<String, String> holder = track(builder(feed, store -> new InternalCoreTest.DelegatingStore(store) {
+            @Override
+            public ChangeSubscription subscribe(ChangeListener listener) {
+                ChangeSubscription subscription = super.subscribe(listener);
+                database.interruptSubscriptions();
+                pause(200); // the loss has reached the cache, which has no subscription yet
+                database.resumeSubscriptions(true);
+                return subscription;
+            }
+        }).withStore(store -> store.withHeartbeatInterval(Duration.ofMinutes(1))).build());
+        writer.put("k", "old");
+        assertThat(holder.getIfPresent("k")).isEqualTo("old");
+
+        writer.put("k", "new");
+
+        await(() -> held(holder, "k") == null);
     }
 
     @Test
