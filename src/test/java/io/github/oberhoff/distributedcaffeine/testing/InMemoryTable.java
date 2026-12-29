@@ -424,7 +424,7 @@ final class InMemoryTable {
                     }
                     continue;
                 }
-                long version = (write.isAdvance() ? assigns : assignsConditions) ? assign(current, write.version())
+                long version = (write.isAdvance() ? assigns : assignsConditions) ? assign(write.hash(), current, write.version())
                         : write.version();
                 if (version != write.version()) {
                     assigned.put(write.hash(), version);
@@ -505,9 +505,12 @@ final class InMemoryTable {
     // the version an assigning store chooses: its own domain (a new row at the sequence, which every write draws, an
     // existing one one above), or the core's (the largest of one above the stored version, the proposal, and the
     // store's time in the core's format, the floor; the proposal bounded to a minute ahead of it, so that no instance's
-    // clock far ahead carries the key's versions with it)
-    private long assign(@Nullable StoredRow current, long proposed) {
-        if (database.profile().versioning() == StoreProfile.Versioning.ASSIGNING_ADVANCES) {
+    // clock far ahead carries the key's versions with it). The heartbeat's row never in a domain of the store's own
+    // (Store#HEARTBEAT_HASH)
+    private long assign(String hash, @Nullable StoredRow current, long proposed) {
+        if (database.profile().versioning() == StoreProfile.Versioning.ASSIGNING_ADVANCES
+                || (database.profile().versioning() == StoreProfile.Versioning.ASSIGNING_OWN
+                && Store.HEARTBEAT_HASH.equals(hash))) {
             return current == null ? proposed : Math.max(current.version + 1, proposed);
         }
         long sequence = database.nextSequence();
@@ -537,7 +540,7 @@ final class InMemoryTable {
                         && database.profile().versioning() != StoreProfile.Versioning.ASSIGNING_ADVANCES;
                 if (maintained(hash) && current.state == State.VALUE && !hidden(current)
                         && !current.live(maxAge, now) && (assigning || current.version < version)) {
-                    long expired = assigning ? assign(current, version) : version;
+                    long expired = assigning ? assign(hash, current, version) : version;
                     // the write time of the expiry: its grace period before pruning counts from now
                     store(hash, current.key, State.EXPIRED, expired);
                     messages.add(new Change(Change.Kind.EXPIRED, hash, expired));

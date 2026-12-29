@@ -160,6 +160,32 @@ public abstract class StoreContractTest extends AbstractContractTest {
         assertThat(result.version(tombstone)).isGreaterThan(stored);
     }
 
+    // a beat's version tells it from one on another primary, whatever that one's store counted (Store#HEARTBEAT_HASH):
+    // from the proposal, never from a count of the store's own
+    @Test
+    void contract1_a_beat_is_applied_at_the_version_proposed_or_above() {
+        Store writer = open();
+        Store reader = open();
+        // a counting store has counted some already
+        writer.write(List.of(Write.value("h1", new byte[]{1}, new byte[]{1}, nextVersion())));
+        for (int beat = 0; beat < 3; beat++) {
+            Write write = Write.tombstone(Store.HEARTBEAT_HASH, nextVersion());
+            WriteResult result = writer.write(List.of(write));
+            assertThat(result.isRefused(write)).isFalse();
+            assertThat(result.version(write)).as("beat " + beat).isGreaterThanOrEqualTo(write.version());
+            assertThat(reader.read(List.of(Store.HEARTBEAT_HASH), LONG).get(Store.HEARTBEAT_HASH).version())
+                    .as("as reported").isEqualTo(result.version(write));
+        }
+        // one proposed below the stored version (an instance whose clock is behind): above the stored one where assigned
+        Row stored = reader.read(List.of(Store.HEARTBEAT_HASH), LONG).get(Store.HEARTBEAT_HASH);
+        Write below = Write.tombstone(Store.HEARTBEAT_HASH, stored.version() - 1);
+        WriteResult result = writer.write(List.of(below));
+        assertThat(result.isRefused(below)).isEqualTo(!fixture.assigns(1));
+        if (fixture.assigns(1)) {
+            assertThat(result.version(below)).isGreaterThan(stored.version());
+        }
+    }
+
     @Test
     void contract1_a_conditional_write_compares_versions_for_equality_only() {
         Store writer = open();

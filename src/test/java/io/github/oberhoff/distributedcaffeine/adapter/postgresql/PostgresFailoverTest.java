@@ -17,6 +17,7 @@ package io.github.oberhoff.distributedcaffeine.adapter.postgresql;
 
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import io.github.oberhoff.distributedcaffeine.CaffeineConfigurer;
 import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
 import io.github.oberhoff.distributedcaffeine.DistributedPolicy;
@@ -26,8 +27,10 @@ import io.github.oberhoff.distributedcaffeine.catalog.Fault;
 import io.github.oberhoff.distributedcaffeine.catalog.Produces;
 import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
+import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
 import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
+import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.testing.FailoverLoad;
 import io.github.oberhoff.distributedcaffeine.testing.TestPools;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
@@ -36,6 +39,7 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.postgresql.ds.PGSimpleDataSource;
 
 import java.sql.SQLException;
 import java.time.Duration;
@@ -46,6 +50,7 @@ import java.util.Map;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
+import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -64,6 +69,8 @@ abstract class PostgresFailoverTest {
 
     private static final Duration LONG = Duration.ofHours(1);
     private static final Duration BACK = Duration.ofMinutes(1);
+    // the core's version format (InternalVersion): milliseconds since 2020 above 20 bits
+    private static final long CORE_EPOCH_MILLIS = 1_577_836_800_000L;
     private final PostgresTestDatabase database = PostgresTestDatabase.get();
     private final List<AutoCloseable> closeables = new ArrayList<>();
 
@@ -195,6 +202,108 @@ abstract class PostgresFailoverTest {
         writer.put("k", "after the failover");
         await(() -> holder.policy().getIfPresentQuietly("k") == null);
         assertThat(holder.getIfPresent("k")).isEqualTo("after the failover");
+    }
+
+    // two writable primaries: the standby promoted with the old primary alive, an instance writing on the old one and
+    // listening on the new one, where another instance beats. Both sequences count on from about the same number, and
+    // set level here, as writes on the old one may bring them, the other's beats came at the versions of the own ones:
+    // the instance stayed trusted, once for 27 of its beats, and served what a write on its own side had replaced
+    // (found 2026-12-29). The beats' versions no longer come from the sequence (Store#HEARTBEAT_HASH)
+    @Test
+    @Produces(stores = RealStore.POSTGRESQL, faults = Fault.SPLIT)
+    @SuppressWarnings("resource") // the caches closed after the test (track)
+    void a_beat_on_another_writable_primary_does_not_hide_a_silent_feed() throws Exception {
+        // a synchronous standby gone, the old primary confirms no write any more
+        assumeTrue(database.topology == PostgresTopology.PRIMARY_WITH_ASYNCHRONOUS_STANDBY,
+                "the old primary goes on taking writes only with an asynchronous standby");
+        PGSimpleDataSource old = direct(database.port(), "split-commands");
+        PGSimpleDataSource listener = direct(database.port(), "split-listener");
+        DistributedCache<String, String> split = beating(old, listener);
+        split.put("k", "held");
+        String sequence = "failover." + database.onPrimary("SELECT quote_ident(c.relname) FROM pg_class c JOIN "
+                + "pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'S' AND n.nspname = 'failover'");
+        assertThat(awaitUpTo(() -> "1".equals(quietly("SELECT count(*) FROM failover.cache WHERE key = 'k'")), BACK,
+                Duration.ofMillis(100))).as("replicated").isTrue();
+        database.promoteStandby();
+        assertThat(awaitUpTo(() -> "f".equals(quietly("SELECT pg_is_in_recovery()")), BACK, Duration.ofMillis(100)))
+                .as("promoted").isTrue();
+        PGSimpleDataSource promoted = direct(database.standbyPort(), "split-other");
+
+        // beats on both sides at the same count: never at the same version
+        try (Store hereStore = PostgresAdapter.newBuilder(old, "failover", "cache").build()
+                .createStore(TestStoreSettings.of(Format.TEXT, Format.TEXT));
+             Store thereStore = PostgresAdapter.newBuilder(promoted, "failover", "cache").build()
+                     .createStore(TestStoreSettings.of(Format.TEXT, Format.TEXT))) {
+            for (int beat = 0; beat < 3; beat++) {
+                level(sequence);
+                // as two instances propose them in the same millisecond (InternalVersion): the node bits differ
+                long proposed = (System.currentTimeMillis() - CORE_EPOCH_MILLIS) << 20;
+                Write one = Write.tombstone(Store.HEARTBEAT_HASH, proposed + 1);
+                Write other = Write.tombstone(Store.HEARTBEAT_HASH, proposed + 2);
+                assertThat(hereStore.write(List.of(one)).version(one)).as("beat " + beat)
+                        .isNotEqualTo(thereStore.write(List.of(other)).version(other));
+                pause(5);
+            }
+        }
+
+        // the listening session ends up on the promoted one, with another instance there
+        beating(promoted, promoted);
+        listener.setUrl(url(database.standbyPort()));
+        database.onPrimary("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = "
+                + "'split-listener'");
+        for (int round = 0; round < 5; round++) {
+            assertThat(awaitUpTo(() -> split.distributedPolicy().synchronizationState()
+                    == SynchronizationState.SYNCHRONIZED, BACK, Duration.ofMillis(5))).as("a beat heard").isTrue();
+            level(sequence);
+            long silences = split.distributedStats().silenceCount();
+            assertThat(awaitUpTo(() -> split.distributedStats().silenceCount() > silences, Duration.ofSeconds(10),
+                    Duration.ofMillis(20))).as("round " + round + ": found silent").isTrue();
+        }
+    }
+
+    // both sequences at one value above either
+    private void level(String sequence) throws SQLException {
+        String last = "SELECT last_value FROM " + sequence;
+        long level = Math.max(Long.parseLong(requireNonNull(database.onPrimary(last))),
+                Long.parseLong(requireNonNull(onStandby(last)))) + 5;
+        String set = "SELECT setval('" + sequence + "', " + level + ")";
+        database.onPrimary(set);
+        onStandby(set);
+    }
+
+    private @Nullable String quietly(String sql) {
+        try {
+            return onStandby(sql);
+        } catch (SQLException e) {
+            return null;
+        }
+    }
+
+    private static String url(int port) {
+        return "jdbc:postgresql://localhost:" + port + "/" + PostgresTestDatabase.DATABASE;
+    }
+
+    // one server, whatever it is now
+    private static PGSimpleDataSource direct(int port, String application) {
+        PGSimpleDataSource direct = new PGSimpleDataSource();
+        direct.setUrl(url(port));
+        direct.setUser(PostgresTestDatabase.USER);
+        direct.setPassword(PostgresTestDatabase.PASSWORD);
+        direct.setApplicationName(application);
+        return direct;
+    }
+
+    // a cache with a beat a second, its silences counted
+    private DistributedCache<String, String> beating(PGSimpleDataSource commands, PGSimpleDataSource listener) {
+        return track(DistributedCaffeine.<String, String>newBuilder(PostgresAdapter.newBuilder(commands, "failover",
+                                "cache").withListenerDataSource(listener).build())
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withCaffeine(CaffeineConfigurer::recordStats)
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG)
+                        .withHeartbeatInterval(Duration.ofSeconds(1)))
+                .withDistributionMode(DistributionMode.INVALIDATE)
+                .build());
     }
 
     // calls in flight on three instances while the primary goes (FailoverLoad)

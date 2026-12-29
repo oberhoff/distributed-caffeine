@@ -63,7 +63,7 @@ final class Exclusions {
             + "visible_at_once_on_other_connections and each adapter's failover test (VisibilityAcrossFailover)";
     private static final String NO_SPLIT = "no failover of its own: two writable primaries take an operator "
             + "promoting a standby while the old primary still takes writes; the core's handling shown on Redis "
-            + "behind Sentinel (RedisSplitTests) and explored (InternalPropertyTest, the split)";
+            + "behind Sentinel (RedisSplitTests) and PostgreSQL (PostgresFailoverTest), and explored (InternalPropertyTest, the split)";
 
     static final Map<Produced, String> NOT_PRODUCED = Map.ofEntries(
             Map.entry(new Produced(RealStore.REDIS, Fault.DUPLICATED), "the reader reads after the last entry it "
@@ -102,7 +102,6 @@ final class Exclusions {
                     + "sequence, WAL-logged ahead of the values it hands out; a value again only where the failover "
                     + "loses the sequence's record with the writes, which the topologies' replication does not show "
                     + "on demand: shown on Redis, the core's path the same for every store"),
-            Map.entry(new Produced(RealStore.POSTGRESQL, Fault.SPLIT), NO_SPLIT),
             Map.entry(new Produced(RealStore.POSTGRESQL, Fault.STORE_CLOCK_BEHIND), SHARED_CLOCK),
             Map.entry(new Produced(RealStore.JDBC, Fault.LOST), "a poll misses a row only where its commit lags "
                     + "its write time by more than the polls' overlap (2 s), a lock wait that long; a poll on a "

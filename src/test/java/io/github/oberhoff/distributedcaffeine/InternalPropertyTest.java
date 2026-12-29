@@ -251,8 +251,10 @@ public class InternalPropertyTest {
     private final Map<String, Long> skews = new ConcurrentHashMap<>();
     // the deterministic mode's split (VISION.md, "Open work", Robustness, the heartbeat's exact versions): two writable
     // primaries, the plain instance's commands on the one all instances share, its reader on another. The other one is
-    // modeled by what reaches the reader: no write of the own side, only the beats of the instances there, at larger
-    // versions than this side's (each beat here seen one version later). Held for three heartbeat intervals, with
+    // modeled by what reaches the reader: no write of the own side, only the beats of the instances there: at the very
+    // versions of this side's where the store counted them, as both sides count on from the same number (PostgreSQL's
+    // sequence, found 2026-12-29), otherwise at larger ones (each beat here seen one version later, another instance's
+    // proposal). Held for three heartbeat intervals, with
     // jitter longer than two, after the phase's operations, then ended without a gap, as when the old primary steps
     // down and the reader is moved: the instance must have noticed the silence by then, or what it missed stays
     private volatile boolean split;
@@ -1908,6 +1910,12 @@ public class InternalPropertyTest {
         }
     }
 
+    // the version of a beat on the other primary, beside one here (see split): a count of the store's own stays far
+    // below every version in the core's format, a time in milliseconds above 20 bits
+    private static long onTheOtherPrimary(long version) {
+        return version < 1L << 40 ? version : version + 1;
+    }
+
     // the plain instance's store during a split: commands as ever, its reader on the other primary (see split)
     private final class SplitStore extends InternalCoreTest.DelegatingStore {
 
@@ -1926,7 +1934,7 @@ public class InternalPropertyTest {
                     }
                     List<Change> beats = changes.stream()
                             .filter(change -> InternalHeartbeat.HASH.equals(change.hash()))
-                            .map(change -> new Change(change.kind(), change.hash(), change.version() + 1))
+                            .map(change -> new Change(change.kind(), change.hash(), onTheOtherPrimary(change.version())))
                             .toList();
                     beats.forEach(beat -> trace("plain SPLIT beat seen @" + beat.version()));
                     if (!beats.isEmpty()) {
