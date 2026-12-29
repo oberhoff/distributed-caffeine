@@ -304,7 +304,7 @@ The steps, in order, each ending with a commit:
 | 9a | The sibling hunt after the nightly of 2026-12-14 (rule 7): a review per class of its three product bugs | done 2026-12-14. *State changed before a call that fails* and *an instance's own action taken for another's* and *work run in the caller or under Caffeine's lock*: each finding shown by a test failing before its fix, then fixed: (1) a polled store's rewrite of a late write whose check of the cut-off failed, or whose own outcome was unknown, skipped its undo, so a row from before an `invalidateAll` came back (`InternalPollingTest#a_rewrite_overtaken_by_an_invalidate_all…`); (2) the rewrite re-announced rows the write had not applied (refused by a newer row, or written again since), whose writers dropped their own copies (`#a_late_write_refused_by_a_newer_row…`); (3) after a loss and resume the poller delivered the control row's unchanged version again, which the core took for a new `invalidateAll` and cleared L1 (`#the_control_row_is_not_delivered_again…`); (4) the core's own lookups of L1 started Caffeine's refresh past `refreshAfterWrite`, the source asked for every write and message, the reloader under the core's locks (`InternalCoreTest#the_cores_own_lookups_start_no_refresh`); (5) a store executor shut down by its owner during a load threw its refused hop into the thread completing the source's future, and the load never completed (`InternalAsyncTest#a_load_whose_store_executor…`); (6) a refresh's store steps after an asynchronous loader ran on the loader's thread, Caffeine's common pool by default (`#a_refresh_writes_on_the_store_executor…`); (7) Redis: a stream entry the reader could not read (a later version's kind of change) was read again and again, a gap each round and nothing after it delivered (`RedisFeedTests#an_entry_the_reader_cannot_read…`). Not shown by a test, so not fixed, in *Weighed and deferred*: the remaining window of the refresh's insertion, a rewritten expiry announced as an invalidation, and four of lower weight. **The deterministic simulation reaches the class** of the refresh: its store executor ran every task at once, so no message could arrive between two steps of the core's work; now it runs each at once or after up to 2 ms, from the seed. With the refresh's old code put back, all 350 runs of one variant fail in seconds, on the invariant every test now checks (no store call inside one of Caffeine's calls into the core). The new mode found one more at once: (8) a gap's pass over the copies took the gap's epoch, so a copy installed between the gap and the pass counted as confirmed; after a failover onto a store's clock behind its cut-off, the writer of a value stamped behind it served its own copy while every other instance found nothing (seed 46 of the MongoDB profile; the divergence the fix of 2026-12-10 had closed only where a read came while the clock still stood behind). The pass now moves the epoch when it starts |
 | 9b | **The audit by bug class** (decided with the user 2026-12-14, before the freeze): every mechanism read against the whole list of bug classes below by a reviewer without its author's assumptions; each candidate shown by a test failing before its fix, or weighed and deferred; for each one shown, the simulation or an invariant extended so that its class fails locally (rule 7) | done 2026-12-21: every candidate (groups A to D, "The audit's candidates") fixed with a test failing first, not a gap with its reason, or weighed and deferred; every fix, taken back alone, found by an explorer on its own, C7 excepted (the memory model); rule 7's extension carried on as step 9c's gate |
 | 9c | **Systematic verification** (decided with the user 2026-12-14, see below): the specification as an executable model, the catalog of seams, faults and operations in code, the core simplified against both, a deterministic explorer over the core and the adapters' concurrent code, the model held to the real servers, a gate of coverage, exhaustiveness, mutation score and a fresh audit | started 2026-12-14, about 6 to 8 weeks; replaces "three nightlies, then freeze" as the way to the release, which follows once its gate holds. Phase 0 begun the same day: the text ("Specification"), the package `spec` (`Truth`, the store's commits in order; `InstanceHistory`), checking every answer of the deterministic property test for read your writes and monotonic reads, and the atomic methods against the commit before their own; the faults' relaxations it needed were the two documented ones (a split, a version reused). Its first finding, a product bug: an instance's own write applied below a copy held from a clock ahead by more than the store's lead, once the copy's row was lost, left the old value served after its own `put`, `invalidate` or `compute` (`InternalCoreTest#an_own_write_below_a_copy_from_a_clock_ahead…`, fixed: the copy held before the write is dropped where the write applied below it). The second, found 2026-12-15 by the convergence check once the quiet window changed a run's timing: a message below the held version, whose check decides, left the copy trusted for good where that check was not answered (a read failing, the guard open), served until its expiry while the store held the newer value (`InternalCoreTest#a_copy_a_message_below_it_announced_as_changed…`, fixed: the copy goes) |
-| 10 | Freeze: fixes only until three green nightlies in a row, then the release. They count only on one unchanged commit, each green in its first attempt (a rerun of failed jobs does not count), and are started by hand: a scheduled nightly skips a commit tested or passed before, one started by hand never does. Nothing is pushed to `develop` meanwhile, not even this document, as the release checks the passed marker of exactly the commit it releases; their ledger rows follow after the release | |
+| 10 | Freeze: fixes only until three green nightlies in a row, then the release. They count only on one unchanged commit, each green in its first attempt (a rerun of failed jobs does not count), and are started by hand: a scheduled nightly skips a commit tested or passed before, one started by hand never does. Nothing is pushed to `develop` meanwhile, not even this document, as the release checks the passed marker of exactly the commit it releases; their ledger rows follow after the release | three in a row green on acd663f, each with all 130 test jobs in its first attempt: 52356027559 (2026-12-28), 52386945798 (2026-12-28 to 29) and 52481343751 (2026-12-29), all started by hand. The *Watch* items accepted for the release by the user (2026-12-29, at the list), the Linux baseline read before it (the sixth run, "Performance: the baseline on Linux"); released as 0.11.0 the same day (796c1a2, marked as a pre-release on GitHub) |
 
 **Systematic verification** (step 9c, decided with the user 2026-12-14). Reviews by reading find bugs but cannot say
 that none is left, and the random seeds of the simulation reach only the orders its harness can produce (until
@@ -1585,7 +1585,11 @@ whose premise is that something stays young measures it (`Awaiting.assumeWithin`
 not failed, when the runner stalled past it, instead of having its margins widened once more; the contract tests'
 young/old checks do. A row leaves the table once fixed and not seen for a month; its lesson stays in History.
 
-*Watch:*
+*Watch:* accepted for 0.11.0 by the user (2026-12-29), although not each is explained as the first of the five
+conditions asks: none came back in the three green nightlies, more waiting explains none, and the likeliest to be a
+wrong answer, the Redis 6.2 one below, stayed green in some 1,400 local runs, two likely ways to it closed since. That
+covers the ledger's rows on *watch* too (the in-memory proposing seed 3, the Redis 7 Cluster node not a replica again,
+PostgreSQL 13 not answering). They stay on *watch*: one that recurs is worked on as before.
 - **MySQL 26 latest, `CaffeineParity`** (nightly 2026-11-23, run 45136195621): seeds 7 and 8 lost a key after a
   conditional write; green on rerun, not reproduced locally in 7 runs on the same 26.10.0 image with JDK 25. Read on
   2026-12-08: both failures followed a refresh in flight (`refresh(c)` in the async variant, `refreshAll([b, a])` a
@@ -1903,6 +1907,11 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   alternatives on its store, as relative numbers from one runner, never as absolutes.
 
 *Measure first:*
+- **A write in memory costs about a microsecond more than on 2026-12-09** (found 2026-12-29, the sixth baseline run's
+  check below): against the in-memory store on the M3 Pro `put` 1.1 → about 2 µs at p50, `putAll` of 100 about 90 → 125
+  µs, the mixed scenarios 8 to 18 % fewer ops/s, in both rounds; reads and hits not. Not traced: 272 commits lie
+  between, the rebuilt asynchronous put and its pending puts among them. Lost in a database's round trip (200 µs and
+  more), so after the release; first which commit, by the same benchmark in turns.
 - **Two readings from the Linux baseline runs** (left from 2026-12-08, see History; read in run 48268469273 on
   2026-12-09, JDK 25, three runs each, medians):
   - *MongoDB's propagation after the `put`'s return:* p50 847 µs (826, 974, 847), p99 5–90 ms, against about 90 µs
@@ -1912,7 +1921,9 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   - *The hit path against plain Caffeine* (`HitPathBenchmarkTest`, ns per hit): one thread, `Long` keys 79 against 54
     (1.5×), `String` keys 105 against 51 (2.1×, the 51 ns of the core's own as in the fourth run); four threads,
     `Long` 110 against 55 (2.0×), `String` 167 against 58 (2.9×). The core's share grows under contention, which
-    plain Caffeine's does not: where it goes is the next question, if the hit path is ever worked on.
+    plain Caffeine's does not: where it goes is the next question, if the hit path is ever worked on. Gone since, on
+    the M3 Pro (2026-12-29, the sixth baseline run's check): four threads 34 (`Long`) and 53 ns (`String`) where the
+    commit of 2026-12-09 took 154 and 134.
 - **The heartbeat with many caches and instances** (worked out with the user 2026-12-09, not built): each instance of
   each cache beats once per interval (`InternalHeartbeat`), and every instance of that cache receives each beat, though
   only its sender needs it: caches × instances writes and caches × instances² deliveries per interval (50 caches on 20
@@ -1927,16 +1938,31 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
     reserved row shows. Price: silence noticed within about three intervals instead of two (`withHeartbeatInterval`'s
     README promise; with the maximum age for the store only, the pruning grace from three intervals to four) and a
     less direct proof. Commands reach the primary in every adapter (checked), so the read sees what they see.
+  - *A drawback of step 2* (found with the user 2026-12-29): the store calls stay as many, reads in place of writes, and
+    an instance that only reads the row no longer proves that it can write. Today's beat proves three things at once:
+    the store takes this instance's writes, the feed delivers, and both reach the same server. Weighed again the same
+    day: the store calls drop once the caches of a connection share the read, and an instance that alone cannot write
+    serves nothing stale.
+  - *Two more ideas* (2026-12-29, with the user; neither tested):
+    - *One beat per connection, not per cache:* designed the same day together with step 2 ("Heartbeat per connection"):
+      the caches of a connection and the instances share the beats, so that the number of instances counts once, not
+      squared, and the caches by one beat per 30. The one to build if the measurement asks for it; it takes the place of
+      step 2 alone.
+    - *No beat for a cache nobody uses:* the heartbeat protects from serving old copies, so a cache not read since its
+      last beat needs none. The first reads after such a pause check the store until a new beat has come back; a cache
+      in use is protected as today. With 10 of the 50 caches in use 80 % less of everything. To settle: what
+      `synchronizationState()` says of a quiet cache, what else relies on the beat (remembered absences, the pruning
+      grace with the maximum age for the store only), and `ChangeSubscription#check`, which runs with each beat.
   - *Before building step 2:* its guarantee stated, and the property test's split (step 1's) passing with it.
   - *A limit:* an instance whose commands and reader both stay on a cut-off primary sees a consistent world; only peers
     or a store's own means (fencing, majority reads) notice it.
-  - *Considered, not taken:* a beat per group of caches (commit order across channels, adapter-declared groups);
-    filtering others' beats on the server (still quadratic in the server); read-first (slower than step 2); a store
-    part and a feed part (the cross-check needs both; server identities are per store); a watermark over our versions
-    (ordered per key only); a refused write as the confirmation (proves only "at least"); sequences per sender, "heard
-    up to" per instance (message format, membership); the store's clock from `Row#age` (an age, not a time); fewer
-    probes or a longer interval (robustness or bounds); own echoes as beats (little saved). No heartbeat without
-    distribution.
+  - *Considered, not taken:* a beat per group of caches (commit order across channels, adapter-declared groups; taken up
+    again 2026-12-29, both answered in "Heartbeat per connection"); filtering others' beats on the server (still
+    quadratic in the server); read-first (slower than step 2); a store part and a feed part (the cross-check needs both;
+    server identities are per store); a watermark over our versions (ordered per key only); a refused write as the
+    confirmation (proves only "at least"); sequences per sender, "heard up to" per instance (message format,
+    membership); the store's clock from `Row#age` (an age, not a time); fewer probes or a longer interval (robustness or
+    bounds); own echoes as beats (little saved). No heartbeat without distribution.
 - **the renewals' scan of every pending key** (`InternalRenewals#check`, recorded 2026-12-03): once a second, each
   check visits every key read since its last renewal to find the due ones, about 10–30 ms a second at a million active
   sessions per instance (estimated, not measured). If a measurement shows it matters, a `DelayQueue` of due times
@@ -3257,19 +3283,22 @@ change. Only a heartbeat notices that, and it sits in the core, so that no adapt
   instance with distribution invalidates a reserved key (hash `#heartbeat`, which no built-in hash can be; a custom
   hash equal to it is refused) and expects the announcement before its next beat. No SPI method: any `ChangeFeed`
   that fulfills its contract carries it. One tombstone row per cache, pruned and recreated like any other.
-- **The own beat's exact version:** only the announcement at the very version this instance's beat was applied at
-  (the store's, where it assigns one) proves that its own beat arrived; a key's versions only grow and an equal one is
-  refused, so no other beat has it. Not "it or a larger one": with two writable primaries (a split brain, a failover
-  that left the old primary taking writes) an instance's commands may reach one and its reader the other, whose beats
-  of other instances, at larger versions, would pass for its own while it misses every write of its own side (decided
-  2026-12-09, see History). The versions announced are kept as they arrive, as the echo may come before the store's
-  answer, and the delivery keeps every beat when it compacts or drops a backlog. **Polled stores keep "or larger":** a
-  poll returns a key's latest version only, read where the commands write, so a later beat there proves the own one
-  was stored; only one announced since the last tick counts (one heard before, lost later in a failover, would count
-  for every own beat below it). Which rule holds is asked at every beat, as a cache started without its store learns
-  only on connecting whether it is polled (2026-12-11). **A beat refused** (another instance's stored at an equal or larger version, possible only where the
-  core's version is applied conditionally: the stores with a feed built in assign theirs) is sent once more above the
-  stored version, read through the commands' path; refused again, none this interval.
+- **The own beat's exact version:** only the announcement at the very version this instance's beat was applied at (the
+  store's, where it assigns one) proves that its own beat arrived; a key's versions only grow and an equal one is
+  refused, so no other beat on the same primary has it, and none on another one, as the version comes from the core's
+  proposal, a time with random node bits, also where the store counts the versions of all other rows itself
+  (`Store#HEARTBEAT_HASH`, PostgreSQL; 2026-12-29). Not "it or a larger one": with two writable primaries (a split
+  brain, a failover that left the old primary taking writes) an instance's commands may reach one and its reader the
+  other, whose beats of other instances, at larger versions, would pass for its own while it misses every write of its
+  own side (decided 2026-12-09, see History). The versions announced are kept as they arrive, as the echo may come
+  before the store's answer, and the delivery keeps every beat when it compacts or drops a backlog. **Polled stores keep
+  "or larger":** a poll returns a key's latest version only, read where the commands write, so a later beat there proves
+  the own one was stored; only one announced since the last tick counts (one heard before, lost later in a failover,
+  would count for every own beat below it). Which rule holds is asked at every beat, as a cache started without its
+  store learns only on connecting whether it is polled (2026-12-11). **A beat refused** (another instance's stored at an
+  equal or larger version, possible only where the core's version is applied conditionally: the stores with a feed built
+  in assign theirs) is sent once more above the stored version, read through the commands' path; refused again, none
+  this interval.
 - **A missed beat** makes the feed silent: counted as an interruption, the state `DEGRADED`, nothing held trusted
   (every read checks the store), as when an adapter reports `onLost()`; and the core resumes the subscription, which
   re-establishes it although it seems alive (see Supervision). The next announcement of the reserved key ends the
@@ -3303,6 +3332,154 @@ change. Only a heartbeat notices that, and it sits in the core, so that no adapt
   instance's reader on the other primary for three intervals, ended without a gap; with "or larger" 250 of 300 runs
   fail, all on profiles with a feed) and `InternalSimulationTest#with_two_writable_primaries_…` (every first beat
   refused; fails without the beat sent again, and with a refused beat counted at its proposal).
+
+### Heartbeat per connection: shared by the caches and the instances (design)
+
+*Designed 2026-12-29 with the user, not built, nothing of it tested; the numbers are calculated. To be measured first
+("Before building").*
+
+**The problem.** Every instance beats for every cache, and every instance of that cache receives the beat: caches ×
+instances writes and caches × instances² deliveries per interval. 200 caches on 100 instances make 2,000 writes/s and
+200,000 deliveries/s at the default 10 s, about a quarter of the writes one PostgreSQL took on a laptop (about 7,500/s,
+"Connection sharing"), and on Redis as many calls again for the server check after each beat.
+
+**The idea.** Two things are shared. The caches of an instance on one connection form a *group*: a beat of one speaks
+for the connection of all. And the instances share the beats: one instance's beat proves the feed of every instance that
+receives it, once that instance has seen through its own commands that the very beat is stored where it writes. A beat
+stays an ordinary write of one cache to its own reserved row, so rows and messages need no change.
+
+**Why not one delivery per instance and interval.** It would prove the connection, not the channel of each cache on it:
+PostgreSQL has a channel per cache, Redis a stream per cache, and MongoDB filters by collection on the server (the
+caches of one collection share that filter, and are told apart in the instance). So each cache needs a beat of its own
+now and then, but one for all instances.
+
+**What is proven, and how often:**
+
+| Proven | Today | By this design |
+|--------|-------|----------------|
+| the connection delivers, from the server the writes go to | per cache, every interval | per group, every interval |
+| this cache's own channel, stream or collection delivers | every interval | about every 30 intervals (5 minutes), and on demand (rule 8) |
+| this cache's queue and worker in the core are alive | every interval | every interval, by a marker inside the instance |
+| the store takes this instance's writes | per cache, every interval | only when the instance beats itself |
+
+So the guarantee is: *a connection gone silent, or reading another server than the one written to, is noticed within
+about three intervals (today two); a fault of a single cache's channel alone within about 35.* Such a fault can be a
+`LISTEN` lost while the session lives, a collection missing in the stream's filter, a position ahead of the stream, or a
+bug of an adapter. That the store refuses only this instance's writes is no longer noticed by the heartbeat: it makes no
+copy stale, and the application's next write fails. The limit of today stays: an instance whose commands and reader both
+are on a cut-off primary that takes writes sees a consistent world.
+
+**The rules:**
+
+1. **The group** comes from the adapter: `ChangeSubscription#deliveryGroup()`, an object compared by `equals`, `null` by
+   default for a subscription alone, as `ChangeScan#scanGroup` does for the polls. Equal groups mean: one connection
+   delivers both, their stores write to the same server the same way, and once a change of one has arrived, every change
+   of the other committed before it has been handed over, is in the reads that follow, or was told as a gap or a loss.
+   Asked at every tick, as a Redis reader may split. A feed that says nothing is a group of one cache.
+2. **The tick of a group,** once per interval with jitter: first the echo of the own last beat is checked, by its exact
+   version as today. Then, if a beat of *another* instance was heard since the last tick, for any cache of the group,
+   the reserved row of the cache heard last is read through the commands. The very version heard: the connection is
+   proven, and nothing is sent. Another version (a newer beat on its way, or another primary) or nothing heard: the
+   instance beats itself, for the cache whose channel is unproven the longest, and expects the echo by the next tick.
+3. **A lone instance** hears no other and so beats every interval, as today. Two that beat at once hear each other and
+   both pause; whoever ticks first after that goes on. An extra beat costs a write and proves the same.
+4. **The channel:** a beat of a cache heard, whoever sent it, proves its channel; that the server is the right one is
+   proven by the group's read. A cache not heard for 25 to 35 intervals (drawn at random each time, so that the
+   instances do not beat together) is due: the instance beats for it. All the others hear that beat and are no longer
+   due. No turns have to be agreed on, and instances with different sets of caches need nothing special.
+5. **Joining and resuming:** a cache beats itself first and counts on the group only once that beat came back. A beat
+   sent or heard before the feed was re-established proves nothing after it (`InternalHeartbeat#reestablished`, per
+   member).
+6. **The marker:** once the connection is proven, the group puts a marker into each member's delivery queue
+   (`InternalDelivery`), counted when the cache's own worker gets there, so a stuck worker is still noticed. No store
+   call, and the group never calls into a cache's locks.
+7. **An own beat missed silences the whole group,** as nothing tells whether the connection or one channel failed. The
+   connection is re-established once, by the cache whose beat was missed, the others resuming after it (Redis would open
+   a connection for each asking). The others are back with the next beat proven, the one missed only by a beat of its
+   own channel, for which it beats every interval. A beat *failing* counts against its own cache, and another cache
+   beats at once; if that fails too, two such ticks in a row silence the group. A cache whose guard is open is passed
+   over.
+8. **The maximum age for the store only: the proof on demand.** Its atomic methods take a missing row for one let go of,
+   not removed, if a trusted copy is held (`InternalCore#read`). That needs every write older than about two intervals
+   to have been heard on the cache's own channel, which rule 4 no longer gives. So, only where the row is missing and a
+   copy is held, the copy counts only with a proof of this cache's channel at most two intervals old. Without one the
+   reserved row is read: a beat at most an interval old by the store's clock and heard at that very version is a proof,
+   as of the time it was written; otherwise the instance beats and waits for the echo. No echo in time: the copy is
+   dropped and the key counts as missing, as with a copy not trusted today. So the pruning grace of three intervals and
+   the maximum age of at least five stay as they are.
+9. **The wait holds no lock the delivery needs.** The atomic methods hold the shared side of `clearing`, and an
+   `invalidateAll` arriving takes the exclusive side in the cache's worker, which would then never reach the echo. So
+   the lock is let go of for the wait, and row, copy and trust are looked at anew after it.
+10. **The server check** (`ChangeSubscription#check`) runs once per tick, not per cache: Redis keeps the server seen per
+    reader and, on another one, gives every subscription of the reader its gap and its position there.
+
+**The groups per adapter:**
+
+| Adapter | Group | Why a beat speaks for the others |
+|---------|-------|----------------------------------|
+| PostgreSQL | the listening session and the cache's own `DataSource` | one queue per database, delivered in commit order over all channels |
+| MongoDB | the change stream (client and database) | one stream in cluster-time order, the writes through the same client |
+| Redis and relatives | the reader (driver; per keyspace in a cluster or once split) | one `XREAD` reads every stream; at most 1,000 entries each, so another stream may lag, but the next read goes on |
+| MariaDB, MySQL | the poll group (`scanGroup`) | one statement reads all, where the commands write: a beat heard counts without the read of rule 2 |
+
+PostgreSQL's group has the cache's own `DataSource` in it, not the listener's alone: caches may share the listener and
+write through different ones, one of which may lead to another primary after a failover.
+
+**What it saves** (interval 10 s, every instance with every cache on one connection, caches × instances):
+
+| | writes/s today | shared | reads/s today | shared | deliveries/s today | shared | per instance and interval today | shared |
+|---|---|---|---|---|---|---|---|---|
+| 1 × 20 | 2 | 0.1 | 0 | 2 | 40 | 2 | 20 | 1 |
+| 50 × 20 | 100 | 0.2 | 0 | 2 | 2,000 | 3 | 1,000 | 2 |
+| 50 × 100 | 500 | 0.2 | 0 | 10 | 50,000 | 17 | 5,000 | 2 |
+| 200 × 100 | 2,000 | 0.7 | 0 | 10 | 200,000 | 67 | 20,000 | 7 |
+
+Beats sent at the same time come on top. The deliveries grow with the instances, no longer with their square, and with
+the caches only by one per 30. It cannot go below one delivery and one read per instance and interval, as only the
+instance itself can tell that its connection works; that is where it differs from the shared `estimatedSize()`, which is
+the same number for all. On Redis the server check adds one call per instance and interval. Rule 8 adds at most about
+one beat per interval for a cache whose atomic methods keep meeting missing rows, and a wait for the first of them: a
+round trip of the feed (about a millisecond natively, up to a poll interval on MariaDB and MySQL).
+
+**What gets worse:** the two bounds above; a beat missed for one cache makes the group's others check their copies for
+an interval or so; a channel silent for a while and then delivering again, the changes between lost and no gap told, may
+fall between two of its beats, where today's catch it; a state shared by the caches of a JVM in the core, which had none
+but the polls'; and a bug in it would be a silent one, so it is built only with the tests below.
+
+**Considered, not taken:**
+
+- *Each instance beating for its group, the caches in turn* (the first version of this design, the same day): 70
+  writes/s and 7,000 deliveries/s for 200 × 100, still quadratic in the instances.
+- *An own beat every interval for caches with the maximum age for the store only:* with many of them nothing is saved.
+  *One beat per such cache and interval for all instances* saves the square, but keeps 200 deliveries per instance and
+  interval for 200 of them, idle or not.
+- *One channel per interval, whatever the number of caches:* one delivery instead of seven for 200 caches, but a broken
+  channel found after half an hour.
+- *A beat on a channel of its own per connection:* a write outside any cache, and it tests no cache's channel.
+- *No beat for a cache nobody uses* ("Open work"): saves little once the beats are shared.
+
+**Before building:**
+
+1. *Measure:* `ManyCachesExperiment` with several instances, on PostgreSQL and Redis, today's heartbeat: from which size
+   on it costs what. It decides whether this is built, and is the yardstick after.
+2. *The versions of the beats told apart on two primaries:* built 2026-12-29 ("Heartbeat: a silent feed is noticed by
+   the core"; History). One beat speaking for many instances relies on it all the more.
+3. *The tests first*, each failing with its rule taken out: many caches and instances on shared connections in the
+   deterministic simulation (the in-memory store needs such a connection for it); the connection silent, one channel
+   silent, two writable primaries; a resume, a join, a close and a failed beat between a beat and its echo; the beating
+   instance leaving; a removal unheard on a silent channel followed by `compute` with the maximum age for the store
+   only; an `invalidateAll` during the wait of rule 9.
+4. *The contract:* "a change arrived means the group's earlier ones have" in `ChangeFeedContractTest`, on every server;
+   its assumption as a row of the fault catalog.
+5. *The order of building:* the group in the SPI and the adapters, with the contract test; the core's group with the
+   tests above; the proof on demand; Redis's check per reader; the README's promise (`withHeartbeatInterval`: three
+   intervals) and the numbers measured again.
+
+**Mixed versions:** instances of an earlier version go on beating every interval; the newer ones hear them and stay
+quiet, so a rolling upgrade needs nothing.
+
+**Open:** whether the 30 is a setting or fixed (fixed is meant), and whether the passes over the copies of a whole group
+should start spread out after a silence. A lost connection starts them all at once today as well, so not at first.
 
 ### Supervision: the core resumes the feed
 
@@ -9196,7 +9373,7 @@ fails there first.
 
 | Assumption | Broken by | Fault (where) | Injected |
 |---|---|---|---|
-| One history per key: the commands and the reader see the same writes | two writable primaries (split brain, a demoted primary still taking writes) | the split: an instance's reader on the other primary (`InternalPropertyTest`, every deterministic run; `InternalSimulationTest`) | in the model, and since 2026-12-11 on Redis behind Sentinel (`RedisSplitTests`, the old primary cut off from the others' network): with Jedis, whose commands move while its reader stays, silent after about two beats, then a gap. The conformance test of the own beats runs on single servers only, as it injects no failover |
+| One history per key: the commands and the reader see the same writes | two writable primaries (split brain, a demoted primary still taking writes) | the split: an instance's reader on the other primary (`InternalPropertyTest`, every deterministic run; `InternalSimulationTest`) | in the model, and since 2026-12-11 on Redis behind Sentinel (`RedisSplitTests`, the old primary cut off from the others' network): with Jedis, whose commands move while its reader stays, silent after about two beats, then a gap. On PostgreSQL since 2026-12-29 (`PostgresFailoverTest#a_beat_on_another_writable_primary_…`: the standby promoted with the old primary alive, both sequences level). The conformance test of the own beats runs on single servers only, as it injects no failover |
 | A key's versions only grow | a failover losing writes onto a primary whose clock or sequence stands behind | versions reused (`reuseVersion`), a failover setting the sequence back (`InternalPropertyTest` failover, `InternalStoreProfileTest`) | yes |
 | What was announced stays in the store | a failover losing acknowledged writes | the failover (`InternalPropertyTest`, `InternalStoreProfileTest`) | yes |
 | A feed delivers every write once, per key in order | lost, duplicated, delayed or reordered messages; a silent feed | the delivery faults and drops (`InternalPropertyTest`, `InMemoryDatabase#setDropProbability`) | yes |
@@ -9930,6 +10107,32 @@ stores' numbers compare within the run, not with the third.
 - **Kvrocks no longer stalls** (one thread 8,500 reads/s); **Dragonfly on its defaults still does** (2,494, 49 and 14
   reads/s on one thread in the three runs, the other thread counts normal): its own behavior without
   `--lock_on_hashtags` rather than the benchmark's, as the other servers of the same JVM do not stall.
+
+*Sixth run 2026-12-29* (52510256671, commit acd663f, before the release of 0.11.0), against the fifth of 2026-12-09
+(48268469273, 51e876d, 272 commits before): did the correctness work since cost speed? The runs could not say. Every
+group had another CPU than in the fifth, and the numbers followed it: the Redis servers at 2 to 2.9 times the
+throughput (AMD 7763 → Intel 6975P-C), PostgreSQL 20 to 30 % faster (Intel 6973P-C → AMD 9V45), MariaDB and MySQL's
+reads 30 % slower (AMD 9V74 → 7763), the in-memory store 20 to 40 % slower (AMD 7763 → Intel 8370C).
+
+So both commits were measured on one machine in turns (M3 Pro, JDK 25; the in-memory store in two rounds, the hit path
+and MariaDB 13 in one each, MySQL not):
+
+| Old and new in turns on the M3 Pro         | 51e876d (12-09)  | acd663f (12-29)  |
+|--------------------------------------------|------------------|------------------|
+| hit, 1 thread, `Long` / `String` keys      | 38 / 52 ns       | 28 / 50 ns       |
+| hit, 4 threads, `Long` / `String` keys     | 154 / 134 ns     | 34 / 53 ns       |
+| plain Caffeine, the same four              | 17 to 21 ns      | 18 to 22 ns      |
+| MariaDB, store reads/s, 1 to 64 threads    | 5,600 to 31,400  | 5,600 to 31,000  |
+| MariaDB, 8 threads, 80 % gets / 20 % puts  | 54,200 ops/s     | 52,300 ops/s     |
+| in memory, `put`, p50                      | 1.1 µs           | 1.6 and 2.3 µs   |
+| in memory, `putAll` of 100, p50            | 94 and 88 µs     | 117 and 133 µs   |
+| in memory, 1 hot key, 80 % gets / 20 % puts | 3.1 million ops/s | 2.6 million ops/s |
+
+- **Nothing against the release:** a hit is as fast or faster, on four threads by far, and MariaDB's reads are within
+  6 % at every number of threads.
+- **A write in memory costs about a microsecond more**, both rounds alike: "Open work" (Performance, *Measure first*).
+- **Two commits are compared on one machine, in turns,** never by two runs of the workflow: half an hour to an hour
+  answered what the two runs could not.
 
 ### Catching up after a gap
 
@@ -10777,6 +10980,18 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
   stream announces only majority-committed writes, resumes by majority time), PostgreSQL (no position: every reconnect
   is a gap) and the polled stores (delivered changes remembered by exact version, for the overlap only) were audited
   and keep nothing of the kind. From it: the fault catalog (Testing) and two review rules (Lessons checklist);
+- **built 2026-12-29** (found with the user while designing the shared heartbeat): **a beat told from one on another
+  primary.** PostgreSQL's versions came from its sequence for every row, the heartbeat's included. A promoted standby
+  counts on from about the old primary's number (5 and 33 right after a promotion), so with both taking writes a beat
+  there could have the very version of one here, and an instance writing on the one and listening on the other took it
+  for its own. With the sequences far apart the silence was found within about 2 s at a beat of 1 s (20 trials); set
+  level, after 0.4 to 30 s and once not within 30 s. A copy made stale by a write on the old primary was served for at
+  most 1.9 s, as the write takes a number itself, but for 27 s in 1 of 8 trials with a write on the new one at the same
+  moment. In 0.11.0 and before. Now the heartbeat's row alone takes the proposed version (or one above the stored), in
+  the contract of every store (`StoreContractTest#contract1_a_beat_…`). Why no test found it: the property test's split
+  let the other side's beats arrive one version *later*, the very assumption that was wrong, and on real servers the
+  split was run on Redis only, taken for the same everywhere. The split now gives them the same version where the store
+  counts: without the fix all 100 runs on the two PostgreSQL profiles fail;
 - **built 2026-12-09** (found with the user 2026-12-09, from Robustness, *Open*): **the heartbeat's exact versions.**
   With two writable primaries, an instance's commands on one and its reader on the other, the heartbeat counted the
   other side's larger beat versions as its own echo and stayed quiet while the instance served copies missing its own
