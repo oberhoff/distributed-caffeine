@@ -75,7 +75,7 @@ public final class LettuceRedis {
 
         @Override
         RedisSession open(Duration timeout) {
-            return new LettuceSession(opener, clustered, timeout);
+            return new LettuceSession(client(), opener, clustered, timeout);
         }
 
         @Override

@@ -15,6 +15,7 @@
  */
 package io.github.oberhoff.distributedcaffeine.adapter.redis;
 
+import io.github.oberhoff.distributedcaffeine.adapter.redis.LettuceConnections.Held;
 import io.github.oberhoff.distributedcaffeine.adapter.redis.RedisCommandException.Kind;
 import io.lettuce.core.RedisCommandExecutionException;
 import io.lettuce.core.RedisCommandTimeoutException;
@@ -34,18 +35,19 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
- * One connection of the library's through the user's Lettuce client, opened when first needed and opened anew after it
- * was dropped: to a single server (or the primary Sentinel names), or a cluster connection, which routes each command
- * to the node owning its keys' slot and follows the slot when it moves (MOVED, ASK). Every command waits at most the
- * timeout (plus what the command itself may wait, a blocking read's block time) for its answer: Lettuce's own timeout
- * is the client's, shared by every cache on it, and 60 s unless the user set another, so the bound per cache is kept
- * here. A connection that did not answer in time is dropped: on a network that silently stopped carrying, it would fail
- * every later command too, and Lettuce only notices that by TCP keepalive, minutes later if ever
+ * One cache's (or one stream reader's) use of a connection through the user's Lettuce client, which its commands share
+ * with those of the client's other caches, a reader's not ({@link LettuceConnections}): to a single server (or the
+ * primary Sentinel names), or a cluster connection, which routes each command to the node owning its keys' slot and
+ * follows the slot when it moves (MOVED, ASK). Every command waits at most the timeout (plus what the command itself
+ * may wait, a blocking read's block time) for its answer: Lettuce's own timeout is the client's, shared by every cache
+ * on it, and 60 s unless the user set another, so the bound per cache is kept here. A connection that did not answer in
+ * time is retired: on a network that silently stopped carrying, it would fail every later command too, and Lettuce only
+ * notices that by TCP keepalive, minutes later if ever.
  *
  * @author Andreas Oberhoff
  */
@@ -55,19 +57,30 @@ final class LettuceConnection implements AutoCloseable {
     // that the bound decides
     private static final Duration BEYOND = Duration.ofSeconds(1);
 
-    private final Supplier<StatefulConnection<byte[], byte[]>> opener;
+    private final LettuceConnections connections;
     private final Duration timeout;
-    // a ReentrantLock rather than a monitor: a connect under it waits up to the connect timeout, and on Java 21 to 23 a
-    // virtual thread waiting for a monitor, or blocked inside one, pins its carrier (JEP 491 lifted it in 24); the
-    // commands waiting for a reconnect could take every carrier for that long
-    private final ReentrantLock lock = new ReentrantLock();
-    private @Nullable StatefulConnection<byte[], byte[]> connection;
-    private boolean closed;
+    // gives the connections back: closes them, or leaves them to the other caches
+    private final Runnable leaving;
+    private final AtomicBoolean closed = new AtomicBoolean();
 
-    // opener: connects the user's client (RedisClient or RedisClusterClient) with byte arrays for keys and values
-    LettuceConnection(Supplier<StatefulConnection<byte[], byte[]>> opener, Duration timeout) {
-        this.opener = opener;
+    private LettuceConnection(LettuceConnections connections, Duration timeout, Runnable leaving) {
+        this.connections = connections;
         this.timeout = timeout;
+        this.leaving = leaving;
+    }
+
+    // one of its own. opener: connects the user's client (RedisClient or RedisClusterClient) with byte arrays for keys
+    // and values
+    static LettuceConnection own(Supplier<StatefulConnection<byte[], byte[]>> opener, Duration timeout) {
+        LettuceConnections connections = new LettuceConnections(opener);
+        return new LettuceConnection(connections, timeout, connections::close);
+    }
+
+    // the one the sessions of the client share, for commands that do not block
+    static LettuceConnection shared(Object client, Supplier<StatefulConnection<byte[], byte[]>> opener,
+                                    Duration timeout) {
+        LettuceConnections connections = LettuceConnections.of(client, opener);
+        return new LettuceConnection(connections, timeout, () -> LettuceConnections.leave(client, connections));
     }
 
     // runs a command, waiting at most the timeout for its answer (null where Redis answers nil, as a script may);
@@ -82,7 +95,18 @@ final class LettuceConnection implements AutoCloseable {
     // Kvrocks's replicas refuse); elsewhere, and where the cluster's view names no primary for it, as above
     <T extends @Nullable Object> T run(String what, Duration extra, byte @Nullable [] key,
                                        Function<RedisClusterAsyncCommands<byte[], byte[]>, RedisFuture<T>> command) {
-        StatefulConnection<byte[], byte[]> used = connection(what);
+        Held held = connection(what);
+        try {
+            return run(what, extra, key, command, held);
+        } finally {
+            connections.release(held);
+        }
+    }
+
+    private <T extends @Nullable Object> T run(String what, Duration extra, byte @Nullable [] key,
+                                               Function<RedisClusterAsyncCommands<byte[], byte[]>,
+                                                       RedisFuture<T>> command, Held held) {
+        StatefulConnection<byte[], byte[]> used = held.connection;
         Duration bound = timeout.plus(extra);
         if (!extra.isZero()) {
             outlast(used, bound, key);
@@ -98,12 +122,12 @@ final class LettuceConnection implements AutoCloseable {
             }
             future = command.apply(commands);
         } catch (RuntimeException e) {
-            throw classified(what, e, used);
+            throw classified(what, e, held);
         }
         try {
             return future.get(bound.toNanos(), TimeUnit.NANOSECONDS);
         } catch (TimeoutException e) {
-            drop(used);
+            connections.retire(held);
             throw new RedisCommandException(Kind.TIMEOUT, what + " got no answer within " + bound.toMillis() + " ms",
                     e);
         } catch (InterruptedException e) {
@@ -111,7 +135,7 @@ final class LettuceConnection implements AutoCloseable {
             // the command may have been sent and may run: as unknown as a timeout
             throw new RedisCommandException(Kind.TIMEOUT, what + " was interrupted waiting for its answer", e);
         } catch (ExecutionException e) {
-            throw classified(what, e.getCause() != null ? e.getCause() : e, used);
+            throw classified(what, e.getCause() != null ? e.getCause() : e, held);
         }
     }
 
@@ -121,19 +145,21 @@ final class LettuceConnection implements AutoCloseable {
                                                                 Function<RedisClusterAsyncCommands<byte[], byte[]>,
                                                                         RedisFuture<T>> command) {
         String what = "XREAD";
-        StatefulConnection<byte[], byte[]> used;
+        Held held;
         RedisFuture<T> future;
         try {
-            used = connection(what);
+            held = connection(what);
         } catch (RedisCommandException e) {
             return CompletableFuture.failedFuture(e);
         }
         Duration bound = timeout.plus(block);
-        outlast(used, bound, key);
         try {
-            future = command.apply(async(used));
+            outlast(held.connection, bound, key);
+            future = command.apply(async(held.connection));
         } catch (RuntimeException e) {
-            return CompletableFuture.failedFuture(classified(what, e, used));
+            RedisCommandException classified = classified(what, e, held);
+            connections.release(held);
+            return CompletableFuture.failedFuture(classified);
         }
         CompletableFuture<T> bounded = future.toCompletableFuture().orTimeout(bound.toNanos(), TimeUnit.NANOSECONDS);
         return bounded.handle((answer, failure) -> {
@@ -143,12 +169,12 @@ final class LettuceConnection implements AutoCloseable {
             Throwable cause = failure instanceof CompletionException && failure.getCause() != null
                     ? failure.getCause() : failure;
             if (cause instanceof TimeoutException) {
-                drop(used);
+                connections.retire(held);
                 throw new RedisCommandException(Kind.TIMEOUT, what + " got no answer within " + bound.toMillis()
                         + " ms", cause);
             }
-            throw classified(what, cause, used);
-        });
+            throw classified(what, cause, held);
+        }).whenComplete((answer, failure) -> connections.release(held));
     }
 
     // a blocking command's connection (the feed's reader, a connection of its own): Lettuce's own timeout, the client's,
@@ -194,82 +220,41 @@ final class LettuceConnection implements AutoCloseable {
         return ((StatefulRedisConnection<byte[], byte[]>) connection).async();
     }
 
-    // opened under the lock, so that concurrent first commands open one connection; the wait is bounded by the
-    // client's connect timeout (10 s unless the user set another)
-    private StatefulConnection<byte[], byte[]> connection(String what) {
-        lock.lock();
-        try {
-            if (closed) {
-                throw new IllegalStateException("The connection was closed");
-            }
-            StatefulConnection<byte[], byte[]> current = connection;
-            if (current == null) {
-                try {
-                    current = opener.get();
-                } catch (RuntimeException e) {
-                    throw new RedisCommandException(Kind.CONNECTION, what + " could not connect: " + e.getMessage(),
-                            e);
-                }
-                connection = current;
-            }
-            return current;
-        } finally {
-            lock.unlock();
+    private Held connection(String what) {
+        if (closed.get()) {
+            throw new IllegalStateException("The connection was closed");
         }
+        return connections.acquire(what, timeout);
     }
 
-    // drops a connection that failed, unless another command dropped it already; the next command opens a new one.
-    // The same connection object, not an equal one; closed without waiting, as a silent one would not answer
-    @SuppressWarnings({"ReferenceEquality", "FutureReturnValueIgnored"})
-    private void drop(StatefulConnection<byte[], byte[]> failed) {
-        lock.lock();
-        try {
-            if (connection == failed) {
-                connection = null;
-            }
-        } finally {
-            lock.unlock();
-        }
-        failed.closeAsync();
-    }
-
-    private RedisCommandException classified(String what, Throwable e, StatefulConnection<byte[], byte[]> used) {
+    private RedisCommandException classified(String what, Throwable e, Held held) {
         String message = what + " failed: " + e.getMessage();
         if (e instanceof RedisCommandTimeoutException) {
             // the client's own timeout came first (set lower than the cache's)
-            drop(used);
+            connections.retire(held);
             return new RedisCommandException(Kind.TIMEOUT, message, e);
         }
         if (e instanceof RedisCommandExecutionException) {
             // the server answered with an error: the connection is fine, unless it reaches a replica (READONLY): a
             // primary demoted by a failover, which Lettuce only learns of on connecting, through Sentinel. Redis's
             // Sentinel closes the demoted primary's client connections, which makes Lettuce reconnect; Dragonfly does
-            // not (found: every write refused for good after a failover), so the connection is dropped here and the
+            // not (found: every write refused for good after a failover), so the connection is retired here and the
             // next command connects to the primary Sentinel names now
             RedisCommandException answered = RedisCommandException.answered(what, e.getMessage(), e);
             if (RedisCommandException.hasCode(String.valueOf(e.getMessage()), "READONLY")) {
-                drop(used);
+                connections.retire(held);
             }
             return answered;
         }
         // anything else (the connection closed or reset, Netty failing): what was sent may have run
-        drop(used);
+        connections.retire(held);
         return new RedisCommandException(Kind.CONNECTION, message, e);
     }
 
     @Override
     public void close() {
-        StatefulConnection<byte[], byte[]> open;
-        lock.lock();
-        try {
-            closed = true;
-            open = connection;
-            connection = null;
-        } finally {
-            lock.unlock();
-        }
-        if (open != null) {
-            open.close();
+        if (closed.compareAndSet(false, true)) {
+            leaving.run();
         }
     }
 }

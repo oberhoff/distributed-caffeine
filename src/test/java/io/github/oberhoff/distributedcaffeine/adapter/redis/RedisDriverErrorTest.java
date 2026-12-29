@@ -209,7 +209,7 @@ class RedisDriverErrorTest {
         @Override
         @SuppressWarnings("unchecked")
         protected Object run(Exception error) {
-            LettuceConnection connection = new LettuceConnection(() -> fake(StatefulRedisConnection.class,
+            LettuceConnection connection = LettuceConnection.own(() -> fake(StatefulRedisConnection.class,
                     (method, arguments) -> method.equals("closeAsync") ? CompletableFuture.completedFuture(null)
                             : null), TIMEOUT);
             Function<Object, RedisFuture<Object>> command = commands -> fake(RedisFuture.class, (method, arguments) ->

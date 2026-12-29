@@ -20,8 +20,9 @@ has to be on the classpath:
 The client and its options (URI, TLS, credentials) stay the application's; what the cache opens through it, it closes
 again.
 
-* Lettuce: The cache opens connections of its own through the client. In a cluster, Lettuce follows slot moves and
-  failovers through adaptive topology refresh, on by default.
+* Lettuce: All caches of a client share one connection for their commands, opened through the client. A cache with very
+  large values (about 10 MB) slows the others on it: give it a client of its own. In a cluster, Lettuce follows slot
+  moves and failovers through adaptive topology refresh, on by default.
 * Jedis: The cache borrows connections from the client's pool (see [Connection pool](#connection-pool)). A
   `RedisSentinelClient` or `RedisClusterClient` cannot be created while its servers are out, as its constructor connects
   and throws, so an application starting during such an outage fails before any cache exists. Create the client where

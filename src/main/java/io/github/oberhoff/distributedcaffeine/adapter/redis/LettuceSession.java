@@ -40,8 +40,8 @@ import java.util.function.Supplier;
 import static java.util.Objects.requireNonNull;
 
 /**
- * The commands of one cache over Lettuce: one connection for scripts and checks (Lettuce multiplexes it between
- * threads), one more per stream reader
+ * The commands of one cache over Lettuce: scripts and checks on the connection all caches of the client share (Lettuce
+ * multiplexes it between threads; {@link LettuceConnections}), each stream reader on one of its own.
  *
  * @author Andreas Oberhoff
  */
@@ -52,12 +52,13 @@ final class LettuceSession implements RedisSession {
     private final Duration timeout;
     private final LettuceConnection commands;
 
-    // opener: connects the user's client; clustered where it is a cluster client
-    LettuceSession(Supplier<StatefulConnection<byte[], byte[]>> opener, boolean clustered, Duration timeout) {
+    // client: the user's; opener: connects it; clustered where it is a cluster client
+    LettuceSession(Object client, Supplier<StatefulConnection<byte[], byte[]>> opener, boolean clustered,
+                   Duration timeout) {
         this.opener = opener;
         this.clustered = clustered;
         this.timeout = timeout;
-        this.commands = new LettuceConnection(opener, timeout);
+        this.commands = LettuceConnection.shared(client, opener, timeout);
     }
 
     @Override
@@ -113,7 +114,7 @@ final class LettuceSession implements RedisSession {
 
     @Override
     public RedisStreamReader openReader() {
-        return new Reader(new LettuceConnection(opener, timeout));
+        return new Reader(LettuceConnection.own(opener, timeout));
     }
 
     @Override
