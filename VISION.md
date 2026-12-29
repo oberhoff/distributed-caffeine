@@ -3343,6 +3343,45 @@ change. Only a heartbeat notices that, and it sits in the core, so that no adapt
 
 ### Heartbeat per connection: shared by the caches and the instances (design)
 
+#### The options at a glance
+
+*Open, 2026-12-29: nothing of it is built, the user has not decided.* The load is calculated for 200 caches on 100
+instances at the default 10 s, every instance with every cache on one connection; "noticed" is how long a fault stays
+unseen, about.
+
+| Option | Writes/s | Reads/s | Deliveries/s | Connection silent noticed | One channel lost noticed | Channel set up, delivering nothing | Instances depend on each other |
+|---|---|---|---|---|---|---|---|
+| A. A beat per cache and instance (today) | 2,000 | 0 (Redis: 2,000 server checks) | 200,000 | 20 s | 20 s | 20 s | no |
+| B. A, with a longer interval (30 s) | 667 | 0 (Redis: 667) | 66,667 | 60 s | 60 s | 60 s | no |
+| C. Shared beats, each channel by a beat every 5 minutes | 0.7 | 10 | 67 | 30 s | 6 min | 6 min | yes |
+| D. Shared beats, the channels asked for | 0.1 | 10, and 10 questions | 10 | 30 s | 20 s | never, except on Redis | yes |
+| E. Positions compared | 0 (PostgreSQL: 10 notifications) | 10 | 0 (PostgreSQL: 10) | 20 s | 20 s | never, except on Redis | no |
+| F. E, and a rare beat for a cache that heard nothing for about 5 minutes | 0.7 (PostgreSQL: and 10 notifications) | 10 | 67 (PostgreSQL: 77) | 20 s | 20 s | 6 min | for the rare beat only |
+
+- *A* is the most robust and the simplest, and enough for small and medium setups: 50 caches on 5 instances took 3 % of
+  a core on Redis, 200 on 20 took 60 % ("Before building", item 1). *B* is a setting there is, and lowers the load in
+  proportion.
+- *C and D* are the design below; C is what it was at first. Both need instances speaking for each other.
+- *E and F* are "Positions instead of beats", at the end of this section. F's rare beat is shared: whoever beats, all
+  instances with the cache hear it and are not due.
+- *Not an option: the question for the channels beside a beat per cache.* Each beat proves its cache's channel already;
+  the question belongs to D and E, where no beat does.
+- *In every option but A and B* an instance that reads but cannot write is noticed at its next write only; nothing is
+  stale by it.
+- *The reads cannot fall below* one per instance and interval (in a Redis cluster one per keyspace), as only the
+  instance itself can tell that its connection works. They grow with the instances, not with the caches.
+
+**Recommended, by store:**
+
+| Store | Option | Why |
+|---|---|---|
+| Redis and relatives | E, first | the load is highest there, and next to nothing is lost: the numbers tell for each cache what arrived |
+| PostgreSQL, MongoDB | F, once Redis has proven itself in the nightlies | the position tells that the session or stream goes on, not that a cache's change came through it |
+| MariaDB, MySQL | last; the poll is the proof already | only our own handing over of a change would go unnoticed |
+| an adapter that cannot answer, a third party's too | A | the beat needs nothing of the adapter |
+
+#### The shared beats (options C and D)
+
 *Designed 2026-12-29 with the user, not built. The numbers of "What it saves" are calculated; the checks of the channels
 on PostgreSQL and Redis were tried ("The channels are asked for").*
 
@@ -3472,17 +3511,6 @@ so a bug in it concerns them all, and would be a silent one; a beat missed for o
 their copies for an interval or so. While instances of an earlier version run beside it, their size pruning still spares
 three intervals only.
 
-**The choice** (open, 2026-12-29):
-
-- *Leave the heartbeat as it is:* the most robust, and enough for small and medium setups (50 caches on 5 instances: 3 %
-  of a core on Redis). A longer `withHeartbeatInterval` lowers the load in proportion, and notices later.
-- *Build this design as a whole* (recommended): the load of today grows with the square of the instances, and took 60 %
-  of a core on Redis at 200 caches on 20 instances. In stages, the tests first, released after several green nightlies.
-- *Not a choice: the question for the channels beside a beat per cache.* Each beat proves its cache's channel already;
-  the question is a stage on the way, not an improvement of its own. By this design the two answer different questions:
-  the shared beat whether the connection delivers, and from the right server, the question whether every cache is still
-  on it.
-
 **Considered, not taken:**
 
 - *A beat through each cache's channel every 30 intervals* (this design until the evening of the same day): it finds a
@@ -3530,10 +3558,65 @@ three intervals only.
 **Mixed versions:** instances of an earlier version go on beating every interval; the newer ones hear them and stay
 quiet.
 
-**Open:** whether Redis needs beats at all. Numbers equal to what was read prove that nothing is missing up to that
-moment, without a write; what a beat adds there, with the server check, is to be found out before the core's group is
-built. And whether the passes over the copies of a whole group should start spread out after a silence; a lost
+**Open:** whether the passes over the copies of a whole group should start spread out after a silence; a lost
 connection starts them all at once today as well, so not at first.
+
+#### Positions instead of beats (options E and F)
+
+*Found 2026-12-29 after the design above, by asking what others do. Not built; one trial per store as noted.*
+
+**The idea.** A beat asks "does something I write come back?". The other question is "have I received everything there
+is?", and a store that numbers its changes can answer it without a write: each instance reads, through its commands, how
+far the store is, and its feed must have got there by the next tick. No instance needs another's beat, so there is no
+group of instances, no pausing and no speaking for others; only the caches of one feed share the question.
+
+| Store | How far the store is, through the commands | How far the feed is | A write for it |
+|---|---|---|---|
+| Redis and relatives | each stream's last entry, its number and ID | the last entry read | none |
+| MongoDB | the cluster time of a read | the cluster time in the stream's resume token, which moves on without events | none |
+| PostgreSQL | nothing numbered: a `NOTIFY` through the pool to a channel only this session listens on, as `PostgresListener#probe` sends already | it arrives; and `pg_listening_channels()` for the channels | no row, no table; one notification per instance, received by it alone |
+| MariaDB, MySQL | the poll itself reads where the commands write | the poll succeeding | none |
+
+**Compared with the shared beats:** a silence is noticed within about two intervals, as today, so the pruning grace and
+the minimum of the maximum age stay as they are; on Redis a stream that delivers nothing is noticed as well. For 200
+caches on 100 instances about 10 questions a second and no beat row written (calculated). The price: the proof is the
+adapter's, a different one per store, where today one beat in the core serves every store. An adapter that cannot
+answer, one of a third party's too, keeps the beat per cache of today, so the core has both.
+
+**What a position does not tell,** and the rare beat of option F does: on PostgreSQL, that a channel listened on
+delivers; on MongoDB, that no change was lost in the stream or in handing it to the caches; on MariaDB and MySQL, that
+the changes polled are handed on. On Redis a subscription's position moves only once its cache's listener has the
+entries (`RedisFeed`), so the number covers that too; what follows is the cache's queue, whose worker the marker of rule
+6 proves in every option.
+
+**Tried and not:**
+
+- *MongoDB, tried* (`MongoStreamPositionExperimentTest`; 20 checks each): the token reached the time of a read at once
+  with nothing written, within about 0.1 s while a collection the stream leaves out was written to (4.2, 5, 9; one and
+  three nodes), on a sharded cluster within 0.2 s on 9 and 1.2 s on 8. Before 9 the token moves only at the oplog's end
+  or with an event (SERVER-102900), so a stream far behind looks silent although it works. The time is read out of the
+  token's `_data`, a format MongoDB does not document: to be tested on every version, with the beat where it is not
+  understood.
+- *Redis:* the numbers tried above; the ID beside them is meant for two writable primaries, whose numbers may be equal,
+  and is not tried.
+- *PostgreSQL:* the channels tried above; the notification to itself is used today where a cache suspects a silent
+  session, not yet at every tick. Before PostgreSQL 19 a `NOTIFY` wakes most listening sessions of the database, so its
+  cost there grows with the instances' square again, at about 33 µs each: 100 instances about a third of a core per 100
+  notifications a second, of which there would be 10.
+
+**What others do** (looked up 2026-12-29):
+
+- *Hazelcast's near cache* compares positions: each partition numbers its invalidations, the near cache keeps the last
+  number and the partition's UUID, asks the members for both every 60 s, and makes the partition's copies stale after
+  more than 10 missed or on another UUID (`RepairingTask`, 5.5).
+- *Kubernetes* serves lists from its cache once a watch has reached the revision etcd names, asking etcd for the watch's
+  progress meanwhile (KEP-2340).
+- *NATS JetStream* numbers messages, and its server sends the consumer a heartbeat while there are none.
+- *Redis's client-side caching* advises to ping the invalidation connection and to clear the cache when it is lost; no
+  check for a single lost message.
+- *Redisson's* `RLocalCachedMap` acts on a reconnect only, and does nothing by default (`ReconnectionStrategy.NONE`).
+- *Meta* checks from outside: Polaris receives the invalidations as a cache would and then asks the replicas. A sample
+  check of held copies against the store would be the like here; a second line, not a replacement.
 
 ### Supervision: the core resumes the feed
 
