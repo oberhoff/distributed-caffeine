@@ -1945,7 +1945,7 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   - *Two more ideas* (2026-12-29, with the user; neither tested):
     - *One beat per connection, not per cache:* designed the same day together with step 2 ("Heartbeat per connection"):
       the caches of a connection and the instances share the beats, so that the number of instances counts once, not
-      squared, and the caches by one beat per 30. The one to build if the measurement asks for it; it takes the place of
+      squared, and that of the caches not at all. The one to build if the measurement asks for it; it takes the place of
       step 2 alone.
     - *No beat for a cache nobody uses:* the heartbeat protects from serving old copies, so a cache not read since its
       last beat needs none. The first reads after such a pause check the store until a new beat has come back; a cache
@@ -3343,39 +3343,38 @@ change. Only a heartbeat notices that, and it sits in the core, so that no adapt
 
 ### Heartbeat per connection: shared by the caches and the instances (design)
 
-*Designed 2026-12-29 with the user, not built, nothing of it tested; the numbers are calculated. To be measured first
-("Before building").*
+*Designed 2026-12-29 with the user, not built. The numbers of "What it saves" are calculated; the checks of the channels
+on PostgreSQL and Redis were tried ("The channels are asked for").*
 
 **The problem.** Every instance beats for every cache, and every instance of that cache receives the beat: caches ×
 instances writes and caches × instances² deliveries per interval. 200 caches on 100 instances make 2,000 writes/s and
 200,000 deliveries/s at the default 10 s, about a quarter of the writes one PostgreSQL took on a laptop (about 7,500/s,
 "Connection sharing"), and on Redis as many calls again for the server check after each beat.
 
-**The idea.** Two things are shared. The caches of an instance on one connection form a *group*: a beat of one speaks
-for the connection of all. And the instances share the beats: one instance's beat proves the feed of every instance that
-receives it, once that instance has seen through its own commands that the very beat is stored where it writes. A beat
-stays an ordinary write of one cache to its own reserved row, so rows and messages need no change.
-
-**Why not one delivery per instance and interval.** It would prove the connection, not the channel of each cache on it:
-PostgreSQL has a channel per cache, Redis a stream per cache, and MongoDB filters by collection on the server (the
-caches of one collection share that filter, and are told apart in the instance). So each cache needs a beat of its own
-now and then, but one for all instances.
+**The idea.** The caches of an instance on one listening connection form a *group*, and one beat speaks for the
+connection of all of them. The instances share the beats too: one instance's beat proves the feed of every instance that
+receives it, once that instance has seen through its own commands that the very beat is stored where it writes. And
+whether each cache's own channel is still set up is not proven by a beat through it, but asked for, once per interval
+and for all caches together. A beat stays an ordinary write of one cache to its own reserved row, so rows and messages
+need no change. The pool of the commands does not matter for it: a group is what listens.
 
 **What is proven, and how often:**
 
 | Proven | Today | By this design |
 |--------|-------|----------------|
 | the connection delivers, from the server the writes go to | per cache, every interval | per group, every interval |
-| this cache's own channel, stream or collection delivers | every interval | about every 30 intervals (5 minutes), and on demand (rule 8) |
+| this cache's own channel, stream or collection is set up | by its beat, every interval | asked for, every interval, all caches at once |
+| what arrives is handed to this cache | by its beat, every interval | by its beat on joining and after a resume; otherwise by the tests |
 | this cache's queue and worker in the core are alive | every interval | every interval, by a marker inside the instance |
 | the store takes this instance's writes | per cache, every interval | only when the instance beats itself |
 
 So the guarantee is: *a connection gone silent, or reading another server than the one written to, is noticed within
-about three intervals (today two); a fault of a single cache's channel alone within about 35.* Such a fault can be a
-`LISTEN` lost while the session lives, a collection missing in the stream's filter, a position ahead of the stream, or a
-bug of an adapter. That the store refuses only this instance's writes is no longer noticed by the heartbeat: it makes no
-copy stale, and the application's next write fails. The limit of today stays: an instance whose commands and reader both
-are on a cut-off primary that takes writes sees a consistent world.
+about three intervals (today two); a single channel no longer set up, within about two.* Not noticed any more is a
+channel that is set up and still delivers nothing: a bug of a driver, or of ours in handing the changes on (on Redis the
+check sees that too, as it compares what arrived). The tests answer for it. That the store refuses only this instance's
+writes is no longer noticed by the heartbeat either: it makes no copy stale, and the application's next write fails. The
+limit of today stays: an instance whose commands and reader both are on a cut-off primary that takes writes sees a
+consistent world.
 
 **The rules:**
 
@@ -3388,13 +3387,14 @@ are on a cut-off primary that takes writes sees a consistent world.
    version as today. Then, if a beat of *another* instance was heard since the last tick, for any cache of the group,
    the reserved row of the cache heard last is read through the commands. The very version heard: the connection is
    proven, and nothing is sent. Another version (a newer beat on its way, or another primary) or nothing heard: the
-   instance beats itself, for the cache whose channel is unproven the longest, and expects the echo by the next tick.
+   instance beats itself, and expects the echo by the next tick. Its own beats go to its caches in turn, which costs
+   nothing and tests one channel after the other from end to end.
 3. **A lone instance** hears no other and so beats every interval, as today. Two that beat at once hear each other and
    both pause; whoever ticks first after that goes on. An extra beat costs a write and proves the same.
-4. **The channel:** a beat of a cache heard, whoever sent it, proves its channel; that the server is the right one is
-   proven by the group's read. A cache not heard for 25 to 35 intervals (drawn at random each time, so that the
-   instances do not beat together) is due: the instance beats for it. All the others hear that beat and are no longer
-   due. No turns have to be agreed on, and instances with different sets of caches need nothing special.
+4. **The channels are asked for** once per tick and group (`ChangeSubscription#check`, today once per beat and cache),
+   as below. A cache whose channel is missing or behind gets it set up again and a gap, so that it checks its copies;
+   the others of the group notice nothing. A question not answered says nothing about a channel: the connection is the
+   beat's business.
 5. **Joining and resuming:** a cache beats itself first and counts on the group only once that beat came back. A beat
    sent or heard before the feed was re-established proves nothing after it (`InternalHeartbeat#reestablished`, per
    member).
@@ -3403,23 +3403,14 @@ are on a cut-off primary that takes writes sees a consistent world.
    call, and the group never calls into a cache's locks.
 7. **An own beat missed silences the whole group,** as nothing tells whether the connection or one channel failed. The
    connection is re-established once, by the cache whose beat was missed, the others resuming after it (Redis would open
-   a connection for each asking). The others are back with the next beat proven, the one missed only by a beat of its
-   own channel, for which it beats every interval. A beat *failing* counts against its own cache, and another cache
-   beats at once; if that fails too, two such ticks in a row silence the group. A cache whose guard is open is passed
-   over.
-8. **The maximum age for the store only: the proof on demand.** Its atomic methods take a missing row for one let go of,
-   not removed, if a trusted copy is held (`InternalCore#read`). That needs every write older than about two intervals
-   to have been heard on the cache's own channel, which rule 4 no longer gives. So, only where the row is missing and a
-   copy is held, the copy counts only with a proof of this cache's channel at most two intervals old. Without one the
-   reserved row is read: a beat at most an interval old by the store's clock and heard at that very version is a proof,
-   as of the time it was written; otherwise the instance beats and waits for the echo. No echo in time: the copy is
-   dropped and the key counts as missing, as with a copy not trusted today. So the pruning grace of three intervals and
-   the maximum age of at least five stay as they are.
-9. **The wait holds no lock the delivery needs.** The atomic methods hold the shared side of `clearing`, and an
-   `invalidateAll` arriving takes the exclusive side in the cache's worker, which would then never reach the echo. So
-   the lock is let go of for the wait, and row, copy and trust are looked at anew after it.
-10. **The server check** (`ChangeSubscription#check`) runs once per tick, not per cache: Redis keeps the server seen per
-    reader and, on another one, gives every subscription of the reader its gap and its position there.
+   a connection for each asking). A beat *failing* counts against its own cache, and another cache beats at once; if
+   that fails too, two such ticks in a row silence the group. A cache whose guard is open is passed over.
+8. **The maximum age for the store only** rests on a trusted holder having heard every write older than the rows the
+   store lets go of: its atomic methods take a missing row for one let go of, not removed (`InternalCore#read`).
+   Noticing takes three intervals instead of two, so the store must let go of nothing younger than four instead of three
+   (`DistributedCaffeine#pruneGrace`), and the maximum age is at least six intervals instead of five
+   (`InternalMaintenance#storeOnlyMinimumAge`); the tombstones' five minutes hold for an interval of at most a minute as
+   they do today. No question at the time of the call, and so no wait and no lock for it.
 
 **The groups per adapter:**
 
@@ -3433,38 +3424,75 @@ are on a cut-off primary that takes writes sees a consistent world.
 PostgreSQL's group has the cache's own `DataSource` in it, not the listener's alone: caches may share the listener and
 write through different ones, one of which may lead to another primary after a failover.
 
-**What it saves** (interval 10 s, every instance with every cache on one connection, caches × instances):
+**The channels are asked for,** per adapter:
+
+- *PostgreSQL:* the listening session itself, on the stream the listener took over: `SELECT pg_notify(<own channel>, c)`
+  for the channels expected and not among `pg_listening_channels()`. The answer comes as notifications of the session to
+  itself, none where nothing is missing, so the reading of the stream needs nothing new. Expected are the channels whose
+  `LISTEN` was answered. **Tried 2026-12-29** (`PostgresChannelCheckExperimentTest`; 9.6.5, 14, 18 and 19; 200
+  channels): asked without a pause for 10 s, 25,000 to 30,000 questions beside about 42,000 notifications, all of them
+  complete and in order; idle 0.3–0.4 ms a question; after an `UNLISTEN` that one channel told, no other.
+- *Redis and relatives:* the counters of the streams (each entry carries a number, one above the last), read through the
+  commands in one script: what a counter said at one check must have been read by the next. **Tried 2026-12-29**
+  (`RedisStreamCheckExperimentTest`; Redis 6.2 and 8, Valkey 9, Kvrocks 2.17 and the latest Dragonfly image, a single
+  server each; 200 streams, all written to): the stream left out of the reads was told at every check but the first, no
+  other ever; a call for 200 streams took 0.3 ms, on Kvrocks 0.6 and on Dragonfly 4.8 ms. It joins the server check, one
+  call per keyspace in a cluster or once split.
+- *MongoDB:* the collections in the open stream's filter against those of the subscriptions, in memory: the server
+  cannot change an open stream's filter.
+- *MariaDB, MySQL:* the caches in the shared statement against those registered, in memory.
+
+**What it saves** (interval 10 s, every instance with every cache on one connection, caches × instances; calculated):
 
 | | writes/s today | shared | reads/s today | shared | deliveries/s today | shared | per instance and interval today | shared |
 |---|---|---|---|---|---|---|---|---|
 | 1 × 20 | 2 | 0.1 | 0 | 2 | 40 | 2 | 20 | 1 |
-| 50 × 20 | 100 | 0.2 | 0 | 2 | 2,000 | 3 | 1,000 | 2 |
-| 50 × 100 | 500 | 0.2 | 0 | 10 | 50,000 | 17 | 5,000 | 2 |
-| 200 × 100 | 2,000 | 0.7 | 0 | 10 | 200,000 | 67 | 20,000 | 7 |
+| 50 × 20 | 100 | 0.1 | 0 | 2 | 2,000 | 2 | 1,000 | 1 |
+| 50 × 100 | 500 | 0.1 | 0 | 10 | 50,000 | 10 | 5,000 | 1 |
+| 200 × 100 | 2,000 | 0.1 | 0 | 10 | 200,000 | 10 | 20,000 | 1 |
 
-Beats sent at the same time come on top. The deliveries grow with the instances, no longer with their square, and with
-the caches only by one per 30. It cannot go below one delivery and one read per instance and interval, as only the
-instance itself can tell that its connection works; that is where it differs from the shared `estimatedSize()`, which is
-the same number for all. On Redis the server check adds one call per instance and interval. Rule 8 adds at most about
-one beat per interval for a cache whose atomic methods keep meeting missing rows, and a wait for the first of them: a
-round trip of the feed (about a millisecond natively, up to a poll interval on MariaDB and MySQL).
+Beats sent at the same time come on top, and on PostgreSQL and Redis one question for the channels per instance and
+interval. The number of caches no longer counts, except inside that one question. It cannot go below one read per
+instance and interval, as only the instance itself can tell that its connection works; that is where it differs from the
+shared `estimatedSize()`, which is the same number for all.
 
-**What gets worse:** the two bounds above; a beat missed for one cache makes the group's others check their copies for
-an interval or so; a channel silent for a while and then delivering again, the changes between lost and no gap told, may
-fall between two of its beats, where today's catch it; a state shared by the caches of a JVM in the core, which had none
-but the polls'; and a bug in it would be a silent one, so it is built only with the tests below.
+**What it costs in resilience** (interval 10 s):
+
+| Fault | Today | By this design |
+|-------|-------|----------------|
+| the connection silent without an error | about 20 s | about 30 s |
+| listening to another server than the one written to, after a failover | about 20 s | about 30 s |
+| a cache's channel no longer set up | about 20 s | about 20 s |
+| a channel set up that delivers nothing | about 20 s | not noticed, except on Redis; stale until the copies expire or the feed resumes |
+| an instance that reads but cannot write | about 20 s | at its next write (nothing stale by it) |
+
+Losses reported by the connection itself are handled at once, as today. Beyond the table: today each cache watches over
+itself, by this design the caches of a JVM on one connection share a state in the core, which had none but the polls',
+so a bug in it concerns them all, and would be a silent one; a beat missed for one cache makes the group's others check
+their copies for an interval or so. While instances of an earlier version run beside it, their size pruning still spares
+three intervals only.
+
+**The choice** (open, 2026-12-29):
+
+- *Leave the heartbeat as it is:* the most robust, and enough for small and medium setups (50 caches on 5 instances: 3 %
+  of a core on Redis). A longer `withHeartbeatInterval` lowers the load in proportion, and notices later.
+- *Build this design as a whole* (recommended): the load of today grows with the square of the instances, and took 60 %
+  of a core on Redis at 200 caches on 20 instances. In stages, the tests first, released after several green nightlies.
+- *Not a choice: the question for the channels beside a beat per cache.* Each beat proves its cache's channel already;
+  the question is a stage on the way, not an improvement of its own. By this design the two answer different questions:
+  the shared beat whether the connection delivers, and from the right server, the question whether every cache is still
+  on it.
 
 **Considered, not taken:**
 
-- *Each instance beating for its group, the caches in turn* (the first version of this design, the same day): 70
-  writes/s and 7,000 deliveries/s for 200 × 100, still quadratic in the instances.
-- *An own beat every interval for caches with the maximum age for the store only:* with many of them nothing is saved.
-  *One beat per such cache and interval for all instances* saves the square, but keeps 200 deliveries per instance and
-  interval for 200 of them, idle or not.
-- *One channel per interval, whatever the number of caches:* one delivery instead of seven for 200 caches, but a broken
-  channel found after half an hour.
+- *A beat through each cache's channel every 30 intervals* (this design until the evening of the same day): it finds a
+  channel lost after five minutes, where asking finds it at the next tick, and needed a record of when each cache was
+  last heard, and for the maximum age for the store only a proof at the time of the call, waited for outside the cache's
+  lock. It stays the fallback should a server turn up that cannot be asked.
+- *Each instance beating for its group, the caches in turn:* 70 writes/s and 7,000 deliveries/s for 200 × 100, still
+  quadratic in the instances.
 - *A beat on a channel of its own per connection:* a write outside any cache, and it tests no cache's channel.
-- *No beat for a cache nobody uses* ("Open work"): saves little once the beats are shared.
+- *No beat for a cache nobody uses* ("Open work"): saves nothing once the beats are shared.
 
 **Before building:**
 
@@ -3487,20 +3515,25 @@ but the polls'; and a bug in it would be a silent one, so it is built only with 
    the core"; History). One beat speaking for many instances relies on it all the more.
 3. *The tests first*, each failing with its rule taken out: many caches and instances on shared connections in the
    deterministic simulation (the in-memory store needs such a connection for it); the connection silent, one channel
-   silent, two writable primaries; a resume, a join, a close and a failed beat between a beat and its echo; the beating
-   instance leaving; a removal unheard on a silent channel followed by `compute` with the maximum age for the store
-   only; an `invalidateAll` during the wait of rule 9.
-4. *The contract:* "a change arrived means the group's earlier ones have" in `ChangeFeedContractTest`, on every server;
-   its assumption as a row of the fault catalog.
-5. *The order of building:* the group in the SPI and the adapters, with the contract test; the core's group with the
-   tests above; the proof on demand; Redis's check per reader; the README's promise (`withHeartbeatInterval`: three
-   intervals) and the numbers measured again.
+   lost, two writable primaries; a resume, a join, a close and a failed beat between a beat and its echo; the beating
+   instance leaving; a removal unheard on a silent connection followed by `compute` with the maximum age for the store
+   only, at the edges of rule 8.
+4. *The condition for relying on the channels:* on every server, while caches join and leave, streams are reopened and
+   connections break, every other cache keeps receiving its changes or is told of a gap; and "a change arrived means the
+   group's earlier ones have" in `ChangeFeedContractTest`, its assumption a row of the fault catalog. To look at closely
+   is Redis: one read takes at most 1,000 entries per stream, so a stream with a backlog lags behind a beat in another;
+   the numbers of rule 4 tell it, so there the group is proven only up to them.
+5. *The order of building:* the group and the question for the channels in the SPI and the adapters, with the contract
+   tests, the heartbeat unchanged; the core's group with the tests above; the README's promise (`withHeartbeatInterval`:
+   three intervals) and the numbers measured again.
 
 **Mixed versions:** instances of an earlier version go on beating every interval; the newer ones hear them and stay
-quiet, so a rolling upgrade needs nothing.
+quiet.
 
-**Open:** whether the 30 is a setting or fixed (fixed is meant), and whether the passes over the copies of a whole group
-should start spread out after a silence. A lost connection starts them all at once today as well, so not at first.
+**Open:** whether Redis needs beats at all. Numbers equal to what was read prove that nothing is missing up to that
+moment, without a write; what a beat adds there, with the server check, is to be found out before the core's group is
+built. And whether the passes over the copies of a whole group should start spread out after a silence; a lost
+connection starts them all at once today as well, so not at first.
 
 ### Supervision: the core resumes the feed
 
