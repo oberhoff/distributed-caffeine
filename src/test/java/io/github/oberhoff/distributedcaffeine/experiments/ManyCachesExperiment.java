@@ -20,9 +20,11 @@ import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Adapter;
 import io.github.oberhoff.distributedcaffeine.spi.Change;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeListener;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeScan;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 import org.testcontainers.containers.GenericContainer;
 
 import javax.sql.DataSource;
@@ -60,8 +62,12 @@ import java.util.concurrent.atomic.LongAdder;
  * Per number of caches: one instance builds them all (one entry written into each, as regions hold some), lets them
  * settle, then stays idle for a window, measured: the store calls by kind (counted at the {@link Store}, per second),
  * the server's operations where the backend can count them (which include the feed's reads, done outside the store
- * calls), the JVM's CPU time, its threads (by name, numbers stripped) and the heap the caches hold. Every cache is a
- * cache of one instance: with several instances the store's load multiplies by their number. Run per store by its
+ * calls), the JVM's CPU time, its threads (by name, numbers stripped) and the heap the caches hold.
+ * <p>
+ * With several instances ({@link #runInstances}): each of them builds all the caches, over a listening connection of
+ * its own ({@link Backend#adapter(String, int)}), all in this JVM; the changes delivered to them are counted too. Every
+ * size is measured with the heartbeat as it is by default and without one, and the difference is what it costs. Run
+ * per store by its
  * {@code *ManyCachesExperimentTest}, with {@code -Dexperiments=true}; {@code -Dmany.window=<seconds>} changes the
  * window (60 by default).
  *
@@ -79,7 +85,16 @@ public final class ManyCachesExperiment {
     public static final String TAG = "many-caches";
 
     private static final Duration SETTLE = Duration.ofSeconds(15);
+    // longer than any measurement
+    private static final Duration NO_HEARTBEAT = Duration.ofDays(1);
     private static final Duration WINDOW = Duration.ofSeconds(Long.getLong("many.window", 60));
+
+    /**
+     * The sizes measured with several instances ({@link #runInstances}): caches and instances.
+     */
+    public static int[][] sizes() {
+        return new int[][]{{50, 5}, {50, 20}, {200, 5}, {200, 10}, {200, 20}};
+    }
 
     /**
      * The store under measurement.
@@ -94,6 +109,18 @@ public final class ManyCachesExperiment {
          * @return the adapter
          */
         Adapter<String, String> adapter(String discriminator);
+
+        /**
+         * Returns the adapter of one cache of one of several instances: as {@link #adapter(String)}, but listening on
+         * a connection of the instance's own.
+         *
+         * @param discriminator the cache's discriminator
+         * @param instance      the instance, from 0
+         * @return the adapter
+         */
+        default Adapter<String, String> adapter(String discriminator, int instance) {
+            throw new UnsupportedOperationException("one instance only");
+        }
 
         /**
          * Returns the operations the server has executed so far, all clients together, or {@code -1} where the backend
@@ -184,27 +211,73 @@ public final class ManyCachesExperiment {
                 + "----------|------|\n");
         StringBuilder threads = new StringBuilder();
         for (int count : counts) {
-            table.append(measure(backend, count, threads));
+            Measured measured = measure(backend, count, 1, null, threads);
+            table.append(String.format(Locale.ROOT,
+                    "| %6d | %9.0f | %10.1f | %10s | %13s | %9.1f | %8d | %8d | %8.1f | %s|%n", count,
+                    measured.buildMillis, measured.calls, shown(measured.server), shown(measured.serverCpu),
+                    measured.cpu, measured.threads, measured.threadsLeft, measured.heap, measured.kinds));
         }
         System.out.println(table + "\nthreads during the window, by name:\n" + threads);
     }
 
-    private static String measure(Backend backend, int count, StringBuilder threadsOut) throws Exception {
+    /**
+     * Measures each number of caches on each number of instances, with the default heartbeat and without one, and prints
+     * a table.
+     *
+     * @param label   what is measured, for the output
+     * @param backend the store
+     * @param sizes   the sizes, each the number of caches and of instances
+     */
+    public static void runInstances(String label, Backend backend, int[]... sizes) throws Exception {
+        System.out.printf(Locale.ROOT, "%n=== many caches on several instances, idle, %s, window %d s ===%n%n"
+                        + "| %6s | %9s | %9s | %9s | %11s | %10s | %13s | %12s | %s |%n"
+                        + "|---|---|---|---|---|---|---|---|---|%n", label, WINDOW.toSeconds(), "caches", "instances",
+                "heartbeat", "calls/s", "delivered/s", "server/s", "server CPU ms/s", "JVM CPU ms/s",
+                "store calls/s by kind");
+        for (int[] size : sizes) {
+            for (Duration heartbeat : new @Nullable Duration[]{null, NO_HEARTBEAT}) {
+                Measured measured = measure(backend, size[0], size[1], heartbeat, new StringBuilder());
+                System.out.printf(Locale.ROOT, "| %6d | %9d | %9s | %9.1f | %11.1f | %10s | %15s | %12.1f | %s|%n",
+                        size[0], size[1], heartbeat == null ? "10 s" : "none", measured.calls, measured.delivered,
+                        shown(measured.server), shown(measured.serverCpu), measured.cpu, measured.kinds);
+            }
+        }
+    }
+
+    private static String shown(double value) {
+        return value < 0 ? "-" : String.format(Locale.ROOT, "%.1f", value);
+    }
+
+    // rates per second, CPU times in milliseconds per second; negative where the backend cannot tell
+    private record Measured(double buildMillis, double calls, double delivered, double server, double serverCpu,
+                            double cpu, int threads, int threadsLeft, double heap, String kinds) {
+    }
+
+    // heartbeat: the interval, null for the default one
+    private static Measured measure(Backend backend, int count, int instances, @Nullable Duration heartbeat,
+                                    StringBuilder threadsOut) throws Exception {
+        LongAdder delivered = new LongAdder();
         Map<String, LongAdder> calls = new ConcurrentHashMap<>();
         int threadsBefore = ManagementFactory.getThreadMXBean().getThreadCount();
         long heapBefore = usedHeap();
-        List<DistributedCache<String, String>> caches = new ArrayList<>(count);
+        List<DistributedCache<String, String>> caches = new ArrayList<>(count * instances);
         long start = System.nanoTime();
         try {
-            for (int i = 0; i < count; i++) {
-                Adapter<String, String> adapter = backend.adapter(region(i));
-                Adapter<String, String> counted = settings -> counted(adapter.createStore(settings), calls);
+            for (int i = 0; i < count * instances; i++) {
+                Adapter<String, String> adapter = instances == 1 ? backend.adapter(region(i))
+                        : backend.adapter(region(i % count), i / count);
+                Adapter<String, String> counted = settings -> counted(adapter.createStore(settings), calls, delivered);
                 DistributedCache<String, String> cache = DistributedCaffeine.newBuilder(counted)
                         .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                                 .withValueSerializer(StringSerializer.ofString()))
                         .withCaffeine(caffeine -> caffeine.maximumSize(10_000))
-                        .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1))
-                                .withMaximumSize(100_000))
+                        .withStore(store -> {
+                            store.expireEverywhereAfterWrite(Duration.ofHours(1)).withMaximumSize(100_000);
+                            if (heartbeat != null) {
+                                store.withHeartbeatInterval(heartbeat);
+                            }
+                            return store;
+                        })
                         .build();
                 caches.add(cache);
                 cache.put("k", "v");
@@ -213,6 +286,7 @@ public final class ManyCachesExperiment {
             Thread.sleep(SETTLE.toMillis());
 
             calls.clear();
+            delivered.reset();
             long cpuBefore = processCpuNanos();
             long serverBefore = backend.serverOperations();
             long serverCpuBefore = backend.serverCpuMicros();
@@ -221,6 +295,7 @@ public final class ManyCachesExperiment {
             Thread.sleep(WINDOW.toMillis());
             double seconds = (System.nanoTime() - windowStart) / 1e9;
             long cpu = processCpuNanos() - cpuBefore;
+            long deliveredThen = delivered.sum();
             long serverAfter = backend.serverOperations();
             long serverCpuAfter = backend.serverCpuMicros();
             Map<String, Long> kindsAfter = backend.serverOperationsByKind();
@@ -249,13 +324,11 @@ public final class ManyCachesExperiment {
             caches.clear();
             Thread.sleep(2_000); // the closed caches' threads end
             int threadsLeft = ManagementFactory.getThreadMXBean().getThreadCount() - threadsBefore;
-            return String.format(Locale.ROOT, "| %6d | %9.0f | %10.1f | %10s | %13s | %9.1f | %8d | %8d | %8.1f | %s|%n",
-                    count, buildNanos / 1e6, total / seconds, serverBefore < 0 ? "-"
-                            : String.format(Locale.ROOT, "%.1f", (serverAfter - serverBefore) / seconds),
-                    serverCpuBefore < 0 ? "-"
-                            : String.format(Locale.ROOT, "%.1f", (serverCpuAfter - serverCpuBefore) / 1e3 / seconds),
+            return new Measured(buildNanos / 1e6, total / seconds, deliveredThen / seconds,
+                    serverBefore < 0 ? -1 : (serverAfter - serverBefore) / seconds,
+                    serverCpuBefore < 0 ? -1 : (serverCpuAfter - serverCpuBefore) / 1e3 / seconds,
                     cpu / 1e6 / seconds, threadsDuring - threadsBefore, threadsLeft,
-                    (heapDuring - heapBefore) / 1024.0 / 1024.0, kinds);
+                    (heapDuring - heapBefore) / 1024.0 / 1024.0, kinds.toString());
         } finally {
             for (DistributedCache<String, String> cache : caches) {
                 cache.close();
@@ -276,7 +349,7 @@ public final class ManyCachesExperiment {
     // the object's own methods left out (a group of polled caches keeps their scans in maps). A group's scan is counted
     // once and made by the stores behind the proxies, as one statement where they are polled together
     @SuppressWarnings("ReferenceEquality") // a proxy equals itself only, as the store behind it compares by identity
-    private static Store counted(Store store, Map<String, LongAdder> calls) {
+    private static Store counted(Store store, Map<String, LongAdder> calls, LongAdder delivered) {
         Set<Class<?>> interfaces = new LinkedHashSet<>();
         for (Class<?> type = store.getClass(); type != null; type = type.getSuperclass()) {
             interfaces.addAll(List.of(type.getInterfaces()));
@@ -295,6 +368,9 @@ public final class ManyCachesExperiment {
                             && arguments[0] instanceof Map<?, ?> scans) {
                         return groupScan((ChangeScan) store, scans);
                     }
+                    if (method.getName().equals("subscribe") && arguments[0] instanceof ChangeListener listener) {
+                        arguments[0] = counting(listener, delivered);
+                    }
                     try {
                         return method.invoke(store, arguments);
                     } catch (InvocationTargetException e) {
@@ -303,6 +379,27 @@ public final class ManyCachesExperiment {
                 });
         UNWRAPPED.put(proxied, store);
         return proxied;
+    }
+
+    // the listener, the changes delivered to it counted
+    private static ChangeListener counting(ChangeListener listener, LongAdder delivered) {
+        return new ChangeListener() {
+            @Override
+            public void onChanges(List<Change> changes) {
+                delivered.add(changes.size());
+                listener.onChanges(changes);
+            }
+
+            @Override
+            public void onGap() {
+                listener.onGap();
+            }
+
+            @Override
+            public void onLost(Throwable cause) {
+                listener.onLost(cause);
+            }
+        };
     }
 
     // the group's scan by the stores behind the proxies, its results handed back by proxy

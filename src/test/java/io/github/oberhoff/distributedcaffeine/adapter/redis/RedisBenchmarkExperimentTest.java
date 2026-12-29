@@ -27,7 +27,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 
@@ -139,44 +143,81 @@ class RedisBenchmarkExperimentTest {
         }
     }
 
-    // one driver for every cache, so that they share its stream reader; the server's commands, the experiment's own
-    // included
+    // one driver for every cache of an instance, so that they share its stream reader; the server's commands, the
+    // experiment's own included
+    private static ManyCachesExperiment.Backend manyCaches(RedisTestServer server, List<RedisDriver> drivers) {
+        String keyspace = RedisTestServer.freshName();
+        return new ManyCachesExperiment.Backend() {
+            @Override
+            public Adapter<String, String> adapter(String discriminator) {
+                return adapter(discriminator, 0);
+            }
+
+            @Override
+            public Adapter<String, String> adapter(String discriminator, int instance) {
+                return RedisAdapter.newBuilder(drivers.get(instance), keyspace).withDiscriminator(discriminator)
+                        .build();
+            }
+
+            @Override
+            public long serverOperations() {
+                return server.admin.sync().info("stats").lines()
+                        .filter(line -> line.startsWith("total_commands_processed:"))
+                        .mapToLong(line -> Long.parseLong(line.substring(line.indexOf(':') + 1).trim()))
+                        .sum();
+            }
+
+            @Override
+            public long serverCpuMicros() {
+                return server.cpuMicros();
+            }
+
+            // the commands by name; INFO counts those a script runs one by one, so EVALSHA and the commands inside it
+            // both appear
+            @Override
+            public Map<String, Long> serverOperationsByKind() {
+                Map<String, Long> calls = new HashMap<>();
+                server.admin.sync().info("commandstats").lines()
+                        .filter(line -> line.startsWith("cmdstat_"))
+                        .forEach(line -> {
+                            String name = line.substring("cmdstat_".length(), line.indexOf(':'));
+                            String rest = line.substring(line.indexOf("calls=") + "calls=".length());
+                            calls.put(name, Long.parseLong(rest.substring(0, rest.indexOf(','))));
+                        });
+                return calls;
+            }
+        };
+    }
+
     @Test
     @Tag(ManyCachesExperiment.TAG)
     void measures_many_caches_on_one_store_on_redis_through_lettuce() throws Exception {
         try (RedisTestServer server = new RedisTestServer("redis:8")) {
-            RedisDriver driver = LettuceRedis.of(server.client);
-            String keyspace = RedisTestServer.freshName();
             ManyCachesExperiment.run("Redis 8 through Lettuce (single server, local container)",
-                    new ManyCachesExperiment.Backend() {
-                        @Override
-                        public Adapter<String, String> adapter(String discriminator) {
-                            return RedisAdapter.newBuilder(driver, keyspace).withDiscriminator(discriminator).build();
-                        }
+                    manyCaches(server, List.of(LettuceRedis.of(server.client))), 0, 1, 50, 100, 200);
+        }
+    }
 
-                        @Override
-                        public long serverOperations() {
-                            return server.admin.sync().info("stats").lines()
-                                    .filter(line -> line.startsWith("total_commands_processed:"))
-                                    .mapToLong(line -> Long.parseLong(line.substring(line.indexOf(':') + 1).trim()))
-                                    .sum();
-                        }
-
-                        // the commands by name; INFO counts those a script runs one by one, so EVALSHA and the
-                        // commands inside it both appear
-                        @Override
-                        public Map<String, Long> serverOperationsByKind() {
-                            Map<String, Long> calls = new HashMap<>();
-                            server.admin.sync().info("commandstats").lines()
-                                    .filter(line -> line.startsWith("cmdstat_"))
-                                    .forEach(line -> {
-                                        String name = line.substring("cmdstat_".length(), line.indexOf(':'));
-                                        String rest = line.substring(line.indexOf("calls=") + "calls=".length());
-                                        calls.put(name, Long.parseLong(rest.substring(0, rest.indexOf(','))));
-                                    });
-                            return calls;
-                        }
-                    }, 0, 1, 50, 100, 200);
+    // through Jedis, whose pool an instance's caches share: with Lettuce every cache has a connection of its own, and
+    // Docker Desktop takes about a thousand
+    @Test
+    @Tag(ManyCachesExperiment.TAG)
+    void measures_many_caches_on_several_instances_on_redis_through_jedis() throws Exception {
+        List<RedisOutage.Client> clients = new ArrayList<>();
+        try (RedisTestServer server = new RedisTestServer("redis:8")) {
+            try {
+                int most = Arrays.stream(ManyCachesExperiment.sizes()).mapToInt(size -> size[1]).max().orElseThrow();
+                for (int instance = 0; instance < most; instance++) {
+                    clients.add(server.ownClient(RedisOutage.Library.JEDIS, Duration.ofSeconds(10)));
+                }
+                ManyCachesExperiment.runInstances("Redis 8 through Jedis (single server, local container)",
+                        manyCaches(server, clients.stream().map(RedisOutage.Client::driver).toList()),
+                        ManyCachesExperiment.sizes());
+            } finally {
+                for (RedisOutage.Client client : clients) {
+                    client.client().close();
+                }
+            }
         }
     }
 }

@@ -27,6 +27,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
+import javax.sql.DataSource;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
 /**
  * The end-to-end benchmark (see {@link EndToEndBenchmark}) on PostgreSQL 19, a single server in a container. Run
  * with {@code -Dexperiments=true}.
@@ -80,32 +84,54 @@ class PostgresBenchmarkExperimentTest {
     }
 
     // the server's transactions: every statement of the caches is one, the listener's reads are none
+    private static ManyCachesExperiment.Backend manyCaches(PostgresTestDatabase database) {
+        String table = PostgresTestDatabase.freshTable();
+        Map<Integer, DataSource> listeners = new ConcurrentHashMap<>();
+        return new ManyCachesExperiment.Backend() {
+            @Override
+            public Adapter<String, String> adapter(String discriminator) {
+                return adapter(discriminator, 0);
+            }
+
+            // the listening session is shared by the listener data source's identity: one per instance
+            @Override
+            public Adapter<String, String> adapter(String discriminator, int instance) {
+                DataSource listener = listeners.computeIfAbsent(instance, index -> database.direct(
+                        PostgresTestDatabase.HOST, database.port(), PostgresTestDatabase.DATABASE, "instance" + index));
+                return PostgresAdapter.newBuilder(database.dataSource, "suite", table)
+                        .withListenerDataSource(listener).withDiscriminator(discriminator).build();
+            }
+
+            @Override
+            public long serverOperations() {
+                return ManyCachesExperiment.queryLong(database.dataSource,
+                        "SELECT sum(xact_commit + xact_rollback) FROM pg_stat_database");
+            }
+
+            @Override
+            public long serverCpuMicros() {
+                return ManyCachesExperiment.cgroupCpuMicros(database.allContainers().get(0));
+            }
+        };
+    }
+
     @Test
     @Tag(ManyCachesExperiment.TAG)
     void measures_many_caches_on_one_store() throws Exception {
         try (PostgresTestDatabase database =
                 PostgresTestDatabase.start("postgres:19", PostgresTopology.SINGLE_SERVER)) {
-            String table = PostgresTestDatabase.freshTable();
-            ManyCachesExperiment.run("PostgreSQL 19 (single server, local container)",
-                    new ManyCachesExperiment.Backend() {
-                        @Override
-                        public Adapter<String, String> adapter(String discriminator) {
-                            return PostgresAdapter.newBuilder(database.dataSource, "suite", table)
-                                    .withListenerDataSource(database.listener).withDiscriminator(discriminator)
-                                    .build();
-                        }
+            ManyCachesExperiment.run("PostgreSQL 19 (single server, local container)", manyCaches(database),
+                    0, 1, 50, 100, 200);
+        }
+    }
 
-                        @Override
-                        public long serverOperations() {
-                            return ManyCachesExperiment.queryLong(database.dataSource,
-                                    "SELECT sum(xact_commit + xact_rollback) FROM pg_stat_database");
-                        }
-
-                        @Override
-                        public long serverCpuMicros() {
-                            return ManyCachesExperiment.cgroupCpuMicros(database.allContainers().get(0));
-                        }
-                    }, 0, 1, 50, 100, 200);
+    @Test
+    @Tag(ManyCachesExperiment.TAG)
+    void measures_many_caches_on_several_instances() throws Exception {
+        try (PostgresTestDatabase database =
+                PostgresTestDatabase.start("postgres:19", PostgresTopology.SINGLE_SERVER)) {
+            ManyCachesExperiment.runInstances("PostgreSQL 19 (single server, local container)", manyCaches(database),
+                    ManyCachesExperiment.sizes());
         }
     }
 }

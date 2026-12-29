@@ -16,6 +16,7 @@
 package io.github.oberhoff.distributedcaffeine.adapter.redis;
 
 import com.github.dockerjava.api.model.Ulimit;
+import io.github.oberhoff.distributedcaffeine.experiments.ManyCachesExperiment;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -86,6 +87,11 @@ final class RedisTestServer implements AutoCloseable {
         this.admin = client.connect();
         this.jedis = redis.clients.jedis.RedisClient.create(host(), port());
         this.redisson = redisson(host(), port());
+    }
+
+    // the CPU time the container has used so far
+    long cpuMicros() {
+        return ManyCachesExperiment.cgroupCpuMicros(container);
     }
 
     // a client of its own, of the given library, whose commands time out after the given time, closed by the caller

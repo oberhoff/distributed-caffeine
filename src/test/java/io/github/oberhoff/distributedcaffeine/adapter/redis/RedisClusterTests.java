@@ -104,6 +104,19 @@ abstract class RedisClusterTests {
         assertThat(Set.copyOf(refused.values())).as("each library alike: " + refused).hasSize(1);
     }
 
+    // a cluster connection is several, one or more per node, which each cache had anew
+    @Test
+    void the_caches_of_a_lettuce_cluster_client_share_its_connections() {
+        io.lettuce.core.cluster.RedisClusterClient client = cluster.lettuceCounted();
+        try (io.lettuce.core.RedisClient lettuce = io.lettuce.core.RedisClient.create()) {
+            RedisStoreTests.assertShared(LettuceRedis.of(client), RedisTestServer.freshName(),
+                    cluster.ports().stream().map(port -> lettuce.connect(io.lettuce.core.RedisURI.create(
+                            "127.0.0.1", port)).sync()).toList());
+        } finally {
+            client.shutdown();
+        }
+    }
+
     @Nested
     class LettuceOutages extends AdapterOutageTest {
 

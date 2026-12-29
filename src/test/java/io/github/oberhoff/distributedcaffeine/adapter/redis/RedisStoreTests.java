@@ -19,6 +19,7 @@ import com.github.dockerjava.api.model.Ulimit;
 import io.github.oberhoff.distributedcaffeine.catalog.Fault;
 import io.github.oberhoff.distributedcaffeine.catalog.Produces;
 import io.github.oberhoff.distributedcaffeine.catalog.RealStore;
+import io.github.oberhoff.distributedcaffeine.spi.ChangeFeed;
 import io.github.oberhoff.distributedcaffeine.spi.ChangeSubscription;
 import io.github.oberhoff.distributedcaffeine.spi.RecordingListener;
 import io.github.oberhoff.distributedcaffeine.spi.State;
@@ -29,6 +30,7 @@ import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.spi.WriteResult;
 import io.github.oberhoff.distributedcaffeine.testing.TestStoreSettings;
 import io.lettuce.core.KillArgs;
+import io.lettuce.core.RedisURI;
 import io.lettuce.core.api.sync.RedisCommands;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -41,6 +43,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 
+import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -205,6 +208,52 @@ abstract class RedisStoreTests {
             } finally {
                 client.shutdown();
             }
+        }
+    }
+
+    // twelve caches of a Lettuce client hold no more connections than two (LettuceConnections; found 2026-12-29: one
+    // more per cache)
+    @Test
+    void the_caches_of_a_lettuce_client_share_its_connections() {
+        io.lettuce.core.RedisClient client = io.lettuce.core.RedisClient.create(RedisURI.builder()
+                .withHost(server.host()).withPort(server.port()).withClientName(COUNTED).build());
+        try {
+            assertShared(LettuceRedis.of(client), name, List.of(admin));
+        } finally {
+            client.shutdown();
+        }
+    }
+
+    // the name of the connections assertShared counts
+    static final String COUNTED = "counted";
+
+    // caches with a subscription each, on the connections of that name that the servers list
+    static void assertShared(RedisDriver driver, String keyspace, List<RedisCommands<String, String>> nodes) {
+        List<Store> stores = new ArrayList<>();
+        try {
+            long[] held = new long[2];
+            int[] caches = {2, 12};
+            for (int step = 0; step < 2; step++) {
+                while (stores.size() < caches[step]) {
+                    Store store = RedisAdapter.newBuilder(driver, keyspace).withDiscriminator("c" + stores.size())
+                            .build().createStore(TestStoreSettings.of(Format.BINARY, Format.BINARY));
+                    stores.add(store);
+                    ((ChangeFeed) store).subscribe(new RecordingListener());
+                    store.write(List.of(value("v")));
+                }
+                // a cluster client's look at the topology takes further ones for a moment
+                held[step] = Long.MAX_VALUE;
+                for (int look = 0; look < 10; look++) {
+                    held[step] = Math.min(held[step], nodes.stream()
+                            .flatMap(node -> node.clientList().lines())
+                            .filter(line -> line.contains("name=" + COUNTED)).count());
+                    pause(20);
+                }
+            }
+            assertThat(held[0]).as("counted at all").isPositive();
+            assertThat(held[1]).as("connections of 12 caches, as of 2").isEqualTo(held[0]);
+        } finally {
+            stores.forEach(Store::close);
         }
     }
 

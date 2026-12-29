@@ -918,7 +918,18 @@ final class RedisCluster implements RedisTopology, AutoCloseable {
         return ownClient(library, Duration.ofSeconds(1));
     }
 
-    // the same, its commands timing out after the given time
+    // every node's port on this host
+    List<Integer> ports() {
+        return ports;
+    }
+
+    // a Lettuce client whose connections RedisStoreTests#assertShared counts, which the caller shuts down
+    io.lettuce.core.cluster.RedisClusterClient lettuceCounted() {
+        return io.lettuce.core.cluster.RedisClusterClient.create(resources, RedisURI.builder().withHost("127.0.0.1")
+                .withPort(ports.get(0)).withClientName(RedisStoreTests.COUNTED).build());
+    }
+
+    // a client as ownClient(library) makes it, its commands timing out after the given time
     RedisOutage.Client ownClient(RedisOutage.Library library, Duration timeout) {
         return switch (library) {
             case LETTUCE -> {
