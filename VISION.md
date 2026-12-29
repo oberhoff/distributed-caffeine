@@ -1481,7 +1481,6 @@ fixing it; taken up again when its reason changes):
 | A message below the held version, received while its key is reserved or compacted with others, loses its check against the store; and the pass after a gap ends where its single control row read fails (the audit, 2026-12-25) | a row deleted without a tombstone and written again within a clock skew, during an operation; a failure within one read | consistency, until the next write or expiry | **weighed 2026-12-25, not built**: two rare events at once each | the check repeated when the reservation ends |
 | JDBC: the database's clock stepping forward by more than the overlap between two polls skips changes without a gap; a server that lost committed writes in a crash (`flush_log_at_trx_commit=0`) and came back before the next poll tells none either (the audit, 2026-12-25) | a clock step of seconds; a setting that gives up durability | consistency, until the maximum age | **weighed 2026-12-25, not built**: the first is the operator's time service, the second accepted by the setting | the database's time compared with the instance's between polls |
 | PostgreSQL behind PgBouncer: the check for the primary is remembered per client connection, while the server behind it may change; a resumed listener tells the other caches of its shared session after the new session is up (the audit, 2026-12-25) | a failover behind a pooler that keeps its client connections | consistency until the heartbeat misses a beat; writes fail there at once | **weighed 2026-12-25, not built**: writes and `LISTEN` fail on a standby, so that the state does not last | the check repeated after each failure |
-| Lettuce: the first commands open the connection under one lock, for up to the client's connect timeout each (the audit, 2026-12-25) | an unreachable server at the start or after a drop | availability, bounded by the client's timeout | **weighed 2026-12-25, not built**: a setting of the user's client | one attempt shared by those waiting |
 | MongoDB: a `getAll` of about 240,000 keys exceeds the 16 MB of one command (the audit, 2026-12-25) | bulk reads far beyond the usual | availability, that call fails | **weighed 2026-12-25, not built**: in chunks, each would measure ages at its own time, which `invalidateAll` depends on | chunks measured at the first one's time, as the JDBC adapter reads |
 | Redis: the estimated size subtracts rows past their own expiry that an `invalidateAll` hid already, down to 0; an expiry or a touch in chunks applied in part is reported as not applied; a feed may deliver once after `close()` (the audit, 2026-12-25) | until the next maintenance; a failure between chunks; closing | an estimate, a count, no answer | **weighed 2026-12-25, not built**: none reaches a value read | - |
 | The asynchronous map: `remove(key, future)` and `replace(key, future, newFuture)` with a future still in flight answer false, where Caffeine compares the futures (the audit, 2026-12-25) | a caller removing its own load in flight | Caffeine parity, documented | **weighed 2026-12-25, not built**: every call hands out a future of its own, so that identity tells nothing; keeping one per entry costs memory for each | the futures handed out remembered while in flight |
@@ -3247,6 +3246,15 @@ session carried 30,000/s, below); on MongoDB per database is what one cursor nee
   one but refuses `CROSSSLOT` (Azure Managed Redis under its Enterprise cluster policy) splits its reader the same way
   the first time it refuses. A stream subscribed meanwhile is read within the block time (one second), from the
   position taken when it subscribed, so it misses nothing.
+- **The commands' connections** are shared by the client's own pool (Jedis, Redisson, the JDBC data source,
+  `MongoClient`), except with Lettuce, which has none: there all caches of a client share one connection, by the
+  client's identity (`LettuceConnections`), which multiplexes their commands. A stream reader keeps one of its own, as
+  its blocking reads would hold up the others. A connection that failed or did not answer in time is replaced once for
+  all caches, but the commands still waiting on it are left to their answers or timeouts: closed at once, one cache's
+  short timeout would fail the others' writes, their outcome unknown. Commands without a connection wait for one attempt
+  to connect, each at most its own timeout. One connection, not a few: measured, it carries the most small calls; the
+  price is a client whose caches read values of 10 MB all the time, which delay the others' (the README advises a client
+  of its own; numbers in History, 2026-12-29).
 - **A lost connection reaches every subscriber:** a failed session, cursor or read means `onLost()` for every cache
   on it; the first cache to ask (`resume()`, "Supervision") re-establishes it, and the core counts the resume as a gap
   for each cache resuming. Missed history is a gap for every cache it concerns: on MongoDB a stream that can no longer
@@ -3460,8 +3468,21 @@ but the polls'; and a bug in it would be a silent one, so it is built only with 
 
 **Before building:**
 
-1. *Measure:* `ManyCachesExperiment` with several instances, on PostgreSQL and Redis, today's heartbeat: from which size
-   on it costs what. It decides whether this is built, and is the yardstick after.
+1. *Measure:* done 2026-12-29 (`ManyCachesExperiment#runInstances`; idle caches, the default 10 s, windows of 30 s, one
+   run each, every instance in one JVM on the M3 Pro with a listening connection of its own, the servers in Docker
+   Desktop). CPU in percent of one core, what remained without a heartbeat taken off (at most 3 % on the server):
+
+   | Caches × instances | Writes/s | Deliveries/s | PostgreSQL 19 server | each instance | Redis 8 server (Jedis) | each instance |
+   |---|---|---|---|---|---|---|
+   | 50 × 5 | 25 | 126 | 4 | 1.0 | 3 | 2.0 |
+   | 50 × 20 | 103 | 2,040 | 21 | 0.7 | 13 | 1.6 |
+   | 200 × 5 | 103 | 511 | 9 | 1.1 | 14 | 3.4 |
+   | 200 × 10 | 207 | 2,050 | 21 | 1.2 | 26 | 4.6 |
+   | 200 × 20 | 405 | 8,010 | 28 | 1.3 | 60 | 6.6 |
+
+   The counts are the formula's. PostgreSQL's cost grows slower than the messages. Redis runs its commands on one
+   thread, of which 200 caches on 20 idle instances take more than half: there the heartbeat is a limit, for few caches
+   or instances it is not. More than 20 instances were not measured.
 2. *The versions of the beats told apart on two primaries:* built 2026-12-29 ("Heartbeat: a silent feed is noticed by
    the core"; History). One beat speaking for many instances relies on it all the more.
 3. *The tests first*, each failing with its rule taken out: many caches and instances on shared connections in the
@@ -10980,6 +11001,18 @@ and the client notes, costs entry, README and release notes. Found and fixed on 
   stream announces only majority-committed writes, resumes by majority time), PostgreSQL (no position: every reconnect
   is a gap) and the polled stores (delivered changes remembered by exact version, for the overlap only) were audited
   and keep nothing of the kind. From it: the fault catalog (Testing) and two review rules (Lessons checklist);
+- **built 2026-12-29** (found by the measurement of the heartbeat): **the caches of a Lettuce client share one
+  connection for their commands** ("Connection sharing", `LettuceConnections`). Each cache had one of its own: 50, 100
+  and 200 caches on one client held 51, 101 and 200 connections more than none, so that 200 caches on 50 instances
+  reached Redis's default `maxclients` of 10,000; in a cluster each cache held two. Measured
+  (`LettuceSharingExperimentTest`: Redis 8 in Docker on the M3 Pro, 16 caches with a thread each reading 100 bytes,
+  windows of 8 s, one or two runs each): one connection per cache 26,800 reads/s, shared 57,000. Beside two caches
+  reading 1 MB all the time, p50 went from 2 to 4 ms and p99 from 11 to 6 ms; beside 10 MB, p50 from 1 to 46–49 ms and
+  p99 from 60 to 60–85 ms. With 2, 4 and 8 shared connections, the small reads alone fell to 50,000, 42,000 and
+  35,000/s, and beside 10 MB p50 was 45, 22 and 1 ms: not worth it. Also gone: commands without a connection connecting
+  one after another, each up to the client's connect timeout (the audit, 2026-12-25). Tests: `LettuceConnectionsTest`
+  without a server; the connections counted by the server for 2 and 12 caches, on a single server and a cluster, which
+  grew from 3 to 13 and from 7 to 27 without the sharing;
 - **built 2026-12-29** (found with the user while designing the shared heartbeat): **a beat told from one on another
   primary.** PostgreSQL's versions came from its sequence for every row, the heartbeat's included. A promoted standby
   counts on from about the old primary's number (5 and 33 right after a promotion), so with both taking writes a beat
