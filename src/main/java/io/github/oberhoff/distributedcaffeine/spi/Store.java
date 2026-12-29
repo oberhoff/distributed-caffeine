@@ -35,8 +35,9 @@ import java.util.Map;
  *     stored one, or by assigning one itself, above the stored one, and reports it ({@link WriteResult}); it may
  *     choose per call. A store assigning in the core's domain keeps the core's format (milliseconds since 2020 above
  *     20 bits) so that both ways stay comparable on one key; one that assigns on every path, expiry included, may
- *     number its versions in a domain of its own (a sequence), above every version it issued. A deleted row no longer
- *     defends its version (VISION.md, "Versions applied as well as each store can").</li>
+ *     number its versions in a domain of its own (a sequence), above every version it issued, but for the
+ *     {@link #HEARTBEAT_HASH heartbeat's row}. A deleted row no longer defends its version (VISION.md, "Versions
+ *     applied as well as each store can").</li>
  *     <li><b>Clock:</b> the age of a row comes from the store's clock, set by every write ({@link Row#age()}); within
  *     one read every age is measured at the same instant, so the ages of a read compare like the times of the writes
  *     (the core compares them with the age of the {@link #CONTROL_HASH control row}). An age is reported as it is,
@@ -66,9 +67,9 @@ import java.util.Map;
  * key, no atomicity across keys).
  * <p>
  * <b>Reserved rows.</b> Hashes starting with {@code #} are the core's own rows (keys never have one): the
- * {@link #CONTROL_HASH control row} of {@code invalidateAll}, and the heartbeat's row. A store reads and writes them
- * like any other row, but maintenance ({@link #expire}, {@link #pruneToSize}, {@link #pruneTombstones}) never touches
- * them.
+ * {@link #CONTROL_HASH control row} of {@code invalidateAll}, and the {@link #HEARTBEAT_HASH heartbeat's row}. A store
+ * reads and writes them like any other row, but maintenance ({@link #expire}, {@link #pruneToSize},
+ * {@link #pruneTombstones}) never touches them, and the heartbeat's row takes no version of the store's own count.
  *
  * @author Andreas Oberhoff
  */
@@ -81,6 +82,15 @@ public interface Store extends AutoCloseable {
      * pruning, and deletes them in {@link #pruneTombstones}.
      */
     String CONTROL_HASH = "#invalidated";
+
+    /**
+     * The hash of the heartbeat's row (VISION.md, "Heartbeat: a silent feed is noticed by the core"): every instance
+     * writes a tombstone there each interval, always alone in its call, and expects the announcement of that very
+     * version. So a version must tell a beat from one written on another primary (two writable ones after a failover):
+     * a store numbering its versions in a domain of its own, which both primaries go on counting from the same number,
+     * takes the proposed version for this row, or one above the stored version where that is larger.
+     */
+    String HEARTBEAT_HASH = "#heartbeat";
 
     /**
      * The format of the hashes that identify rows: the algorithm, then the revision of the encoding (the

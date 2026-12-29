@@ -98,7 +98,7 @@ final class PostgresStore implements Store, ChangeFeed {
     // the value's own expiry time a write sets (Write#expiresAfter): now() plus its maximum age in microseconds (the
     // VALUES' exp), NULL without one
     private static final String EXPIRY_TIME = "now() + i.exp * interval '1 microsecond'";
-    // the core's reserved rows (Store#CONTROL_HASH, the heartbeat's): never touched by maintenance
+    // the core's reserved rows (Store#CONTROL_HASH, Store#HEARTBEAT_HASH): never touched by maintenance
     private static final String NOT_RESERVED = "left(r.id, 1) <> '#'";
     // physical connections checked for not being a standby, once each (weakly held, as the pool's connections come
     // and go)
@@ -329,6 +329,12 @@ final class PostgresStore implements Store, ChangeFeed {
      */
     @Override
     public WriteResult write(Collection<Write> writes) {
+        if (writes.size() == 1) {
+            Write only = writes.iterator().next();
+            if (HEARTBEAT_HASH.equals(only.hash()) && only.isAdvance() && only.isTombstone()) {
+                return writeBeat(only);
+            }
+        }
         Map<String, Write> byHash = new TreeMap<>();
         writes.forEach(write -> byHash.put(write.hash(), write));
         Set<String> conflicts = new LinkedHashSet<>();
@@ -393,6 +399,34 @@ final class PostgresStore implements Store, ChangeFeed {
             throw applied ? e.afterPartlyApplied() : e;
         }
         return new WriteResult(conflicts, assigned);
+    }
+
+    // the heartbeat's row (Store#HEARTBEAT_HASH) at the version proposed, a time with random node bits, not the
+    // sequence's: two writable primaries (a standby promoted with the old one alive) count on from about the same
+    // number, and a beat there at the version of one here passed for it, so that an instance writing on the one and
+    // listening on the other did not find its feed silent (found 2026-12-29, PostgresFailoverTest). One above the
+    // stored version where that is larger (another instance's clock ahead). Versions are compared per key only
+    private WriteResult writeBeat(Write beat) {
+        String sql = """
+                WITH a AS (
+                    INSERT INTO %1$s AS r (discriminator, id, state, version, write_time)
+                    VALUES (?, ?, 'TOMBSTONE', ?, now())
+                    ON CONFLICT (discriminator, id) DO UPDATE SET value = NULL, state = excluded.state,
+                        version = GREATEST(r.version + 1, excluded.version), write_time = excluded.write_time,
+                        expire_time = NULL
+                    RETURNING r.id, r.version)
+                SELECT a.id, a.version, pg_notify(?, 'INVALIDATED|' || a.id || '|' || a.version) FROM a"""
+                .formatted(t);
+        long version = run(Kind.WRITE, connection -> {
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setString(1, table.discriminator);
+                statement.setString(2, HEARTBEAT_HASH);
+                statement.setLong(3, beat.version());
+                statement.setString(4, table.channel);
+                return requireNonNull(versions(statement).get(HEARTBEAT_HASH));
+            }
+        });
+        return new WriteResult(Set.of(), version == beat.version() ? Map.of() : Map.of(HEARTBEAT_HASH, version));
     }
 
     // the silent renewal (Store#touch) in one UPDATE per chunk, without pg_notify, so nothing is announced: the expiry

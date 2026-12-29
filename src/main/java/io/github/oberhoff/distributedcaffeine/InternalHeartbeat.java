@@ -15,6 +15,8 @@
  */
 package io.github.oberhoff.distributedcaffeine;
 
+import io.github.oberhoff.distributedcaffeine.spi.Store;
+
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -44,7 +46,7 @@ import java.util.function.LongUnaryOperator;
 final class InternalHeartbeat {
 
     // the hash of the reserved key; the built-in hashes are hex, and a custom hash equal to it is refused
-    static final String HASH = "#heartbeat";
+    static final String HASH = Store.HEARTBEAT_HASH;
 
     private final InternalVersion clock;
     private final LongUnaryOperator beat;
