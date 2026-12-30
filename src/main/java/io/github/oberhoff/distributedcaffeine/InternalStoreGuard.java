@@ -256,6 +256,13 @@ final class InternalStoreGuard {
         }
     }
 
+    // the store answered a while ago: a guard opened meanwhile stays open
+    synchronized void successBefore() {
+        if (!open) {
+            failures = 0;
+        }
+    }
+
     // the store failed, or answered with a refusal; logged once when it counts as not answering, not per call
     void failure(StoreException cause) {
         if (cause.isRefusal()) {

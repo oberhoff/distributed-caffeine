@@ -74,6 +74,8 @@ final class InternalHeartbeat {
     private final Runnable due;
     // whether only the exact version counts (a feed of its own), or it or a larger one (polled)
     private final BooleanSupplier exact;
+    // the interval in nanoseconds, the longest a beat heard may have been on its way here to count
+    private final long behind;
 
     // Everything below is guarded by this; the callbacks and the beat run outside it. The deadline is when the instance
     // beats, by the environment's clock, moved by every beat that counts
@@ -90,7 +92,9 @@ final class InternalHeartbeat {
     // whether only an own beat counts
     private boolean owed = true;
     private boolean silent;
-    // whether the last beat failed (the guard closed, the store refusing or failing it)
+    // whether the silence was told of (silenced)
+    private boolean told;
+    // whether the last beat was not sent: the store refusing or failing it, or the guard open
     private boolean failed;
     // counts the times the feed was re-established, and the times the beats heard were forgotten: a beat or a look on
     // its way meanwhile says nothing
@@ -119,6 +123,7 @@ final class InternalHeartbeat {
         this.stillSilent = stillSilent;
         this.resumed = resumed;
         this.due = due;
+        this.behind = InternalMaintenance.nanos(interval);
         this.deadline = later();
     }
 
@@ -132,9 +137,11 @@ final class InternalHeartbeat {
     }
 
     // beats if due: checks the last own beat, sends the next; returns whether it did. Not run concurrently with itself.
-    // A beat the guard did not let through (it returns 0) proves nothing and silences nothing, the store being down
-    // the guard's business; a beat failing a second time in a row silences the feed as a missed one would, about as
-    // soon (found: a Redis cache left on a demoted node served a value its store had lost for a minute)
+    // A beat failing a second time in a row silences the feed as a missed one would, about as soon (found: a Redis
+    // cache left on a demoted node served a value its store had lost for a minute). So does one the guard did not let
+    // through (it returns 0), but nothing is told of it and nothing re-established, the store being down the guard's
+    // business: else the copies were trusted again as soon as the guard closed, on a feed that may have died with the
+    // store (the review, 2026-12-30). The next beat tells
     @SuppressWarnings("java:S1181") // an error counts as a failed beat
     boolean tick() {
         boolean missed;
@@ -145,8 +152,9 @@ final class InternalHeartbeat {
                 return false;
             }
             missed = awaited != 0;
-            again = silent;
+            again = told;
             silent |= missed;
+            told |= missed;
             // before the next beat goes out, so that its echo is never cleared; one of an earlier beat arriving late
             // is dropped, its beat already counted missed
             forget();
@@ -170,13 +178,18 @@ final class InternalHeartbeat {
         boolean unproven;
         synchronized (this) {
             beating = false;
-            unproven = failedNow && failed && !silent;
-            silent |= unproven;
-            failed = failedNow;
+            boolean unprovenNow = failedNow || sent == 0;
+            silent |= unprovenNow && failed;
+            unproven = failedNow && failed && !told;
+            told |= unproven;
+            failed = unprovenNow;
             // re-established while the beat was on its way: it says nothing
             if (sent != 0 && established == before) {
                 awaited = sent;
                 owed = true;
+                // its echo is given a whole wait from here on: counted from before the call, a store answering slowly
+                // was taken for a silent feed (the review, 2026-12-30)
+                deadline = later();
                 prove();
             }
         }
@@ -217,19 +230,26 @@ final class InternalHeartbeat {
         forget();
     }
 
-    // the reserved key was announced, by this instance or another
-    void received(long version) {
+    // the reserved key was announced, by this instance or another. queuedAt: when that reached this instance, whose
+    // cache may be behind in processing: a beat older than an interval then neither puts the own one off nor ends a
+    // silence, as copies would stay trusted that far behind (a polled store's, whose beats are not looked up; the
+    // review, 2026-12-30)
+    void received(long version, long queuedAt) {
         boolean ended;
         synchronized (this) {
+            boolean late = environment.nanoTime() - queuedAt > behind;
             heard.add(version);
             if (awaited != 0) {
                 prove();
-            } else if (!owed && !beating) {
+            } else if (!owed && !beating && !late) {
                 deadline = later();
                 failed = false;
             }
-            ended = silent;
-            silent = false;
+            ended = silent && !late;
+            if (ended) {
+                silent = false;
+                told = false;
+            }
         }
         if (ended) {
             resumed.run();
@@ -262,7 +282,7 @@ final class InternalHeartbeat {
             unproven = version < asked || !heard.contains(version);
             asked = 0;
             if (unproven) {
-                beatAtOnce();
+                beatWithin(0);
             } else {
                 heard.headSet(version, true).clear();
                 forgotten++;
@@ -280,13 +300,15 @@ final class InternalHeartbeat {
                 return;
             }
             asked = 0;
-            beatAtOnce();
+            // within a tenth of an interval: the read failed for every cache of the table (InternalReservedReads),
+            // whose beats would all go out in the same moment, at a store that struggles
+            beatWithin(behind / 10);
         }
         due.run();
     }
 
-    private void beatAtOnce() {
+    private void beatWithin(long nanos) {
         owed = true;
-        deadline = environment.nanoTime();
+        deadline = environment.nanoTime() + (nanos == 0 ? 0 : environment.random(nanos));
     }
 }

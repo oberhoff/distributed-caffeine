@@ -32,6 +32,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 
 /**
  * A cache's subscription: what the store delivers is queued and processed serially on the store executor (one drain at
@@ -79,17 +80,26 @@ final class InternalDelivery implements ChangeListener {
     // whether pending messages were dropped for a gap since the last drain looked
     private final AtomicBoolean overflowed = new AtomicBoolean();
     private volatile boolean closed;
+    private final LongSupplier nanoTime;
+    // when the messages being processed were queued (the oldest of them); written by the one drain
+    private volatile long queuedAt;
+
+    // messages delivered at once, and when they were queued
+    private record Batch(List<Change> changes, long queuedAt) {
+    }
 
     // name: the cache's, for its log messages (Adapter#toString)
     InternalDelivery(String name, Executor executor, Consumer<List<Change>> onMessages, Runnable onGap,
                      Runnable onLost, Runnable onResumed) {
-        this(name, executor, onMessages, onGap, onLost, onResumed, MAXIMUM_PENDING);
+        this(name, executor, onMessages, onGap, onLost, onResumed, MAXIMUM_PENDING, System::nanoTime);
     }
 
+    @SuppressWarnings("java:S107") // one caller beside the tests, which names each part of its own
     InternalDelivery(String name, Executor executor, Consumer<List<Change>> onMessages, Runnable onGap,
-                     Runnable onLost, Runnable onResumed, int maximumPending) {
+                     Runnable onLost, Runnable onResumed, int maximumPending, LongSupplier nanoTime) {
         this.name = name;
         this.maximumPending = maximumPending;
+        this.nanoTime = nanoTime;
         this.executor = executor;
         this.onMessages = onMessages;
         this.onGap = onGap;
@@ -104,7 +114,7 @@ final class InternalDelivery implements ChangeListener {
         }
         lock.lock();
         try {
-            queue.add(List.copyOf(messages));
+            queue.add(new Batch(List.copyOf(messages), nanoTime.getAsLong()));
             pending += messages.size();
             if (pending > maximumPending) {
                 compact();
@@ -132,6 +142,12 @@ final class InternalDelivery implements ChangeListener {
     public void onLost(Throwable cause) {
         LOGGER.log(System.Logger.Level.WARNING, name + ": The change feed lost delivery; resuming", cause);
         enqueue(Marker.LOST);
+    }
+
+    // when the messages being processed were queued, by the environment's clock: how far this cache is behind
+    // (InternalHeartbeat#received). Asked while they are processed
+    long queuedAt() {
+        return queuedAt;
     }
 
     // the losses reported so far, to be given to onResumed
@@ -229,18 +245,19 @@ final class InternalDelivery implements ChangeListener {
         Deque<Object> compacted = new ArrayDeque<>();
         Map<String, Change> run = new LinkedHashMap<>();
         int count = 0;
+        long oldest = 0; // of the run
         for (Object item : queue) {
-            if (item instanceof List<?> batch) {
-                for (Object message : batch) {
-                    Change change = (Change) message;
+            if (item instanceof Batch batch) {
+                oldest = run.isEmpty() ? batch.queuedAt() : oldest;
+                for (Change change : batch.changes()) {
                     run.merge(slot(change), change, (held, next) -> next.version() >= held.version() ? next : held);
                 }
             } else {
-                count += flush(run, compacted);
+                count += flush(run, oldest, compacted);
                 compacted.add(item);
             }
         }
-        count += flush(run, compacted);
+        count += flush(run, oldest, compacted);
         queue.clear();
         queue.addAll(compacted);
         pending = count;
@@ -253,7 +270,7 @@ final class InternalDelivery implements ChangeListener {
     }
 
     // a run compacted, in version order and batches of at most MAXIMUM_BATCH; returns its messages
-    private static int flush(Map<String, Change> run, Deque<Object> into) {
+    private static int flush(Map<String, Change> run, long queuedAt, Deque<Object> into) {
         if (run.isEmpty()) {
             return 0;
         }
@@ -261,7 +278,8 @@ final class InternalDelivery implements ChangeListener {
         run.clear();
         changes.sort(Comparator.comparingLong(Change::version));
         for (int from = 0; from < changes.size(); from += MAXIMUM_BATCH) {
-            into.add(List.copyOf(changes.subList(from, Math.min(changes.size(), from + MAXIMUM_BATCH))));
+            into.add(new Batch(List.copyOf(changes.subList(from, Math.min(changes.size(), from + MAXIMUM_BATCH))),
+                    queuedAt));
         }
         return changes.size();
     }
@@ -273,11 +291,11 @@ final class InternalDelivery implements ChangeListener {
         int kept = 0;
         Deque<Object> remaining = new ArrayDeque<>();
         for (Object item : queue) {
-            if (item instanceof List<?> batch) {
-                List<Change> beats = batch.stream().map(Change.class::cast)
+            if (item instanceof Batch batch) {
+                List<Change> beats = batch.changes().stream()
                         .filter(change -> InternalHeartbeat.HASH.equals(change.hash())).toList();
                 if (!beats.isEmpty()) {
-                    remaining.add(beats);
+                    remaining.add(new Batch(beats, batch.queuedAt()));
                     kept += beats.size();
                 }
             } else {
@@ -291,26 +309,24 @@ final class InternalDelivery implements ChangeListener {
 
     // the next item to deliver, consecutive batches as one (a store may deliver one message at a time, as PostgreSQL
     // does), so that the reads of a batch (population) stay batched; never across a marker, so the order is kept
-    @SuppressWarnings("unchecked")
     private @Nullable Object next() {
         lock.lock();
         try {
             Object item = queue.poll();
-            if (!(item instanceof List<?>)) {
+            if (!(item instanceof Batch first)) {
                 return item;
             }
-            List<Change> first = (List<Change>) item;
-            pending -= first.size();
-            if (!(queue.peek() instanceof List<?>)) {
+            pending -= first.changes().size();
+            if (!(queue.peek() instanceof Batch)) {
                 return first;
             }
-            List<Change> merged = new ArrayList<>(first);
-            while (merged.size() < MAXIMUM_BATCH && queue.peek() instanceof List<?>) {
-                List<Change> following = (List<Change>) queue.poll();
-                pending -= following.size();
-                merged.addAll(following);
+            List<Change> merged = new ArrayList<>(first.changes());
+            while (merged.size() < MAXIMUM_BATCH && queue.peek() instanceof Batch following) {
+                queue.poll();
+                pending -= following.changes().size();
+                merged.addAll(following.changes());
             }
-            return merged;
+            return new Batch(merged, first.queuedAt());
         } finally {
             lock.unlock();
         }
@@ -378,7 +394,6 @@ final class InternalDelivery implements ChangeListener {
         }
     }
 
-    @SuppressWarnings("unchecked")
     private void deliver(Object item) {
         if (item instanceof Marker marker) {
             switch (marker) {
@@ -386,8 +401,9 @@ final class InternalDelivery implements ChangeListener {
                 case LOST -> onLost.run();
                 case RESUMED -> onResumed.run();
             }
-        } else {
-            onMessages.accept((List<Change>) item);
+        } else if (item instanceof Batch batch) {
+            queuedAt = batch.queuedAt();
+            onMessages.accept(batch.changes());
         }
     }
 }

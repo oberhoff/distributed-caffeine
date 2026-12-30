@@ -47,7 +47,7 @@ final class InternalReservedReads {
     // it where it was slow (SLOW): the member sees to that
     interface Member {
 
-        // whether its row is to be read in this round, asked right before the read, and again after one that failed
+        // whether its row is to be read in this round, asked right before the read
         boolean reads();
 
         // its row as read, null where there is none, and the server it came from (Store.ReservedRows), null where the
@@ -132,6 +132,10 @@ final class InternalReservedReads {
             if (current != null) {
                 current.remove(this);
             }
+        }
+
+        private synchronized boolean hasLeft() {
+            return left;
         }
 
         // from a group of one to its place's, once the store has one
@@ -280,14 +284,15 @@ final class InternalReservedReads {
         }
 
         // the rows found, null where the call failed: through the store of a member reading now, tried through another
-        // one's where that closed meanwhile
+        // one's only where that cache closed meanwhile. Not where it just does not read any more (its guard opened
+        // during the call): each member tried would wait out a timeout of its own, one after the other
         @SuppressWarnings("java:S1181") // an error is a failed read, must not end the rounds for good
         private @Nullable Read read(List<Seat> reading) {
             for (Seat through : reading) {
                 try {
                     return read(through, reading);
                 } catch (RuntimeException | Error e) {
-                    if (through.member.reads()) {
+                    if (!through.hasLeft()) {
                         return null;
                     }
                 }

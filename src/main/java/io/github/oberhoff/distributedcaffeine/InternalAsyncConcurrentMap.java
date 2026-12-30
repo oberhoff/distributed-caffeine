@@ -142,16 +142,17 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
             return inFlight;
         }
         if (!valueFuture.isDone()) {
-            // decided and held at once (InternalCore#putIfAbsentAsync)
-            while (true) {
-                CompletableFuture<V> present = get(key);
-                if (present != null) {
-                    return present;
-                }
-                if (core.putIfAbsentAsync(key, valueFuture)) {
+            // decided and held at once (InternalCore#putIfAbsentAsync), or the value present: the store's as just read,
+            // or the one held here, read as any; gone by then, decided again
+            CompletableFuture<V> present = null;
+            while (present == null) {
+                InternalCore.Present<V> found = core.putIfAbsentAsync(key, valueFuture);
+                if (found == null) {
                     return null;
                 }
+                present = found.value() != null ? completed(found.value()) : get(key);
             }
+            return present;
         }
         Deferred deferred = new Deferred(valueFuture);
         V value = joinedOrNull(valueFuture);
@@ -333,7 +334,9 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
         // the future given is compared by identity: handed back, the function changed nothing
         @SuppressWarnings("ReferenceEquality")
         private @Nullable V remap(K key, @Nullable V current) {
-            if (!waited || !Objects.equals(from, current)) {
+            // the same content is the same value: a type without equals (byte[]), read anew by every run, else was
+            // another one each time, the function called again and again until the timeout (the review, 2026-12-30)
+            if (!waited || !(Objects.equals(from, current) || core.sameContent(from, current))) {
                 waited = false;
                 waiting = false; // an earlier run of the same operation, on what was held, may have set it
                 CompletableFuture<V> given = completed(current);

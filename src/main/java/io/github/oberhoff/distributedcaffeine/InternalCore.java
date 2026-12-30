@@ -532,7 +532,7 @@ final class InternalCore<K, V> {
             this.heartbeat = new InternalHeartbeat(environment, heartbeatInterval, clock, this::beat,
                     () -> !isPolled(), this::silenced, this::stillSilent, this::gap, this::beatNow);
             this.delivery = new InternalDelivery(name, storeExecutor, this::apply, this::feedGap, this::lost,
-                    this::resumed, environment.maximumPendingMessages());
+                    this::resumed, environment.maximumPendingMessages(), environment::nanoTime);
             this.subscription = feed.subscribe(delivery);
             subscribed = true;
             if (pending != null) {
@@ -1653,10 +1653,7 @@ final class InternalCore<K, V> {
                 return new Current<>(held.value(), row == null ? 0 : row.version(), readEpoch);
             }
         }
-        if (row == null) {
-            return new Current<>(null, 0, readEpoch);
-        }
-        return new Current<>(valueOf(row), row.version(), readEpoch, row.age(), row.expiresAfter(), sentAt);
+        return asCurrent(row, readEpoch, sentAt);
     }
 
     // a decision to write nothing, applied to the held copy as Caffeine applies it to its entry (Unchanged); nothing
@@ -1702,25 +1699,27 @@ final class InternalCore<K, V> {
     // what an update decides on, held or read from the store (version 0: no row; a version without a value: a
     // tombstone, an expired row or a value too old to count, a row hidden by an invalidateAll, or an unreadable
     // value), the epoch before it was looked at (the written value's in L1), whether it is held, and the age and own
-    // expiry of its row as read (none for a held value, which keeps its own expiry)
+    // expiry of its row as read (none for a held value, which keeps its own expiry). expired: without a value as its
+    // row expired, not as it was removed
     private record Current<V>(@Nullable V value, long version, int epoch, boolean held, Duration age,
-                              @Nullable Duration expiresAfter, @Nullable InternalValue<V> copy, long sentAt) {
+                              @Nullable Duration expiresAfter, @Nullable InternalValue<V> copy, long sentAt,
+                              boolean expired) {
 
         // read from the store, or decided without a read where the store's row is known
         Current(@Nullable V value, long version, int epoch) {
-            this(value, version, epoch, false, Duration.ZERO, null, null, Long.MAX_VALUE);
+            this(value, version, epoch, false, Duration.ZERO, null, null, Long.MAX_VALUE, false);
         }
 
         // sentAt: when the read was sent (this instance's clock), from which what is left of the row's time counts
         Current(@Nullable V value, long version, int epoch, Duration age, @Nullable Duration expiresAfter,
                 long sentAt) {
-            this(value, version, epoch, false, age, expiresAfter, null, sentAt);
+            this(value, version, epoch, false, age, expiresAfter, null, sentAt, false);
         }
 
         // a trusted copy held, decided on as it is (heldOrRead): its own time counted down by this instance's clock
         static <V> Current<V> held(InternalValue<V> copy, int epoch) {
             return new Current<>(copy.value(), copy.version(), epoch, true, Duration.ZERO, null, copy,
-                    Long.MAX_VALUE);
+                    Long.MAX_VALUE, false);
         }
     }
 
@@ -2306,7 +2305,8 @@ final class InternalCore<K, V> {
         if (row == null) {
             return new Current<>(null, 0, readEpoch);
         }
-        return new Current<>(valueOf(row), row.version(), readEpoch, row.age(), row.expiresAfter(), sentAt);
+        return new Current<>(valueOf(row), row.version(), readEpoch, false, row.age(), row.expiresAfter(), null, sentAt,
+                row.state() == State.EXPIRED);
     }
 
     /**
@@ -2737,9 +2737,40 @@ final class InternalCore<K, V> {
     // still stands: a write or removal that came in between, here or elsewhere, stays, and this one gives way (the
     // audit's second round, 2026-12-25)
 
-    // false: something is held here, and nothing was done
-    boolean putIfAbsentAsync(K key, CompletableFuture<? extends @Nullable V> valueFuture) {
-        return putAsync(key, valueFuture, true, current -> current.value() == null);
+    // what putIfAbsentAsync found instead of an absence: the store's value, or null where something is held here, for
+    // the caller to look at
+    record Present<V>(@Nullable V value) {
+    }
+
+    // null: held, to be written. Otherwise nothing was put. Decided on what the store has, as replace is: decided on
+    // the local copies alone, there was nothing to tell a removal elsewhere by, and the value came back after it (the
+    // review, 2026-12-30)
+    @Nullable Present<V> putIfAbsentAsync(K key, CompletableFuture<? extends @Nullable V> valueFuture) {
+        InternalKey<K> internalKey = wrap(key);
+        requireNonNull(valueFuture, "valueFuture cannot be null");
+        CompletableFuture<InternalValue<V>> held = peek(internalKey);
+        if (held != null && (!held.isDone() || completedValue(held) != null)) {
+            return new Present<>(null);
+        }
+        int decidedClears = clears.get();
+        Current<V> decidedOn;
+        // reserved before the read, as any read whose value is held: a removal told meanwhile keeps it out
+        reserve(internalKey);
+        try {
+            decidedOn = read(internalKey);
+            if (decidedOn.value() != null) {
+                forgetAbsence(internalKey.hash());
+                catchUp(internalKey, decidedOn);
+                return new Present<>(decidedOn.value());
+            }
+        } finally {
+            release(internalKey);
+        }
+        boolean put = putAsync(key, valueFuture, true, current -> clears.get() == decidedClears
+                && current.value() == null
+                // a row the store let go of (expired, or cleaned up since) is no removal
+                && (current.version() == decidedOn.version() || current.version() == 0 || current.expired()));
+        return put ? null : new Present<>(null);
     }
 
     // the value replaced, or null where there was none, or not the expected one (null: any)
@@ -4059,7 +4090,7 @@ final class InternalCore<K, V> {
     private boolean appliedAsSignal(Change message) {
         if (InternalHeartbeat.HASH.equals(message.hash())) {
             if (heartbeat != null) {
-                heartbeat.received(message.version());
+                heartbeat.received(message.version(), requireNonNull(delivery).queuedAt());
             }
             return true;
         }
@@ -4553,7 +4584,7 @@ final class InternalCore<K, V> {
     }
 
     // whether a value read and a value held are the same, serialized as the store holds them (see stillStored)
-    private boolean sameContent(@Nullable V read, @Nullable V held) {
+    boolean sameContent(@Nullable V read, @Nullable V held) {
         if (read == null || held == null) {
             return false;
         }
@@ -4877,8 +4908,14 @@ final class InternalCore<K, V> {
         @SuppressWarnings("java:S1181") // an Error too (the heap full for a moment) must not end the maintenance
         private boolean maintainedElsewhere(@Nullable Row row) {
             try {
+                // the guard opened since the row was read, which may be a while where other caches took their turns
+                // first: what the store answered then says nothing about now, and closed the guard while the store was
+                // down (the review, 2026-12-30). A run asks it, as in every round while the guard is open
+                if (guard.isOpen()) {
+                    return false;
+                }
                 if (covered(row)) {
-                    guard.success();
+                    guard.successBefore();
                     return true;
                 }
                 if (!claimMaintenance(row)) {

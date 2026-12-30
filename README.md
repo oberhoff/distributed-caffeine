@@ -539,8 +539,9 @@ optional, like the drivers; each integration's details say what it covers and wh
 * **Changes only through the cache:** the store's data belongs to the cache. A change made to it directly, by hand, by
   a script or by another application, is not guaranteed to reach the instances, so their copies may stay outdated;
   use the cache instead, such as `invalidate(...)` or `invalidateAll()`.
-* **Atomic operations:** `compute`, `merge`, `putIfAbsent`, `replace` and their kin are atomic across instances: they
-  write only if the value they decided on is still current, and decide again otherwise.
+* **Atomic operations:** `compute`, `merge`, `putIfAbsent`, `replace` and similar methods are atomic across instances:
+  they write only if the value they decided on is still current, and decide again otherwise. The caller usually waits
+  for the store, in an asynchronous cache too.
 * **Loads:** shared within an instance only, as in Caffeine. Instances missing the same key at once each call the
   source; the value written first is kept, and the others return it.
 * **Invalidating everything:** an operation still running on another instance can write after `invalidateAll()` if

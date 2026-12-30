@@ -73,9 +73,14 @@ final class InternalMaintenance {
     }
 
     static Duration jittered(InternalEnvironment environment, Duration interval) {
-        // never, in effect: beyond it the nanoseconds overflow, failing the build, or below that the jitter does, a
-        // negative delay running the task without a pause (InternalExtremeSettingsTest, 2026-12-25)
-        long nanos = interval.compareTo(LONGEST_INTERVAL) > 0 ? LONGEST_INTERVAL.toNanos() : interval.toNanos();
+        long nanos = nanos(interval);
         return Duration.ofNanos(nanos * 4 / 5 + environment.random(Math.max(1, nanos * 2 / 5)));
+    }
+
+    // an interval in nanoseconds. Never, in effect, at the longest: beyond it the nanoseconds overflow, failing the
+    // build, or below that the jitter does, a negative delay running the task without a pause
+    // (InternalExtremeSettingsTest, 2026-12-25)
+    static long nanos(Duration interval) {
+        return interval.compareTo(LONGEST_INTERVAL) > 0 ? LONGEST_INTERVAL.toNanos() : interval.toNanos();
     }
 }
