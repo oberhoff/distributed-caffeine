@@ -88,12 +88,17 @@ class InternalBackgroundErrorTest {
         for (Site site : List.of(Site.BEFORE_STORE_CALL, Site.AFTER_STORE_CALL)) {
             scenarios.add(new Scenario("heartbeat", StoreProfile.POSTGRESQL, site, "InternalCore#heartbeat", true,
                     Kind.PLAIN, idle));
+            // the looks at the reserved rows, read for several caches at once, and the maintenance runs after them
+            scenarios.add(new Scenario("looks and maintenance", StoreProfile.POSTGRESQL, site,
+                    "InternalReservedReads$Group#round", true, Kind.PLAIN,
+                    world -> world.advance(Duration.ofMinutes(4))));
         }
         for (Site site : List.of(Site.HOP, Site.HOP_NO_THREAD)) {
             scenarios.add(new Scenario("heartbeat", StoreProfile.POSTGRESQL, site, "InternalCore#scheduleHeartbeat",
                     true, Kind.PLAIN, idle));
             scenarios.add(new Scenario("maintenance", StoreProfile.POSTGRESQL, site,
-                    "InternalCore#scheduleMaintenance", true, Kind.PLAIN, world -> world.advance(Duration.ofMinutes(4))));
+                    "InternalReservedReads$Group#scheduleLocked", true, Kind.PLAIN,
+                    world -> world.advance(Duration.ofMinutes(4))));
         }
         // with nothing written, every message applied is a beat
         scenarios.add(new Scenario("heartbeat", StoreProfile.POSTGRESQL, Site.MESSAGE, "InternalCore#apply", true,

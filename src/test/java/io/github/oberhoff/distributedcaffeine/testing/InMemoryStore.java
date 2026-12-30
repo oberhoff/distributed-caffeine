@@ -47,17 +47,32 @@ import static java.util.Objects.requireNonNull;
 public final class InMemoryStore implements Store, ChangeFeed, ChangeScan {
 
     private final InMemoryTable table;
+    private final Object client;
     private final List<ChangeSubscription> subscriptions = new CopyOnWriteArrayList<>();
     private volatile boolean closed;
 
-    InMemoryStore(InMemoryTable table) {
+    // client: what the stores read together share (InMemoryDatabase#openStore)
+    InMemoryStore(InMemoryTable table, Object client) {
         this.table = table;
+        this.client = client;
     }
 
     @Override
     public Map<String, Row> read(Collection<String> hashes, Duration maxAge) {
         checkOpen();
         return as(() -> table.read(requireNonNull(hashes), requireNonNull(maxAge)));
+    }
+
+    // the reserved rows read together with those of the stores opened for the same client
+    @Override
+    public Placement placement() {
+        return new Placement(client, table.name());
+    }
+
+    @Override
+    public ReservedRows readReserved(String hash, Collection<String> discriminators) {
+        checkOpen();
+        return as(() -> new ReservedRows(table.database().readReserved(hash, discriminators), null));
     }
 
     @Override

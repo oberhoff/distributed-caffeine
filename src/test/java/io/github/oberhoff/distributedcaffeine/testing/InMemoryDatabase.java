@@ -15,9 +15,11 @@
  */
 package io.github.oberhoff.distributedcaffeine.testing;
 
+import io.github.oberhoff.distributedcaffeine.spi.Row;
 import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.spi.Write;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
@@ -144,7 +146,19 @@ public final class InMemoryDatabase {
      * @return a new store, as one instance would hold it
      */
     public Store openStore(String table) {
-        InMemoryStore store = openFeed(table);
+        return openStore(table, new Object());
+    }
+
+    /**
+     * Opens a store of a cache instance on the given table, whose reserved rows are read together with those of the
+     * stores opened for the same client, as the caches of one application on one table.
+     *
+     * @param table  the table of the cache
+     * @param client the client, as the application's data source or client object
+     * @return a new store, as one instance would hold it
+     */
+    public Store openStore(String table, Object client) {
+        InMemoryStore store = openFeed(table, client);
         return switch (profile.changes()) {
             case FEED -> store;
             case SCAN -> {
@@ -171,7 +185,24 @@ public final class InMemoryDatabase {
      * @return a new store, as one instance would hold it
      */
     public InMemoryStore openFeed(String table) {
-        return new InMemoryStore(tables.computeIfAbsent(table, name -> new InMemoryTable(this, name)));
+        return openFeed(table, new Object());
+    }
+
+    private InMemoryStore openFeed(String table, Object client) {
+        return new InMemoryStore(tables.computeIfAbsent(table, name -> new InMemoryTable(this, name)), client);
+    }
+
+    // one reserved row of several tables, as a store reads it for the caches of a client
+    Map<String, Row> readReserved(String hash, Collection<String> names) {
+        Map<String, Row> rows = new HashMap<>();
+        for (String name : names) {
+            InMemoryTable table = tables.get(name);
+            Row row = table == null ? null : table.read(List.of(hash), Write.MAX_EXPIRY).get(hash);
+            if (row != null) {
+                rows.put(name, row);
+            }
+        }
+        return rows;
     }
 
     // faults

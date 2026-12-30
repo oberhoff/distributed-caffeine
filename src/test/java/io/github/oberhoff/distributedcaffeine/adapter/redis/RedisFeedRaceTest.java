@@ -95,7 +95,8 @@ class RedisFeedRaceTest {
             for (String keyspace : KEYSPACES) {
                 RedisKeys keys = new RedisKeys(keyspace, "d");
                 streams.put(keys.stream(), new ArrayList<>());
-                stores.put(keyspace, new RedisStore(driver, driver.open(Duration.ofSeconds(1)), keys, "Redis"));
+                stores.put(keyspace, new RedisStore(driver, driver.open(Duration.ofSeconds(1)), keys, "Redis",
+                        Duration.ofSeconds(1)));
             }
         }
 

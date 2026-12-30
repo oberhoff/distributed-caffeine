@@ -65,7 +65,8 @@ final class InMemoryTable {
     private static final byte[] NO_KEY = new byte[0];
     // the shared row of the core's maintenance (InternalCore#MAINTENANCE_HASH). Injected failures spare its reads and
     // writes: read and written every few milliseconds by a short maintenance interval, it would take each failure meant
-    // for the calls under test, and hide it, as the core maintains without the row then
+    // for the calls under test, and hide it, as the core maintains without the row then. So do the heartbeat's reads,
+    // which come at times of their own
     private static final String MAINTENANCE = "#maintenance";
     // the core's version format (InternalVersion): milliseconds since 2020 above 20 bits of counter and node
     private static final long CORE_EPOCH_MILLIS = 1_577_836_800_000L;
@@ -96,6 +97,10 @@ final class InMemoryTable {
     private final Deque<Undo> journal = new ArrayDeque<>();
     private static final long JOURNAL_NANOS = 30_000_000_000L;
     private final List<InMemoryDelivery> deliveries = new CopyOnWriteArrayList<>();
+
+    String name() {
+        return name;
+    }
 
     InMemoryTable(InMemoryDatabase database, String name) {
         this.database = database;
@@ -302,7 +307,7 @@ final class InMemoryTable {
         long now;
         synchronized (this) {
             checkUp();
-            if (!hashes.stream().allMatch(MAINTENANCE::equals)) {
+            if (!hashes.stream().allMatch(hash -> hash.equals(MAINTENANCE) || hash.equals(Store.HEARTBEAT_HASH))) {
                 checkRead();
             }
             now = database.nowMicros();

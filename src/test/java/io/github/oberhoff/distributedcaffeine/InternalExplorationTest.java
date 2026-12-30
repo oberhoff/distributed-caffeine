@@ -456,8 +456,9 @@ class InternalExplorationTest {
             }
             return (Store) Proxy.newProxyInstance(Store.class.getClassLoader(), types.toArray(Class<?>[]::new),
                     (proxy, method, arguments) -> {
+                        // what asks the server nothing is no store call
                         boolean storage = (method.getDeclaringClass() == Store.class
-                                && !method.getName().equals("close") && !method.getName().equals("clockAllowance"))
+                                && !List.of("close", "clockAllowance", "placement").contains(method.getName()))
                                 || (feedCalls && method.getName().equals("subscribe"));
                         if (storage) {
                             at(Site.BEFORE_STORE_CALL, method.getName());

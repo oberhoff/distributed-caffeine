@@ -394,7 +394,18 @@ abstract class RedisFailoverTests {
             topology.kill(row);
             topology.revive();
         }
-        RedisStore store = (RedisStore) track(adapter().createStore(TestStoreSettings.of(Format.TEXT, Format.TEXT)));
+        // opened again while the node just started resets connections, as an application building a cache would (the
+        // nightly, 2026-12-30, Kvrocks 2 cluster)
+        AtomicReference<@Nullable RedisStore> opened = new AtomicReference<>();
+        assertThat(awaitUpTo(() -> {
+            try {
+                opened.set((RedisStore) track(adapter().createStore(TestStoreSettings.of(Format.TEXT, Format.TEXT))));
+                return true;
+            } catch (StoreException e) {
+                return false;
+            }
+        }, CONVERGENCE, Duration.ofMillis(200))).as("a store opened").isTrue();
+        RedisStore store = requireNonNull(opened.get());
         AtomicReference<@Nullable String> told = new AtomicReference<>();
         assertThat(awaitUpTo(() -> {
             told.set(store.server());
@@ -585,7 +596,7 @@ abstract class RedisFailoverTests {
         RedisStore store = (RedisStore) track(adapter().createStore(TestStoreSettings.of(Format.TEXT, Format.TEXT)));
         RedisSession session = track(driver().open(Duration.ofSeconds(5)));
         byte[] keptValue = "kept".getBytes(StandardCharsets.UTF_8);
-        store.write(List.of(Write.value(HASH, keptValue, keptValue, 1)));
+        writtenOnce(store, session, keys, Write.value(HASH, keptValue, keptValue, 1));
         topology.awaitInSync(row);
         Position kept = Position.of(session, keys);
         String before = server(session, keys);
@@ -605,10 +616,27 @@ abstract class RedisFailoverTests {
         }, CONVERGENCE, Duration.ofMillis(200))).as("another server").isTrue();
         assertThat(Position.of(session, keys)).as("the last entry and number lost alike").isEqualTo(kept);
         byte[] laterValue = "later".getBytes(StandardCharsets.UTF_8);
-        store.write(List.of(Write.value(HASH, laterValue, laterValue, 1)));
+        writtenOnce(store, session, keys, Write.value(HASH, laterValue, laterValue, 1));
         Position later = Position.of(session, keys);
         assertThat(later.number()).as("the lost number again").isEqualTo(lost.number());
         assertThat(RedisFeed.after(later.id(), lost.id())).as(later.id() + " past the lost " + lost.id()).isTrue();
+    }
+
+    // a write outside a cache, whose retries it lacks: tried again while the client has not found the cluster's nodes
+    // again after a failover (Redisson, "hasn't been discovered yet": the nightly, 2026-12-30, Valkey 8 cluster), but
+    // only where the failed one left no entry, as the test counts them
+    private static void writtenOnce(RedisStore store, RedisSession session, RedisKeys keys, Write write) {
+        Position before = Position.of(session, keys);
+        assertThat(awaitUpTo(() -> {
+            try {
+                if (Position.of(session, keys).equals(before)) {
+                    store.write(List.of(write));
+                }
+                return true;
+            } catch (StoreException | RedisCommandException e) {
+                return false;
+            }
+        }, CONVERGENCE, Duration.ofMillis(200))).as("written").isTrue();
     }
 
     // which server the writes go to, as the feed asks it

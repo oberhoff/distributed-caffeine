@@ -33,6 +33,7 @@ import java.util.stream.Stream;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.assumeWithin;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
+import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -923,6 +924,44 @@ public abstract class StoreContractTest extends AbstractContractTest {
         assertThat(rows).containsOnlyKeys("#reserved", Store.CONTROL_HASH);
         assertThat(rows.get("#reserved").state()).isEqualTo(State.TOMBSTONE);
         assertThat(rows.get(Store.CONTROL_HASH).state()).isEqualTo(State.VALUE);
+    }
+
+    // the reserved rows of several caches in one call (Store#placement, Store#readReserved): each cache's own row, as a
+    // read of it alone returns it
+    @Test
+    void contract7_reserved_rows_of_several_caches_are_read_together_each_as_alone() {
+        Store mine = open();
+        Store theirs = openOther();
+        Store.Placement here = mine.placement();
+        Store.Placement there = theirs.placement();
+        assumeTrue(here != null && there != null, "the store reads no reserved rows together");
+        assertThat(here.discriminator()).isNotEqualTo(there.discriminator());
+        assertThat(open().placement()).as("one more instance of the cache").satisfies(another ->
+                assertThat(requireNonNull(another).discriminator()).isEqualTo(here.discriminator()));
+        List<String> both = List.of(here.discriminator(), there.discriminator());
+        assertThat(mine.readReserved("#reserved", both).rows()).isEmpty();
+
+        mine.write(List.of(Write.value("#reserved", bytes("k"), bytes("mine"), nextVersion()),
+                Write.tombstone("#another", nextVersion()), entry("h1", "v")));
+        assertThat(mine.readReserved("#reserved", both).rows()).containsOnlyKeys(here.discriminator());
+        theirs.write(List.of(Write.tombstone("#reserved", nextVersion())));
+        pause(20);
+
+        Map<String, Row> rows = mine.readReserved("#reserved", both).rows();
+
+        assertThat(rows).containsOnlyKeys(both);
+        for (Map.Entry<String, Store> cache : Map.of(here.discriminator(), mine, there.discriminator(), theirs)
+                .entrySet()) {
+            Row alone = cache.getValue().read(List.of("#reserved"), Write.MAX_EXPIRY).get("#reserved");
+            Row together = rows.get(cache.getKey());
+            assertThat(together.hash()).isEqualTo("#reserved");
+            assertThat(together.version()).isEqualTo(alone.version());
+            assertThat(together.state()).isEqualTo(alone.state());
+            assertThat(together.value()).isEqualTo(alone.value());
+            assertThat(together.age()).isBetween(Duration.ZERO, alone.age().plusMillis(1));
+        }
+        assertThat(mine.readReserved("#reserved", List.of(there.discriminator())).rows())
+                .as("only the caches asked for").containsOnlyKeys(there.discriminator());
     }
 
     @Test

@@ -822,11 +822,11 @@ public class InternalCoreTest {
     // the maximum age for the store only: a value expires in the store after the maximum age (short here), which
     // answers the misses within it; after it, misses call the source, and the copies stay, also for the atomic methods
 
-    // the maximum age of these tests, the heartbeat at a fifth of it, as short as the store's feed allows: shorter, a
+    // the maximum age of these tests, the heartbeat at a sixth of it, as short as the store's feed allows: shorter, a
     // beat missed on a loaded machine makes a gap, which drops the copies whose rows expired (as documented), and the
     // copies these tests check are gone
     private Duration storeAge() {
-        return backend.shortestHeartbeat().multipliedBy(5);
+        return backend.shortestHeartbeat().multipliedBy(6);
     }
 
     // a removal listener run on the calling thread (a direct executor) that writes to the cache, which Caffeine
@@ -896,21 +896,33 @@ public class InternalCoreTest {
 
     private void awaitGone(DistributedCache<String, String> cache) {
         await(() -> cache.distributedPolicy().store().get("k") == null);
-        // too old reads as gone before the maintenance (every 50 ms) has marked or removed the row, which moves its
-        // version: an atomic method reading in between would be refused and decide twice (found 2026-12-10)
-        pause(300);
+        // too old reads as gone before the maintenance has marked or removed the row, which moves its version: an
+        // atomic method reading in between would be refused and decide twice (found 2026-12-10). So the row itself is
+        // looked at: a pause of 300 ms, though the maintenance is due every 50 ms, fell short on a slow runner (the
+        // nightly, 2026-12-30, MySQL 5.7)
+        try (Store rows = backend.open()) { // closed before settling, which waits for every open store's polls
+            await(() -> {
+                Row row = rows.read(List.of(hash("k")), LONG).get(hash("k"));
+                return row == null || row.state() != State.VALUE;
+            });
+        }
         settle(); // the expiry's messages delivered
     }
 
     // every write's message delivered and applied: the store's barrier (a feed delivers in order behind it), then every
     // cache tracked quiescent. Not a fixed pause: a sharded MongoDB cluster releases a change only once every shard has
-    // reported a later time, an idle one by its no-op every second, so 300 ms fell short there (found 2026-12-10)
+    // reported a later time, an idle one by its no-op every second, so 300 ms fell short there (found 2026-12-10). The
+    // barrier once, then the caches: asked for together, the messages of the maintenance (every 50 ms) coming with the
+    // barrier's kept a cache busy, and each further barrier took a second or more there, past the tests' limit
+    // (the nightly, 2026-12-30)
     private void settle() {
-        await(() -> backend.isIdle() && closeables.stream().allMatch(closeable ->
+        await(backend::isIdle);
+        await(() -> closeables.stream().allMatch(closeable ->
                 !(closeable instanceof InternalDistributedCache<?, ?> cache) || cache.core.isQuiescent()));
     }
 
     @Test
+    @Timeout(90) // waits out the maximum age (storeAge), 18 s on a sharded MongoDB cluster
     @Covers(operations = {Operation.READ, Operation.MAINTENANCE})
     void the_maximum_age_for_the_store_only_shares_a_value_within_it_and_keeps_the_copies_after_it() {
         DistributedCache<String, String> writer = storeOnlyCache();
@@ -943,6 +955,7 @@ public class InternalCoreTest {
     }
 
     @Test
+    @Timeout(90) // waits out the maximum age (storeAge), 18 s on a sharded MongoDB cluster
     @Covers(operations = Operation.ATOMIC)
     void the_maximum_age_for_the_store_only_lets_the_atomic_methods_decide_on_a_held_copy_after_it() {
         DistributedCache<String, String> first = storeOnlyCache();
@@ -957,7 +970,7 @@ public class InternalCoreTest {
             runs.incrementAndGet();
             return held + given;
         })).as("decided on the held copy (%s)", first.distributedStats()).isEqualTo("12");
-        assertThat(runs).as("decided once, on a read").hasValue(1);
+        assertThat(runs).as("decided once, on a read (%s, %s)", first.distributedStats(), removals).hasValue(1);
         await(() -> second.policy().getIfPresentQuietly("k") == null);
         assertThat(second.asMap().merge("k", "3", String::concat)).as("within the maximum age again")
                 .isEqualTo("123");
@@ -986,16 +999,17 @@ public class InternalCoreTest {
 
     @Test
     @Covers(operations = Operation.READ)
-    void the_maximum_age_for_the_store_only_can_be_set_to_five_heartbeat_intervals_at_least() {
+    void the_maximum_age_for_the_store_only_can_be_set_to_six_heartbeat_intervals_at_least() {
         DistributedPolicy.FixedExpiry age = storeOnlyCache().distributedPolicy().store().expireStoreOnlyAfterWrite()
                 .orElseThrow();
 
         Duration tooShort = storeAge().minusMillis(1);
         assertThatThrownBy(() -> age.setExpiresAfter(tooShort))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("five heartbeat intervals");
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("six heartbeat intervals");
         assertThat(age.getExpiresAfter()).isEqualTo(storeAge());
         age.setExpiresAfter(storeAge().multipliedBy(2));
-        assertThat(age.getExpiresAfter()).isEqualTo(storeAge().multipliedBy(2));        age.setExpiresAfter(storeAge());
+        assertThat(age.getExpiresAfter()).isEqualTo(storeAge().multipliedBy(2));
+        age.setExpiresAfter(storeAge());
         assertThat(age.getExpiresAfter()).as("the minimum itself").isEqualTo(storeAge());
     }
 

@@ -122,7 +122,8 @@ public class InternalDistributionTest {
     // reported a later time, an idle one by its no-op every second, so 300 ms fell short there (found 2026-12-10, the
     // first nightly running these suites on sharded clusters)
     private void settle() {
-        await(() -> backend.isIdle() && closeables.stream().allMatch(closeable ->
+        await(backend::isIdle); // once, then the caches (InternalCoreTest#settle)
+        await(() -> closeables.stream().allMatch(closeable ->
                 !(closeable instanceof InternalDistributedCache<?, ?> cache) || cache.core.isQuiescent()));
     }
 
@@ -565,7 +566,8 @@ public class InternalDistributionTest {
         // held version against the store, which drops the copy if the store has moved on meanwhile. The last value's
         // message, arriving after that, finds nothing held to update, as population never adds a key
         InternalCore<String, String> core = ((InternalDistributedCache<String, String>) second).core;
-        await(() -> backend.isIdle() && core.isQuiescent());
+        await(backend::isIdle); // once, then the cache (InternalCoreTest#settle)
+        await(core::isQuiescent);
         for (int i = 0; i < 20; i++) {
             String key = "k" + i;
             assertThat(held(second, key)).as(key).isIn("v5", null);

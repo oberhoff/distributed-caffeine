@@ -51,7 +51,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * the work list", item 1; the cells {@code catalog.Exclusions} holds): each message of a written row read at once
  * through the store it came from, as the core reads it, on the store's connections rather than the feed's, while two
  * more write new rows across the failover. A read that does not show the message's write is allowed where the
- * failover lost the write (the row is older or missing once it is over, which the read then rightly showed), or where
+ * failover lost the write (the row is older, missing or written again once it is over, so that the read was right), or
  * a gap or a loss followed it, after which the core checks what it holds. Any other is the fault the exclusions assume
  * no adapter shows: a row installed older than the message processed, trusted until its maximum age.
  *
@@ -173,8 +173,11 @@ public final class VisibilityAcrossFailover {
         int healed = 0;
         for (Miss miss : misses) {
             long now = stored(other, miss.change().hash());
-            if (now < miss.change().version()) {
-                lostWrites++; // the failover lost the write: the read showed the store's state
+            if (now != miss.change().version()) {
+                // the failover lost the write: the read showed the store's state. The row is missing or older, or at a
+                // later version: each row is written once, so its client sent that write again to the new primary,
+                // which assigned it a version of its own (Redisson; the nightly, 2026-12-30, Valkey 9 Sentinel)
+                lostWrites++;
             } else if (markers.stream().anyMatch(at -> at >= miss.readAt())) {
                 healed++; // a gap or a loss followed: the core checks what it holds
             } else {

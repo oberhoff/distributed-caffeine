@@ -216,18 +216,18 @@ class DistributedCaffeineTest {
         DistributedCaffeine<String, String> fifth = DistributedCaffeine.newBuilder(adapter)
                 .withStore(store -> store.expireStoreOnlyAfterWrite(Duration.ofSeconds(30)));
         assertThatThrownBy(fifth::build).isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("duration of at least five heartbeat intervals (PT50S), not PT30S");
-        // a shorter heartbeat allows a shorter duration; five default intervals are enough
+                .hasMessageContaining("duration of at least six heartbeat intervals (PT1M), not PT30S");
+        // a shorter heartbeat allows a shorter duration; six default intervals are enough
         DistributedCaffeine<String, String> shorter = DistributedCaffeine.newBuilder(adapter)
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
                 .withStore(store -> store.expireStoreOnlyAfterWrite(Duration.ofSeconds(30))
-                        .withHeartbeatInterval(Duration.ofSeconds(6)));
+                        .withHeartbeatInterval(Duration.ofSeconds(5)));
         shorter.build().close();
         DistributedCaffeine<String, String> exact = DistributedCaffeine.newBuilder(adapter)
                 .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
                         .withValueSerializer(StringSerializer.ofString()))
-                .withStore(store -> store.expireStoreOnlyAfterWrite(Duration.ofSeconds(50)));
+                .withStore(store -> store.expireStoreOnlyAfterWrite(Duration.ofMinutes(1)));
         exact.build().close();
         DistributedCaffeine<String, String> minute = DistributedCaffeine.newBuilder(adapter)
                 .withStore(store -> store.expireStoreOnlyAfterWrite(Duration.ofHours(1))
@@ -237,7 +237,7 @@ class DistributedCaffeineTest {
     }
 
     @Test
-    void the_maximum_age_for_the_store_only_spares_three_heartbeat_intervals_from_size_pruning() {
+    void the_maximum_age_for_the_store_only_spares_four_heartbeat_intervals_from_size_pruning() {
         DistributedCaffeine<String, String> storeOnly = DistributedCaffeine.newBuilder(adapter)
                 .withStore(store -> store.expireStoreOnlyAfterWrite(Duration.ofHours(1))
                         .withHeartbeatInterval(Duration.ofSeconds(5)));
@@ -245,7 +245,7 @@ class DistributedCaffeineTest {
                 .withStore(store -> store.expireEverywhereAfterWrite(Duration.ofHours(1))
                         .withHeartbeatInterval(Duration.ofSeconds(5)));
 
-        assertThat(storeOnly.pruneGrace(false)).isEqualTo(Duration.ofSeconds(15));
+        assertThat(storeOnly.pruneGrace(false)).isEqualTo(Duration.ofSeconds(20));
         assertThat(usual.pruneGrace(false)).isEqualTo(InternalMaintenance.PRUNE_GRACE);
     }
 

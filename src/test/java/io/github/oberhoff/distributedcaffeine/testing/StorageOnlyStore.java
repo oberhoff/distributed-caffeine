@@ -50,6 +50,16 @@ public class StorageOnlyStore implements Store {
     }
 
     @Override
+    public @Nullable Placement placement() {
+        return delegate.placement();
+    }
+
+    @Override
+    public ReservedRows readReserved(String hash, Collection<String> discriminators) {
+        return delegate.readReserved(hash, discriminators);
+    }
+
+    @Override
     public VersionsResult readVersions(Collection<String> hashes, Duration maxAge) {
         return delegate.readVersions(hashes, maxAge);
     }

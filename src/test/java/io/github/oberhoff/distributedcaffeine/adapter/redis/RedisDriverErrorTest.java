@@ -114,7 +114,8 @@ class RedisDriverErrorTest {
         @Override
         protected Store failing(Situation situation, Exception error) {
             RedisSession session = session(error);
-            return new RedisStore(driver(session), session, new RedisKeys("cache", "d"), "Redis");
+            return new RedisStore(driver(session), session, new RedisKeys("cache", "d"), "Redis",
+                    Duration.ofSeconds(1));
         }
 
         @Override

@@ -350,7 +350,7 @@ class RedisFeedExplorationTest {
             for (String keyspace : KEYSPACES) {
                 RedisKeys keys = new RedisKeys(keyspace, "d");
                 stores.put(keyspace, new RedisStore(fake.driver, fake.driver.open(Duration.ofSeconds(1)), keys,
-                        "Redis"));
+                        "Redis", Duration.ofSeconds(1)));
                 fake.streams.put(keys.stream(), new ArrayList<>());
             }
         }

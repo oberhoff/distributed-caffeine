@@ -22,10 +22,12 @@ import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongUnaryOperator;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -38,54 +40,116 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class InternalHeartbeatTest {
 
-    // the version of the last beat sent
+    private static final Duration INTERVAL = Duration.ofSeconds(10);
+    // past every jittered wait
+    private static final Duration WAIT = Duration.ofSeconds(12);
+
+    private final SimulatedEnvironment environment = new SimulatedEnvironment(1);
+    // the version of the last beat sent, and how many were
     private final AtomicLong version = new AtomicLong();
+    private final AtomicInteger sent = new AtomicInteger();
     private final AtomicInteger silenced = new AtomicInteger();
     private final AtomicInteger stillSilent = new AtomicInteger();
     private final AtomicInteger resumed = new AtomicInteger();
+    private final AtomicInteger due = new AtomicInteger();
     // the instance an echo goes to while its beat is still being sent
     private final AtomicReference<@Nullable InternalHeartbeat> echoTo = new AtomicReference<>();
-    private final InternalHeartbeat heartbeat = new InternalHeartbeat(new InternalVersion(), beat -> {
+    private final InternalHeartbeat heartbeat = heartbeat(this::send, true);
+
+    private long send(long beat) {
         version.set(beat);
+        sent.incrementAndGet();
         return beat;
-    }, () -> true, silenced::incrementAndGet, stillSilent::incrementAndGet, resumed::incrementAndGet);
+    }
+
+    private InternalHeartbeat heartbeat(LongUnaryOperator beat, boolean exact) {
+        return new InternalHeartbeat(environment, INTERVAL, new InternalVersion(), beat, () -> exact,
+                silenced::incrementAndGet, stillSilent::incrementAndGet, resumed::incrementAndGet,
+                due::incrementAndGet);
+    }
+
+    // a whole wait passes, then the instance's turn; whether it beat
+    private boolean waited(InternalHeartbeat beating) {
+        environment.advance(WAIT);
+        return beating.tick();
+    }
+
+    // joined: the own first beat sent and heard
+    private void join(InternalHeartbeat joining) {
+        assertThat(waited(joining)).isTrue();
+        joining.received(version.get());
+    }
 
     @Test
     @Covers(operations = Operation.HEARTBEAT)
-    void a_beat_announced_before_the_next_tick_keeps_the_feed_up() {
-        heartbeat.tick();
-        heartbeat.received(version.get());
-        heartbeat.tick();
-        heartbeat.received(version.get());
-        heartbeat.tick();
+    void an_instance_alone_beats_every_interval_and_its_echoes_keep_the_feed_up() {
+        for (int i = 1; i <= 3; i++) {
+            join(heartbeat);
+            assertThat(sent).hasValue(i);
+        }
 
         assertThat(heartbeat.isSilent()).isFalse();
         assertThat(silenced).hasValue(0);
+    }
+
+    // one beat per interval for every instance: whoever hears one waits anew and sends nothing
+    @Test
+    @Covers(operations = Operation.HEARTBEAT)
+    void a_beat_heard_starts_the_wait_anew_and_nothing_is_sent() {
+        join(heartbeat);
+
+        for (int i = 1; i <= 10; i++) {
+            environment.advance(Duration.ofSeconds(7));
+            assertThat(heartbeat.tick()).as("nothing due").isFalse();
+            heartbeat.received(version.get() + i);
+        }
+
+        assertThat(sent).as("its first alone").hasValue(1);
+        assertThat(silenced).hasValue(0);
+        // the others gone: it beats itself, and hears itself
+        assertThat(waited(heartbeat)).isTrue();
+        assertThat(sent).hasValue(2);
+    }
+
+    // joining, a beat heard may have been sent before the feed was there: the own one comes first, whatever is heard
+    @Test
+    @Covers(operations = Operation.HEARTBEAT)
+    void joining_an_instance_beats_itself_first_whatever_it_hears() {
+        environment.advance(Duration.ofSeconds(7));
+        heartbeat.received(5);
+        environment.advance(Duration.ofSeconds(5));
+
+        assertThat(heartbeat.tick()).isTrue();
+        // nor does another's beat stand for the one on its way
+        environment.advance(Duration.ofSeconds(7));
+        heartbeat.received(version.get() + 1);
+        environment.advance(Duration.ofSeconds(5));
+        assertThat(heartbeat.tick()).isTrue();
+        assertThat(silenced).hasValue(1);
     }
 
     @Test
     @Covers(operations = Operation.HEARTBEAT)
     void a_beat_counts_at_the_version_the_store_announced_it_at() {
         // a store assigning versions of its own (a sequence): the proposal is not what is announced
-        InternalHeartbeat assigned = new InternalHeartbeat(new InternalVersion(), beat -> 7, () -> true,
-                silenced::incrementAndGet, stillSilent::incrementAndGet, resumed::incrementAndGet);
-        assigned.tick();
+        InternalHeartbeat assigned = heartbeat(beat -> 7, true);
+        waited(assigned);
         assigned.received(7);
-        assigned.tick();
+        waited(assigned);
 
         assertThat(assigned.isSilent()).isFalse();
         assertThat(silenced).hasValue(0);
     }
 
     // with two writable primaries, an instance's reader may be on the other one, whose beats of other instances come
-    // at larger versions while the own side's writes, the own beat among them, never arrive (VISION.md, "Open work")
+    // at larger versions while the own side's writes, the own beat among them, never arrive (VISION.md, "Heartbeat")
     @Test
     @Covers(operations = Operation.HEARTBEAT, seams = Seam.MESSAGE, faults = Fault.REORDERED)
     void a_later_beat_of_another_instance_proves_nothing_about_the_own_one() {
-        heartbeat.tick();
+        waited(heartbeat);
         heartbeat.received(version.get() + 1);
 
-        heartbeat.tick();
+        waited(heartbeat);
 
         assertThat(heartbeat.isSilent()).isTrue();
         assertThat(silenced).hasValue(1);
@@ -95,15 +159,14 @@ class InternalHeartbeatTest {
     @Test
     @Covers(operations = Operation.HEARTBEAT, seams = Seam.MESSAGE, faults = Fault.REORDERED)
     void an_echo_arriving_before_the_store_answered_counts() {
-        InternalHeartbeat early = new InternalHeartbeat(new InternalVersion(), beat -> {
-            version.set(beat);
+        InternalHeartbeat early = heartbeat(beat -> {
             requireNonNull(echoTo.get()).received(beat);
             return beat;
-        }, () -> true, silenced::incrementAndGet, stillSilent::incrementAndGet, resumed::incrementAndGet);
+        }, true);
         echoTo.set(early);
 
-        early.tick();
-        early.tick();
+        waited(early);
+        waited(early);
 
         assertThat(early.isSilent()).isFalse();
         assertThat(silenced).hasValue(0);
@@ -114,16 +177,14 @@ class InternalHeartbeatTest {
     @Test
     @Covers(operations = {Operation.HEARTBEAT, Operation.POLL}, seams = Seam.MESSAGE, faults = Fault.REORDERED)
     void polled_a_later_beat_of_another_instance_proves_the_own_one_arrived() {
-        InternalHeartbeat polled = new InternalHeartbeat(new InternalVersion(), beat -> {
-            version.set(beat);
-            return beat;
-        }, () -> false, silenced::incrementAndGet, stillSilent::incrementAndGet, resumed::incrementAndGet);
-        polled.tick();
+        InternalHeartbeat polled = heartbeat(this::send, false);
+        waited(polled);
         polled.received(version.get() + 1);
 
-        polled.tick();
+        waited(polled);
 
         assertThat(polled.isSilent()).isFalse();
+        assertThat(polled.asks()).as("read where the commands write: nothing to look up").isFalse();
     }
 
     // polled: a beat heard in an earlier interval proves nothing about a later own one, however large its version (a
@@ -131,57 +192,42 @@ class InternalHeartbeatTest {
     @Test
     @Covers(operations = {Operation.HEARTBEAT, Operation.POLL}, seams = Seam.MESSAGE, faults = Fault.REORDERED)
     void polled_a_larger_beat_heard_before_the_own_one_was_sent_proves_nothing() {
-        InternalHeartbeat polled = new InternalHeartbeat(new InternalVersion(), beat -> {
-            version.set(beat);
-            return beat;
-        }, () -> false, silenced::incrementAndGet, stillSilent::incrementAndGet, resumed::incrementAndGet);
-        polled.tick();
+        InternalHeartbeat polled = heartbeat(this::send, false);
+        waited(polled);
         polled.received(Long.MAX_VALUE / 2);
-        polled.tick();
+        waited(polled);
 
-        polled.tick();
+        waited(polled);
 
         assertThat(polled.isSilent()).isTrue();
         assertThat(silenced).hasValue(1);
     }
 
-    // an echo of an earlier beat arriving after the next tick: that beat was missed, and the late echo proves nothing
-    // about the next one
+    // an echo of an earlier beat arriving after the next one was sent: that beat was missed, and the late echo proves
+    // nothing about the next one
     @Test
     @Covers(operations = Operation.HEARTBEAT, seams = Seam.MESSAGE, faults = Fault.REORDERED)
     void a_late_echo_proves_nothing_about_the_next_beat() {
-        heartbeat.tick();
+        waited(heartbeat);
         long first = version.get();
-        heartbeat.tick();
+        waited(heartbeat);
         assertThat(silenced).hasValue(1);
         heartbeat.received(first); // resumes
         heartbeat.received(first);
 
-        heartbeat.tick();
+        waited(heartbeat);
 
         assertThat(heartbeat.isSilent()).isTrue();
         assertThat(silenced).hasValue(2);
     }
 
     @Test
-    @Covers(operations = Operation.HEARTBEAT, seams = Seam.MESSAGE, faults = Fault.REORDERED)
-    void an_earlier_beat_proves_nothing_about_the_own_one() {
-        heartbeat.tick();
-        heartbeat.received(version.get() - 1);
-
-        heartbeat.tick();
-
-        assertThat(heartbeat.isSilent()).isTrue();
-        assertThat(silenced).hasValue(1);
-    }
-
-    @Test
     @Covers(operations = Operation.HEARTBEAT, seams = Seam.FEED, faults = Fault.LOSS)
     @Covers(operations = Operation.HEARTBEAT, seams = Seam.MESSAGE, faults = Fault.LOST)
     void a_missed_beat_silences_the_feed_once_and_the_next_announcement_resumes_it_once() {
-        heartbeat.tick();
-        heartbeat.tick();
-        heartbeat.tick();
+        waited(heartbeat);
+        waited(heartbeat);
+        waited(heartbeat);
 
         assertThat(heartbeat.isSilent()).isTrue();
         assertThat(silenced).hasValue(1);
@@ -199,36 +245,52 @@ class InternalHeartbeatTest {
     @Test
     @Covers(operations = Operation.HEARTBEAT, seams = Seam.FEED, faults = Fault.GAP)
     void a_beat_sent_before_the_feed_was_re_established_proves_nothing() {
-        heartbeat.tick();
-        heartbeat.tick(); // the first one missed, the second sent
+        waited(heartbeat);
+        waited(heartbeat); // the first one missed, the second sent
         heartbeat.reestablished();
         heartbeat.received(version.get() + 1); // another instance's
 
-        heartbeat.tick();
+        assertThat(waited(heartbeat)).as("the own proof is owed again").isTrue();
 
         assertThat(heartbeat.isSilent()).isFalse();
         assertThat(silenced).hasValue(1);
-        heartbeat.tick(); // the one sent since, missed
+        waited(heartbeat); // the one sent since, missed
         assertThat(silenced).hasValue(2);
+    }
+
+    // the feed re-established while the instance only heard others: their beats prove nothing about it until its own
+    // did
+    @Test
+    @Covers(operations = Operation.HEARTBEAT, seams = Seam.FEED, faults = Fault.GAP)
+    void after_the_feed_was_re_established_the_instance_beats_itself_first() {
+        join(heartbeat);
+        heartbeat.received(version.get() + 1);
+        heartbeat.reestablished();
+        environment.advance(Duration.ofSeconds(7));
+        heartbeat.received(version.get() + 2);
+        environment.advance(Duration.ofSeconds(5));
+
+        assertThat(heartbeat.tick()).isTrue();
+        assertThat(sent).hasValue(2);
     }
 
     @Test
     @Covers(operations = Operation.HEARTBEAT, seams = Seam.FEED, faults = Fault.GAP)
     void a_beat_on_its_way_while_the_feed_is_re_established_proves_nothing() {
         AtomicReference<@Nullable InternalHeartbeat> beating = new AtomicReference<>();
-        InternalHeartbeat racing = new InternalHeartbeat(new InternalVersion(), beat -> {
+        InternalHeartbeat racing = heartbeat(beat -> {
             InternalHeartbeat reestablished = beating.getAndSet(null);
             if (reestablished != null) {
                 reestablished.reestablished();
             }
             return beat;
-        }, () -> true, silenced::incrementAndGet, stillSilent::incrementAndGet, resumed::incrementAndGet);
+        }, true);
         beating.set(racing);
-        racing.tick();
+        waited(racing);
 
-        racing.tick();
+        waited(racing);
         assertThat(silenced).hasValue(0);
-        racing.tick();
+        waited(racing);
         assertThat(silenced).hasValue(1);
     }
 
@@ -236,12 +298,11 @@ class InternalHeartbeatTest {
     @Test
     @Covers(operations = Operation.HEARTBEAT, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void no_beat_while_the_guard_is_open_and_so_no_silence() {
-        InternalHeartbeat unasked = new InternalHeartbeat(new InternalVersion(), beat -> 0, () -> true,
-                silenced::incrementAndGet, stillSilent::incrementAndGet, resumed::incrementAndGet);
+        InternalHeartbeat unasked = heartbeat(beat -> 0, true);
 
-        unasked.tick();
-        unasked.tick();
-        unasked.tick();
+        waited(unasked);
+        waited(unasked);
+        waited(unasked);
 
         assertThat(unasked.isSilent()).isFalse();
         assertThat(silenced).hasValue(0);
@@ -253,31 +314,133 @@ class InternalHeartbeatTest {
     @Covers(operations = Operation.HEARTBEAT, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void two_beats_failing_in_a_row_silence_the_feed_one_does_not() {
         AtomicBoolean failing = new AtomicBoolean();
-        InternalHeartbeat flaky = new InternalHeartbeat(new InternalVersion(), beat -> {
+        InternalHeartbeat flaky = heartbeat(beat -> {
             if (failing.get()) {
                 throw new IllegalStateException("refused");
             }
-            version.set(beat);
-            return beat;
-        }, () -> true, silenced::incrementAndGet, stillSilent::incrementAndGet, resumed::incrementAndGet);
+            return send(beat);
+        }, true);
 
         failing.set(true);
-        flaky.tick();
+        waited(flaky);
         failing.set(false);
-        flaky.tick();
-        flaky.received(version.get());
-        flaky.tick();
+        join(flaky);
         assertThat(flaky.isSilent()).as("one failure").isFalse();
 
-        flaky.received(version.get());
         failing.set(true);
-        flaky.tick();
-        flaky.tick();
+        waited(flaky);
+        waited(flaky);
         assertThat(flaky.isSilent()).as("two in a row").isTrue();
         assertThat(silenced).hasValue(1);
 
         flaky.received(version.get() + 1);
         assertThat(flaky.isSilent()).isFalse();
         assertThat(resumed).hasValue(1);
+    }
+
+    // the look at the stored beat
+
+    @Test
+    @Covers(operations = Operation.HEARTBEAT)
+    void only_beats_of_others_are_looked_up() {
+        assertThat(heartbeat.asks()).as("nothing heard, the own proof owed").isFalse();
+        waited(heartbeat);
+        heartbeat.received(version.get() - 1);
+        assertThat(heartbeat.asks()).as("the own one on its way").isFalse();
+        heartbeat.received(version.get());
+        assertThat(heartbeat.asks()).as("the own one proves the server too").isFalse();
+
+        heartbeat.received(version.get() + 1);
+
+        assertThat(heartbeat.asks()).isTrue();
+        heartbeat.stored(version.get() + 1);
+        assertThat(due).as("stored as heard").hasValue(0);
+        assertThat(heartbeat.asks()).as("looked up already").isFalse();
+    }
+
+    // the reader on another server than the commands: what is heard is not what is stored
+    @Test
+    @Covers(operations = Operation.HEARTBEAT, seams = Seam.STORE_STATE, faults = Fault.SPLIT)
+    void a_beat_heard_that_is_not_the_stored_one_makes_the_instance_beat_itself() {
+        long[] stored = {0, 1, 3}; // none; an older one than heard; one never heard
+        for (long found : stored) {
+            join(heartbeat);
+            long heard = version.get() + 2;
+            heartbeat.received(heard);
+            int before = due.get();
+            assertThat(heartbeat.asks()).isTrue();
+
+            heartbeat.stored(found == 0 ? 0 : version.get() + found);
+
+            assertThat(due).as("stored %d", found).hasValue(before + 1);
+            assertThat(heartbeat.untilDue()).isLessThanOrEqualTo(Duration.ZERO);
+            heartbeat.received(heard + 5);
+            assertThat(heartbeat.tick()).as("no beat of another puts it off").isTrue();
+            assertThat(silenced).hasValue(0);
+            heartbeat.received(version.get());
+        }
+        // one heard, but a larger one too, which the store never had: written elsewhere
+        join(heartbeat);
+        heartbeat.received(version.get() + 1);
+        heartbeat.received(version.get() + 2);
+        int before = due.get();
+        assertThat(heartbeat.asks()).isTrue();
+        heartbeat.stored(version.get() + 1);
+        assertThat(due).hasValue(before + 1);
+        // and once its own does not come either, the feed is silent
+        waited(heartbeat);
+        waited(heartbeat);
+        assertThat(silenced).hasValue(1);
+    }
+
+    // beats and the look cross: a newer beat arriving during the read, or stored and heard right before it
+    @Test
+    @Covers(operations = Operation.HEARTBEAT, seams = Seam.MESSAGE, faults = Fault.REORDERED)
+    void a_beat_arriving_during_the_look_is_no_mismatch() {
+        join(heartbeat);
+        long own = version.get();
+        heartbeat.received(own + 1);
+        assertThat(heartbeat.asks()).isTrue();
+        heartbeat.received(own + 2);
+        heartbeat.stored(own + 1); // read before the second was written
+        assertThat(due).hasValue(0);
+
+        assertThat(heartbeat.asks()).as("the second still to be looked up").isTrue();
+        heartbeat.received(own + 3);
+        heartbeat.stored(own + 3); // read after the third was written
+        assertThat(due).hasValue(0);
+        assertThat(heartbeat.asks()).isFalse();
+    }
+
+    // an own beat sent and proven during the look says more than what the look found
+    @Test
+    @Covers(operations = Operation.HEARTBEAT, seams = Seam.MESSAGE, faults = Fault.REORDERED)
+    void a_look_overtaken_by_an_own_proof_or_a_resume_says_nothing() {
+        join(heartbeat);
+        heartbeat.received(version.get() + 1);
+        assertThat(heartbeat.asks()).isTrue();
+        join(heartbeat);
+        heartbeat.stored(1);
+        assertThat(due).hasValue(0);
+
+        heartbeat.received(version.get() + 1);
+        assertThat(heartbeat.asks()).isTrue();
+        heartbeat.reestablished();
+        heartbeat.notStored();
+        assertThat(due).hasValue(0);
+    }
+
+    @Test
+    @Covers(operations = Operation.HEARTBEAT, seams = Seam.STORE_CALL, faults = Fault.FAILS)
+    void a_look_that_fails_makes_the_instance_beat_itself() {
+        join(heartbeat);
+        heartbeat.received(version.get() + 1);
+        assertThat(heartbeat.asks()).isTrue();
+
+        heartbeat.notStored();
+
+        assertThat(due).hasValue(1);
+        assertThat(heartbeat.tick()).isTrue();
+        assertThat(sent).hasValue(2);
     }
 }
