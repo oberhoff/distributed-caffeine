@@ -1,5 +1,6 @@
 # The calls to the store of every method (InternalStoreCallsTest): for a key held here | only in the store | in neither.
-# R read, V versions read, W write, S scan, C count, I invalidateAll's row; a number: that many keys in one call; -: none.
+# R read, V versions read, W write, S scan, C count, I invalidateAll's row, N the store's time; a number: that many keys
+# in one call; -: none.
 # Before ">": until the method returned. After it: once the future it was given completed.
 # The sections after the first name only what differs from it.
 
@@ -98,8 +99,9 @@ expireVariably().putIfAbsent                     | R          | R          | R W
 expireVariably().compute                         | W          | R W        | R W
 expireVariably().compute [to nothing]            | R W        | R W        | R
 expireVariably().setExpiresAfter                 | -          | -          | -
-store().invalidateAllBeforeMark                  | I R2       | I          | I
-store().invalidateAllOlderThan                   | I R2       | I          | I
+store().mark                                     | N          | N          | N
+store().invalidateAllBeforeMark                  | N I R2     | N I        | N I
+store().invalidateAllOlderThan                   | N I R2     | N I        | N I
 store().get                                      | R          | R          | R
 store().getAll [2 keys]                          | R2         | R2         | R2
 store().entries                                  | S          | S          | S

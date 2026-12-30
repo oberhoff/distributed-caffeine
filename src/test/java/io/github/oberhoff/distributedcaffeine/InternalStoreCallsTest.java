@@ -277,6 +277,7 @@ class InternalStoreCallsTest {
                 c -> c.variable().compute(KEY, (key, value) -> null, LONG));
         all.put("expireVariably().setExpiresAfter", c -> c.variable().setExpiresAfter(KEY, LONG));
 
+        all.put("store().mark", c -> c.cache().distributedPolicy().store().mark());
         all.put("store().invalidateAllBeforeMark", c -> {
             DistributedPolicy.Store<String, String> store = c.cache().distributedPolicy().store();
             store.invalidateAllBeforeMark(store.mark());
@@ -301,7 +302,7 @@ class InternalStoreCallsTest {
     }
 
     // the calls for the test's keys, in their order, by a letter: Read, Versions read, Write, Touch; with
-    // the number of keys where more than one. And of any key: Invalidate all, Scan, Count
+    // the number of keys where more than one. And of any key: Invalidate all, Scan, Count, the store's time (Now)
     private static final class Counting extends DelegatingStore {
 
         private final List<String> calls;
@@ -352,6 +353,12 @@ class InternalStoreCallsTest {
         public WriteResult writeControl(Write control, Instant before) {
             calls.add("I");
             return super.writeControl(control, before);
+        }
+
+        @Override
+        public Instant time() {
+            calls.add("N");
+            return super.time();
         }
 
         @Override
@@ -480,8 +487,7 @@ class InternalStoreCallsTest {
             "async.distributedPolicy", "async.close", "asMap().equals", "asMap().hashCode", "async.asMap().equals",
             "async.asMap().hashCode", "expireVariably().getExpiresAfter", "expireVariably().oldest",
             "expireVariably().youngest", "store().estimatedSize", "store().expireEverywhereAfterWrite",
-            "store().expireEverywhereVariably", "store().expireStoreOnlyAfterWrite", "store().maximumSize",
-            "store().mark");
+            "store().expireEverywhereVariably", "store().expireStoreOnlyAfterWrite", "store().maximumSize");
 
     // a new method has a line too
     @Test
