@@ -309,7 +309,8 @@ What let them through, and what changed:
 - *A cost nobody judged:* the first fix of `putIfAbsent` read the store twice where once is enough, with the right
   answer, so that every test passed. `InternalStoreCallsTest` compares the store calls of every method, for a key held,
   one only in the store and one in neither, with a table (`store-calls.txt`), in five configurations; a method missing
-  from it fails. All 500 lines are as in 0.11.0 (run on both, 2026-12-30).
+  from it fails. Its first 500 lines were as in 0.11.0 (run
+  on both, 2026-12-30).
 
 **Bug classes** (the checklist of every review; each a way bugs escaped the tests here, with where it was seen first; a
 class that escapes again is added):
@@ -1059,23 +1060,27 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   values of 1 KB are about 100 MB per instance, a second at 1 Gbit/s, still in the background. Both optimizations
   stay recorded, to revisit only with measurements from a real deployment.
 
-- **Reads that only confirm** (from the table of store calls, 2026-12-30; read in the code, none built). Three places
-  read a row although the conditional write right after it checks the same version, and a refused write reads anyway:
-  - *a removal of a trusted copy* by `asMap().remove`, `compute` and its kin returning nothing, `values().removeIf` and
-    the views' `remove`: a read and a tombstone conditional on the version read; the tombstone conditional on the held
-    version would do, as `replace` and `compute` write a value today. One round trip instead of two, the caller
-    waiting for it;
-  - *a pending `putIfAbsent` or `replace`*, once its future completed: a read and a write conditional on its version;
-    the write conditional on the version decided on would do. One read less, in the background; a row that expired
-    meanwhile then costs a refusal first;
-  - *`compute` of the asynchronous map with a future not completed*: the first run confirms by a read what it does not
-    write yet. One read less.
+- **Reads that only confirm: they stay** (asked with the table of store calls, built, tested and taken out again
+  2026-12-30). In three places the core reads a row although the conditional write after it checks the version. The
+  version is not all the read tells: a row hidden by an `invalidateAll` elsewhere this instance has not heard of (with
+  `DistributionMode.NONE`: never does) keeps its version, an expired row does too, and after a failover another value
+  may stand at the lost one's very version. What each read is for, by leaving it out:
+  - *a removal of a trusted copy* (`asMap().remove`, `compute` and similar methods returning nothing, the views'
+    `remove` and `removeIf`): `remove(key)` answered the cleared or lost value, and `remove(key, value)` answered
+    `true` and deleted the newer value. The previous value returned is exact across instances ("Atomic `asMap()`
+    methods"), which a round trip saved is not worth. Who does not need it has `invalidate(key)`, one write;
+  - *`compute` of the asynchronous map with a future not completed*: it computed from the cleared value, and the result
+    stayed in the store; and a future of a first run on an outdated copy was waited for although the function runs
+    again (`InternalWaitingTest`);
+  - *a pending `replace`*, once its future completed: the new value was written in place of an expired one. *A pending
+    `putIfAbsent`*: no difference found, but not tried after a failover, and one read of a rare call, in the
+    background, is not worth a path of its own.
 
-  The price of each: what only the read tells (a row hidden by an `invalidateAll` not heard of yet, other content at the
-  very version after a failover) is accepted for a removal as it is for a replacement. Not to be saved: the read of a
-  method returning the previous value of a key not held (next entry), the write after a load, and the confirmation of
-  a decision to write nothing (`putIfAbsent` of a held key, `replace` whose value differs), which is what makes these
-  methods answer by the store.
+  A decision to *write a value* on a held copy (`compute`, `merge`, `replace`) does without the read, and has these two
+  gaps until the instance hears of the `invalidateAll` or the failover: accepted, the first documented in the README
+  ("invalidateAll by the store's time", options B and C to close it). A decision to *write nothing* is confirmed as
+  well: nothing else checks it. Tests: `InternalHeldDecisionTest` runs the methods with what another instance may do to
+  the key, before the call and right before the write.
 
 - **The write telling what it replaced** (noted 2026-11-20, from the JCache draft; for every user; checked
   2026-12-01 in the code and against containers): an SPI extension of the write in three parts. (1) The result tells
