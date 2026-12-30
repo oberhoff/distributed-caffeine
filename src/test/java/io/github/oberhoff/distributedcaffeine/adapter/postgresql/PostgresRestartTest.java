@@ -97,11 +97,12 @@ abstract class PostgresRestartTest {
                 .build());
     }
 
+    // the cache's values, without the core's reserved rows
     private static long values(HikariDataSource pool) {
         try (Connection connection = pool.getConnection();
              java.sql.Statement statement = connection.createStatement();
              java.sql.ResultSet resultSet = statement.executeQuery(
-                     "SELECT count(*) FROM restart.cache WHERE state = 'VALUE'")) {
+                     "SELECT count(*) FROM restart.cache WHERE state = 'VALUE' AND id NOT LIKE '#%'")) {
             resultSet.next();
             return resultSet.getLong(1);
         } catch (SQLException e) {

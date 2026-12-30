@@ -200,7 +200,7 @@ abstract class RedisFeedTests {
         long number = admin().incr(keys.sequence());
         String ahead = (System.currentTimeMillis() + 3_600_000) + "-0";
         admin().xadd(keys.stream(), new XAddArgs().id(ahead),
-                Map.of("n", Long.toString(number), "c", "I", "h", "#elsewhere", "vh", "0", "vl", "1"));
+                Map.of("n", Long.toString(number), "c", "I", "h", "elsewhere", "vh", "0", "vl", "1"));
         await(() -> holder.distributedStats().invalidatedMessageCount() > 0);
         // the failover: the stream's tail lost, the new primary's entries at its own clock, below the position
         admin().del(keys.stream());

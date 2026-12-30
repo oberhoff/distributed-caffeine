@@ -135,10 +135,12 @@ abstract class MongoFailoverTest {
                 .build());
     }
 
+    // the cache's values, without the core's reserved rows
     private long values(MongoClient client) {
         try {
             return client.getDatabase("failover").getCollection(collection)
-                    .countDocuments(new org.bson.Document("state", "VALUE"));
+                    .countDocuments(new org.bson.Document("state", "VALUE")
+                            .append("_id.h", new org.bson.Document("$not", new org.bson.Document("$regex", "^#"))));
         } catch (com.mongodb.MongoException e) {
             return -1;
         }
