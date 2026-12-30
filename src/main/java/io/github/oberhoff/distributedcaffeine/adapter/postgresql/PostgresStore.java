@@ -191,6 +191,56 @@ final class PostgresStore implements Store, ChangeFeed {
         });
     }
 
+    // the caches whose reserved rows one statement reads (Store#placement): the same data source (by identity), table
+    // with its formats, and operation timeout
+    @Override
+    public Placement placement() {
+        return new Placement(new Place(new Same(dataSource), t, table.keyFormat, table.valueFormat, timeout),
+                table.discriminator);
+    }
+
+    private record Place(Same dataSource, String table, Format keyFormat, Format valueFormat, Duration timeout) {
+    }
+
+    // an object compared by identity: a client is the same one only as the same object
+    private record Same(Object object) {
+
+        @Override
+        @SuppressWarnings("ReferenceEquality") // the same client only as the same object, whatever its equals
+        public boolean equals(@Nullable Object other) {
+            return other instanceof Same same && same.object == object;
+        }
+
+        @Override
+        public int hashCode() {
+            return System.identityHashCode(object);
+        }
+    }
+
+    // one reserved row of each cache, looked up by the primary key per discriminator, as read does per id (and for its
+    // reason). The feed's connection ends with its server, so no server is told
+    @Override
+    public ReservedRows readReserved(String hash, Collection<String> discriminators) {
+        String sql = """
+                SELECT r.id, r.key, r.value, r.state, r.version, %s, %s, r.discriminator
+                FROM unnest(?::text[]) AS d (discriminator)
+                    CROSS JOIN LATERAL (SELECT * FROM %s AS r WHERE r.discriminator = d.discriminator AND r.id = ?
+                        LIMIT 1) AS r""".formatted(ROW_AGE_MICROS, ROW_EXPIRES_AFTER_MICROS, t);
+        return run(Kind.READ, connection -> {
+            Map<String, Row> rows = new LinkedHashMap<>();
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setArray(1, connection.createArrayOf("text", discriminators.toArray()));
+                statement.setString(2, hash);
+                try (ResultSet resultSet = statement.executeQuery()) {
+                    while (resultSet.next()) {
+                        rows.put(resultSet.getString(8), row(resultSet));
+                    }
+                }
+            }
+            return new ReservedRows(rows, null);
+        });
+    }
+
     // a page of value rows by id after the cursor (keyset paging, never OFFSET, which reads every row before the page),
     // and the control row, in one statement so that every age is measured at its now(). The range follows the primary
     // key (discriminator, id), ordered as the index is, so the plan is an index range stopped by the LIMIT; tombstones,

@@ -56,6 +56,7 @@ import io.github.oberhoff.distributedcaffeine.spi.ScanPage;
 import io.github.oberhoff.distributedcaffeine.spi.State;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 import io.github.oberhoff.distributedcaffeine.spi.StoreException;
+import io.github.oberhoff.distributedcaffeine.spi.StoreSettings.Format;
 import io.github.oberhoff.distributedcaffeine.spi.Touch;
 import io.github.oberhoff.distributedcaffeine.spi.VersionsResult;
 import io.github.oberhoff.distributedcaffeine.spi.Write;
@@ -208,6 +209,50 @@ final class MongoStore implements Store, ChangeFeed {
                 rows.put(row.hash(), row);
             }
             return rows;
+        });
+    }
+
+    // the caches whose reserved documents one find reads (Store#placement): the same client (by identity), collection
+    // with its formats, and operation timeout
+    @Override
+    public Placement placement() {
+        return new Placement(new Place(new Same(client), location.databaseName, location.collectionName,
+                location.keyFormat, location.valueFormat, collection.getTimeout(TimeUnit.MILLISECONDS)),
+                location.discriminator);
+    }
+
+    private record Place(Same client, String database, String collection, Format keyFormat, Format valueFormat,
+                         @Nullable Long timeout) {
+    }
+
+    // an object compared by identity: a client is the same one only as the same object
+    private record Same(Object object) {
+
+        @Override
+        @SuppressWarnings("ReferenceEquality") // the same client only as the same object, whatever its equals
+        public boolean equals(@Nullable Object other) {
+            return other instanceof Same same && same.object == object;
+        }
+
+        @Override
+        public int hashCode() {
+            return System.identityHashCode(object);
+        }
+    }
+
+    // one reserved document of each cache, by _id. The change stream resumes on the server that took over, so no
+    // server is told
+    @Override
+    public ReservedRows readReserved(String hash, Collection<String> discriminators) {
+        return run(Kind.READ, session -> {
+            List<BsonValue> ids = new ArrayList<>();
+            discriminators.forEach(discriminator -> ids.add(MongoLocation.id(discriminator, hash)));
+            Map<String, Row> rows = new LinkedHashMap<>();
+            for (BsonDocument document : find(session, Filters.in("_id", ids), ids.size())
+                    .projection(READ_PROJECTION)) {
+                rows.put(document.getDocument("_id").getString("d").getValue(), row(document, Write.MAX_EXPIRY));
+            }
+            return new ReservedRows(rows, null);
         });
     }
 

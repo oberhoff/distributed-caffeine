@@ -75,8 +75,8 @@ keyspace has one.
 
 Behind Sentinel and in a cluster, Redisson listens on a replica by default (`ReadMode.SLAVE`), while the cache's own
 reads and writes always run on the primaries. Changes then arrive later by the replication lag. A replica that stops
-following is noticed as a silent feed, and one that takes over as the primary with the next heartbeat. `ReadMode.MASTER`
-has Redisson listen on the primaries.
+following is noticed as a silent feed, and one that takes over as the primary within about a heartbeat interval.
+`ReadMode.MASTER` has Redisson listen on the primaries.
 
 ## Connection pool
 

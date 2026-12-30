@@ -304,14 +304,7 @@ final class JdbcStore extends PrimitiveStore {
         return tableName;
     }
 
-    // the schema: the table with its indexes and the schema marker, created where missing. A table without the marker
-    // is refused, naming the remedy; each missing index of an existing one is warned of. First the server is checked:
-    // the dialect's product (the other one refused, naming its adapter) at its floor or later, reached by a driver the
-    // dialect takes. Returns the answering server's identity: taken before the store reads anything, as a value read
-    // before the first scan may be lost by a failover too, which the first scan would not notice if it learnt the
-    // identity itself (found: caches whose first poll came after the failover held the lost key). Bounded by the
-    // timeout like every operation: the metadata calls by the network timeout only, they are no statements the cache's
-    // name, as its log messages begin with it (the adapter's toString)
+    // the cache's name, as its log messages begin with it (the adapter's toString)
     static String name(Dialect dialect, String table, String discriminator) {
         return dialect.product + " " + table + "/" + discriminator;
     }
@@ -323,6 +316,13 @@ final class JdbcStore extends PrimitiveStore {
     record Server(String id, String version, boolean lateWritesRefusable) {
     }
 
+    // the schema: the table with its indexes and the schema marker, created where missing. A table without the marker
+    // is refused, naming the remedy; each missing index of an existing one is warned of. First the server is checked:
+    // the dialect's product (the other one refused, naming its adapter) at its floor or later, reached by a driver the
+    // dialect takes. Returns the answering server's identity: taken before the store reads anything, as a value read
+    // before the first scan may be lost by a failover too, which the first scan would not notice if it learnt the
+    // identity itself (found: caches whose first poll came after the failover held the lost key). Bounded by the
+    // timeout like every operation: the metadata calls by the network timeout only, they are no statements
     @SuppressWarnings("java:S1141") // the statement's failure is told apart from the connection's
     static Server ensure(DataSource dataSource, Dialect dialect, String table, String discriminator, Duration timeout) {
         try (Connection connection = dataSource.getConnection()) {
@@ -854,6 +854,36 @@ final class JdbcStore extends PrimitiveStore {
         public int hashCode() {
             return System.identityHashCode(object);
         }
+    }
+
+    // the caches whose reserved rows one statement reads (Store#placement): those polled together
+    @Override
+    public Placement placement() {
+        return new Placement(scanGroup(), discriminator);
+    }
+
+    // one reserved row of each cache, by the primary key. Polled, so no server is told: a scan compares its own
+    @Override
+    public ReservedRows readReserved(String hash, Collection<String> discriminators) {
+        String sql = "SELECT discriminator, k, v, state, version, write_time, %s, expire_time FROM %s "
+                .formatted(dialect.now, table) + "WHERE discriminator IN (" + String.join(", ",
+                Collections.nCopies(discriminators.size(), "?")) + ") AND id = ?";
+        return run(Kind.READ, connection -> {
+            Map<String, Row> rows = new LinkedHashMap<>();
+            try (PreparedStatement statement = prepare(connection, sql)) {
+                statement.setString(bindDiscriminators(statement, 1, discriminators), hash);
+                try (ResultSet resultSet = statement.executeQuery()) {
+                    while (resultSet.next()) {
+                        State state = state(resultSet.getString(4));
+                        byte[] key = resultSet.getBytes(2);
+                        rows.put(new String(resultSet.getBytes(1), StandardCharsets.UTF_8), new Row(hash,
+                                key == null ? new byte[0] : key, state == State.VALUE ? resultSet.getBytes(3) : null,
+                                state, resultSet.getLong(5), age(resultSet, 6, 7), expiresAfter(resultSet, 6, 8)));
+                    }
+                }
+            }
+            return new ReservedRows(rows, null);
+        });
     }
 
     // the scans of a group in one statement: scanRowsChangedWithin's with the group's discriminators in an IN list (the

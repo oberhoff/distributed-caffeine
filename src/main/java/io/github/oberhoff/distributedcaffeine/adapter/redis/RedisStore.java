@@ -84,12 +84,14 @@ final class RedisStore implements Store, ChangeFeed {
     private final RedisSession session;
     private final RedisKeys keys;
     private final String product;
+    private final Duration timeout;
 
-    RedisStore(RedisDriver driver, RedisSession session, RedisKeys keys, String product) {
+    RedisStore(RedisDriver driver, RedisSession session, RedisKeys keys, String product, Duration timeout) {
         this.driver = driver;
         this.session = session;
         this.keys = keys;
         this.product = product;
+        this.timeout = timeout;
     }
 
     // the cache's name, as its log messages begin with it (the adapter's toString): the server's product (Redis,
@@ -103,16 +105,68 @@ final class RedisStore implements Store, ChangeFeed {
     @Override
     public Map<String, Row> read(Collection<String> hashes, Duration maxAge) {
         Map<String, Row> rows = new LinkedHashMap<>();
-        readChunks(hashes, maxAge, "R", (hash, fields, now) -> {
-            State state = state((byte[]) fields.get(0));
-            long version = version((Long) fields.get(1), (Long) fields.get(2));
-            byte[] key = (byte[]) fields.get(4);
-            byte[] value = state == State.VALUE ? (byte[]) fields.get(5) : null;
-            Long expireTime = fields.size() > 6 ? (Long) fields.get(6) : null;
-            rows.put(hash, new Row(hash, key, value, state, version, age(now, (Long) fields.get(3)),
-                    expireTime == null ? null : ownMaximumAge(expireTime - (Long) fields.get(3))));
-        });
+        readChunks(hashes, maxAge, "R", (hash, fields, now) -> rows.put(hash, row(hash, fields, now)));
         return rows;
+    }
+
+    // a row as RedisScripts#READ returns it whole
+    @SuppressWarnings("java:S4449") // the value is a nullable array (byte @Nullable []), which Sonar does not read
+    private static Row row(String hash, List<?> fields, long now) {
+        State state = state((byte[]) fields.get(0));
+        long version = version((Long) fields.get(1), (Long) fields.get(2));
+        byte[] key = (byte[]) fields.get(4);
+        byte[] value = state == State.VALUE ? (byte[]) fields.get(5) : null;
+        Long expireTime = fields.size() > 6 ? (Long) fields.get(6) : null;
+        return new Row(hash, key, value, state, version, age(now, (Long) fields.get(3)),
+                expireTime == null ? null : ownMaximumAge(expireTime - (Long) fields.get(3)));
+    }
+
+    // the caches whose reserved rows one script reads (Store#placement): the same driver (by identity) and keyspace,
+    // whose keys share one hash slot, and the same operation timeout
+    @Override
+    public Placement placement() {
+        return new Placement(new Place(new Same(driver), keys.keyspace(), timeout), keys.discriminator());
+    }
+
+    private record Place(Same driver, String keyspace, Duration timeout) {
+    }
+
+    // an object compared by identity: a client is the same one only as the same object
+    private record Same(Object object) {
+
+        @Override
+        @SuppressWarnings("ReferenceEquality") // the same client only as the same object, whatever its equals
+        public boolean equals(@Nullable Object other) {
+            return other instanceof Same same && same.object == object;
+        }
+
+        @Override
+        public int hashCode() {
+            return System.identityHashCode(object);
+        }
+    }
+
+    // one reserved row of each cache in one script per chunk, then the server the writes go to, for each cache's feed
+    // to compare (RedisFeed's check)
+    @Override
+    public ReservedRows readReserved(String hash, Collection<String> discriminators) {
+        List<String> ordered = List.copyOf(new LinkedHashSet<>(discriminators));
+        Map<String, Row> rows = new LinkedHashMap<>();
+        for (int from = 0; from < ordered.size(); from += CHUNK) {
+            List<String> chunk = ordered.subList(from, Math.min(ordered.size(), from + CHUNK));
+            List<String> rowKeys = chunk.stream()
+                    .map(discriminator -> new RedisKeys(keys.keyspace(), discriminator).row(hash)).toList();
+            List<byte[]> arguments = List.of(number(micros(Write.MAX_EXPIRY)), text("R"), new byte[0]);
+            List<?> out = list(run(false, () -> session.eval(RedisScripts.READ, rowKeys, arguments)));
+            long now = (Long) out.get(0);
+            for (int i = 0; i < chunk.size(); i++) {
+                Object row = out.get(i + 1);
+                if (row != null) {
+                    rows.put(chunk.get(i), row(hash, list(row), now));
+                }
+            }
+        }
+        return new ReservedRows(rows, server());
     }
 
     // a page of the scan in two scripts, as maintenance (every script declares the keys it touches): the hashes from

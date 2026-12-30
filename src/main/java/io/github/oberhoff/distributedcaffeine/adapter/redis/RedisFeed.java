@@ -35,6 +35,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 
 import static java.util.Objects.requireNonNull;
@@ -62,15 +63,15 @@ import static java.util.Objects.requireNonNull;
  * resumes from the stream's position then. A cache suspecting the reader went silent (its heartbeat) makes it open a
  * new connection too, while the others keep reading from where they were, missing nothing and told of nothing; the
  * suspecting one goes on from the stream's position, with a gap, if the stream went back behind its own (its tail
- * lost onto a server whose clock is behind, no read failing). With every heartbeat of its cache, a subscription also
- * asks which server the writes go to ({@link RedisScripts#SERVER}): another one than before took over, which a reader
- * need not notice, no number skipped where the lost writes never reached it, and its connection unbroken on the replica
- * that took over (Redisson's default) or healed by the library, which sends the waiting read again (Lettuce; both found
- * 2026-12-11); a gap then, so that what was read or written before is checked, and the position set back to the
- * stream's on the new server where it is ahead, as a later entry may take a lost one's very ID there.
- * In a
- * cluster, a slot moving to another node fails the read the same way, and the new connection reads from the slot's
- * new owner, as the client library routes it.
+ * lost onto a server whose clock is behind, no read failing). With every heartbeat of its cache, sent or
+ * heard (then once per interval, in one read for all caches of a keyspace), a subscription also asks which server the
+ * writes go to ({@link RedisScripts#SERVER}): another one than before took over, which a reader need not notice, no
+ * number skipped where the lost writes never reached it, and its connection unbroken on the replica that took over
+ * (Redisson's default) or healed by the library, which sends the waiting read again (Lettuce; both found 2026-12-11); a
+ * gap then, so that what was read or written before is checked, and the position set back to the stream's on the new
+ * server where it is ahead, as a later entry may take a lost one's very ID there. In a cluster, a slot moving to
+ * another node fails the read the same way, and the new connection reads from the slot's new owner, as the client
+ * library routes it.
  * <p>
  * A server that answers as a single one but refuses a command across hash slots ({@code CROSSSLOT}: a managed service
  * sharding behind one endpoint, as Azure Managed Redis under its Enterprise cluster policy) refuses the shared read
@@ -226,6 +227,8 @@ final class RedisFeed {
         private volatile boolean closed;
         // the server the writes went to at the last check, null where not known
         private volatile @Nullable String server;
+        // one check at a time: the one after a heartbeat and the shared one may meet
+        private final ReentrantLock checking = new ReentrantLock();
         // a gap to report at the reader's next round, in order with its losses (check, simulateGap)
         private volatile boolean gapPending;
         // where the stream stood on the server a check found, set before gapPending: the position goes back to it
@@ -314,18 +317,29 @@ final class RedisFeed {
             }
         }
 
-        // after each heartbeat, never two at once. Another server than before: the gap comes with the next round, not
-        // from here, as a loss reported in between would be taken for over. With it the position goes back to the
-        // stream's on that server where it is ahead: a failover that lost the stream's tail onto a server whose clock
-        // is behind gives a later entry a lost one's very ID and number, which a read after the old position passes
-        // over, the entry after it following its number (found 2026-12-18 by RedisFeedExplorationTest). A store not
-        // answering leaves the server unseen, so that the next check looks again. One unseen when subscribing is taken
-        // for another too: nothing tells whether a failover came in between (the review, 2026-12-24)
+        // after each heartbeat sent, and once per interval after those heard. Another server than before: the gap comes
+        // with the next round, not from here, as a loss reported in between would be taken for over. With it the
+        // position goes back to the stream's on that server where it is ahead: a failover that lost the stream's tail
+        // onto a server whose clock is behind gives a later entry a lost one's very ID and number, which a read after
+        // the old position passes over, the entry after it following its number (found 2026-12-18 by
+        // RedisFeedExplorationTest). A store not answering leaves the server unseen, so that the next check looks
+        // again. One unseen when subscribing is taken for another too: nothing tells whether a failover came in between
+        // (the review, 2026-12-24)
         @Override
         public void check() {
             String now = store.server();
-            String before = server;
             if (now != null) {
+                check(now);
+            }
+        }
+
+        // the server known already, read for several caches at once (RedisStore#readReserved): asked for by each cache
+        // itself, it was a command per cache and interval on every instance
+        @Override
+        public void check(String now) {
+            checking.lock();
+            try {
+                String before = server;
                 if (before == null || !RedisStore.sameServer(before, now)) {
                     try {
                         repositionTo = store.position();
@@ -335,6 +349,8 @@ final class RedisFeed {
                     gapPending = true;
                 }
                 server = now;
+            } finally {
+                checking.unlock();
             }
         }
 

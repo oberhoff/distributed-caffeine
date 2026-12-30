@@ -68,6 +68,10 @@ final class MongoLocation {
 
     // always built in the same field order, so that equality on _id finds it
     BsonDocument id(String hash) {
+        return id(discriminator, hash);
+    }
+
+    static BsonDocument id(String discriminator, String hash) {
         return new BsonDocument("d", new BsonString(discriminator)).append("h", new BsonString(hash));
     }
 

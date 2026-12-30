@@ -171,7 +171,7 @@ public final class RedisAdapter<K, V> implements Adapter<K, V> {
                         + "distributed-caffeine ('" + found + "'; this one writes '" + MARKER + "'); delete its keys ("
                         + keys.prefix() + "*) while no cache uses them, and they are created anew", false);
             }
-            return new RedisStore(driver, session, keys, server.product());
+            return new RedisStore(driver, session, keys, server.product(), settings.operationTimeout());
         } catch (RedisCommandException e) {
             session.close();
             if (RedisCommandException.credentialsRefused(e)) {
