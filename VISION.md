@@ -3345,9 +3345,9 @@ change. Only a heartbeat notices that, and it sits in the core, so that no adapt
 
 #### The options at a glance
 
-*Open, 2026-12-29: nothing of it is built, the user has not decided.* The load is calculated for 200 caches on 100
-instances at the default 10 s, every instance with every cache on one connection; "noticed" is how long a fault stays
-unseen, about.
+*Open, 2026-12-30: nothing of it is built; G, the idea of the user, is the recommended one.* The load is calculated for
+200 caches on 100 instances at the default 10 s, every instance with every cache on one connection; "noticed" is how
+long a fault stays unseen, about.
 
 | Option | Writes/s | Reads/s | Deliveries/s | Connection silent noticed | One channel lost noticed | Channel set up, delivering nothing | Instances depend on each other |
 |---|---|---|---|---|---|---|---|
@@ -3357,28 +3357,69 @@ unseen, about.
 | D. Shared beats, the channels asked for | 0.1 | 10, and 10 questions | 10 | 30 s | 20 s | never, except on Redis | yes |
 | E. Positions compared | 0 (PostgreSQL: 10 notifications) | 10 | 0 (PostgreSQL: 10) | 20 s | 20 s | never, except on Redis | no |
 | F. E, and a rare beat for a cache that heard nothing for about 5 minutes | 0.7 (PostgreSQL: and 10 notifications) | 10 | 67 (PostgreSQL: 77) | 20 s | 20 s | 6 min | for the rare beat only |
+| **G. One beat per cache, by whichever instance heard none** | 20 | 10 | 2,000 | 30 s | 30 s | 30 s | no |
 
 - *A* is the most robust and the simplest, and enough for small and medium setups: 50 caches on 5 instances took 3 % of
   a core on Redis, 200 on 20 took 60 % ("Before building", item 1). *B* is a setting there is, and lowers the load in
   proportion.
 - *C and D* are the design below; C is what it was at first. Both need instances speaking for each other.
+- *G* is "One beat per cache", next.
 - *E and F* are "Positions instead of beats", at the end of this section. F's rare beat is shared: whoever beats, all
   instances with the cache hear it and are not due.
 - *Not an option: the question for the channels beside a beat per cache.* Each beat proves its cache's channel already;
   the question belongs to D and E, where no beat does.
-- *In every option but A and B* an instance that reads but cannot write is noticed at its next write only; nothing is
-  stale by it.
-- *The reads cannot fall below* one per instance and interval (in a Redis cluster one per keyspace), as only the
-  instance itself can tell that its connection works. They grow with the instances, not with the caches.
+- *In every option but A and B* (in G, unless it is its turn to beat) an instance that reads but cannot write is noticed
+  at its next write only; nothing is stale by it.
+- *The reads of C to G cannot fall below* one per instance and interval (in a Redis cluster one per keyspace), as only
+  the instance itself can tell that its connection works. They grow with the instances, not with the caches.
 
-**Recommended, by store:**
+**Recommended: G, on every store.** One rule in the core for every adapter, a third party's too; each cache's channel
+goes on being tested from end to end in every interval; a hundredth of today's load in the example. F saves more, but
+asks each store in another way and tests a channel every 5 minutes only; E is the fallback for Redis, should G's
+deliveries turn out too many there. `DistributionMode.NONE` has no feed, so nothing to prove and no heartbeat in any
+option.
 
-| Store | Option | Why |
-|---|---|---|
-| Redis and relatives | E, first | the load is highest there, and next to nothing is lost: the numbers tell for each cache what arrived |
-| PostgreSQL, MongoDB | F, once Redis has proven itself in the nightlies | the position tells that the session or stream goes on, not that a cache's change came through it |
-| MariaDB, MySQL | last; the poll is the proof already | only our own handing over of a change would go unnoticed |
-| an adapter that cannot answer, a third party's too | A | the beat needs nothing of the adapter |
+#### One beat per cache (option G)
+
+*The idea of the user, 2026-12-30, after the shared maintenance: one instance beats per interval, and that one delivery
+is what every instance waits for. Not built; the numbers are calculated.*
+
+**The rules,** for each cache on each instance:
+
+1. *A beat of any instance heard within the interval* proves this cache's channel, from the store to its worker.
+   Nothing is sent. The wait starts anew with each beat heard, with the ±20 % jitter, so that mostly one instance is due
+   first and the others hear it; two due at once cost a beat more and prove the same.
+2. *None heard:* the instance beats itself, and expects its own beat back, by its exact version as today, within
+   another interval.
+3. *Its own beat missed:* the feed is silent, as today: interrupted, resumed, a gap. An instance whose writes fail
+   beats in vain, and the next one due takes over.
+4. *Joining and resuming:* a cache beats itself first; a beat sent or heard before the feed was re-established proves
+   nothing after it.
+5. *Whether the beats heard come from the server written to:* one read per instance and interval through the commands,
+   of the heartbeat rows of all its caches heard since the last one (one per table or collection, client and, in a Redis
+   cluster, keyspace). A row at the version heard, or a newer one that then arrives, is fine; a version heard that is
+   not stored makes that cache beat itself (rule 2). An own beat needs no such read. On Redis the read takes the place
+   of the server check after each beat, on MariaDB and MySQL none is needed, as the poll reads where the commands write.
+
+No instance speaks for another: whoever hears nothing asks for itself, so the sender leaving, or being cut off, costs
+the others a wait and no proof. A lone instance beats every interval, as today.
+
+**Compared with C and D** the caches of a connection form no group: no state shared by the caches of a JVM but the read
+of rule 5, no question for the channels, no marker into the queues. That costs writes and deliveries that grow with the
+number of caches: 20 and 2,000 a second in the example, where today's deliveries grow with the square of the instances.
+
+**What it costs:**
+
+- *Noticed after about 30 s instead of 20:* the wait for others, then the one for the own beat.
+- *The maximum age for the store only:* rule 8 of the shared beats applies: a pruning grace of four intervals instead of
+  three, a maximum age of at least six instead of five.
+- *Mixed versions* need nothing: an earlier version beats every interval, and the newer ones stay quiet.
+
+**Open before building:** without rule 5 there would be no reads at all, but after a failover an instance listening to
+the old primary and writing to the new one would take the old one's beats for proof, and serve old values unnoticed; so
+it stays, unless a cheaper way is found. Tests first, each failing with its rule taken out: the beating instance
+leaving, a beat that fails, one channel lost, the connection silent, two writable primaries, joining and resuming
+between a beat and its echo. Then the load measured again with `ManyCachesExperiment#runInstances`.
 
 #### The shared beats (options C and D)
 
@@ -6479,6 +6520,9 @@ When a run is left out, and when not (`InternalCore#maintainedElsewhere`):
   contract allows.
 - Its messages are ignored, as those of the shared size; the core ignores every reserved row it does not know, so that a
   later version can add one.
+- *Not shared yet: the look at the row,* one small read per cache, instance and interval, about 333 a second for 200
+  caches on 100 instances. One read per instance for all its caches of a table would make it about 2; worth it only for
+  many caches on many instances.
 
 Tested: `InternalMaintenanceTest` (one of three maintains, another follows once it is gone; the stricter bound; a
 failing instance; an unreadable row), the store contract's maintenance on every store, now with the limit kept on
