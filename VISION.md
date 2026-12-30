@@ -3358,6 +3358,7 @@ long a fault stays unseen, about.
 | E. Positions compared | 0 (PostgreSQL: 10 notifications) | 10 | 0 (PostgreSQL: 10) | 20 s | 20 s | never, except on Redis | no |
 | F. E, and a rare beat for a cache that heard nothing for about 5 minutes | 0.7 (PostgreSQL: and 10 notifications) | 10 | 67 (PostgreSQL: 77) | 20 s | 20 s | 6 min | for the rare beat only |
 | **G. One beat per cache, by whichever instance heard none** | 20 | 10 | 2,000 | 30 s | 30 s | 30 s | no |
+| G per connection (a second step, "Variants of G") | 0.1 | 10 | 10 | 30 s | never, except on Redis | never, except on Redis | no |
 
 - *A* is the most robust and the simplest, and enough for small and medium setups: 50 caches on 5 instances took 3 % of
   a core on Redis, 200 on 20 took 60 % ("Before building", item 1). *B* is a setting there is, and lowers the load in
@@ -3420,6 +3421,73 @@ the old primary and writing to the new one would take the old one's beats for pr
 it stays, unless a cheaper way is found. Tests first, each failing with its rule taken out: the beating instance
 leaving, a beat that fails, one channel lost, the connection silent, two writable primaries, joining and resuming
 between a beat and its echo. Then the load measured again with `ManyCachesExperiment#runInstances`.
+
+**How it scales** (interval 10 s, every instance with every cache, all instances together; calculated):
+
+| Caches × instances | Beats/s today | G | Deliveries/s today | G |
+|---|---|---|---|---|
+| 50 × 5 | 25 | 5 | 125 | 25 |
+| 200 × 20 | 400 | 20 | 8,000 | 400 |
+| 200 × 100 | 2,000 | 20 | 200,000 | 2,000 |
+| 200 × 1,000 | 20,000 | 20 | 20,000,000 | 20,000 |
+| 1,000 × 1,000 | 100,000 | 100 | 100,000,000 | 100,000 |
+
+The beats grow with the caches alone, the deliveries with caches times instances instead of the square of the instances,
+and one instance hears one beat per cache and interval however many others there are. A cache here is a table (or
+collection, or keyspace) and a discriminator: 10 tables of 20 discriminators are 200 caches. The limit is the store's
+server: by the CPU measured below ("Before building", item 1), a few thousand deliveries a second should be comfortable,
+20,000 tight on Redis (an estimate). Every change of a value is delivered as widely, so with that many instances the
+changes most likely reach the limit first.
+
+**Compared with E and F:** they load the store less and notice a fault after 20 s instead of 30, but ask each store in
+another way, on MongoDB by a part of the resume token it does not document, need today's beat beside them for adapters
+that cannot answer, and prove less: that the feed is as far as the store, not (but on Redis) that this cache's changes
+come through.
+
+#### Variants of G
+
+*Discussed with the user 2026-12-30, none built.*
+
+**In two steps (proposed):** first G per cache, in the core alone, then the load measured; per connection only if that
+is worth it. The rule and most of the tests stay the same.
+
+**One beat per connection:** the same rule asked of the connection instead of the cache: *a beat heard on any channel of
+the connection within the interval, and nothing is sent.* An instance with other caches hears none and beats itself, so
+nobody has to know who holds which cache. The sender takes its caches in turn. 0.1 beats and 10 deliveries a second in
+the example. It rests on one channel standing for the others, as all run over one connection:
+
+| Store | One channel lost while the others deliver |
+|---|---|
+| PostgreSQL | only by a bug of ours or the driver's: the session holds every `LISTEN` |
+| MongoDB | the same: one change stream |
+| MariaDB, MySQL | the same: one poll per table |
+| Redis and relatives | **possible:** a stream gone back behind a cache's position in a failover delivers nothing while others go on (`RedisFeedTests#a_stream_gone_back_behind_a_caches_position_…`) |
+
+So on Redis the read of rule 5 has to compare the last number of every stream too, in the same call (tried, "The
+channels are asked for"). The variant is close to D, with a simpler rule and without the question for the channels
+elsewhere. It costs a state shared by the caches of a connection, where a bug concerns them all and would be a silent
+one; an addition to the SPI that tells which caches share a connection (`ChangeSubscription#deliveryGroup()` below); the
+marker into each cache's queue (rule 6 below); and a channel lost by a bug of ours is left to the tests.
+
+**Changes counting as beats:** a change of another instance that arrives proves the channel as its beat would, an own
+one that comes back as the own beat does. It saves every beat of a cache written to in each interval, and nothing for
+idle caches, all of which may be idle at once. Only a change that arrives counts: one that does not may have been
+overwritten before it was reported (a poll sees the latest state only), so the beat stays. It costs a look at every
+change heard. Possible later without changing G; to be decided by the measurement.
+
+**One beat per table on MongoDB, MariaDB and MySQL,** where every discriminator arrives by one stream or poll and is
+told apart by the library: not proposed. Other rules per store, nothing saved on Redis, where the load matters most, and
+whether each change is handed to the right cache is no longer tested. Per connection covers it for every store.
+
+**One channel or stream per table on PostgreSQL and Redis,** so that one beat serves all its discriminators: not
+proposed. It makes beats cheaper and changes dearer: every change goes to every instance of the table, whether it has
+the discriminator or not; a loss is a gap for all of them; a busy cache holds up the others. Worth it only where every
+instance has every discriminator and little changes, which the library cannot count on. Why the stores differ here: a
+`LISTEN` more costs PostgreSQL next to nothing, while a change stream more makes MongoDB read its whole log once more,
+and a filter by discriminator would reopen the stream with each one added.
+
+**No beat for a cache that holds no copies:** not proposed. It saves something only where no instance holds any, and the
+first copy would have to wait for a proof.
 
 #### The shared beats (options C and D)
 
