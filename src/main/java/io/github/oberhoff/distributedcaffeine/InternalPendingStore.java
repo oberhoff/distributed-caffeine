@@ -118,6 +118,17 @@ final class InternalPendingStore implements Store, ChangeFeed {
     }
 
     @Override
+    public @Nullable Placement placement() {
+        Store connected = store;
+        return connected == null ? null : connected.placement();
+    }
+
+    @Override
+    public ReservedRows readReserved(String hash, Collection<String> discriminators) {
+        return store().readReserved(hash, discriminators);
+    }
+
+    @Override
     public VersionsResult readVersions(Collection<String> hashes, Duration maxAge) {
         return store().readVersions(hashes, maxAge);
     }
@@ -229,6 +240,14 @@ final class InternalPendingStore implements Store, ChangeFeed {
             ChangeSubscription current = subscribed;
             if (current != null) {
                 current.check();
+            }
+        }
+
+        @Override
+        public void check(String server) {
+            ChangeSubscription current = subscribed;
+            if (current != null) {
+                current.check(server);
             }
         }
 

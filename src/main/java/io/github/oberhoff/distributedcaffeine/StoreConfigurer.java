@@ -89,13 +89,13 @@ public final class StoreConfigurer<K, V> {
      * should keep values. Nothing bounds how long a copy is served if a change never reaches its instance and the loss
      * goes unnoticed; once a loss is noticed, copies whose values expired in the store are dropped. The atomic {@code
      * asMap()} methods stay atomic across instances, at one read more. Requires distribution (not {@link
-     * DistributionMode#NONE}) and a time of at least five heartbeat intervals: 50 seconds with the default interval,
-     * shorter with a shorter one. Values written in the last three heartbeat intervals are kept beyond the maximum
+     * DistributionMode#NONE}) and a time of at least six heartbeat intervals: a minute with the default interval,
+     * shorter with a shorter one. Values written in the last four heartbeat intervals are kept beyond the maximum
      * size. Adjustable at runtime through {@link DistributedPolicy.Store#expireStoreOnlyAfterWrite()}. Not with {@link
      * #expireEverywhereAfterWrite(Duration)} or {@link #expireEverywhereAfter(DistributedExpiry)}. Optional: none by
      * default.
      *
-     * @param duration how long a value is valid in the store after its write (positive, at least five heartbeat
+     * @param duration how long a value is valid in the store after its write (positive, at least six heartbeat
      *                 intervals, checked when the cache is built)
      * @return this configurer
      * @throws IllegalStateException if an expiry was set already
@@ -171,7 +171,7 @@ public final class StoreConfigurer<K, V> {
 
     /**
      * Sets how many values the store keeps for this cache. Beyond it, the oldest writes are removed periodically,
-     * without notifying the instances, which may keep their copies. Values younger than a few seconds are kept (three
+     * without notifying the instances, which may keep their copies. Values younger than a few seconds are kept (four
      * heartbeat intervals with {@link #expireStoreOnlyAfterWrite(Duration)}), so a cache that replaces its whole size
      * faster than that briefly holds more. Optional: none by default.
      *
@@ -288,10 +288,11 @@ public final class StoreConfigurer<K, V> {
 
     /**
      * Sets how often each instance checks that it still receives the changes made elsewhere, with ±20 % jitter. Changes
-     * can stop arriving without any error; such a silence is noticed within about two intervals, as are two checks in a
-     * row that the store refuses, and until the changes arrive again, every read checks its copy against the store.
-     * Ignored without distribution. At most a minute with {@link #expireStoreOnlyAfterWrite(Duration)}. Optional: 10
-     * seconds by default.
+     * can stop arriving without any error; such a silence is noticed within about three intervals, as are two checks in
+     * a row that the store refuses, and until the changes arrive again, every read checks its copy against the store.
+     * The instances share the checks: one small write per cache and interval does for all of them. Ignored without
+     * distribution. At most a minute with {@link #expireStoreOnlyAfterWrite(Duration)}. Optional: 10 seconds by
+     * default.
      *
      * @param heartbeatInterval the interval (positive)
      * @return this configurer

@@ -121,6 +121,16 @@ final class InternalPollingStore implements Store, ChangeFeed {
     }
 
     @Override
+    public @Nullable Placement placement() {
+        return store.placement();
+    }
+
+    @Override
+    public ReservedRows readReserved(String hash, Collection<String> discriminators) {
+        return store.readReserved(hash, discriminators);
+    }
+
+    @Override
     public VersionsResult readVersions(Collection<String> hashes, Duration maxAge) {
         return store.readVersions(hashes, maxAge);
     }

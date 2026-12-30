@@ -71,7 +71,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -399,8 +401,15 @@ final class InternalCore<K, V> {
     private volatile boolean maintenanceFailing;
     // the version of this instance's last claim of a maintenance run (claimMaintenance), 0 without one
     private volatile long maintenanceClaim;
+    // the next batch of a run working off a backlog
     private final AtomicReference<@Nullable ScheduledFuture<?>> maintenanceTask = new AtomicReference<>();
+    // whether a run is in progress, its pauses between batches included
+    private final AtomicBoolean maintaining = new AtomicBoolean();
+    // this cache's part in the shared looks at the reserved rows (InternalReservedReads)
+    private final InternalReservedReads.Seat maintenanceSeat;
+    private final InternalReservedReads.@Nullable Seat heartbeatSeat;
     private final AtomicReference<@Nullable ScheduledFuture<?>> heartbeatTask = new AtomicReference<>();
+    private final ReentrantLock heartbeatLock = new ReentrantLock();
     // supervising the subscription: whether resume attempts are under way, the losses reported so far (a loss during
     // an attempt calls for another), the wait before the next attempt, and its task
     private final AtomicBoolean resuming = new AtomicBoolean();
@@ -520,8 +529,8 @@ final class InternalCore<K, V> {
             this.subscription = null;
             this.heartbeat = null;
         } else if (store instanceof ChangeFeed feed) {
-            this.heartbeat = new InternalHeartbeat(clock, this::beat, () -> !isPolled(), this::silenced,
-                    this::stillSilent, this::gap);
+            this.heartbeat = new InternalHeartbeat(environment, heartbeatInterval, clock, this::beat,
+                    () -> !isPolled(), this::silenced, this::stillSilent, this::gap, this::beatNow);
             this.delivery = new InternalDelivery(name, storeExecutor, this::apply, this::feedGap, this::lost,
                     this::resumed, environment.maximumPendingMessages());
             this.subscription = feed.subscribe(delivery);
@@ -536,7 +545,10 @@ final class InternalCore<K, V> {
         } else {
             throw new IllegalArgumentException("a store without a change feed supports only DistributionMode.NONE");
         }
-        scheduleMaintenance();
+        this.maintenanceSeat = InternalReservedReads.join(store, MAINTENANCE_HASH, maintenanceInterval, storeExecutor,
+                environment, new MaintenanceLook());
+        this.heartbeatSeat = heartbeat == null ? null : InternalReservedReads.join(store, InternalHeartbeat.HASH,
+                heartbeatInterval, storeExecutor, environment, new HeartbeatLook());
         scheduleHeartbeat();
         if (connector != null) {
             startWithoutStore(connector);
@@ -591,6 +603,10 @@ final class InternalCore<K, V> {
             return;
         }
         closed = true;
+        maintenanceSeat.leave();
+        if (heartbeatSeat != null) {
+            heartbeatSeat.leave();
+        }
         for (AtomicReference<@Nullable ScheduledFuture<?>> scheduled : List.of(maintenanceTask, heartbeatTask,
                 resumeTask, connectTask)) {
             ScheduledFuture<?> task = scheduled.get();
@@ -1626,9 +1642,9 @@ final class InternalCore<K, V> {
             // with the maximum age for the store only, a row the store let go of (expired, pruned to size, or an
             // expired row cleaned up) is not a removal: a trusted copy held here is still the latest value, at the
             // row's version (0: none), so that the write is conditioned on what the store holds. Sound because a
-            // trusted holder has heard every write older than about two heartbeat intervals with their jitter, and the
-            // store lets go of no row younger: a row expires a maximum age after its last write (at least five
-            // intervals), size pruning spares three intervals (DistributedCaffeine#pruneGrace), and tombstones are kept
+            // trusted holder has heard every write older than about three heartbeat intervals with their jitter, and
+            // the store lets go of no row younger: a row expires a maximum age after its last write (at least six
+            // intervals), size pruning spares four intervals (DistributedCaffeine#pruneGrace), and tombstones are kept
             // five minutes (at least five intervals, since an interval is at most a minute). A removal leaves a
             // tombstone, and a row hidden by an invalidateAll reads as one; neither is taken for the held value. A row
             // deleted by an invalidateAll not heard of yet is the race accepted for updates in flight (see heldOrRead)
@@ -4441,7 +4457,7 @@ final class InternalCore<K, V> {
     // polled, its latest poll failed. A failed poll misses nothing yet (the next one covers its window, and a loss is
     // reported only past the grace period), but changes made meanwhile arrive only once a poll succeeds: until then,
     // as for a feed interrupted, every read checks its copy (README, "Distribution interrupted"); otherwise copies
-    // stayed trusted until the heartbeat noticed the silence, two intervals later
+    // stayed trusted until the heartbeat noticed the silence, about three intervals later
     private boolean feedUp() {
         return subscriptionUp && !(subscription instanceof InternalPollingStore.PollStatus polls && polls.isFailing())
                 && (heartbeat == null || !heartbeat.isSilent());
@@ -4745,7 +4761,7 @@ final class InternalCore<K, V> {
     // maintenance (which expires such rows in the store, announced) and, unless the age is for the store only, the
     // copies it holds (InternalExpiry#reapply). Instances may disagree while a change reaches them all: every atomic
     // decision is conditioned on the row's version, which a read of a row too old reports as well (Store#read), and
-    // with the age for the store only, every instance's own age is at least five heartbeat intervals, all that read()
+    // with the age for the store only, every instance's own age is at least six heartbeat intervals, all that read()
     // relies on. The shortest age expires the values for every instance, at the cost of loads
     void maximumAge(Duration maximumAge) {
         requireNonNull(maximumAge, "duration cannot be null");
@@ -4759,7 +4775,7 @@ final class InternalCore<K, V> {
             Duration minimum = InternalMaintenance.storeOnlyMinimumAge(heartbeatInterval);
             if (age.compareTo(minimum) < 0) {
                 throw new IllegalArgumentException("expireStoreOnlyAfterWrite requires a duration of at least "
-                        + "five heartbeat intervals (" + minimum + "), not " + age);
+                        + "six heartbeat intervals (" + minimum + "), not " + age);
             }
         }
         this.maximumAge = age;
@@ -4800,66 +4816,102 @@ final class InternalCore<K, V> {
         return guard.isOpen() || !feedUp() ? SynchronizationState.DEGRADED : SynchronizationState.SYNCHRONIZED;
     }
 
-    // maintenance: expiry (announced), pruning to size and of old tombstones (silent). Calls the store directly, not
-    // through the guard: it is how the guard learns that the store answers again
-    private void scheduleMaintenance() {
-        if (!closed) {
-            maintenanceTask.set(InternalMaintenance.schedule(environment,
-                    () -> loopOnStoreExecutor(this::maintain, this::scheduleMaintenance), maintenanceInterval));
-        }
-    }
+    // maintenance: expiry (announced), pruning to size and of old tombstones (silent), every interval, after a look at
+    // the shared row, which is read for all caches of a table at once (InternalReservedReads), each taking its turn
+    // then. Calls the store directly, not through the guard: it is how the guard learns that the store answers again.
+    // While the guard is open, or where the row cannot be read, the run takes place unasked
+    private final class MaintenanceLook implements InternalReservedReads.Member {
 
-    // a run, unless another instance had one within the interval (maintainedElsewhere)
-    private void maintain() {
-        if (!closed && maintainedElsewhere()) {
-            scheduleMaintenance();
-            return;
+        @Override
+        public boolean reads() {
+            return !closed && !maintaining.get() && !guard.isOpen();
         }
-        // one version for every row expired in this run, larger than every one seen (rows of a larger one are left)
-        maintain(0, clock.fresh());
-    }
 
-    // whether a run of another instance within the interval did what one here would do (VISION.md, "Maintenance shared
-    // by every instance"): told by a reserved row, written before each run, with the bounds the run enforces. The run
-    // is claimed here otherwise:
-    // - no row, one that cannot be read, or one released after a failed run (a tombstone): nobody ran
-    // - the claim still this instance's own: nobody else ran since, so its runs keep their rhythm whatever the clocks
-    // - older than the interval by the store's clock, or written after now (the clock stepped back): due
-    // - bounds less strict than this instance's (the bounds can be set per instance): that run left rows this one
-    //   removes, so the strictest bound goes on winning, at its own instance's rhythm
-    // Two instances finding it due within one round trip both run, which is safe (Store, "Idempotent maintenance"). An
-    // instance that dies in its run is followed by the next one that finds its claim older than the interval, and one
-    // whose backlog takes longer is joined by others.
-    // Only ever a saving: where the row cannot be read or written the run takes place, and tells of the failure by its
-    // own calls. While the guard is open it takes place unasked, as it is how the guard learns that the store answers
-    @SuppressWarnings("java:S1181") // an Error too (the heap full for a moment) must not end the maintenance for good
-    private boolean maintainedElsewhere() {
-        if (guard.isOpen()) {
+        @Override
+        public void read(@Nullable Row row, @Nullable String server) {
+            maintainUnless(() -> maintainedElsewhere(row));
+        }
+
+        @Override
+        public void notRead() {
+            maintainUnless(() -> false);
+        }
+
+        // a run, unless another instance had one within the interval; none while one is still working off a backlog
+        private void maintainUnless(BooleanSupplier elsewhere) {
+            if (closed || !maintaining.compareAndSet(false, true)) {
+                return;
+            }
+            boolean running = false;
+            try {
+                if (!elsewhere.getAsBoolean()) {
+                    // one version for every row expired in this run, larger than every one seen (rows of a larger one
+                    // are left)
+                    long expiredVersion = clock.fresh();
+                    running = true;
+                    maintain(0, expiredVersion);
+                }
+            } finally {
+                if (!running) {
+                    maintaining.set(false);
+                }
+            }
+        }
+
+        // whether a run of another instance within the interval did what one here would do (VISION.md, "Maintenance
+        // shared by every instance"): told by a reserved row, written before each run, with the bounds the run
+        // enforces. The run is claimed here otherwise:
+        // - no row, one that cannot be read, or one released after a failed run (a tombstone): nobody ran
+        // - the claim still this instance's own: nobody else ran since, so its runs keep their rhythm whatever the
+        //   clocks
+        // - older than the interval by the store's clock, or written after now (the clock stepped back): due
+        // - bounds less strict than this instance's (the bounds can be set per instance): that run left rows this one
+        //   removes, so the strictest bound goes on winning, at its own instance's rhythm
+        // The claim is conditioned on the row read, which may be a while old where other caches took their turns before
+        // this one: refused, another instance claimed meanwhile, and its claim is read and judged once more. Should two
+        // instances run at once all the same, that is safe (Store, "Idempotent maintenance"). An instance that dies in
+        // its run is followed by the next one that finds its claim older than the interval, and one whose backlog takes
+        // longer is joined by others.
+        // Only ever a saving: where the row cannot be read or written the run takes place, and tells of the failure by
+        // its own calls
+        @SuppressWarnings("java:S1181") // an Error too (the heap full for a moment) must not end the maintenance
+        private boolean maintainedElsewhere(@Nullable Row row) {
+            try {
+                if (covered(row)) {
+                    guard.success();
+                    return true;
+                }
+                if (!claimMaintenance(row)) {
+                    Row now = store.read(List.of(MAINTENANCE_HASH), Write.MAX_EXPIRY).get(MAINTENANCE_HASH);
+                    if (covered(now)) {
+                        guard.success();
+                        return true;
+                    }
+                    claimMaintenance(now);
+                }
+            } catch (RuntimeException | Error e) {
+                LOGGER.log(System.Logger.Level.DEBUG, name + ": Sharing the maintenance failed; it runs here", e);
+            }
             return false;
         }
-        try {
-            Row row = store.read(List.of(MAINTENANCE_HASH), Write.MAX_EXPIRY).get(MAINTENANCE_HASH);
-            if (row != null && row.version() != maintenanceClaim && !row.age().isNegative()
-                    && row.age().compareTo(maintenanceInterval) < 0 && coversBounds(row)) {
-                guard.success();
-                return true;
-            }
-            claimMaintenance(row);
-        } catch (RuntimeException | Error e) {
-            LOGGER.log(System.Logger.Level.DEBUG, name + ": Sharing the maintenance failed; it runs here", e);
-        }
-        return false;
-    }
 
-    // the row written before a run, above the version read; refused (another instance claimed it meanwhile), it is
-    // left, and both run
-    private void claimMaintenance(@Nullable Row row) {
-        Write claim = Write.value(MAINTENANCE_HASH, controlBytes(keySerializer.format()),
-                ("[" + boundAge() + "," + boundSize() + "]").getBytes(StandardCharsets.UTF_8),
-                row == null ? clock.fresh() : clock.next(row.version()));
-        WriteResult result = store.write(List.of(claim));
-        if (!result.isRefused(claim)) {
+        private boolean covered(@Nullable Row row) {
+            return row != null && row.version() != maintenanceClaim && !row.age().isNegative()
+                    && row.age().compareTo(maintenanceInterval) < 0 && coversBounds(row);
+        }
+
+        // the row written before a run, only over the one read; false if another instance claimed it meanwhile
+        private boolean claimMaintenance(@Nullable Row row) {
+            Write claim = Write.value(MAINTENANCE_HASH, controlBytes(keySerializer.format()),
+                    ("[" + boundAge() + "," + boundSize() + "]").getBytes(StandardCharsets.UTF_8),
+                    row == null ? clock.fresh() : clock.next(row.version()));
+            claim = row == null ? claim.ifMissing() : claim.ifVersion(row.version());
+            WriteResult result = store.write(List.of(claim));
+            if (result.isRefused(claim)) {
+                return false;
+            }
             maintenanceClaim = result.version(claim);
+            return true;
         }
     }
 
@@ -4897,6 +4949,7 @@ final class InternalCore<K, V> {
     }
 
     // whether the run the row tells of enforced bounds at least as strict as this instance's
+    @SuppressWarnings("java:S3398") // with the bounds it compares, not in the look that calls it
     private boolean coversBounds(Row row) {
         byte[] value = row.value();
         if (row.state() != State.VALUE || value == null) {
@@ -4922,6 +4975,7 @@ final class InternalCore<K, V> {
     @SuppressWarnings("java:S1181") // an error must not end the maintenance for good
     private void maintain(int phase, long expiredVersion) {
         if (closed) {
+            maintaining.set(false);
             return;
         }
         int next = phase;
@@ -4973,10 +5027,10 @@ final class InternalCore<K, V> {
             if (!closed) {
                 maintenanceTask.set(InternalMaintenance.scheduleAfter(environment,
                         () -> loopOnStoreExecutor(() -> maintain(phaseLeft, expiredVersion),
-                                this::scheduleMaintenance), pause));
+                                () -> maintaining.set(false)), pause));
             }
         } else {
-            scheduleMaintenance();
+            maintaining.set(false);
         }
     }
 
@@ -5107,11 +5161,30 @@ final class InternalCore<K, V> {
         }
     }
 
-    // the heartbeat of the change feed: on the store executor, every interval (with jitter), only with distribution
+    // the heartbeat of the change feed: on the store executor, once an interval (with jitter) passed without a beat
+    // heard, only with distribution. A beat heard moves the deadline alone; the task finds it moved and waits on
     private void scheduleHeartbeat() {
-        if (!closed && heartbeat != null) {
+        if (heartbeat == null) {
+            return;
+        }
+        heartbeatLock.lock();
+        try {
+            if (!closed) {
+                Duration wait = heartbeat.untilDue();
+                heartbeatTask.set(InternalMaintenance.scheduleAfter(environment,
+                        () -> loopOnStoreExecutor(this::heartbeat, this::retryHeartbeat),
+                        wait.isNegative() ? Duration.ZERO : wait));
+            }
+        } finally {
+            heartbeatLock.unlock();
+        }
+    }
+
+    // refused by the executor for now: a little later, not at once and again, as the deadline stays passed
+    private void retryHeartbeat() {
+        if (!closed) {
             heartbeatTask.set(InternalMaintenance.schedule(environment,
-                    () -> loopOnStoreExecutor(this::heartbeat, this::scheduleHeartbeat), heartbeatInterval));
+                    () -> loopOnStoreExecutor(this::heartbeat, this::retryHeartbeat), heartbeatInterval));
         }
     }
 
@@ -5120,13 +5193,58 @@ final class InternalCore<K, V> {
             return;
         }
         try {
-            heartbeat.tick();
             ChangeSubscription current = subscription;
-            if (current != null && !guard.isOpen()) {
+            if (heartbeat.tick() && current != null && !guard.isOpen()) {
                 current.check();
             }
         } finally {
             scheduleHeartbeat();
+        }
+    }
+
+    // due at once: the task waiting is replaced by one without a wait; one that began already finds the deadline
+    // passed, or schedules the next one by it
+    private void beatNow() {
+        heartbeatLock.lock();
+        try {
+            ScheduledFuture<?> waiting = heartbeatTask.get();
+            if (waiting != null && waiting.cancel(false)) {
+                scheduleHeartbeat();
+            }
+        } finally {
+            heartbeatLock.unlock();
+        }
+    }
+
+    // whether the beats heard from other instances come from the server written to: the stored one looked up once per
+    // interval, for all caches of a table at once (InternalHeartbeat, "Beats heard"), and the feed told of the server
+    // that answered, as after an own beat. Not while the guard is open, the store being down its business
+    private final class HeartbeatLook implements InternalReservedReads.Member {
+
+        @Override
+        public boolean reads() {
+            return !closed && !guard.isOpen() && requireNonNull(heartbeat).asks();
+        }
+
+        @Override
+        public void read(@Nullable Row row, @Nullable String server) {
+            if (closed) {
+                return;
+            }
+            requireNonNull(heartbeat).stored(row == null ? 0 : row.version());
+            ChangeSubscription current = subscription;
+            if (current != null && server != null) {
+                current.check(server);
+            } else if (current != null) {
+                current.check();
+            }
+        }
+
+        @Override
+        public void notRead() {
+            if (!closed && !guard.isOpen()) {
+                requireNonNull(heartbeat).notStored();
+            }
         }
     }
 

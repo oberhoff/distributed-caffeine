@@ -17,29 +17,45 @@ package io.github.oberhoff.distributedcaffeine;
 
 import io.github.oberhoff.distributedcaffeine.spi.Store;
 
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
+import java.time.Duration;
+import java.util.TreeSet;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongUnaryOperator;
 
 /**
  * The heartbeat of the change feed (VISION.md, "Heartbeat"): a feed can stop delivering without any error (a silent
- * feed), and the cache would believe it is in step while it misses every change. Each instance invalidates a reserved
- * key every interval and expects the announcement of that very beat before its next one: its exact version, which only
- * this beat has, since a key's versions only grow and the store refuses an equal one. A beat missed makes the feed
- * silent: what the cache holds is no longer trusted. "It or a larger version" would not do: with two writable primaries
- * (a split brain, a failover that left the old primary taking writes), an instance's commands may reach one and its
- * reader the other, whose beats of other instances, at larger versions, would pass for its own while it misses every
- * write of its own side (VISION.md, "Heartbeat", and History, 2026-12-09). A polled store keeps "or larger": a poll
- * returns a key's latest version only, read from the commands' own data source, so a later beat there proves the own
- * one was stored where the poll reads. Two beats failing in a row count as a missed one: the feed's health cannot be
- * proven, and the store guard does not see the failures, as a beat bypasses it (a connection left on a node taking no
- * writes, whose reads still answer, while its reader receives nothing). The next announcement of the reserved key ends
- * the silence with a gap, since what was announced meanwhile may be lost. A beat sent before the feed was
- * re-established proves nothing ({@link #reestablished()}).
+ * feed), and the cache would believe it is in step while it misses every change. A beat invalidates a reserved key, and
+ * its announcement arriving proves the way from the store to this cache. One beat per interval does for every instance
+ * of a cache, whichever sends it:
+ * <ul>
+ * <li><b>Heard:</b> a beat of any instance starts the wait anew, and nothing is sent.</li>
+ * <li><b>None heard</b> for an interval: this instance beats itself, and expects the announcement of that very beat
+ * within another one.</li>
+ * <li><b>The own beat missed:</b> the feed is silent, and what the cache holds is no longer trusted. The next
+ * announcement of the reserved key ends the silence with a gap, since what was announced meanwhile may be lost.</li>
+ * </ul>
+ * No instance speaks for another: whoever hears nothing asks for itself, so an instance leaving, or cut off, costs the
+ * others a wait and no proof.
+ * <p>
+ * <b>Its exact version</b> is expected of the own beat, which only that beat has, since a key's versions only grow and
+ * the store refuses an equal one. "It or a larger version" would not do: with two writable primaries (a split brain, a
+ * failover that left the old primary taking writes), an instance's commands may reach one and its reader the other,
+ * whose beats of other instances, at larger versions, would pass for its own while it misses every write of its own
+ * side. A polled store keeps "or larger": a poll returns a key's latest version only, read from the commands' own data
+ * source, so a later beat there proves the own one was stored where the poll reads.
+ * <p>
+ * <b>Beats heard</b> have the same weakness: they prove the way from some server, not from the one written to. So the
+ * newest one heard is looked up through the commands once per interval ({@link #asks}, {@link #stored}), one read for
+ * many caches ({@link InternalReservedReads}); not where the stored one was heard, the instance beats itself. An own
+ * beat needs no such look, nor does a polled store.
+ * <p>
+ * <b>The instance's own proof is owed</b> ({@link #owed}) when it joins and after its feed was re-established: a beat
+ * heard then may have been sent before, and says nothing about what is delivered now, so that no beat of another
+ * instance puts the own one off.
+ * <p>
+ * Two beats failing in a row count as a missed one: the feed's health cannot be proven, and the store guard does not
+ * see the failures, as a beat bypasses it (a connection left on a node taking no writes, whose reads still answer,
+ * while its reader receives nothing).
  *
  * @author Andreas Oberhoff
  */
@@ -48,105 +64,229 @@ final class InternalHeartbeat {
     // the hash of the reserved key; the built-in hashes are hex, and a custom hash equal to it is refused
     static final String HASH = Store.HEARTBEAT_HASH;
 
+    private final InternalEnvironment environment;
+    private final Duration interval;
     private final InternalVersion clock;
     private final LongUnaryOperator beat;
     private final Runnable silenced;
     private final Runnable stillSilent;
     private final Runnable resumed;
+    private final Runnable due;
     // whether only the exact version counts (a feed of its own), or it or a larger one (polled)
     private final BooleanSupplier exact;
-    // since the last tick: the largest version announced, polled; the versions announced, with a feed of its own. The
-    // own beat's echo may arrive before its version is known here (the store answers after it committed), so arrivals
-    // are kept, at most one per beat of each instance in an interval, and cleared when the next beat goes out; so is
-    // the largest, as a beat heard before proves nothing about a later one (a beat far ahead, lost in a failover,
-    // would otherwise count for every own beat after it)
-    private final AtomicLong received = new AtomicLong();
-    private final Set<Long> arrived = ConcurrentHashMap.newKeySet();
-    private final AtomicBoolean silent = new AtomicBoolean();
-    // the version of the last beat sent, 0 if none was (the store did not answer, or the guard was open)
-    private volatile long sent;
-    // counts the times the feed was re-established
-    private final AtomicInteger established = new AtomicInteger();
-    // whether the last beat failed (the guard closed, the store refusing or failing it)
-    private volatile boolean failed;
 
-    // clock: the cache instance's, which proposes its other versions too; beat: invalidates the reserved key at the
-    // proposed version and returns the version it was announced at (the store's, where it assigns one), 0 if the store
-    // cannot be asked now or refused it; exact: whether the feed is the store's own (not polled); silenced and resumed:
-    // run once when a beat was missed, and once when the feed delivers again; stillSilent: for every further beat
-    // missed in between
-    InternalHeartbeat(InternalVersion clock, LongUnaryOperator beat, BooleanSupplier exact, Runnable silenced,
-                      Runnable stillSilent, Runnable resumed) {
+    // Everything below is guarded by this; the callbacks and the beat run outside it. The deadline is when the instance
+    // beats, by the environment's clock, moved by every beat that counts
+    private long deadline;
+    // the beats heard since the last one sent or proven: the own beat's echo may arrive before its version is known
+    // here (the store answers after it committed), so arrivals are kept. Cleared when the next beat goes out, as a beat
+    // heard before proves nothing about a later one (one far ahead, lost in a failover, would otherwise count for every
+    // own beat after it, polled)
+    private final TreeSet<Long> heard = new TreeSet<>();
+    // the version of the own beat on its way, 0 for none (none sent, or the store did not answer, or the guard open)
+    private long awaited;
+    // a beat being sent, its version not known yet
+    private boolean beating;
+    // whether only an own beat counts
+    private boolean owed = true;
+    private boolean silent;
+    // whether the last beat failed (the guard closed, the store refusing or failing it)
+    private boolean failed;
+    // counts the times the feed was re-established, and the times the beats heard were forgotten: a beat or a look on
+    // its way meanwhile says nothing
+    private long established;
+    private long forgotten;
+    // the look at the stored beat on its way: the newest beat heard before it, 0 for none, and the count forgotten then
+    private long asked;
+    private long askedAt;
+
+    // interval: how long a beat heard lasts, with the jitter of every regular work, so that mostly one instance is due
+    // first and the others hear it. clock: the cache instance's, which proposes its other versions too; beat:
+    // invalidates the reserved key at the proposed version and returns the version it was announced at (the store's,
+    // where it assigns one), 0 if the store cannot be asked now or refused it; exact: whether the feed is the store's
+    // own (not polled); silenced and resumed: run once when a beat was missed, and once when the feed delivers again;
+    // stillSilent: for every further beat missed in between; due: the instance is to beat at once (untilDue)
+    @SuppressWarnings("java:S107") // one caller, which names each part of its own
+    InternalHeartbeat(InternalEnvironment environment, Duration interval, InternalVersion clock,
+                      LongUnaryOperator beat, BooleanSupplier exact, Runnable silenced, Runnable stillSilent,
+                      Runnable resumed, Runnable due) {
+        this.environment = environment;
+        this.interval = interval;
         this.clock = clock;
         this.exact = exact;
         this.beat = beat;
         this.silenced = silenced;
         this.stillSilent = stillSilent;
         this.resumed = resumed;
+        this.due = due;
+        this.deadline = later();
     }
 
-    // one interval passed: checks the last beat, sends the next. Not run concurrently with itself. A beat the guard did
-    // not let through (it returns 0) proves nothing and silences nothing, the store being down the guard's business; a
-    // beat failing a second time in a row silences the feed as a missed one would, about as soon (found: a Redis cache
-    // left on a demoted node served a value its store had lost for a minute, VISION.md, "Open work")
+    private long later() {
+        return environment.nanoTime() + InternalMaintenance.jittered(environment, interval).toNanos();
+    }
+
+    // how long until the instance beats, unless it hears a beat before; not positive once it is due
+    synchronized Duration untilDue() {
+        return Duration.ofNanos(deadline - environment.nanoTime());
+    }
+
+    // beats if due: checks the last own beat, sends the next; returns whether it did. Not run concurrently with itself.
+    // A beat the guard did not let through (it returns 0) proves nothing and silences nothing, the store being down
+    // the guard's business; a beat failing a second time in a row silences the feed as a missed one would, about as
+    // soon (found: a Redis cache left on a demoted node served a value its store had lost for a minute)
     @SuppressWarnings("java:S1181") // an error counts as a failed beat
-    void tick() {
-        long last = sent;
-        if (last != 0 && !(exact.getAsBoolean() ? arrived.contains(last) : received.get() >= last)) {
-            if (silent.compareAndSet(false, true)) {
-                silenced.run();
-            } else {
-                // the feed was re-established, or this beat would not count, and is silent again before anything
-                // arrived on it: asked for once only, the cache stayed without a feed for good
-                stillSilent.run();
+    boolean tick() {
+        boolean missed;
+        boolean again;
+        long before;
+        synchronized (this) {
+            if (deadline - environment.nanoTime() > 0) {
+                return false;
             }
+            missed = awaited != 0;
+            again = silent;
+            silent |= missed;
+            // before the next beat goes out, so that its echo is never cleared; one of an earlier beat arriving late
+            // is dropped, its beat already counted missed
+            forget();
+            awaited = 0;
+            beating = true;
+            before = established;
+            deadline = later();
         }
-        // before the next beat goes out, so that its echo is never cleared; one of an earlier beat arriving late is
-        // dropped, its beat already counted missed
-        arrived.clear();
-        received.set(0);
-        int before = established.get();
-        long sentNow;
+        if (missed) {
+            // the feed was re-established, or this beat would not count, and is silent again before anything arrived
+            // on it: asked for once only, the cache stayed without a feed for good
+            (again ? stillSilent : silenced).run();
+        }
+        long sent = 0;
         boolean failedNow = false;
         try {
-            sentNow = beat.applyAsLong(clock.fresh());
+            sent = beat.applyAsLong(clock.fresh());
         } catch (RuntimeException | Error e) {
-            sentNow = 0;
             failedNow = true;
         }
-        if (failedNow && failed && silent.compareAndSet(false, true)) {
+        boolean unproven;
+        synchronized (this) {
+            beating = false;
+            unproven = failedNow && failed && !silent;
+            silent |= unproven;
+            failed = failedNow;
+            // re-established while the beat was on its way: it says nothing
+            if (sent != 0 && established == before) {
+                awaited = sent;
+                owed = true;
+                prove();
+            }
+        }
+        if (unproven) {
             silenced.run();
         }
-        failed = failedNow;
-        sent = sentNow;
-        if (established.get() != before) {
-            // re-established while the beat was on its way; looked at after the assignment, as reestablished clears it
-            sent = 0;
+        return true;
+    }
+
+    // the own beat arrived: the feed delivers what is written, up to it; a beat of another instance heard since is
+    // still to be looked up
+    private void prove() {
+        if (awaited == 0 || !(exact.getAsBoolean() ? heard.contains(awaited)
+                : !heard.isEmpty() && heard.last() >= awaited)) {
+            return;
         }
+        heard.headSet(awaited, true).clear();
+        forgotten++;
+        awaited = 0;
+        owed = false;
+        deadline = later();
+    }
+
+    private void forget() {
+        heard.clear();
+        forgotten++;
     }
 
     // the feed was re-established, or missed something: the beat on its way may be lost with the rest, as where a store
     // keeps no history (PostgreSQL), and says nothing about the feed there is now. Counted as missed, it made the feed
     // silent again as soon as another instance's beat had ended the silence, so the healthy session was replaced, the
-    // beat sent meanwhile lost again, and so on at every beat (found by the review of 2026-12-11)
-    void reestablished() {
-        established.incrementAndGet();
-        sent = 0;
+    // beat sent meanwhile lost again, and so on at every beat (found by the review of 2026-12-11). The own proof is
+    // owed again
+    synchronized void reestablished() {
+        established++;
+        awaited = 0;
+        owed = true;
+        forget();
     }
 
     // the reserved key was announced, by this instance or another
     void received(long version) {
-        if (exact.getAsBoolean()) {
-            arrived.add(version);
-        } else {
-            received.accumulateAndGet(version, Math::max);
+        boolean ended;
+        synchronized (this) {
+            heard.add(version);
+            if (awaited != 0) {
+                prove();
+            } else if (!owed && !beating) {
+                deadline = later();
+                failed = false;
+            }
+            ended = silent;
+            silent = false;
         }
-        if (silent.compareAndSet(true, false)) {
+        if (ended) {
             resumed.run();
         }
     }
 
-    boolean isSilent() {
-        return silent.get();
+    synchronized boolean isSilent() {
+        return silent;
+    }
+
+    // whether the stored beat is to be looked up now (stored, notStored): beats of other instances were heard since the
+    // last proof, and no own one is on its way or owed, which proves more. Noted, to be compared with what the read
+    // finds: a beat may arrive during it
+    synchronized boolean asks() {
+        boolean asking = exact.getAsBoolean() && !owed && !beating && awaited == 0 && !heard.isEmpty();
+        asked = asking ? heard.last() : 0;
+        askedAt = forgotten;
+        return asking;
+    }
+
+    // the stored beat's version as read through the commands since asks(), 0 for none. Fine if it was heard, and no
+    // larger one before the read: the beats come from the server written to. Otherwise this instance beats itself. A
+    // beat just written and not here yet is taken for that too, at the cost of one more beat
+    void stored(long version) {
+        boolean unproven;
+        synchronized (this) {
+            if (asked == 0 || askedAt != forgotten) {
+                return; // proven or re-established meanwhile
+            }
+            unproven = version < asked || !heard.contains(version);
+            asked = 0;
+            if (unproven) {
+                beatAtOnce();
+            } else {
+                heard.headSet(version, true).clear();
+                forgotten++;
+            }
+        }
+        if (unproven) {
+            due.run();
+        }
+    }
+
+    // the stored beat asked for could not be read: nothing proven, so the instance beats itself
+    void notStored() {
+        synchronized (this) {
+            if (asked == 0 || askedAt != forgotten) {
+                return;
+            }
+            asked = 0;
+            beatAtOnce();
+        }
+        due.run();
+    }
+
+    private void beatAtOnce() {
+        owed = true;
+        deadline = environment.nanoTime();
     }
 }

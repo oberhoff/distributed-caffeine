@@ -22,6 +22,8 @@ import java.time.Instant;
 import java.util.Collection;
 import java.util.Map;
 
+import static java.util.Objects.requireNonNull;
+
 /**
  * The store of one cache instance, created by its adapter, non-generic: keys and values travel as bytes in the
  * formats fixed when the store was created. A store that can announce its writes, which distribution needs, also
@@ -112,6 +114,67 @@ public interface Store extends AutoCloseable {
      * @return the rows found, by hash
      */
     Map<String, Row> read(Collection<String> hashes, Duration maxAge);
+
+    /**
+     * A cache's place among those whose reserved rows one call reads ({@link #readReserved}).
+     *
+     * @param group         what the caches read together have in common, such as the client and the table, compared by
+     *                      {@code equals}
+     * @param discriminator what tells the cache from the others of the group
+     */
+    record Placement(Object group, String discriminator) {
+
+        /**
+         * Creates a place.
+         */
+        public Placement {
+            requireNonNull(group, "group cannot be null");
+            requireNonNull(discriminator, "discriminator cannot be null");
+        }
+    }
+
+    /**
+     * The reserved rows of several caches, read by one call ({@link #readReserved}).
+     *
+     * @param rows   the rows found, by discriminator
+     * @param server which server the writes go to, asked after the rows were read: handed to
+     *               {@link ChangeSubscription#check(String)}. {@code null} where the store's feed does not ask for it,
+     *               or the server did not tell
+     */
+    record ReservedRows(Map<String, Row> rows, @Nullable String server) {
+
+        /**
+         * Creates the rows read.
+         */
+        public ReservedRows {
+            requireNonNull(rows, "rows cannot be null");
+        }
+    }
+
+    /**
+     * Returns the cache's place among those whose reserved rows one call can read: the core then looks at the reserved
+     * rows of the stores of equal groups together, one {@link #readReserved} per interval, through any of them. The
+     * default, {@code null}, has them read for this cache alone, through {@link #read}. A store wrapping another one
+     * passes both calls on.
+     *
+     * @return the place, or {@code null}
+     */
+    default @Nullable Placement placement() {
+        return null;
+    }
+
+    /**
+     * Reads one reserved row (a hash beginning with {@code #}) of several caches of this one's group
+     * ({@link #placement()}), each as {@link #read} would with no maximum age. A failure fails the call as a whole.
+     * Called only where there is a place.
+     *
+     * @param hash           the hash of the reserved row
+     * @param discriminators the caches, by the discriminators of their places
+     * @return the rows found, and the server they were read from, where the feed asks for it
+     */
+    default ReservedRows readReserved(String hash, Collection<String> discriminators) {
+        throw new UnsupportedOperationException("a store with a placement implements readReserved");
+    }
 
     /**
      * Reads only the versions and ages of value rows younger than the maximum age and their own expiry

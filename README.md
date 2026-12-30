@@ -255,8 +255,8 @@ Most caches bound the store (unbounded by default):
   reads with `accessing(...)` renew a value's time in the store in the background.
 * `expireStoreOnlyAfterWrite(...)`: how long a value is valid after its write, in the store only (default: none). For
   local copies meant to live longer than the store keeps values: they go at the local expiry alone, and a miss after the
-  store's time calls the source. Requires distribution and a duration of at least five heartbeat intervals (see
-  `withHeartbeatInterval(...)` below): 50 seconds with the default interval.
+  store's time calls the source. Requires distribution and a duration of at least six heartbeat intervals (see
+  `withHeartbeatInterval(...)` below): a minute with the default interval.
 
 Note: A cache sets one store expiry. Only `expireEverywhereAfterWrite(...)` and `expireEverywhereAfter(...)` go
 together: the first bounds the second from the outside, the earlier of the two ending a value, the fixed time counted
@@ -276,8 +276,9 @@ Further settings, whose defaults suit most uses:
 * `withPollInterval(...)`: how often an instance polls for changes (default: 1 second). Only for adapters that poll to
   support distribution (see [Adapters](#adapters)).
 * `withHeartbeatInterval(...)`: how often an instance checks that distribution still works (default: 10 seconds). A
-  stop is noticed within about two intervals, and so are two checks in a row that the store refuses. After that, the
-  instance checks its copies against the store until distribution works again.
+  stop is noticed within about three intervals, and so are two checks in a row that the store refuses. After that, the
+  instance checks its copies against the store until distribution works again. The instances share the checks: one small
+  write per cache and interval does for all of them.
 * `withExecutor(...)`: where the store calls of the asynchronous caches and of the background work run (default: daemon
   threads); a synchronous cache calls the store on the calling thread. Once `store().estimatedSize()` was called, its
   refresh runs there too, one at a time, for up to the operation timeout, so an executor with very few threads waits for

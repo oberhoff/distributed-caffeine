@@ -401,9 +401,9 @@ public final class DistributedCaffeine<K, V> {
                     + "DistributionMode.NONE");
         }
         // a trusted holder knows of every write well before the store lets go of its row (InternalCore#read): a
-        // heartbeat interval of at most a minute, three intervals within the tombstones' retention (only reached
-        // by an interval set that long), and a maximum age of at least five intervals. Told from the maximum age's
-        // side, the setting the user chose: with the default interval, at least 50 seconds
+        // heartbeat interval of at most a minute, four intervals within the tombstones' retention (only reached
+        // by an interval set that long), and a maximum age of at least six intervals. Told from the maximum age's
+        // side, the setting the user chose: with the default interval, at least a minute
         Duration heartbeat = store().heartbeatInterval();
         if (heartbeat.compareTo(InternalMaintenance.STORE_ONLY_HEARTBEAT_LIMIT) > 0) {
             throw new IllegalStateException("expireStoreOnlyAfterWrite requires a heartbeat interval of at most "
@@ -411,7 +411,7 @@ public final class DistributedCaffeine<K, V> {
         }
         Duration minimum = InternalMaintenance.storeOnlyMinimumAge(heartbeat);
         if (store().maximumAge().compareTo(minimum) < 0) {
-            throw new IllegalStateException("expireStoreOnlyAfterWrite requires a duration of at least five "
+            throw new IllegalStateException("expireStoreOnlyAfterWrite requires a duration of at least six "
                     + "heartbeat intervals (" + minimum + "), not " + store().maximumAge()
                     + ": set a longer duration or a shorter heartbeat interval");
         }
@@ -423,14 +423,15 @@ public final class DistributedCaffeine<K, V> {
     // jitter and the poll's own time (rounded up to twice the interval) plus the overlap for writes committed after
     // their time. A feed needs nothing more: its messages carry their versions, not a reference to the row (VISION.md,
     // "In-memory store profiles", dimension 0)
-    // With the maximum age for the store only, at least three heartbeat intervals: a trusted holder has heard every
-    // write older than that (two intervals with their jitter), so a row pruned is no write it may not know of, and the
-    // atomic methods decide on its held copy (InternalCore#read)
+    // With the maximum age for the store only, at least four heartbeat intervals: a trusted holder has heard every
+    // write older than that (three intervals with their jitter: until the next beat heard, until the look at the stored
+    // one, and for the own beat), so a row pruned is no write it may not know of, and the atomic methods decide on its
+    // held copy (InternalCore#read)
     Duration pruneGrace(boolean polled) {
         Duration window = capped(store().pollInterval()).multipliedBy(2).plus(InternalPollingStore.POLL_OVERLAP);
         Duration grace = polled && window.compareTo(InternalMaintenance.PRUNE_GRACE) > 0 ? window
                 : InternalMaintenance.PRUNE_GRACE;
-        Duration heard = capped(store().heartbeatInterval()).multipliedBy(3);
+        Duration heard = capped(store().heartbeatInterval()).multipliedBy(4);
         return store().maximumAgeForStoreOnly() && heard.compareTo(grace) > 0 ? heard : grace;
     }
 

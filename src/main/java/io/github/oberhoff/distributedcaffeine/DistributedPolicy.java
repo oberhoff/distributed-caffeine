@@ -254,7 +254,7 @@ public interface DistributedPolicy<K, V> {
          * as their local expiry allows, except under an {@code expireAfter} expiry, whose copies keep what is left of
          * them.
          *
-         * @param duration the duration (positive; in the store only, at least five heartbeat intervals)
+         * @param duration the duration (positive; in the store only, at least six heartbeat intervals)
          * @throws IllegalArgumentException if the duration is not positive, or, in the store only, shorter than five
          *                                  heartbeat intervals
          */

@@ -26,7 +26,7 @@ import java.util.concurrent.ScheduledFuture;
 final class InternalMaintenance {
 
     static final Duration TOMBSTONE_RETENTION = Duration.ofMinutes(5);
-    // the longest heartbeat interval with the maximum age for the store only (DistributedCaffeine#validate): three
+    // the longest heartbeat interval with the maximum age for the store only (DistributedCaffeine#validate): four
     // intervals within the retention of tombstones
     static final Duration STORE_ONLY_HEARTBEAT_LIMIT = Duration.ofMinutes(1);
     // the least time size pruning spares a row (DistributedCaffeine#pruneGrace): a load slower than this that met
@@ -46,10 +46,11 @@ final class InternalMaintenance {
     private InternalMaintenance() {
     }
 
-    // the shortest maximum age for the store only (DistributedCaffeine#validate, InternalCore#maximumAge): five
-    // heartbeat intervals, so that a trusted holder knows of every write well before the store lets go of its row
+    // the shortest maximum age for the store only (DistributedCaffeine#validate, InternalCore#maximumAge): six
+    // heartbeat intervals, so that a trusted holder, which notices a silent feed within four of them
+    // (DistributedCaffeine#pruneGrace), knows of every write well before the store lets go of its row
     static Duration storeOnlyMinimumAge(Duration heartbeatInterval) {
-        return heartbeatInterval.multipliedBy(5);
+        return heartbeatInterval.multipliedBy(6);
     }
 
     // once, after the delay and never before it (no jitter), never canceled
@@ -68,10 +69,13 @@ final class InternalMaintenance {
     // returns it
     @SuppressWarnings("java:S1452")
     static ScheduledFuture<?> schedule(InternalEnvironment environment, Runnable task, Duration interval) {
+        return environment.schedule(task, jittered(environment, interval));
+    }
+
+    static Duration jittered(InternalEnvironment environment, Duration interval) {
         // never, in effect: beyond it the nanoseconds overflow, failing the build, or below that the jitter does, a
         // negative delay running the task without a pause (InternalExtremeSettingsTest, 2026-12-25)
         long nanos = interval.compareTo(LONGEST_INTERVAL) > 0 ? LONGEST_INTERVAL.toNanos() : interval.toNanos();
-        long jittered = nanos * 4 / 5 + environment.random(Math.max(1, nanos * 2 / 5));
-        return environment.schedule(task, Duration.ofNanos(jittered));
+        return Duration.ofNanos(nanos * 4 / 5 + environment.random(Math.max(1, nanos * 2 / 5)));
     }
 }
