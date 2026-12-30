@@ -22,6 +22,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.stream.Stream;
 
 /**
@@ -135,10 +137,20 @@ final class PostgresTable {
                     expire_time timestamptz,
                     PRIMARY KEY (discriminator, id));
                 ALTER SEQUENCE %6$s OWNED BY %1$s.version;
-                CREATE INDEX %4$s ON %1$s (discriminator, state, write_time);
-                CREATE INDEX %7$s ON %1$s (discriminator, expire_time) WHERE expire_time IS NOT NULL;
+                %4$s;
                 COMMENT ON TABLE %1$s IS '%5$s';""".formatted(qualified, columnType(keyFormat),
-                columnType(valueFormat), quote(indexName), MARKER, sequence, quote(expiryIndexName));
+                columnType(valueFormat), String.join(";\n", indexes().values()), MARKER, sequence);
+    }
+
+    // the indexes beside the primary key: by their columns, the statement that creates each
+    Map<String, String> indexes() {
+        Map<String, String> indexes = new LinkedHashMap<>();
+        String maintenance = "discriminator, state, write_time";
+        String expiry = "discriminator, expire_time";
+        indexes.put(maintenance, "CREATE INDEX " + quote(indexName) + " ON " + qualified + " (" + maintenance + ")");
+        indexes.put(expiry, "CREATE INDEX " + quote(expiryIndexName) + " ON " + qualified + " (" + expiry
+                + ") WHERE expire_time IS NOT NULL");
+        return indexes;
     }
 
     // the cache's name, as its log messages begin with it (the adapter's toString)

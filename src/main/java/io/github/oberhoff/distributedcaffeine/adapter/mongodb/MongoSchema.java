@@ -39,6 +39,9 @@ import org.bson.Document;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.UnaryOperator;
 
@@ -47,7 +50,7 @@ import java.util.function.UnaryOperator;
  * required, sharded collections are refused; a collection with the schema marker of this version is used, a missing one
  * is created (the marker document first, which creates the collection, so a concurrent start sees either nothing or the
  * marker), one without the marker is refused or, with withSchemaReset() and if it may be dropped (see
- * requireResettable), dropped and recreated. A missing index only warns.
+ * requireResettable), dropped and recreated. Each missing index only warns.
  *
  * @author Andreas Oberhoff
  */
@@ -103,7 +106,7 @@ final class MongoSchema {
             checkDeployment(client, database, location, timeout);
             MongoCollection<BsonDocument> collection = database.getCollection(location.collectionName,
                     BsonDocument.class);
-            boolean exists = database.listCollectionNames().into(new java.util.ArrayList<>())
+            boolean exists = database.listCollectionNames().into(new ArrayList<>())
                     .contains(location.collectionName);
             if (exists && !hasMarker(collection) && !markerArrives(collection)) {
                 requireResettable(collection, location, schemaReset);
@@ -118,9 +121,10 @@ final class MongoSchema {
                 collection.createIndex(INDEX, new IndexOptions().name("distributed-caffeine"));
                 collection.createIndex(EXPIRY_INDEX, new IndexOptions().name("distributed-caffeine-expiry")
                         .partialFilterExpression(Filters.exists("expireTime")));
-                LOGGER.log(Level.INFO, "{0}: Created the collection with its schema marker and index", location.name());
+                LOGGER.log(Level.INFO, "{0}: Created the collection with its schema marker and indexes",
+                        location.name());
             }
-            checkIndex(collection, location);
+            checkIndexes(collection, location);
             removeOldGeneration(collection, location);
         } catch (MongoException e) {
             // a user without a right the cache needs, named as the other adapters name theirs (PostgreSQL and
@@ -278,14 +282,19 @@ final class MongoSchema {
         return marker != null && new BsonString(MongoLocation.MARKER).equals(marker.get(MARKER_FIELD));
     }
 
-    private static void checkIndex(MongoCollection<BsonDocument> collection, MongoLocation location) {
-        for (BsonDocument index : collection.listIndexes(BsonDocument.class)) {
-            if (INDEX.equals(index.getDocument("key"))) {
-                return;
+    // each missing index warned of, with the command to create it, not created here: on a large collection that takes
+    // longer than the timeout
+    private static void checkIndexes(MongoCollection<BsonDocument> collection, MongoLocation location) {
+        List<BsonDocument> found = collection.listIndexes(BsonDocument.class)
+                .map(index -> index.getDocument("key")).into(new ArrayList<>());
+        for (Map.Entry<BsonDocument, String> index : Map.of(INDEX, "", EXPIRY_INDEX,
+                ", { partialFilterExpression: { expireTime: { $exists: true } } }").entrySet()) {
+            if (!found.contains(index.getKey())) {
+                LOGGER.log(Level.WARNING, "{0}: Collection {1} has no index on ({2}); expiry and pruning will be slow. "
+                        + "Create it with: db.{3}.createIndex({4}{5})", location.name(), location,
+                        String.join(", ", index.getKey().keySet()), location.collectionName, index.getKey().toJson(),
+                        index.getValue());
             }
         }
-        LOGGER.log(Level.WARNING, "{0}: Collection {1} has no index on (_id.d, state, writeTime, _id.h); expiry and "
-                + "pruning will be slow. Create it with: db.{2}.createIndex('{'\"_id.d\": 1, state: 1, writeTime: 1, "
-                + "\"_id.h\": 1'}')", location.name(), location, location.collectionName);
     }
 }

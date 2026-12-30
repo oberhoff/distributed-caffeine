@@ -268,8 +268,8 @@ Further settings, whose defaults suit most uses:
 * `withFailFast()`: building fails when the store cannot be reached, instead of starting without it and connecting in
   the background (default: off). For applications that should not start while their store is out of reach, rather than
   run `DEGRADED` until it is reached (see [Failures](#failures) and the health checks under [Deployment](#deployment)).
-* `withMaintenanceInterval(...)`: how often expired values and values beyond the maximum size are removed (default: 1
-  minute).
+* `withMaintenanceInterval(...)`: how often expired values and values beyond the maximum size are removed from the
+  store, by one instance for all of them (default: 1 minute).
 * `withSizeCountInterval(...)`: how often the store counts its values for `store().estimatedSize()` at most, for all
   instances together (default: 1 minute). The calls set the pace, so nothing is counted while nobody calls. It must be
   longer than the operation timeout.

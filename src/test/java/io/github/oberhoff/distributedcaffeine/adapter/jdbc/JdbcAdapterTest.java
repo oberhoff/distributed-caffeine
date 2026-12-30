@@ -42,6 +42,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import java.util.Map;
 import javax.sql.DataSource;
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
@@ -52,6 +53,8 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static java.util.Objects.requireNonNull;
@@ -192,25 +195,108 @@ abstract class JdbcAdapterTest {
         }
     }
 
+    // found by ranges of the indexes, not by reading the cache's rows: with the scan, each call read all of them
     @Test
-    void a_table_without_its_index_is_used_and_warned_of() throws Exception {
-        cache(JdbcTestDatabase.DEFAULT_DISCRIMINATOR).close();
+    @SuppressWarnings("SuspiciousInvocationHandlerImplementation") // asked for these methods only
+    void maintenance_with_nothing_to_do_reads_next_to_nothing() throws Exception {
+        int rows = 5_000;
+        cache(JdbcTestDatabase.DEFAULT_DISCRIMINATOR); // creates the table
+        try (Store store = JdbcTestDatabase.open(table, "large")) {
+            List<Write> writes = new ArrayList<>();
+            for (int i = 0; i < rows; i++) {
+                writes.add(Write.value("h" + i, new byte[]{1}, new byte[]{2}, i + 1));
+            }
+            store.write(writes);
+        }
         try (Connection connection = JdbcTestDatabase.dataSource().getConnection();
-             java.sql.Statement statement = connection.createStatement()) {
-            statement.execute("DROP INDEX " + table + "_written ON " + table);
+             Statement statement = connection.createStatement()) {
+            statement.execute("ANALYZE TABLE " + table);
+            // every call of the store on this one connection, whose session counts the rows read
+            Connection kept = (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
+                    new Class<?>[]{Connection.class}, (proxy, method, arguments) ->
+                            method.getName().equals("close") ? null : invoke(connection, method, arguments));
+            DataSource single = (DataSource) Proxy.newProxyInstance(DataSource.class.getClassLoader(),
+                    new Class<?>[]{DataSource.class}, (proxy, method, arguments) ->
+                            method.getName().equals("getConnection") ? kept : null);
+            try (Store store = JdbcTestDatabase.adapter(single, table, "large")
+                    .createStore(TestStoreSettings.of(Format.BINARY, Format.BINARY))) {
+                long before = rowsRead(statement);
+
+                assertThat(store.expire(Duration.ofHours(1), Long.MAX_VALUE, 1_000)).isZero();
+                assertThat(store.pruneTombstones(Duration.ofMinutes(5), 1_000)).isZero();
+
+                assertThat(rowsRead(statement) - before).as("rows read of " + rows).isLessThan(rows / 4);
+            }
+        }
+    }
+
+    private static Object invoke(Object target, Method method, Object[] arguments) throws Throwable {
+        try {
+            return method.invoke(target, arguments);
+        } catch (InvocationTargetException e) {
+            throw e.getCause();
+        }
+    }
+
+    // the rows the session read so far, by index or by scan, the reading of this very answer included (some hundred)
+    private static long rowsRead(Statement statement) throws SQLException {
+        long read = 0;
+        try (ResultSet status = statement.executeQuery("SHOW SESSION STATUS LIKE 'Handler_read%'")) {
+            while (status.next()) {
+                read += status.getLong(2);
+            }
+        }
+        return read;
+    }
+
+    @Test
+    void a_table_without_its_indexes_is_used_and_each_is_warned_of_with_the_statement() throws Exception {
+        cache(JdbcTestDatabase.DEFAULT_DISCRIMINATOR).close();
+        List<String> created = indexes();
+        assertThat(created).contains(table + "_state", table + "_expiring", table + "_announced");
+        for (String index : List.of("_state", "_expiring", "_announced")) {
+            sql("DROP INDEX " + table + index + " ON " + table);
         }
 
+        String warnings;
         try (LogCapture log = new LogCapture()) {
             DistributedCache<String, String> cache = cache(JdbcTestDatabase.DEFAULT_DISCRIMINATOR);
             cache.put("k", "v");
 
             assertThat(cache.getIfPresent("k")).isEqualTo("v");
-            assertThat(log.count("has no index on (discriminator, write_time)")).as(log.text()).isEqualTo(1);
+            assertThat(log.count("has no index on")).as(log.text()).isEqualTo(3);
+            warnings = log.text();
         }
+        // the statements as logged
+        Matcher statement = Pattern.compile("CREATE INDEX \\S+ ON \\S+ \\([^)]+\\)").matcher(warnings);
+        while (statement.find()) {
+            sql(statement.group());
+        }
+        assertThat(indexes()).isEqualTo(created);
         try (LogCapture log = new LogCapture()) {
             cache(JdbcTestDatabase.DEFAULT_DISCRIMINATOR);
-            assertThat(log.count("has no index")).as("checked at every start, so warned again").isEqualTo(1);
+            assertThat(log.count("has no index on")).as("nothing missing any more").isZero();
         }
+    }
+
+    private static void sql(String sql) throws SQLException {
+        try (Connection connection = JdbcTestDatabase.dataSource().getConnection();
+             Statement statement = connection.createStatement()) {
+            statement.execute(sql);
+        }
+    }
+
+    private List<String> indexes() throws SQLException {
+        List<String> names = new ArrayList<>();
+        try (Connection connection = JdbcTestDatabase.dataSource().getConnection();
+             java.sql.Statement statement = connection.createStatement();
+             ResultSet found = statement.executeQuery("SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS "
+                     + "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '" + table + "' ORDER BY 1")) {
+            while (found.next()) {
+                names.add(found.getString(1));
+            }
+        }
+        return names;
     }
 
     @Test

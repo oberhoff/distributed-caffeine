@@ -21,6 +21,7 @@ import io.github.oberhoff.distributedcaffeine.catalog.Operation;
 import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import io.github.oberhoff.distributedcaffeine.serializer.StringSerializer;
 import io.github.oberhoff.distributedcaffeine.spi.Store;
+import io.github.oberhoff.distributedcaffeine.spi.Write;
 import io.github.oberhoff.distributedcaffeine.testing.InMemoryDatabase;
 import io.github.oberhoff.distributedcaffeine.testing.LogCapture;
 import org.junit.jupiter.api.AfterEach;
@@ -29,6 +30,7 @@ import org.junit.jupiter.api.Timeout;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -36,6 +38,7 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
@@ -44,7 +47,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Maintenance in paced batches (VISION.md, "Maintenance in paced batches"): a backlog larger than one batch is worked
  * off by repeated calls of at most {@link InternalMaintenance#EXPIRY_BATCH} rows each (expiry) or
- * {@link InternalMaintenance#PRUNE_BATCH} (pruning), in one run.
+ * {@link InternalMaintenance#PRUNE_BATCH} (pruning), in one run. And its runs shared by every instance (VISION.md,
+ * "Maintenance shared by every instance").
  *
  * @author Andreas Oberhoff
  */
@@ -54,8 +58,8 @@ class InternalMaintenanceTest {
 
     private static final Duration LONG = Duration.ofHours(1);
 
-    // a maintenance call as the store saw it: its operation, its limit and what it changed
-    private record Call(String operation, int limit, int changed) {
+    // a maintenance call as the store saw it: the instance's name, its operation, its limit and what it changed
+    private record Call(String instance, String operation, int limit, int changed) {
     }
 
     private final AtomicLong clockMicros = new AtomicLong(TimeUnit.MILLISECONDS.toMicros(System.currentTimeMillis()));
@@ -73,12 +77,16 @@ class InternalMaintenanceTest {
     // whether expire throws what no store should (a bug's exception)
     private volatile boolean failExpiry;
 
-    // the store, with its maintenance calls recorded
+    // the store of the only instance, with its maintenance calls recorded
     private Store recording() {
+        return recording("only", () -> failExpiry);
+    }
+
+    private Store recording(String instance, BooleanSupplier failing) {
         Store store = database.openStore("cache");
         return (Store) Proxy.newProxyInstance(Store.class.getClassLoader(), new Class<?>[]{Store.class},
                 (proxy, method, arguments) -> {
-                    if (failExpiry && method.getName().equals("expire")) {
+                    if (failing.getAsBoolean() && method.getName().equals("expire")) {
                         throw new IllegalStateException("expiry broke");
                     }
                     Object result;
@@ -88,7 +96,8 @@ class InternalMaintenanceTest {
                         throw e.getCause();
                     }
                     if (method.getName().equals("expire") || method.getName().startsWith("prune")) {
-                        calls.add(new Call(method.getName(), (int) arguments[arguments.length - 1], (int) result));
+                        calls.add(new Call(instance, method.getName(), (int) arguments[arguments.length - 1],
+                                (int) result));
                     }
                     return result;
                 });
@@ -163,5 +172,94 @@ class InternalMaintenanceTest {
                 call.limit() == InternalMaintenance.PRUNE_BATCH && call.changed() <= InternalMaintenance.PRUNE_BATCH);
         assertThat(pruning).extracting(Call::changed).as("full batches until the rest")
                 .containsExactly(InternalMaintenance.PRUNE_BATCH, InternalMaintenance.PRUNE_BATCH, 50_000);
+    }
+
+    // one of several instances on the same rows, maintained every 100 ms; the store's clock stands still unless moved
+    private DistributedCache<String, String> instance(String name, BooleanSupplier failing, long maximumSize) {
+        DistributedCache<String, String> cache = DistributedCaffeine.<String, String>newBuilder(
+                        settings -> recording(name, failing))
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(StringSerializer.ofString()))
+                .withDistributionMode(DistributionMode.NONE)
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(maximumSize)
+                        .withMaintenanceInterval(Duration.ofMillis(100)))
+                .build();
+        closeables.add(cache);
+        return cache;
+    }
+
+    // the runs an instance finished: each ends with its last phase
+    private long runs(String instance) {
+        return calls.stream().filter(call -> call.instance().equals(instance)
+                && call.operation().equals("pruneTombstones")).count();
+    }
+
+    @Test
+    @Covers(operations = Operation.MAINTENANCE)
+    void one_instance_maintains_for_all_and_another_takes_over_once_it_is_gone() {
+        Map<String, DistributedCache<String, String>> instances = new LinkedHashMap<>();
+        for (String name : List.of("a", "b", "c")) {
+            instances.put(name, instance(name, () -> false, 1_000));
+        }
+
+        await(() -> instances.keySet().stream().anyMatch(name -> runs(name) >= 8));
+
+        List<String> running = instances.keySet().stream().filter(name -> runs(name) >= 8).toList();
+        assertThat(running).hasSize(1);
+        String runner = running.get(0);
+        List<String> others = instances.keySet().stream().filter(name -> !name.equals(runner)).toList();
+        // at most one each, where it found the first run due at the same moment
+        assertThat(others).allMatch(name -> runs(name) <= 1);
+
+        instances.get(runner).close();
+        calls.clear();
+        clockMicros.addAndGet(TimeUnit.SECONDS.toMicros(1)); // its last claim older than the interval now
+        await(() -> others.stream().anyMatch(name -> runs(name) >= 2));
+    }
+
+    @Test
+    @Covers(operations = Operation.MAINTENANCE)
+    void an_instance_with_a_stricter_bound_maintains_whoever_ran_before() {
+        DistributedCache<String, String> loose = instance("loose", () -> false, 1_000);
+        await(() -> runs("loose") >= 2);
+        for (int i = 0; i < 10; i++) {
+            loose.put("k" + i, "v");
+        }
+        clockMicros.addAndGet(TimeUnit.MINUTES.toMicros(1)); // old enough to be pruned
+
+        instance("strict", () -> false, 3);
+
+        await(() -> runs("strict") >= 5);
+        assertThat(loose.distributedPolicy().store().estimatedSizeNow()).isEqualTo(3);
+        // its runs cover the looser bound, so that the other leaves them to it
+        long before = runs("loose");
+        long strictBefore = runs("strict");
+        await(() -> runs("strict") >= strictBefore + 5);
+        assertThat(runs("loose") - before).isLessThanOrEqualTo(1);
+    }
+
+    @Test
+    @Covers(operations = Operation.MAINTENANCE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
+    void an_instance_whose_runs_fail_leaves_them_to_another() {
+        instance("failing", () -> true, 1_000);
+        pause(300); // it claimed a run several times by now
+        instance("healthy", () -> false, 1_000);
+
+        await(() -> runs("healthy") >= 3);
+        assertThat(runs("healthy")).isGreaterThanOrEqualTo(3);
+    }
+
+    @Test
+    @Covers(operations = Operation.MAINTENANCE)
+    void a_shared_row_that_cannot_be_read_keeps_nobody_from_maintaining() {
+        try (Store store = database.openStore("cache")) {
+            store.write(List.of(Write.value(InternalCore.MAINTENANCE_HASH, new byte[0],
+                    "not bounds".getBytes(StandardCharsets.UTF_8), new InternalVersion().fresh())));
+        }
+
+        instance("a", () -> false, 1_000);
+
+        await(() -> runs("a") >= 2);
+        assertThat(runs("a")).isGreaterThanOrEqualTo(2);
     }
 }

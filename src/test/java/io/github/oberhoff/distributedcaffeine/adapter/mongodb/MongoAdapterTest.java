@@ -702,16 +702,19 @@ abstract class MongoAdapterTest {
     }
 
     @Test
-    void a_collection_without_its_index_is_used_and_warned_of_with_the_command() {
+    void a_collection_without_its_indexes_is_used_and_each_is_warned_of_with_the_command() {
         cache(Function.identity()).close();
         documents().dropIndex("distributed-caffeine");
+        documents().dropIndex("distributed-caffeine-expiry");
 
         try (LogCapture log = new LogCapture()) {
             DistributedCache<String, String> cache = cache(Function.identity());
             cache.put("k", "v");
             assertThat(cache.getIfPresent("k")).isEqualTo("v");
             assertThat(log.count("has no index on (_id.d, state, writeTime, _id.h)")).as(log.text()).isEqualTo(1);
-            assertThat(log.text()).contains("createIndex");
+            assertThat(log.count("has no index on (_id.d, expireTime)")).as(log.text()).isEqualTo(1);
+            assertThat(log.text()).contains("createIndex({\"_id.d\": 1, \"state\": 1")
+                    .contains("createIndex({\"_id.d\": 1, \"expireTime\": 1}, { partialFilterExpression: ");
         }
     }
 

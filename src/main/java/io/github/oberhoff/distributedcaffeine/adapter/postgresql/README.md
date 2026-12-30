@@ -15,10 +15,11 @@ keeps a connection open for listening. In short:
 
 ## Table
 
-The table, its index and a sequence for its versions are created when the first cache is built. If the user lacks the
+The table, its indexes and a sequence for its versions are created when the first cache is built. If the user lacks the
 rights to create them, building fails with the DDL to run instead, which also suits migration tools. A table created by
 another version of this library is refused. `withSchemaReset()` drops and recreates one created by an earlier version,
-or an empty one; never one of a later version or one holding other rows.
+or an empty one; never one of a later version or one holding other rows. Each missing index of an existing table is
+warned of at every start, with the statement to create it: the cache works without it, but slower.
 
 A table's `key` column holds one format and its `value` column one format (bytes, text or JSON, as `bytea`, `text` or
 `jsonb`), after what the key and value serializers of its first cache store; the two may differ. Caches sharing a table

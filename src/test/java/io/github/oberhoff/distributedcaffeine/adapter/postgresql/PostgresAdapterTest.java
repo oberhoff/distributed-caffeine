@@ -711,18 +711,32 @@ abstract class PostgresAdapterTest {
     }
 
     @Test
-    void a_table_without_its_index_is_used_and_warned_of_with_the_ddl() throws SQLException {
+    void a_table_without_its_indexes_is_used_and_each_is_warned_of_with_the_statement() throws SQLException {
         cache(Function.identity()).close();
-        String index = query("SELECT indexname FROM pg_indexes WHERE schemaname = 'adapter' AND tablename = '" + table
-                + "' AND indexdef LIKE '%write_time%'"); // the maintenance index, not the expiry one
-        database.execute("DROP INDEX adapter.\"" + requireNonNull(index) + "\"");
+        String indexes = "SELECT string_agg(indexname, ',' ORDER BY indexname) FROM pg_indexes WHERE schemaname = "
+                + "'adapter' AND tablename = '" + table + "' AND indexname NOT LIKE '%_pkey'";
+        String created = requireNonNull(query(indexes));
+        assertThat(created.split(",", -1)).as("the maintenance and the expiry index").hasSize(2);
+        for (String index : created.split(",", -1)) {
+            database.execute("DROP INDEX adapter.\"" + index + "\"");
+        }
 
+        String warnings;
         try (LogCapture log = new LogCapture()) {
             DistributedCache<String, String> cache = cache(Function.identity());
             cache.put("k", "v");
             assertThat(cache.getIfPresent("k")).isEqualTo("v");
             assertThat(log.count("has no index on (discriminator, state, write_time)")).as(log.text()).isEqualTo(1);
-            assertThat(log.text()).contains("CREATE INDEX");
+            assertThat(log.count("has no index on (discriminator, expire_time)")).as(log.text()).isEqualTo(1);
+            warnings = log.text();
+        }
+        // the statements as logged
+        warnings.lines().filter(line -> line.contains("Create it with: "))
+                .map(line -> line.substring(line.indexOf("CREATE INDEX"))).forEach(database::execute);
+        assertThat(query(indexes)).isEqualTo(created);
+        try (LogCapture log = new LogCapture()) {
+            cache(Function.identity());
+            assertThat(log.count("has no index on")).as("nothing missing any more").isZero();
         }
     }
 

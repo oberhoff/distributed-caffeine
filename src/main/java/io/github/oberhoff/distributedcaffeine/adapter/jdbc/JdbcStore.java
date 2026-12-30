@@ -62,8 +62,11 @@ import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static java.util.Objects.requireNonNull;
 
@@ -93,8 +96,13 @@ final class JdbcStore extends PrimitiveStore {
     static final String MARKER = StoreMarker.CURRENT;
 
     private static final int CHUNK = 1_000;
+    // the core's reserved rows (Store): never touched by maintenance
+    private static final String NOT_RESERVED = "id NOT LIKE '#%'";
+    private static final String DISCRIMINATOR_COLUMN = "discriminator";
+    private static final String STATE_COLUMN = "state";
     private static final String VERSION_COLUMN = "version";
     private static final String WRITE_TIME_COLUMN = "write_time";
+    private static final String EXPIRE_TIME_COLUMN = "expire_time";
     // the time a row last counts as changed for the polls (ChangeScan#announce): set to the write time by every write,
     // and alone by an announcement, so that a late write is reported again without a new write time, which the control
     // row's cut-off and the maximum age read. For polling only, with its own index (ddl)
@@ -106,6 +114,13 @@ final class JdbcStore extends PrimitiveStore {
     private static final String ROW = "(?, ?, ?, ?, ?, ?, %s, %s, %s)";
     // the keys' and values' bytes of one batch statement at most (write)
     private static final int BATCH_BYTES = 1 << 20;
+    // the indexes beside the primary key: created with the table (ddl), and looked for on one there already
+    private static final List<Index> INDEXES = List.of(
+            new Index(STATE_COLUMN, List.of(DISCRIMINATOR_COLUMN, STATE_COLUMN, WRITE_TIME_COLUMN),
+                    "expiry, pruning and counting"),
+            new Index("expiring", List.of(DISCRIMINATOR_COLUMN, EXPIRE_TIME_COLUMN),
+                    "expiry of values with a time of their own"),
+            new Index("announced", List.of(DISCRIMINATOR_COLUMN, ANNOUNCE_TIME_COLUMN), "polling"));
     // the error of a packet larger than max_allowed_packet, where the server still sends it (ER_NET_PACKET_TOO_LARGE)
     private static final int PACKET_TOO_LARGE = 1153;
     // a row from this size on may be beyond max_allowed_packet (tooLarge): smaller than any supported default
@@ -289,15 +304,14 @@ final class JdbcStore extends PrimitiveStore {
         return tableName;
     }
 
-    // the schema: the table and its index for scans by write time, created where missing, with the schema marker. A
-    // table without the marker is refused, naming the remedy; a missing index is warned of. First the server is
-    // checked: the dialect's product (the
-    // other one refused, naming its adapter) at its floor or later, reached by a driver the dialect takes. Returns
-    // the answering server's identity: taken before the store reads anything, as a value read before the first scan
-    // may be lost by a failover too, which the first scan would not notice if it learnt the identity itself (found:
-    // caches whose first poll came after the failover held the lost key). Bounded by the timeout like every
-    // operation: the metadata calls by the network timeout only, they are no statements
-    // the cache's name, as its log messages begin with it (the adapter's toString)
+    // the schema: the table with its indexes and the schema marker, created where missing. A table without the marker
+    // is refused, naming the remedy; each missing index of an existing one is warned of. First the server is checked:
+    // the dialect's product (the other one refused, naming its adapter) at its floor or later, reached by a driver the
+    // dialect takes. Returns the answering server's identity: taken before the store reads anything, as a value read
+    // before the first scan may be lost by a failover too, which the first scan would not notice if it learnt the
+    // identity itself (found: caches whose first poll came after the failover held the lost key). Bounded by the
+    // timeout like every operation: the metadata calls by the network timeout only, they are no statements the cache's
+    // name, as its log messages begin with it (the adapter's toString)
     static String name(Dialect dialect, String table, String discriminator) {
         return dialect.product + " " + table + "/" + discriminator;
     }
@@ -390,12 +404,12 @@ final class JdbcStore extends PrimitiveStore {
         }
         if (exists(connection, table)) {
             requireMarker(connection, dialect, table);
-            checkIndex(connection, table, name);
+            checkIndexes(connection, table, name);
             return new Server(server, version, lateWritesRefusable);
         }
         try {
             statement.execute(ddl(dialect, table));
-            LOGGER.log(System.Logger.Level.INFO, "{0}: Created the table with its index and schema marker", name);
+            LOGGER.log(System.Logger.Level.INFO, "{0}: Created the table with its indexes and schema marker", name);
         } catch (SQLException e) {
             if (!exists(connection, table)) { // not just another instance creating it at the same time
                 // most often a user without the right to create tables (as for PostgreSQL, the DDL to run instead)
@@ -442,7 +456,7 @@ final class JdbcStore extends PrimitiveStore {
         }
     }
 
-    // the table with its index and the schema marker in one statement, so that another instance starting at the same
+    // the table with its indexes and the schema marker in one statement, so that another instance starting at the same
     // time finds all of them or nothing. The discriminator is bytes, compared exactly: as text in the table's default
     // collation, MariaDB and MySQL compared it without case and accents (and MariaDB without trailing spaces), so that
     // caches named "users" and "Users" shared their rows (found 2026-12-21 by the hunt of area 3, shown 2026-12-23 by
@@ -461,9 +475,11 @@ final class JdbcStore extends PrimitiveStore {
                     expire_time %3$s NULL,
                     announce_time %3$s NOT NULL,
                     PRIMARY KEY (discriminator, id),
-                    INDEX %1$s_written (discriminator, write_time),
-                    INDEX %1$s_announced (discriminator, announce_time)) COMMENT='%4$s'"""
-                .formatted(table, dialect.bytes, dialect.timestamp, MARKER);
+                    %5$s) COMMENT='%4$s'"""
+                .formatted(table, dialect.bytes, dialect.timestamp, MARKER, INDEXES.stream()
+                        .map(index -> "INDEX " + table + "_" + index.suffix()
+                                + " (" + String.join(", ", index.columns()) + ")")
+                        .collect(Collectors.joining(",\n    ")));
     }
 
     // a table this version did not create: of another version of this library (whose layout may not fit), of an
@@ -496,34 +512,39 @@ final class JdbcStore extends PrimitiveStore {
         }
     }
 
-    // a table created by hand, or whose index was dropped: maintenance and every poll then scan the whole table, slower
-    // as the cache grows, so warned of (as by the other adapters); the index needs to start with these two columns
-    private static void checkIndex(Connection connection, String table, String name) throws SQLException {
-        Map<String, Map<Integer, String>> indexes = new LinkedHashMap<>();
+    // a table created by hand, or an index of it dropped: maintenance or every poll then reads every row of the cache,
+    // slower as it grows, so each missing index is warned of, with the statement to create it (as by the other
+    // adapters). Not created here: on a large table that takes longer than the timeout, and needs a right the cache
+    // does without
+    private static void checkIndexes(Connection connection, String table, String name) throws SQLException {
+        Map<String, Map<Integer, String>> found = new LinkedHashMap<>();
         try (ResultSet columns = connection.getMetaData().getIndexInfo(connection.getCatalog(), null, table, false,
                 true)) {
             while (columns.next()) {
                 String index = columns.getString("INDEX_NAME");
                 String column = columns.getString("COLUMN_NAME");
                 if (index != null && column != null) {
-                    indexes.computeIfAbsent(index, ignored -> new LinkedHashMap<>())
+                    found.computeIfAbsent(index, ignored -> new LinkedHashMap<>())
                             .put((int) columns.getShort("ORDINAL_POSITION"), column);
                 }
             }
         }
-        warnWithoutIndex(indexes, WRITE_TIME_COLUMN, "written", "expiry, pruning and counting", table, name);
-        warnWithoutIndex(indexes, ANNOUNCE_TIME_COLUMN, "announced", "polling", table, name);
+        for (Index index : INDEXES) {
+            if (found.values().stream().noneMatch(index::leads)) {
+                LOGGER.log(System.Logger.Level.WARNING, "{0}: Table {1} has no index on ({2}); {3} will be slow. "
+                        + "Create it with: CREATE INDEX {1}_{4} ON {1} ({2})", name, table,
+                        String.join(", ", index.columns()), index.purpose(), index.suffix());
+            }
+        }
     }
 
-    // a warning unless an index starts with the discriminator and the column
-    private static void warnWithoutIndex(Map<String, Map<Integer, String>> indexes, String column, String suffix,
-                                         String what, String table, String name) {
-        boolean found = indexes.values().stream().anyMatch(columns -> "discriminator".equalsIgnoreCase(columns.get(1))
-                && column.equalsIgnoreCase(columns.get(2)));
-        if (!found) {
-            LOGGER.log(System.Logger.Level.WARNING, "{0}: Table {1} has no index on (discriminator, {2}); {3} will be "
-                    + "slow. Create it with: CREATE INDEX {1}_{4} ON {1} (discriminator, {2})", name, table, column,
-                    what, suffix);
+    // an index beside the primary key: the suffix of its name, its columns, and what is slow without it
+    private record Index(String suffix, List<String> columns, String purpose) {
+
+        // whether an index found (its columns by position) starts with this one's columns
+        boolean leads(Map<Integer, String> found) {
+            return IntStream.range(0, columns.size())
+                    .allMatch(i -> columns.get(i).equalsIgnoreCase(found.get(i + 1)));
         }
     }
 
@@ -672,20 +693,9 @@ final class JdbcStore extends PrimitiveStore {
     @Override
     public long countValues(Duration maxAge) {
         return run(Kind.READ, connection -> {
-            Instant now;
-            Instant bound = EARLIEST_TIME;
-            try (PreparedStatement statement = prepare(connection, ("SELECT %s, (SELECT write_time FROM %s WHERE "
-                    + "discriminator = ? AND id = ?)").formatted(dialect.now, table))) {
-                statement.setBytes(1, discriminatorBytes);
-                statement.setString(2, CONTROL_HASH);
-                try (ResultSet resultSet = statement.executeQuery()) {
-                    resultSet.next();
-                    now = dialect.time(resultSet, 1);
-                    if (resultSet.getObject(2) != null) {
-                        bound = dialect.time(resultSet, 2);
-                    }
-                }
-            }
+            Times times = times(connection);
+            Instant now = times.now();
+            Instant bound = times.cutoff();
             Instant aged = now.minus(maxAge);
             if (aged.isAfter(bound)) {
                 bound = aged;
@@ -700,6 +710,25 @@ final class JdbcStore extends PrimitiveStore {
                 }
             }
         });
+    }
+
+    // the server's time now and the write time of the control row, at or before which rows are hidden (EARLIEST_TIME
+    // without one), as bounds in an index's range for the statements after it. A control row written in between hides
+    // rows they still count, expire or prune: each a value about to go anyway
+    private record Times(Instant now, Instant cutoff) {
+    }
+
+    private Times times(Connection connection) throws SQLException {
+        try (PreparedStatement statement = prepare(connection, ("SELECT %s, (SELECT write_time FROM %s WHERE "
+                + "discriminator = ? AND id = ?)").formatted(dialect.now, table))) {
+            statement.setBytes(1, discriminatorBytes);
+            statement.setString(2, CONTROL_HASH);
+            try (ResultSet resultSet = statement.executeQuery()) {
+                resultSet.next();
+                return new Times(dialect.time(resultSet, 1),
+                        resultSet.getObject(2) == null ? EARLIEST_TIME : dialect.time(resultSet, 2));
+            }
+        }
     }
 
     // the count of countValues: binds the discriminator, the lower bound and the time now. Package-private for the
@@ -1216,7 +1245,7 @@ final class JdbcStore extends PrimitiveStore {
     private String onDuplicateKeyUpdate(String writeTime, String version) {
         return (rowAlias ? " AS " + rowAliasName() : "") + (" ON DUPLICATE KEY UPDATE k = COALESCE(%1$s, %2$s.k), "
                 + "v = %3$s, state = %4$s, write_time = %5$s, expire_time = %6$s, announce_time = %7$s, version = %8$s")
-                .formatted(proposed("k"), table, proposed("v"), proposed("state"), writeTime, proposed("expire_time"),
+                .formatted(proposed("k"), table, proposed("v"), proposed(STATE_COLUMN), writeTime, proposed(EXPIRE_TIME_COLUMN),
                         proposed(ANNOUNCE_TIME_COLUMN), version);
     }
 
@@ -1240,7 +1269,7 @@ final class JdbcStore extends PrimitiveStore {
                 + "expire_time = IF(%4$s, %9$s, %3$s.expire_time), "
                 + "version = IF(%4$s, %10$s, LAST_INSERT_ID(0) + %3$s.version)")
                 .formatted(guard, proposed(ANNOUNCE_TIME_COLUMN), table, applied, proposed("k"), proposed("v"),
-                        proposed("state"), writeTime, proposed("expire_time"), version);
+                        proposed(STATE_COLUMN), writeTime, proposed(EXPIRE_TIME_COLUMN), version);
     }
 
     // a column of the row an upsert proposes: by the row alias where the server takes one, else by VALUES(column)
@@ -1263,6 +1292,11 @@ final class JdbcStore extends PrimitiveStore {
     @Override
     protected boolean replaceRow(String hash, long expected, long version, byte @Nullable [] key,
                                  byte @Nullable [] value, State state, @Nullable Duration expiresAfter) {
+        return replace(hash, expected, version, key, value, state, expiresAfter);
+    }
+
+    private boolean replace(String hash, long expected, long version, byte @Nullable [] key, byte @Nullable [] value,
+                            State state, @Nullable Duration expiresAfter) {
         String sql = ("UPDATE %1$s SET k = COALESCE(?, k), v = ?, state = ?, version = ?, write_time = %2$s, "
                 + "expire_time = %3$s, announce_time = %2$s WHERE discriminator = ? AND id = ? AND version = ?%4$s")
                 .formatted(table, dialect.now, expiryTime(), freshOnly());
@@ -1374,8 +1408,144 @@ final class JdbcStore extends PrimitiveStore {
         return touch(List.of(new Touch(hash, version, expiresAfter))) > 0;
     }
 
+    // maintenance: the rows due found by a range of an index (ddl), up to the limit, so that a run with nothing to do
+    // reads next to nothing, whatever the cache's size (PrimitiveStore's would read every row of it into the instance,
+    // up to three times a run); then each changed by its primitive, on the version found, so that a row written
+    // meanwhile, or handled by another instance's run, is left alone. Neither reserved rows nor, for expiry and size,
+    // rows the control row hides
+
+    // a row due: its id and the version it was found at
+    private record Due(String id, long version) {
+    }
+
+    // binds what a statement needs after the discriminator, from the second parameter on
+    @FunctionalInterface
+    private interface Binder {
+        void bind(PreparedStatement statement) throws SQLException;
+    }
+
+    // the rows of the cache under a condition, at most the limit, in the given order (none: as the index has them)
+    private List<Due> due(Connection connection, String condition, String order, int limit, Binder binder)
+            throws SQLException {
+        String sql = "SELECT id, version FROM " + table + " WHERE discriminator = ? AND " + NOT_RESERVED + " AND "
+                + condition + order + " LIMIT " + limit;
+        try (PreparedStatement statement = prepare(connection, sql)) {
+            statement.setBytes(1, discriminatorBytes);
+            binder.bind(statement);
+            List<Due> rows = new ArrayList<>();
+            try (ResultSet resultSet = statement.executeQuery()) {
+                while (resultSet.next()) {
+                    rows.add(new Due(resultSet.getString(1), resultSet.getLong(2)));
+                }
+            }
+            return rows;
+        }
+    }
+
+    // each row changed by a statement of its own; a failure after others changed reports the outcome unknown, as in
+    // PrimitiveStore
+    private static int change(List<Due> rows, Predicate<Due> change) {
+        int changed = 0;
+        try {
+            for (Due row : rows) {
+                if (change.test(row)) {
+                    changed++;
+                }
+            }
+        } catch (StoreException e) {
+            throw changed == 0 ? e : e.afterPartlyApplied();
+        }
+        return changed;
+    }
+
+    // the rows past their own expiry time, the earliest first, then, within what is left of the limit, those at least
+    // as old as the maximum age. A row past both is found twice, the second change refused by its version. Rows of a
+    // version not below the given one are left for a later run
+    @Override
+    public int expire(Duration maxAge, long version, int limit) {
+        List<Due> rows = run(Kind.READ, connection -> {
+            Times times = times(connection);
+            List<Due> own = due(connection, "expire_time <= ? AND state = 'VALUE' AND write_time > ? AND version < ?",
+                    " ORDER BY expire_time", limit, statement -> {
+                        statement.setObject(2, dialect.parameter(times.now()));
+                        statement.setObject(3, dialect.parameter(times.cutoff()));
+                        statement.setLong(4, version);
+                    });
+            if (own.size() < limit) {
+                own.addAll(due(connection, "state = 'VALUE' AND write_time > ? AND write_time <= ? AND version < ?",
+                        " ORDER BY write_time", limit - own.size(), statement -> {
+                            statement.setObject(2, dialect.parameter(times.cutoff()));
+                            statement.setObject(3, dialect.parameter(times.now().minus(maxAge)));
+                            statement.setLong(4, version);
+                        }));
+            }
+            return own;
+        });
+        return change(rows, row -> replace(row.id(), row.version(), version, null, null, State.EXPIRED, null));
+    }
+
+    // keeps the newest maxSize values (ties by id, the highest kept: the index read backwards); the rows beyond that
+    // rank are the same for every instance pruning at once; of those, the ones younger than the minimum age stay. The
+    // boundary (the newest row beyond the rank) by reading the index as far as the rank, then the oldest up to it
+    @Override
+    public int pruneToSize(long maxSize, Duration minAge, int limit) {
+        List<Due> rows = run(Kind.READ, connection -> {
+            Times times = times(connection);
+            String sql = "SELECT write_time, id FROM " + table + " WHERE discriminator = ? AND state = 'VALUE' AND "
+                    + "write_time > ? AND " + NOT_RESERVED + " ORDER BY write_time DESC, id DESC LIMIT 1 OFFSET "
+                    + maxSize;
+            Object boundary;
+            String boundaryId;
+            try (PreparedStatement statement = prepare(connection, sql)) {
+                statement.setBytes(1, discriminatorBytes);
+                statement.setObject(2, dialect.parameter(times.cutoff()));
+                try (ResultSet resultSet = statement.executeQuery()) {
+                    if (!resultSet.next()) {
+                        return List.of();
+                    }
+                    boundary = dialect.parameter(dialect.time(resultSet, 1));
+                    boundaryId = resultSet.getString(2);
+                }
+            }
+            return due(connection, "state = 'VALUE' AND write_time > ? AND write_time <= ? AND write_time <= ? "
+                    + "AND (write_time < ? OR id <= ?)", " ORDER BY write_time, id", limit, statement -> {
+                        statement.setObject(2, dialect.parameter(times.cutoff()));
+                        statement.setObject(3, boundary);
+                        statement.setObject(4, dialect.parameter(times.now().minus(minAge)));
+                        statement.setObject(5, boundary);
+                        statement.setString(6, boundaryId);
+                    });
+        });
+        return change(rows, row -> delete(row.id(), row.version()));
+    }
+
+    // the rows the control row hides, of every state and without a grace period (they count as missing already), then,
+    // within what is left of the limit, tombstones and expired rows at least as old as the retention. The states named
+    // in both, so that each is a range of the index per state. The second leaves out what the first found
+    @Override
+    public int pruneTombstones(Duration retention, int limit) {
+        List<Due> rows = run(Kind.READ, connection -> {
+            Times times = times(connection);
+            List<Due> doomed = due(connection, "state IN ('VALUE', 'TOMBSTONE', 'EXPIRED') AND write_time <= ?", "",
+                    limit, statement -> statement.setObject(2, dialect.parameter(times.cutoff())));
+            if (doomed.size() < limit) {
+                doomed.addAll(due(connection, "state IN ('TOMBSTONE', 'EXPIRED') AND write_time > ? "
+                        + "AND write_time <= ?", "", limit - doomed.size(), statement -> {
+                            statement.setObject(2, dialect.parameter(times.cutoff()));
+                            statement.setObject(3, dialect.parameter(times.now().minus(retention)));
+                        }));
+            }
+            return doomed;
+        });
+        return change(rows, row -> delete(row.id(), row.version()));
+    }
+
     @Override
     protected boolean deleteRow(String hash, long version) {
+        return delete(hash, version);
+    }
+
+    private boolean delete(String hash, long version) {
         return run(Kind.WRITE, connection -> {
             try (PreparedStatement statement = prepare(connection,
                     "DELETE FROM %s WHERE discriminator = ? AND id = ? AND version = ?".formatted(table))) {

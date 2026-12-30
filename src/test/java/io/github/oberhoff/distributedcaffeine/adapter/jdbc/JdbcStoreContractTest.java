@@ -51,12 +51,6 @@ abstract class JdbcStoreContractTest extends StoreContractTest {
             public boolean assigns(int batchSize) {
                 return true;
             }
-
-            // maintenance row by row, every change a primitive of its own (PrimitiveStore)
-            @Override
-            public boolean keepsLimit() {
-                return false;
-            }
         };
     }
 }

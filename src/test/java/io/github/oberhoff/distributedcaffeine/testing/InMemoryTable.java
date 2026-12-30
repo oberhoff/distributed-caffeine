@@ -63,6 +63,10 @@ import static java.util.Objects.requireNonNull;
 final class InMemoryTable {
 
     private static final byte[] NO_KEY = new byte[0];
+    // the shared row of the core's maintenance (InternalCore#MAINTENANCE_HASH). Injected failures spare its reads and
+    // writes: read and written every few milliseconds by a short maintenance interval, it would take each failure meant
+    // for the calls under test, and hide it, as the core maintains without the row then
+    private static final String MAINTENANCE = "#maintenance";
     // the core's version format (InternalVersion): milliseconds since 2020 above 20 bits of counter and node
     private static final long CORE_EPOCH_MILLIS = 1_577_836_800_000L;
     private static final int CORE_TIME_SHIFT = 20;
@@ -298,7 +302,9 @@ final class InMemoryTable {
         long now;
         synchronized (this) {
             checkUp();
-            checkRead();
+            if (!hashes.stream().allMatch(MAINTENANCE::equals)) {
+                checkRead();
+            }
             now = database.nowMicros();
             if (database.profile().snapshotReads()) {
                 hashes.forEach(hash -> reader.accept(hash, visible(hash), now));
@@ -391,7 +397,7 @@ final class InMemoryTable {
                     new StoreException("injected failure of an atomic batch, not committed", false));
         }
         int applying = partly ? writes.size() / 2 : writes.size();
-        return committing(() -> {
+        return committing(!writes.stream().allMatch(write -> write.hash().equals(MAINTENANCE)), () -> {
             Set<String> conflicts = new LinkedHashSet<>();
             Map<String, Long> assigned = new LinkedHashMap<>();
             List<Change> messages = new ArrayList<>();
@@ -723,15 +729,24 @@ final class InMemoryTable {
     // runs a write under the table's monitor (held by the caller), with the injected failures: before commit
     // nothing happens; after commit the write and its messages stand, and the failure is reported anyway
     private <T> T committing(Supplier<Outcome<T>> write) {
+        return committing(true, write);
+    }
+
+    // faulty: whether an injected failure may meet the write
+    private <T> T committing(boolean faulty, Supplier<Outcome<T>> write) {
         checkUp();
-        Boolean failure = database.faults.takeWriteFailure();
+        Boolean failure = faulty ? database.faults.takeWriteFailure() : null;
         if (Boolean.FALSE.equals(failure)) {
             throw InMemoryDatabase.injected(new StoreException("injected failure, not committed", false));
         }
         Outcome<T> outcome = write.get();
         if (!outcome.messages.isEmpty()) {
             deliveries.forEach(delivery -> delivery.enqueue(outcome.messages));
-            database.committed();
+            // not for the maintenance's shared row, which nobody waits for: written every few milliseconds by a short
+            // maintenance interval, it would keep a polled store from ever being idle
+            if (!outcome.messages.stream().allMatch(message -> message.hash().equals(MAINTENANCE))) {
+                database.committed();
+            }
         }
         if (Boolean.TRUE.equals(failure)) {
             throw InMemoryDatabase.injected(new StoreException("injected failure, outcome unknown", true));

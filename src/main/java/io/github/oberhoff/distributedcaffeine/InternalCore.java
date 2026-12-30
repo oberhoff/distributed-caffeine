@@ -161,6 +161,12 @@ final class InternalCore<K, V> {
     // of values: bytes, text, JSON). Its own age, as the row's age is reset by every write, the claim before a count
     // too (sizeStep): a count that then fails would otherwise pass as fresh
     private static final Pattern SIZE_VALUE = Pattern.compile("\\[\\s*(-?\\d+)\\s*,\\s*(\\d+)\\s*]");
+    // the reserved row of the maintenance, shared by every instance as SIZE_HASH is (maintainedElsewhere)
+    static final String MAINTENANCE_HASH = "#maintenance";
+    // the row's value: the bounds the run enforces, the maximum age in nanoseconds and the maximum size, each NO_BOUND
+    // where it has none, as a JSON array (valid in every format of values)
+    private static final Pattern MAINTENANCE_VALUE = Pattern.compile("\\[\\s*(-?\\d+)\\s*,\\s*(-?\\d+)\\s*]");
+    private static final long NO_BOUND = -1;
     // the rows of one page of entriesFromStore (Store#scan): one short read each, documented as up to 1,000
     private static final int SCAN_PAGE = 1_000;
     // no copy dropped by a revalidation pass without its check (see check)
@@ -391,6 +397,8 @@ final class InternalCore<K, V> {
     // another, each on the store executor
     private final AtomicInteger maintenanceFailures = new AtomicInteger();
     private volatile boolean maintenanceFailing;
+    // the version of this instance's last claim of a maintenance run (claimMaintenance), 0 without one
+    private volatile long maintenanceClaim;
     private final AtomicReference<@Nullable ScheduledFuture<?>> maintenanceTask = new AtomicReference<>();
     private final AtomicReference<@Nullable ScheduledFuture<?>> heartbeatTask = new AtomicReference<>();
     // supervising the subscription: whether resume attempts are under way, the losses reported so far (a loss during
@@ -4030,12 +4038,9 @@ final class InternalCore<K, V> {
         return true;
     }
 
-    // a message of the heartbeat or of the control row, applied, or of the shared size, ignored: false for a message
-    // of a key
+    // a message of the heartbeat or of the control row, applied, or of another reserved row (the shared size, the
+    // maintenance, one a later version adds), ignored: false for a message of a key
     private boolean appliedAsSignal(Change message) {
-        if (SIZE_HASH.equals(message.hash())) {
-            return true;
-        }
         if (InternalHeartbeat.HASH.equals(message.hash())) {
             if (heartbeat != null) {
                 heartbeat.received(message.version());
@@ -4043,7 +4048,7 @@ final class InternalCore<K, V> {
             return true;
         }
         if (!Store.CONTROL_HASH.equals(message.hash())) {
-            return false;
+            return message.hash().startsWith("#");
         }
         // the control row written: an invalidateAll, here or elsewhere; one told again at the version applied last is
         // skipped. Only that very version, not every lower one: a message received before a gap may come after it
@@ -4804,9 +4809,110 @@ final class InternalCore<K, V> {
         }
     }
 
+    // a run, unless another instance had one within the interval (maintainedElsewhere)
     private void maintain() {
+        if (!closed && maintainedElsewhere()) {
+            scheduleMaintenance();
+            return;
+        }
         // one version for every row expired in this run, larger than every one seen (rows of a larger one are left)
         maintain(0, clock.fresh());
+    }
+
+    // whether a run of another instance within the interval did what one here would do (VISION.md, "Maintenance shared
+    // by every instance"): told by a reserved row, written before each run, with the bounds the run enforces. The run
+    // is claimed here otherwise:
+    // - no row, one that cannot be read, or one released after a failed run (a tombstone): nobody ran
+    // - the claim still this instance's own: nobody else ran since, so its runs keep their rhythm whatever the clocks
+    // - older than the interval by the store's clock, or written after now (the clock stepped back): due
+    // - bounds less strict than this instance's (the bounds can be set per instance): that run left rows this one
+    //   removes, so the strictest bound goes on winning, at its own instance's rhythm
+    // Two instances finding it due within one round trip both run, which is safe (Store, "Idempotent maintenance"). An
+    // instance that dies in its run is followed by the next one that finds its claim older than the interval, and one
+    // whose backlog takes longer is joined by others.
+    // Only ever a saving: where the row cannot be read or written the run takes place, and tells of the failure by its
+    // own calls. While the guard is open it takes place unasked, as it is how the guard learns that the store answers
+    @SuppressWarnings("java:S1181") // an Error too (the heap full for a moment) must not end the maintenance for good
+    private boolean maintainedElsewhere() {
+        if (guard.isOpen()) {
+            return false;
+        }
+        try {
+            Row row = store.read(List.of(MAINTENANCE_HASH), Write.MAX_EXPIRY).get(MAINTENANCE_HASH);
+            if (row != null && row.version() != maintenanceClaim && !row.age().isNegative()
+                    && row.age().compareTo(maintenanceInterval) < 0 && coversBounds(row)) {
+                guard.success();
+                return true;
+            }
+            claimMaintenance(row);
+        } catch (RuntimeException | Error e) {
+            LOGGER.log(System.Logger.Level.DEBUG, name + ": Sharing the maintenance failed; it runs here", e);
+        }
+        return false;
+    }
+
+    // the row written before a run, above the version read; refused (another instance claimed it meanwhile), it is
+    // left, and both run
+    private void claimMaintenance(@Nullable Row row) {
+        Write claim = Write.value(MAINTENANCE_HASH, controlBytes(keySerializer.format()),
+                ("[" + boundAge() + "," + boundSize() + "]").getBytes(StandardCharsets.UTF_8),
+                row == null ? clock.fresh() : clock.next(row.version()));
+        WriteResult result = store.write(List.of(claim));
+        if (!result.isRefused(claim)) {
+            maintenanceClaim = result.version(claim);
+        }
+    }
+
+    // after a failed run: the claim taken back, so that the next instance runs instead of taking this run for done (a
+    // failure may be this instance's own, a missing right to delete, say). Only its own claim, conditioned on its
+    // version; where that fails too, the others wait for the interval to pass. Also where the failure opened the guard,
+    // which knows only this instance's failures: tried once per claim, and with the guard open none is made
+    @SuppressWarnings("java:S1181") // see maintainedElsewhere
+    private void releaseMaintenance() {
+        long claim = maintenanceClaim;
+        if (claim == 0) {
+            return;
+        }
+        maintenanceClaim = 0;
+        try {
+            store.write(List.of(Write.tombstone(MAINTENANCE_HASH, clock.next(claim)).ifVersion(claim)));
+        } catch (RuntimeException | Error e) {
+            LOGGER.log(System.Logger.Level.DEBUG, name + ": Releasing the maintenance failed", e);
+        }
+    }
+
+    // the maximum age a run here enforces: the rows' own times go with any (Store#expire), so an age per entry alone
+    // counts as the unbounded age, the least strict one
+    private long boundAge() {
+        return expires() ? maximumAge.toNanos() : NO_BOUND;
+    }
+
+    private long boundSize() {
+        return maximumSize == StoreConfigurer.UNBOUNDED_SIZE ? NO_BOUND : maximumSize;
+    }
+
+    // whether anything expires in the store by this instance's settings
+    private boolean expires() {
+        return distributedExpiry != null || !maximumAge.equals(StoreConfigurer.UNBOUNDED_AGE);
+    }
+
+    // whether the run the row tells of enforced bounds at least as strict as this instance's
+    private boolean coversBounds(Row row) {
+        byte[] value = row.value();
+        if (row.state() != State.VALUE || value == null) {
+            return false;
+        }
+        Matcher matcher = MAINTENANCE_VALUE.matcher(new String(value, StandardCharsets.UTF_8).trim());
+        try {
+            return matcher.matches() && covers(Long.parseLong(matcher.group(1)), boundAge())
+                    && covers(Long.parseLong(matcher.group(2)), boundSize());
+        } catch (NumberFormatException e) {
+            return false; // out of range: unreadable
+        }
+    }
+
+    private static boolean covers(long enforced, long bound) {
+        return bound == NO_BOUND || (enforced != NO_BOUND && enforced <= bound);
     }
 
     // one batch of a run's phase (expiry, pruning to size, pruning tombstones), at most the phase's limit
@@ -4830,8 +4936,7 @@ final class InternalCore<K, V> {
                 Duration age = maximumAge;
                 long size = maximumSize;
                 int changed = guard.retrying(() -> switch (current) {
-                    case 0 -> age.equals(StoreConfigurer.UNBOUNDED_AGE) && distributedExpiry == null ? 0
-                            : store.expire(age, expiredVersion, limit);
+                    case 0 -> expires() ? store.expire(age, expiredVersion, limit) : 0;
                     case 1 -> size == StoreConfigurer.UNBOUNDED_SIZE ? 0
                             : store.pruneToSize(size, pruneGrace, limit);
                     default -> store.pruneTombstones(InternalMaintenance.TOMBSTONE_RETENTION, limit);
@@ -4855,10 +4960,12 @@ final class InternalCore<K, V> {
         } catch (StoreException e) {
             guard.failure(e);
             maintenanceFailed(e, InternalStoreGuard.isUnexpected(e));
+            releaseMaintenance();
             next = 3;
         } catch (RuntimeException | Error e) {
             // keeps maintenance alive, an Error (the heap full for a moment) included; the next run tries again
             maintenanceFailed(e, true);
+            releaseMaintenance();
             next = 3;
         }
         if (next < 3) {

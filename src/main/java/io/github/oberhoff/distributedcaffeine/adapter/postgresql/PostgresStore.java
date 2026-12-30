@@ -112,6 +112,14 @@ final class PostgresStore implements Store, ChangeFeed {
     private record Batch<C>(int changed, @Nullable C last) {
     }
 
+    // where a batch of pruneTombstones ended: the state it was at, and the write time of its last row (microseconds
+    // since 1970)
+    private record PruneCursor(State state, long micros) {
+    }
+
+    // the states pruneTombstones goes through, in the order of the enum (its cursor)
+    private static final List<State> PRUNED_STATES = List.of(State.values());
+
     private interface Work<T> {
         T run(Connection connection) throws SQLException;
     }
@@ -121,14 +129,15 @@ final class PostgresStore implements Store, ChangeFeed {
     private final PostgresTable table;
     private final Duration timeout;
     private final String t;
-    // where the last full batch of expire (a write time, in microseconds since 1970) and of pruneTombstones (an id)
-    // ended, so that the next batch starts there instead of reading past the dead index entries the batches before
-    // left behind (until vacuum): from the start each time, a million rows took 30 and 27 s in batches of 10,000,
-    // against 9 and 3 s in one statement (VISION.md, "Maintenance in paced batches"). Null after a batch that was not
-    // full, so a run starts over and finds what a batch skipped (rows locked meanwhile). Only the core's maintenance
-    // calls them, one batch at a time
+    // where the last full batch of expire (a write time, in microseconds since 1970) and of pruneTombstones
+    // (PruneCursor) ended, so that the next batch starts there instead of reading past the dead index entries the
+    // batches before left behind (until vacuum): from the start each time, a million rows took 30 and 27 s in batches
+    // of 10,000, against 9 and 3 s in one statement (VISION.md, "Maintenance in paced batches"). Null after a batch
+    // that was not full, so a run starts over and finds what a batch skipped (rows locked meanwhile). Only the core's
+    // maintenance calls them, one batch at a time
     private volatile @Nullable Long expireCursor;
-    private volatile @Nullable String pruneCursor;
+    @SuppressWarnings("java:S3077") // an immutable record
+    private volatile @Nullable PruneCursor pruneCursor;
 
     PostgresStore(DataSource dataSource, DataSource listenerDataSource, PostgresTable table, Duration timeout) {
         this.dataSource = dataSource;
@@ -629,41 +638,75 @@ final class PostgresStore implements Store, ChangeFeed {
 
     // tombstones and expired rows after their grace period, and every row the control row hides (invalidated by
     // invalidateAll, so without a grace period): what invalidateAll left behind goes here, in the background; never a
-    // reserved row
-    // at most the limit, in the order of the ids (its rows are of every state); rows another instance deletes at the
-    // same moment are skipped, not waited for
+    // reserved row. State by state, each a range of the maintenance index by write time, so that a run with nothing to
+    // do reads next to nothing: in one statement for every state, the conditions joined by OR, nothing but the
+    // discriminator bounded what was read, all of the cache's rows. At most the limit, the oldest first; rows another
+    // instance deletes at the same moment are skipped, not waited for
     @Override
     public int pruneTombstones(Duration retention, int limit) {
-        String sql = """
-                WITH d AS (
-                    SELECT r.id FROM %1$s AS r WHERE r.discriminator = ? AND %2$s AND (NOT %3$s
-                        OR r.state <> 'VALUE' AND r.write_time <= now() - (?::bigint * interval '1 microsecond'))
-                        AND (?::text IS NULL OR r.id > ?)
-                    ORDER BY r.id LIMIT ? FOR UPDATE OF r SKIP LOCKED),
-                x AS (DELETE FROM %1$s AS r USING d WHERE r.discriminator = ? AND r.id = d.id RETURNING r.id)
-                SELECT count(*), max(x.id) FROM x"""
-                .formatted(t, NOT_RESERVED, notHidden());
-        String cursor = pruneCursor;
+        PruneCursor cursor = pruneCursor;
         pruneCursor = null; // kept only by a full batch, once committed
-        Batch<String> batch = run(Kind.WRITE, connection -> {
+        int pruned = 0;
+        for (State state : PRUNED_STATES) {
+            if (cursor != null && state.compareTo(cursor.state()) < 0) {
+                continue;
+            }
+            Long from = cursor != null && cursor.state() == state ? cursor.micros() : null;
+            Batch<Long> batch;
+            try {
+                batch = pruneState(state, retention, limit - pruned, from);
+            } catch (StoreException e) {
+                throw pruned == 0 ? e : e.afterPartlyApplied();
+            }
+            pruned += batch.changed();
+            if (pruned >= limit) {
+                pruneCursor = new PruneCursor(state, requireNonNull(batch.last()));
+                return pruned;
+            }
+        }
+        return pruned;
+    }
+
+    private String pruneStateSql(State state, String bound) {
+        return """
+                WITH d AS (
+                    SELECT r.id, (extract(epoch from r.write_time) * 1000000)::bigint AS micros FROM %1$s AS r
+                    WHERE r.discriminator = ? AND r.state = '%2$s' AND %3$s AND r.write_time <= %4$s
+                        AND (?::bigint IS NULL
+                            OR r.write_time >= timestamptz 'epoch' + ?::bigint * interval '1 microsecond')
+                    ORDER BY r.write_time LIMIT ? FOR UPDATE OF r SKIP LOCKED),
+                x AS (DELETE FROM %1$s AS r USING d WHERE r.discriminator = ? AND r.id = d.id RETURNING d.micros)
+                SELECT count(*), max(x.micros) FROM x"""
+                .formatted(t, state.name(), NOT_RESERVED, bound);
+    }
+
+    // the rows of one state written at or before the control row, or, but for values, the retention ago (GREATEST
+    // leaves out a NULL, where there is no control row), from the cursor on
+    private Batch<Long> pruneState(State state, Duration retention, int limit, @Nullable Long cursor) {
+        String control = "(SELECT c.write_time FROM %s AS c WHERE c.discriminator = ? AND c.id = '%s')"
+                .formatted(t, CONTROL_HASH);
+        String bound = state == State.VALUE ? control
+                : "GREATEST(" + control + ", now() - (?::bigint * interval '1 microsecond'))";
+        String sql = pruneStateSql(state, bound);
+        return run(Kind.WRITE, connection -> {
             try (PreparedStatement statement = connection.prepareStatement(sql)) {
                 statement.setString(1, table.discriminator);
                 statement.setString(2, table.discriminator);
-                statement.setLong(3, micros(retention));
-                statement.setString(4, cursor);
-                statement.setString(5, cursor);
-                statement.setInt(6, limit);
-                statement.setString(7, table.discriminator);
+                int next = 3;
+                if (state != State.VALUE) {
+                    statement.setLong(next++, micros(retention));
+                }
+                setNullableLong(statement, next, cursor);
+                setNullableLong(statement, next + 1, cursor);
+                statement.setInt(next + 2, limit);
+                statement.setString(next + 3, table.discriminator);
                 try (ResultSet resultSet = statement.executeQuery()) {
                     resultSet.next();
-                    return new Batch<>(resultSet.getInt(1), resultSet.getString(2));
+                    int changed = resultSet.getInt(1);
+                    return new Batch<>(changed, changed == 0 ? null : resultSet.getLong(2));
                 }
             }
         });
-        if (batch.changed() >= limit) {
-            pruneCursor = batch.last();
-        }
-        return batch.changed();
     }
 
     @Override

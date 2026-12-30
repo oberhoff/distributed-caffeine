@@ -3663,9 +3663,10 @@ period is in effect zero); with the poll it must take the store's time, so that 
 period counts from the expiry. Ages only matter for value rows, so nothing else changes. Size pruning and the delete
 of hidden rows are silent, and the poll does not see them, as intended.
 
-**An index for maintenance, one for the poll:** `(discriminator, write_time)` instead of today's
-`(discriminator, state, write_time)`: expiry (value rows older than the maximum age), tombstone pruning and the count
-are ranges on it with the state as a filter, scanning the few tombstones and expired rows along. The poll reads
+**Indexes for maintenance, one for the poll:** `(discriminator, state, write_time)`, on which expiry (value rows older
+than the maximum age), tombstone pruning, the rank of size pruning and the count are ranges, and `(discriminator,
+expire_time)` for the rows past their own expiry (both since 2026-12-30). Without the state in it, the range of old
+tombstones held every value older than their retention, nearly the whole cache. The poll reads
 `(discriminator, announce_time)` (since 2026-12-15, step 9c phase 2): the time a row last counts as changed, set to the
 write time by every write and alone by an announcement (below), so that a late write is reported again without a new
 write time, which the cut-off and the maximum age read.
@@ -3947,10 +3948,11 @@ age is the lifetime of a value, not of a copy), and match `StoredValue.age` and 
   expired. `PrimitiveStore`'s primitives take the age.
 - **Adapters:** the store's time plus the age, cleared by tombstones, expiries and writes without one. PostgreSQL:
   `expire_time` (`checkShape` requires it), a partial index on `(discriminator, expire_time)`, `expire` first by it.
-  MariaDB/MySQL: `expire_time`, no index (maintenance scans the cache's rows). MongoDB: `expireTime` with a partial
-  index, `expire` first by it; a missing field is tested with `$ifNull`, as BSON orders it before every date. Redis:
-  hash field `x` and a sorted set `expiring` (`KEYS[6]` of the writing and maintenance scripts, the rows after it),
-  touched only by rows with an age of their own. The marker stays `schema=1 hash=xxh3-128/1`, new in 0.10.0.
+  MariaDB/MySQL: `expire_time`, with an index on `(discriminator, expire_time)` since 2026-12-30. MongoDB:
+  `expireTime` with a partial index, `expire` first by it; a missing field is tested with `$ifNull`, as BSON orders it
+  before every date. Redis: hash field `x` and a sorted set `expiring` (`KEYS[6]` of the writing and maintenance
+  scripts, the rows after it), touched only by rows with an age of their own. The marker stays `schema=1
+  hash=xxh3-128/1`, new in 0.10.0.
 - **Core:** `valueWrite` calls the function (negative ages taken as zero, longer ones as `MAX_EXPIRY`); every copy
   carries its row's lifetime (`InternalValue#lifetime`; `InternalExpiry#latestExpiry` caps at the shorter of it and the
   maximum age), a copy of its own write the write's age. Maintenance calls `expire` also without a maximum age for all.
@@ -5392,17 +5394,11 @@ maximum age, not past their own expiry, written after the control row, no reserv
   and once the cache is closed.
 - **The pattern beyond the count** (weighed 2026-11-28, the user's question): sharing work through a reserved row fits
   work whose every run is expensive (O(n)), whose result is the same whoever does it, and which may be late or skipped
-  harmlessly (an interval late, or the earlier result kept). The count has all three. Maintenance has none: its runs are
-  cheap when nothing is due (indexed ranges by write time, N small queries an interval rather than N scans), and its
-  work is shared already (each row expired or deleted once, `SKIP LOCKED`, conditional writes); its result depends on
-  who runs it, since the store bounds can be set per instance at runtime (during a rollout the strictest wins today; one
-  coordinating instance would make the bound flap); and a backlog (after an `invalidateAll`, a lowered size) is worked
-  off by every instance in paced batches, by one alone if coordinated, delayed an interval by one that dies mid-run. The
-  heartbeat fails the second: each instance proves its own subscription by its own beat's version arriving, which
-  another's beat does not prove as exactly, and one write per instance and interval is cheap for a check correctness
-  rests on. Revalidation after a gap and the start's checks concern each instance's own state. So the count only, for
-  now; maintenance becomes a candidate only if its idle runs are measured as a cost with very many instances, and the
-  per-instance bounds would need an answer first.
+  harmlessly (an interval late, or the earlier result kept). The count has all three, and maintenance has them once
+  its bounds are in the row ("Maintenance shared by every instance"). The heartbeat fails the second: each instance
+  proves its own subscription by its own beat's version arriving, which another's beat does not prove as exactly, and
+  one write per instance and interval is cheap for a check correctness rests on. Revalidation after a gap and the
+  start's checks concern each instance's own state.
 - **Tests:** the store contract (`contract7_countValues_...`, `contract6_countValues_...`) on every store;
   `InternalCoreTest` on every store (the count of every instance's values, the hidden ones not; the lazy start; the
   shared count read by another instance without a count of its own; the rhythm; a failing count, a failing read; 0
@@ -6276,8 +6272,8 @@ Built (2026-10-21), 31 counters as named accessors on an immutable `DistributedS
 - **Store calls** are counted and timed in the store guard (`storeReadCount` / `totalStoreReadTime`,
   `storeWriteCount` / `totalStoreWriteTime`; each time with its own matching count, for window averages), plus
   `storeFailureCount`, `unknownOutcomeCount`, `refusedCount` (all calls refused while the guard is open, not only
-  writes) and `guardOpenCount`. Maintenance calls the store directly and is not counted: which instance prunes is
-  timer luck (the lesson of `prunedEntryCount`).
+  writes) and `guardOpenCount`. Maintenance calls the store directly and is not counted: which instance maintains for
+  all is timer luck (the lesson of `prunedEntryCount`).
 - **Per key:** `storeHitCount` / `storeMissCount` (loads and `getIfPresent`), `sourceLoadCount`,
   `sourceReloadCount`, `putCount`, `conditionalWriteCount`, `conflictCount`, `populationReadCount`,
   `revalidatedCount` = `revalidationKeptCount` + `revalidationDroppedCount`.
@@ -6308,7 +6304,7 @@ before the release, the heartbeat in particular):
 
 | Timing                                         | Default                                                         | Configurable                                      |
 |------------------------------------------------|-----------------------------------------------------------------|---------------------------------------------------|
-| Maintenance interval (expiry, pruning)         | 1 min ±20 % jitter                                              | yes: part of the maximum-age bound                |
+| Maintenance interval (expiry, pruning)         | 1 min ±20 % jitter, for all instances together                  | yes: part of the maximum-age bound                |
 | Tombstone retention                            | 5 min                                                           | no                                                |
 | `build()` timeout                              | 10 s                                                            | yes                                               |
 | Store guard                                    | opens after 3 failures, probe after 1 s                         | no                                                |
@@ -6385,11 +6381,13 @@ class StoreException extends RuntimeException { boolean isOutcomeUnknown(); bool
   or where no row exists; a write decided on a read applies only if the row still has the version read, or is still
   missing, at a version above it. A store applies the version the core proposed, or assigns one itself (above the
   stored one) and reports it in `assigned`; refused keys are listed. See "Versions applied as well as each store can".
-- **Reserved rows:** hashes starting with `#` are the core's (the control row, `Store.CONTROL_HASH`, and the
-  heartbeat's row); a store reads and writes them like any other, and maintenance never touches them.
+- **Reserved rows:** hashes starting with `#` are the core's (the control row, `Store.CONTROL_HASH`, the heartbeat's
+  row, the shared size and the shared maintenance); a store reads and writes them like any other, and maintenance
+  never touches them.
 - **Batch methods only:** a single key is a collection of one; keys of a batch are independent (a result per key).
-- **Maintenance runs on every instance, idempotently,** no leader election; in batches of `limit` rows, paced by the
-  core (build plan, step 6d, "Maintenance in paced batches").
+- **Maintenance may run on any instance, on several at once too, idempotently,** no leader election: whoever finds it
+  due runs it for all ("Maintenance shared by every instance"); in batches of `limit` rows, paced by the core (build
+  plan, step 6d, "Maintenance in paced batches").
 - **No `start`/`stop`:** subscribing starts, `close()` ends; the synchronization state follows.
 - **`client()`** (an SPI default method, 2026-11-13): caches whose adapters share a client do not each wait for a store
   that does not answer (`InternalReachability`).
@@ -6440,10 +6438,52 @@ kind of real store (see "In-memory store profiles"). It runs every contract, als
 | Core                                                                     | Adapter                                                                  |
 |--------------------------------------------------------------------------|--------------------------------------------------------------------------|
 | hashes, serialization, L1, versions (proposed, compared), loads, refresh | storage per format, statements, conditional writes                       |
-| when maintenance runs (interval with jitter, paced batches)              | how it runs, safe on several instances at once                           |
+| when maintenance runs, and on which instance (interval, paced batches)   | how it runs, safe on several instances at once                           |
 | the store guard and retries (exceptions → degraded state)                | classifying failures, reconnecting when asked                            |
 | revalidating after a gap; the heartbeat; resuming the feed; polling      | reporting losses (Mongo: resume token lost; PostgreSQL: every reconnect) |
 |                                                                          | sharing listening connections between caches, the discriminator          |
+
+### Maintenance shared by every instance
+
+*Decided and built 2026-12-30.*
+
+Maintenance (expiry, pruning to size, pruning tombstones) does the same whoever runs it, and every instance ran it, once
+an interval per cache: 200 caches on 100 instances made about 330 runs a second. Two changes, together:
+
+- **One run per interval for all instances.** A reserved row, `#maintenance`, written before each run, tells the others
+  that it takes place. An instance whose interval has passed reads it first (one read by key) and leaves its run out if
+  another instance's is younger than the interval. So a cache costs one small read per instance and interval, and about
+  one run and one write per interval in all.
+- **A run with nothing to do reads next to nothing** on every store, each step a range of an index: on MariaDB and MySQL
+  `(discriminator, state, write_time)` and `(discriminator, expire_time)` instead of up to three scans of all the
+  cache's rows into the instance; on PostgreSQL, pruning tombstones state by state, as a condition joined by OR bounded
+  nothing but the cache (the plans checked on 9.6.5). MongoDB's planner splits the same condition into ranges by itself
+  (4.4.0: 3 index entries read of 50,000). One exception: with a maximum size, finding the rank reads the index as far
+  as the rank (PostgreSQL, MongoDB, MariaDB and MySQL; Redis counts its sorted set in O(log n)), now once an interval
+  for all.
+
+When a run is left out, and when not (`InternalCore#maintainedElsewhere`):
+- *The bounds are in the row* (`[maximum age, maximum size]`), as they can be set per instance and at runtime. A run is
+  left out only where the one told of enforced bounds at least as strict; so the strictest still wins, at its own
+  instance's rhythm, and a lowered maximum size takes effect with that instance's next run.
+- *An instance finding its own claim runs again:* nobody else ran since. So a single instance keeps its rhythm, whatever
+  the jitter or the store's clock does. With several, whoever comes first after the interval runs.
+- *An instance gone, or dead in its run,* is followed by the next one that finds its claim older than the interval:
+  about two intervals after the last run at the latest. Reads hide what is past its time meanwhile; only the store's
+  size and the `EXPIRED` messages come later.
+- *A failed run takes its claim back* (a tombstone, conditioned on the claim), as the failure may be this instance's
+  own, a missing right to delete, say: the next instance runs instead of waiting.
+- *A backlog longer than an interval* is joined by the instances that find the claim old by then.
+- *Only ever a saving:* where the row cannot be read or written, or while the store guard is open, the run takes place
+  as without it. No claim by a conditional write: two instances finding it due within one round trip both run, which the
+  contract allows.
+- Its messages are ignored, as those of the shared size; the core ignores every reserved row it does not know, so that a
+  later version can add one.
+
+Tested: `InternalMaintenanceTest` (one of three maintains, another follows once it is gone; the stricter bound; a
+failing instance; an unreadable row), the store contract's maintenance on every store, now with the limit kept on
+MariaDB and MySQL, and `JdbcAdapterTest#maintenance_with_nothing_to_do_reads_next_to_nothing`. Not measured, on the
+user's word: the scans are gone by construction.
 
 ### The thin SPI, versions in the core
 
@@ -6712,7 +6752,10 @@ For MongoDB and PostgreSQL; Redis, MariaDB and MySQL follow the same rules in th
 `COMMENT ON TABLE ...` for PostgreSQL; indexes and the marker document for MongoDB) for setups where a migration tool or
 a DBA creates the schema. On start the library checks the marker and the table's shape (columns and types): matching →
 used; missing and not creatable → refuse with an error pointing to the DDL. Missing indexes only warn, since they cost
-speed, not correctness. (The library once created the table, falling back to an existing one when `CREATE` was refused.)
+speed, not correctness: on every store alike, one warning per missing index with the statement to create it (decided
+with the user 2026-12-30). Creating them at start was built for MariaDB and MySQL and taken back the same day: on a
+large table it outlasts the operation timeout, on PostgreSQL it blocks the table's writes, and it needs a right the
+cache does without. (The library once created the table, falling back to an existing one when `CREATE` was refused.)
 
 **Replicas: reads from the primary.**
 

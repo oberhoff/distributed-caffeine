@@ -76,22 +76,12 @@ class JdbcScanExperimentTest {
                     explain(connection, "the count", store.countSql(), true);
                 }
                 time(store);
-                // the candidate indexes, added by hand: the store's count as it is, then split into what the first
-                // index answers alone (the hash is in every secondary index of InnoDB) and the values past their own
-                // expiry, which the second answers
-                try (Connection connection = dataSource.getConnection();
-                     Statement statement = connection.createStatement()) {
-                    long start = System.nanoTime();
-                    statement.execute("CREATE INDEX %1$s_state ON %1$s (discriminator, state, write_time)"
-                            .formatted(table));
-                    statement.execute("CREATE INDEX %1$s_own ON %1$s (discriminator, expire_time)".formatted(table));
-                    statement.execute("ANALYZE TABLE " + table);
-                    System.out.printf("indexes added in %d ms%n", (System.nanoTime() - start) / 1_000_000);
-                    explain(connection, "the count, with the indexes", store.countSql(), true);
-                    timeCounts("the count, with the indexes", () -> store.countValues(Duration.ofDays(1)));
+                // the count split into what the index by state and write time answers alone (the hash is in every
+                // secondary index of InnoDB) and the values past their own expiry, by the index of expiry times
+                try (Connection connection = dataSource.getConnection()) {
                     explain(connection, "the split count, values", VALUES_SQL.formatted(table), false);
                     explain(connection, "the split count, past their own expiry", PAST_SQL.formatted(table), true);
-                    timeCounts("the split count, with the indexes", () -> split(connection, table));
+                    timeCounts(() -> split(connection, table));
                 }
             }
         }
@@ -153,11 +143,11 @@ class JdbcScanExperimentTest {
         }
     }
 
-    private static void timeCounts(String what, Count count) throws SQLException {
+    private static void timeCounts(Count count) throws SQLException {
         for (int run = 1; run <= 5; run++) {
             long counting = System.nanoTime();
             long counted = count.count();
-            System.out.printf("%s %d: %,d values in %d ms%n", what, run, counted,
+            System.out.printf("the split count %d: %,d values in %d ms%n", run, counted,
                     (System.nanoTime() - counting) / 1_000_000);
         }
     }

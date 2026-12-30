@@ -26,9 +26,10 @@ Replica sets are not affected.
 
 ## Collection
 
-The collection and its index are created when the first cache is built. A collection created by another version of this
-library is refused. `withSchemaReset()` drops and recreates one created by an earlier version, or an empty one; never
-one of a later version or one holding other documents.
+The collection and its indexes are created when the first cache is built. A collection created by another version of
+this library is refused. `withSchemaReset()` drops and recreates one created by an earlier version, or an empty one;
+never one of a later version or one holding other documents. Each missing index of an existing collection is warned of
+at every start, with the command to create it: the cache works without it, but slower.
 
 ## Names
 

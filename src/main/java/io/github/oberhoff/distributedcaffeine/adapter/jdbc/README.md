@@ -21,10 +21,11 @@ commit would then commit.
 
 ## Table
 
-The table and its index are created if missing; several caches can share a table, told apart by their discriminator. If
-the user lacks the right to create the table, building fails with the DDL to run instead, which also suits migration
+The table and its indexes are created if missing; several caches can share a table, told apart by their discriminator.
+If the user lacks the right to create the table, building fails with the DDL to run instead, which also suits migration
 tools. A table without this version's schema marker (a table comment, which also records the hash format of the keys) is
-refused, naming the DDL; there is no `withSchemaReset()`.
+refused, naming the DDL; there is no `withSchemaReset()`. Each missing index of an existing table is warned of at every
+start, with the statement to create it: the cache works without it, but slower.
 
 Keys and values are stored as bytes whatever their format (bytes, text or JSON), so caches with different serializers
 can share a table.

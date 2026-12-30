@@ -28,7 +28,9 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -36,8 +38,8 @@ import java.util.Objects;
  * On start (VISION.md, "Adapter setup" and "Schema markers and the reset"): a table with the schema marker of this
  * version and the expected shape is used; a missing one is created (with its schema, index and marker) under an
  * advisory lock, or the start is refused with the DDL if the rights are missing; one without the marker is refused or,
- * with withSchemaReset() and if it may be dropped (see requireResettable), dropped and recreated. A missing index only
- * warns.
+ * with withSchemaReset() and if it may be dropped (see requireResettable), dropped and recreated. Each missing index
+ * only warns.
  *
  * @author Andreas Oberhoff
  */
@@ -97,7 +99,7 @@ final class PostgresSchema {
             create(connection, table, schemaReset);
         }
         checkShape(connection, table);
-        checkIndex(connection, table);
+        checkIndexes(connection, table);
     }
 
     // checked first, so that an old server is told so rather than failing a later statement unclearly
@@ -227,7 +229,7 @@ final class PostgresSchema {
                 statement.execute(table.ddl());
             }
             connection.commit();
-            LOGGER.log(Level.INFO, "{0}: Created the table with its index, version sequence and schema marker",
+            LOGGER.log(Level.INFO, "{0}: Created the table with its indexes, version sequence and schema marker",
                     table.name());
         } catch (SQLException e) {
             restore(connection, autoCommit, e);
@@ -304,23 +306,27 @@ final class PostgresSchema {
         }
     }
 
-    private static void checkIndex(Connection connection, PostgresTable table) throws SQLException {
+    // each missing index warned of, with the statement to create it. Not created here: on a large table that takes
+    // longer than the timeout, and blocks its writes meanwhile. One left invalid (by CREATE INDEX CONCURRENTLY
+    // interrupted) is missing, too: no query uses it
+    private static void checkIndexes(Connection connection, PostgresTable table) throws SQLException {
+        List<String> found = new ArrayList<>();
         try (PreparedStatement statement = connection.prepareStatement("""
-                SELECT EXISTS (SELECT 1 FROM pg_index i JOIN pg_attribute a1 ON a1.attrelid = i.indrelid
-                    AND a1.attnum = i.indkey[0] JOIN pg_attribute a2 ON a2.attrelid = i.indrelid
-                    AND a2.attnum = i.indkey[1] JOIN pg_attribute a3 ON a3.attrelid = i.indrelid
-                    AND a3.attnum = i.indkey[2]
-                WHERE i.indrelid = to_regclass(?) AND a1.attname = 'discriminator' AND a2.attname = 'state'
-                    AND a3.attname = 'write_time')""")) {
+                SELECT array_to_string(ARRAY(SELECT pg_get_indexdef(i.indexrelid, k, false)
+                    FROM generate_series(1, i.indnatts) AS k ORDER BY k), ', ')
+                FROM pg_index AS i WHERE i.indrelid = to_regclass(?) AND i.indisvalid""")) {
             statement.setString(1, table.qualified);
             try (ResultSet resultSet = statement.executeQuery()) {
-                resultSet.next();
-                if (!resultSet.getBoolean(1)) {
-                    LOGGER.log(Level.WARNING, "{0}: Table {1} has no index on (discriminator, state, write_time); "
-                            + "expiry and pruning will be slow. Create it as in the DDL:\n{2}", table.name(), table,
-                            table.ddl());
+                while (resultSet.next()) {
+                    found.add(resultSet.getString(1));
                 }
             }
         }
+        table.indexes().forEach((columns, sql) -> {
+            if (found.stream().noneMatch(index -> (index + ", ").startsWith(columns + ", "))) {
+                LOGGER.log(Level.WARNING, "{0}: Table {1} has no index on ({2}); expiry and pruning will be slow. "
+                        + "Create it with: {3}", table.name(), table, columns, sql);
+            }
+        });
     }
 }
