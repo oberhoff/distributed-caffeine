@@ -74,6 +74,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
@@ -2069,5 +2070,205 @@ class InternalAsyncTest {
         for (int put = 1; put <= 20; put++) {
             assertThat(held.get(put - 1).get(10, TimeUnit.SECONDS)).isEqualTo("v" + put);
         }
+    }
+
+    // the review, 2026-12-30: a removal elsewhere while the future is pending stays, as the method's contract says
+    @ParameterizedTest
+    @ValueSource(strings = {"invalidate", "put and invalidate", "invalidateAll", "nothing"})
+    void a_pending_putIfAbsent_gives_way_to_a_removal_elsewhere(String elsewhere) {
+        DistributedAsyncCache<String, String> cache = cache();
+        DistributedAsyncCache<String, String> other = cache();
+        CompletableFuture<String> pending = new CompletableFuture<>();
+        assertThat(cache.asMap().putIfAbsent("k", pending)).isNull();
+        switch (elsewhere) {
+            case "invalidate" -> other.synchronous().invalidate("k");
+            case "put and invalidate" -> {
+                other.synchronous().put("k", "newer");
+                other.synchronous().invalidate("k");
+            }
+            case "invalidateAll" -> {
+                // told by a message, as its row does not name the keys
+                cache.synchronous().put("held", "v");
+                other.synchronous().invalidateAll();
+                await(() -> cache.synchronous().policy().getIfPresentQuietly("held") == null);
+            }
+            default -> {
+                // written
+            }
+        }
+        pending.complete("old");
+        pause(500);
+        assertThat(other.synchronous().getIfPresent("k")).isEqualTo(elsewhere.equals("nothing") ? "old" : null);
+    }
+
+    // the review, 2026-12-30: a value type without equals, read anew by each decision, is no conflict
+    @ParameterizedTest
+    @CsvSource({"compute, false", "computeIfPresent, false", "merge, false",
+            "compute, true", "computeIfPresent, true", "merge, true"})
+    void a_computed_future_is_waited_for_once_with_values_without_equals(String method, boolean storeOnly) {
+        Adapter<String, byte[]> adapter = settings -> database.openStore("cache");
+        AtomicInteger calls = new AtomicInteger();
+        DistributedAsyncCache<String, byte[]> cache = track(DistributedCaffeine.newBuilder(
+                        InternalCoreTest.offered(adapter))
+                .withCaffeine(caffeine -> caffeine.executor(userExecutor))
+                .withStore(store -> storeOnly
+                        ? store.withOperationTimeout(Duration.ofSeconds(2)).expireStoreOnlyAfterWrite(LONG)
+                        : store.withOperationTimeout(Duration.ofSeconds(2)).expireEverywhereAfterWrite(LONG))
+                .buildAsync());
+        cache.synchronous().put("k", new byte[]{1});
+        Supplier<CompletableFuture<byte[]>> computed = () -> {
+            calls.incrementAndGet();
+            return CompletableFuture.supplyAsync(() -> new byte[]{2},
+                    CompletableFuture.delayedExecutor(20, TimeUnit.MILLISECONDS));
+        };
+        ConcurrentMap<String, CompletableFuture<byte[]>> map = cache.asMap();
+        Throwable failure = catchThrowable(() -> {
+            switch (method) {
+                case "compute" -> map.compute("k", (key, current) -> computed.get());
+                case "computeIfPresent" -> map.computeIfPresent("k", (key, current) -> computed.get());
+                default -> map.merge("k", CompletableFuture.completedFuture(new byte[]{3}),
+                        (current, given) -> computed.get());
+            }
+        });
+        assertThat(calls).as("calls, failing with %s", failure).hasValue(1);
+        assertThat(cache.synchronous().getIfPresent("k")).containsExactly(2);
+    }
+
+    // the store down: an atomic method cannot decide, and says so, the future given pending or not; nothing is held,
+    // and once the store is back the same call succeeds
+    @ParameterizedTest
+    @CsvSource({"putIfAbsent, true", "putIfAbsent, false", "replace, true", "replace, false"})
+    void an_atomic_method_given_a_future_fails_while_the_store_is_down(String method, boolean pending)
+            throws Exception {
+        AtomicBoolean down = new AtomicBoolean();
+        DistributedAsyncCache<String, String> cache = failing(down);
+        if (method.equals("replace")) {
+            cache().synchronous().put("k", "before"); // on another instance, no copy here
+        }
+        CompletableFuture<String> future = pending ? new CompletableFuture<>()
+                : CompletableFuture.completedFuture("v");
+        Function<CompletableFuture<String>, @Nullable CompletableFuture<String>> call = given ->
+                method.equals("replace") ? cache.asMap().replace("k", given) : cache.asMap().putIfAbsent("k", given);
+
+        down.set(true);
+        // the last ones refused by the store guard, without a call
+        for (int i = 0; i < 5; i++) {
+            assertThatThrownBy(() -> call.apply(future)).as("call %d", i).isInstanceOf(StoreException.class);
+        }
+        future.complete("v");
+        assertThat(cache.synchronous().policy().getIfPresentQuietly("k")).as("held").isNull();
+
+        down.set(false);
+        await(() -> cache.distributedPolicy().synchronizationState() == SynchronizationState.SYNCHRONIZED
+                || cache.synchronous().getIfPresent("probe") != null);
+        CompletableFuture<String> again = new CompletableFuture<>();
+        CompletableFuture<String> present = call.apply(again);
+        assertThat(present == null ? null : get(present)).isEqualTo(method.equals("replace") ? "before" : null);
+        again.complete("after");
+        DistributedAsyncCache<String, String> other = cache();
+        await(() -> "after".equals(other.synchronous().getIfPresent("k")));
+    }
+
+    // a cache whose store fails every read and write while down is set
+    private DistributedAsyncCache<String, String> failing(AtomicBoolean down) {
+        return track(builder(store -> new DelegatingStore(store) {
+            private void answer() {
+                if (down.get()) {
+                    throw new StoreException("no answer", null, true, true);
+                }
+            }
+
+            @Override
+            public Map<String, Row> read(Collection<String> hashes, Duration maxAge) {
+                answer();
+                return super.read(hashes, maxAge);
+            }
+
+            @Override
+            public WriteResult write(Collection<Write> writes) {
+                answer();
+                return super.write(writes);
+            }
+        }).buildAsync());
+    }
+
+    // with a copy held, putIfAbsent has nothing to write and answers it, the store down or not (README, "Failures")
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void putIfAbsent_answers_the_held_copy_while_the_store_is_down(boolean pending) throws Exception {
+        AtomicBoolean down = new AtomicBoolean();
+        DistributedAsyncCache<String, String> cache = failing(down);
+        cache.synchronous().put("k", "held");
+        await(() -> "held".equals(cache.synchronous().policy().getIfPresentQuietly("k")));
+        CompletableFuture<String> future = pending ? new CompletableFuture<>()
+                : CompletableFuture.completedFuture("other");
+
+        down.set(true);
+        // the last ones with the store guard open
+        for (int i = 0; i < 5; i++) {
+            assertThat(get(requireNonNull(cache.asMap().putIfAbsent("k", future)))).as("call %d", i).isEqualTo("held");
+            cache.synchronous().getIfPresent("absent " + i);
+        }
+        assertThat(cache.distributedPolicy().synchronizationState()).isEqualTo(SynchronizationState.DEGRADED);
+        future.complete("other");
+        down.set(false);
+
+        DistributedAsyncCache<String, String> other = cache();
+        pause(300);
+        assertThat(other.synchronous().getIfPresent("k")).as("nothing written later").isEqualTo("held");
+        assertThat(cache.synchronous().getIfPresent("k")).isEqualTo("held");
+    }
+
+    // the store's value answered by the read that decided, and held, as get holds it: read a second time for the caller
+    // before (2026-12-30)
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void a_pending_putIfAbsent_reads_the_store_once(boolean present) throws Exception {
+        DistributedAsyncCache<String, String> other = cache();
+        if (present) {
+            other.synchronous().put("k", "there");
+        }
+        AtomicInteger reads = new AtomicInteger();
+        DistributedAsyncCache<String, String> cache = track(builder(store -> new DelegatingStore(store) {
+            @Override
+            public Map<String, Row> read(Collection<String> hashes, Duration maxAge) {
+                if (hashes.contains(core(other).hashOf("k"))) {
+                    reads.incrementAndGet();
+                }
+                return super.read(hashes, maxAge);
+            }
+        }).buildAsync());
+
+        CompletableFuture<String> found = cache.asMap().putIfAbsent("k", new CompletableFuture<>());
+
+        assertThat(found == null ? null : get(found)).isEqualTo(present ? "there" : null);
+        assertThat(reads).hasValue(1);
+        assertThat(cache.synchronous().policy().getIfPresentQuietly("k")).isEqualTo(present ? "there" : null);
+    }
+
+    // removed elsewhere, and told, between the read and holding what it found: answered, as read before, not held
+    @Test
+    void a_value_putIfAbsent_read_is_not_held_after_its_removal() throws Exception {
+        DistributedAsyncCache<String, String> other = cache();
+        other.synchronous().put("k", "there");
+        AtomicBoolean removing = new AtomicBoolean();
+        DistributedAsyncCache<String, String> cache = track(builder(store -> new DelegatingStore(store) {
+            @Override
+            public Map<String, Row> read(Collection<String> hashes, Duration maxAge) {
+                Map<String, Row> rows = super.read(hashes, maxAge);
+                if (removing.compareAndSet(true, false)) {
+                    other.synchronous().invalidate("k");
+                    pause(500); // told
+                }
+                return rows;
+            }
+        }).buildAsync());
+
+        removing.set(true);
+        CompletableFuture<String> found = cache.asMap().putIfAbsent("k", new CompletableFuture<>());
+
+        assertThat(get(requireNonNull(found))).isEqualTo("there");
+        assertThat(cache.synchronous().policy().getIfPresentQuietly("k")).isNull();
+        assertThat(cache.synchronous().getIfPresent("k")).isNull();
     }
 }

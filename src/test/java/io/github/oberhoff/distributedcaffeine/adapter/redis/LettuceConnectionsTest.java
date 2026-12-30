@@ -98,13 +98,15 @@ class LettuceConnectionsTest {
 
     // a command answered when the future is
     private static String run(LettuceConnection session, CompletableFuture<String> answer) {
-        return session.run("a command", commands -> fake(RedisFuture.class,
-                (method, arguments) -> {
-                    if (!method.equals("get")) {
-                        return null;
-                    }
-                    return getOrThrow(answer, (long) arguments[0]);
-                }));
+        return session.run("a command", commands -> answeredBy(answer));
+    }
+
+    private static RedisFuture<String> answeredBy(CompletableFuture<String> answer) {
+        return fake(RedisFuture.class, (method, arguments) -> switch (method) {
+            case "get" -> getOrThrow(answer, (long) arguments[0]);
+            case "cancel" -> answer.cancel((boolean) arguments[0]);
+            default -> null;
+        });
     }
 
     private static final class Sneaky {
@@ -177,10 +179,13 @@ class LettuceConnectionsTest {
         pause(50);
 
         for (int i = 0; i < 2; i++) {
-            assertThatThrownBy(() -> run(impatient, new CompletableFuture<>()))
+            CompletableFuture<String> givenUp = new CompletableFuture<>();
+            assertThatThrownBy(() -> run(impatient, givenUp))
                     .isInstanceOfSatisfying(RedisCommandException.class,
                             e -> assertThat(e.kind()).isEqualTo(Kind.TIMEOUT));
+            assertThat(givenUp).as("not sent again").isCancelled();
         }
+        assertThat(late).as("another cache's").isNotCancelled();
         assertThat(opened).as("replaced once per timeout on a current one").hasSize(2);
         assertThat(opened.get(0).closed).as("still waited on").isFalse();
         assertThat(opened.get(1).closed).as("nobody waits on it").isTrue();
@@ -203,8 +208,7 @@ class LettuceConnectionsTest {
             LettuceConnection session = session(Duration.ofMillis(500));
             failing.add(threads.submit(() -> session.run("a command", commands -> {
                 all.countDown();
-                return fake(RedisFuture.class, (method, arguments) -> method.equals("get")
-                        ? getOrThrow(new CompletableFuture<>(), (long) arguments[0]) : null);
+                return answeredBy(new CompletableFuture<>());
             })));
         }
         assertThat(all.await(10, TimeUnit.SECONDS)).isTrue();

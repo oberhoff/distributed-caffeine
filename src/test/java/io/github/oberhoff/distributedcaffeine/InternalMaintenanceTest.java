@@ -209,7 +209,7 @@ class InternalMaintenanceTest {
         String runner = running.get(0);
         List<String> others = instances.keySet().stream().filter(name -> !name.equals(runner)).toList();
         // at most one each, where it found the first run due at the same moment
-        assertThat(others).allMatch(name -> runs(name) <= 1);
+        assertThat(others).isNotEmpty().allMatch(name -> runs(name) <= 1);
 
         instances.get(runner).close();
         calls.clear();

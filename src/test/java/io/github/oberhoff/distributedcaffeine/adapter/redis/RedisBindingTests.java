@@ -38,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
+import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.pause;
 import static java.util.Objects.requireNonNull;
@@ -169,6 +170,9 @@ abstract class RedisBindingTests {
     private static final RedisScript NOTHING = RedisScript.of("nothing", RedisScript.Reply.ARRAY, "return false");
     private static final RedisScript ADD = RedisScript.of("add", RedisScript.Reply.BULK,
             "return redis.call('XADD', KEYS[1], '*', 'field', ARGV[1])");
+
+    private static final RedisScript SET = RedisScript.of("set", RedisScript.Reply.BULK,
+            "redis.call('SET', KEYS[1], ARGV[1]); return ARGV[1]");
 
     // scripts
 
@@ -460,6 +464,34 @@ abstract class RedisBindingTests {
 
         // the silent connection is replaced; a new one is carried
         assertThat(eventually(() -> Optional.ofNullable(session.eval(NOTHING, List.of(), List.of())))).isEmpty();
+    }
+
+    // a write whose caller was told of the timeout does not run once the connection is back, after a later one: Lettuce
+    // kept it on the connection the caches share, for as long as another session's command waited there (the review,
+    // 2026-12-30)
+    @Test
+    void a_write_given_up_in_an_outage_does_not_run_after_a_later_one() throws Exception {
+        SilencingProxy proxy = proxy();
+        RedisDriver driver = throughProxy(proxy);
+        RedisSession impatient = session(driver, Duration.ofSeconds(1));
+        RedisSession patient = session(driver, Duration.ofSeconds(8));
+        String key = freshKey();
+        impatient.eval(SET, List.of(key), List.of(bytes("before")));
+        patient.eval(NOTHING, List.of(key), List.of());
+
+        proxy.retarget(server.host(), 1); // nobody listens there
+        CompletableFuture<Void> waiting = CompletableFuture.runAsync(() ->
+                patient.eval(NOTHING, List.of(key), List.of()));
+        List<String> keys = List.of(key);
+        List<byte[]> givenUp = List.of(bytes("given up"));
+        assertThatThrownBy(() -> impatient.eval(SET, keys, givenUp))
+                .isInstanceOf(RedisCommandException.class);
+        proxy.retarget(server.host(), server.port());
+        eventually(() -> Optional.ofNullable(impatient.eval(SET, List.of(key), List.of(bytes("later")))));
+
+        await(waiting::isDone); // answered or failed
+        pause(200);
+        assertThat(admin.sync().get(key)).isEqualTo("later");
     }
 
     // a connection closed while it sat idle (a restart, a failover) costs no command: Lettuce and Redisson reconnect

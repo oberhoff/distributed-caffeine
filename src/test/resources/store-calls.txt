@@ -1,0 +1,133 @@
+# The calls to the store of every method (InternalStoreCallsTest): for a key held here | only in the store | in neither.
+# R read, V versions read, W write, S scan, C count, I invalidateAll's row; a number: that many keys in one call; -: none.
+# Before ">": until the method returned. After it: once the future it was given completed.
+# The sections after the first name only what differs from it.
+
+[DEFAULT]
+cache.getIfPresent                               | -          | R          | R
+cache.get [loader]                               | -          | R          | R W
+cache.get [function]                             | -          | R          | R W
+cache.getAllPresent [2 keys]                     | -          | R2         | R2
+cache.getAll [loader, 2 keys]                    | -          | R2         | R2 W2
+cache.getAll [function, 2 keys]                  | -          | R2         | R2 W2
+cache.put                                        | W          | W          | W
+cache.put [equal value]                          | W          | W          | W
+cache.putAll [2 keys]                            | W2         | W2         | W2
+cache.invalidate                                 | W          | W          | W
+cache.invalidateAll [2 keys]                     | W2         | W2         | W2
+cache.invalidateAll                              | I          | I          | I
+cache.refresh                                    | W          | R W        | R W
+cache.refreshAll [2 keys]                        | W W        | R R W W    | R R W W
+cache.stats                                      | -          | -          | -
+cache.cleanUp                                    | -          | -          | -
+asMap().get                                      | -          | R          | R
+asMap().getOrDefault                             | -          | R          | R
+asMap().containsKey                              | -          | V          | V
+asMap().containsValue                            | -          | -          | -
+asMap().size                                     | -          | -          | -
+asMap().isEmpty                                  | -          | -          | -
+asMap().forEach                                  | -          | -          | -
+asMap().put                                      | W          | R W        | R W
+asMap().put [equal value]                        | W          | R W        | R W
+asMap().putAll [2 keys]                          | W2         | W2         | W2
+asMap().putIfAbsent                              | R          | R          | R W
+asMap().computeIfAbsent                          | -          | R          | R W
+asMap().computeIfAbsent [to nothing]             | -          | R          | R
+asMap().computeIfPresent                         | W          | R W        | R
+asMap().computeIfPresent [same]                  | R          | R          | R
+asMap().computeIfPresent [to nothing]            | R W        | R W        | R
+asMap().compute                                  | W          | R W        | R W
+asMap().compute [same]                           | R          | R          | R
+asMap().compute [to nothing]                     | R W        | R W        | R
+asMap().merge                                    | W          | R W        | R W
+asMap().merge [to nothing]                       | R W        | R W        | R W
+asMap().replace                                  | W          | R W        | R
+asMap().replace [old matches]                    | W          | R W        | R
+asMap().replace [old differs]                    | R          | R          | R
+asMap().replaceAll                               | W W        | -          | -
+asMap().remove                                   | R W        | R W        | R W
+asMap().remove [value matches]                   | R W        | R W        | R
+asMap().remove [value differs]                   | R          | R          | R
+asMap().clear                                    | I          | I          | I
+asMap().keySet [remove]                          | W          | W          | W
+asMap().values [remove]                          | R W        | -          | -
+asMap().values [removeIf]                        | R W R W    | -          | -
+asMap().entrySet [remove]                        | R W        | R W        | R
+asMap().entrySet [setValue]                      | W W        | -          | -
+async.getIfPresent                               | -          | R          | R
+async.get [loader]                               | -          | R          | R W
+async.get [function]                             | -          | R          | R W
+async.get [future]                               | -          | R          | R W
+async.getAll [loader, 2 keys]                    | -          | R2         | R2 W2
+async.getAll [function, 2 keys]                  | -          | R2         | R2 W2
+async.put [completed]                            | W          | W          | W
+async.put [pending]                              | - > W      | - > W      | - > W
+async.asMap().get                                | -          | R          | R
+async.asMap().getOrDefault                       | -          | R          | R
+async.asMap().containsKey                        | -          | V          | V
+async.asMap().put [completed]                    | W          | R W        | R W
+async.asMap().put [pending]                      | - > W      | R > W      | R > W
+async.asMap().putAll [pending]                   | - > W      | - > W      | - > W
+async.asMap().putIfAbsent [completed]            | R          | R          | R W
+async.asMap().putIfAbsent [pending]              | -          | R          | R > R W
+async.asMap().computeIfAbsent                    | -          | R          | R W
+async.asMap().computeIfPresent                   | W          | R W        | R
+async.asMap().compute                            | W          | R W        | R W
+async.asMap().compute [later]                    | R W        | R W        | R R W
+async.asMap().compute [same]                     | R          | R          | R
+async.asMap().compute [to nothing]               | R W        | R W        | R
+async.asMap().merge                              | W          | R W        | R W
+async.asMap().replace [completed]                | W          | R W        | R
+async.asMap().replace [pending]                  | - > R W    | R > R W    | R
+async.asMap().replace [old matches]              | W          | R W        | R
+async.asMap().replace [old matches, pending]     | - > R W    | R > R W    | R
+async.asMap().remove                             | R W        | R W        | R W
+async.asMap().remove [value matches]             | R W        | R W        | R
+async.asMap().containsValue                      | -          | -          | -
+async.asMap().size                               | -          | -          | -
+async.asMap().isEmpty                            | -          | -          | -
+async.asMap().forEach                            | -          | -          | -
+async.asMap().replaceAll                         | W W        | -          | -
+async.asMap().clear                              | I          | I          | I
+async.asMap().keySet [remove]                    | W          | W          | W
+async.asMap().values [removeIf]                  | R W R W    | -          | -
+async.asMap().entrySet [removeIf]                | R W        | -          | -
+async.asMap().entrySet [setValue]                | W W        | -          | -
+expireVariably().put                             | W          | R W        | R W
+expireVariably().putIfAbsent                     | R          | R          | R W
+expireVariably().compute                         | W          | R W        | R W
+expireVariably().compute [to nothing]            | R W        | R W        | R
+expireVariably().setExpiresAfter                 | -          | -          | -
+store().invalidateAllBeforeMark                  | I R2       | I          | I
+store().invalidateAllOlderThan                   | I R2       | I          | I
+store().get                                      | R          | R          | R
+store().getAll [2 keys]                          | R2         | R2         | R2
+store().entries                                  | S          | S          | S
+store().estimatedSizeNow                         | C          | C          | C
+
+[STORE_ONLY]
+asMap().put                                      | R W        | R W        | R W
+asMap().put [equal value]                        | R W        | R W        | R W
+asMap().computeIfPresent                         | R W        | R W        | R
+asMap().compute                                  | R W        | R W        | R W
+asMap().merge                                    | R W        | R W        | R W
+asMap().replace                                  | R W        | R W        | R
+asMap().replace [old matches]                    | R W        | R W        | R
+asMap().replaceAll                               | R W R W    | -          | -
+async.asMap().computeIfPresent                   | R W        | R W        | R
+async.asMap().compute                            | R W        | R W        | R W
+async.asMap().compute [later]                    | R R W      | R R W      | R R W
+async.asMap().merge                              | R W        | R W        | R W
+async.asMap().replace [completed]                | R W        | R W        | R
+async.asMap().replace [pending]                  | R > R W    | R > R W    | R
+async.asMap().replace [old matches]              | R W        | R W        | R
+async.asMap().replace [old matches, pending]     | R > R W    | R > R W    | R
+async.asMap().replaceAll                         | R W R W    | -          | -
+expireVariably().put                             | R W        | R W        | R W
+expireVariably().compute                         | R W        | R W        | R W
+
+[NEGATIVE_CACHING]
+
+[UPDATE]
+
+[NONE]

@@ -430,4 +430,89 @@ class InternalHeartbeatSharingTest {
 
         assertThat(runs[0]).isBetween(8, 13);
     }
+
+    // a round hands out what it read before the turns began: where the store went down since, a row read while it still
+    // answered does not close the guard of a cache whose calls fail (the review, 2026-12-30)
+    @Test
+    @Covers(operations = Operation.MAINTENANCE, seams = Seam.STORE_CALL, faults = Fault.FAILS)
+    void a_row_read_before_the_store_went_down_does_not_close_a_guard_opened_since() {
+        int handed = 0;
+        for (int seed = 0; seed < SEEDS; seed++) {
+            SimulatedEnvironment environment = new SimulatedEnvironment(seed);
+            InMemoryDatabase database = database(environment, StoreProfile.POSTGRESQL, seed);
+            // maintains the second cache elsewhere, so that its row is mostly covered here
+            cache(database.openStore("second", new Object()), environment);
+            Object client = new Object();
+            boolean[] down = {false};
+            Runnable[] outage = {null};
+            cache(new InternalCoreTest.DelegatingStore(database.openStore("first", client)) {
+                @Override
+                public int pruneTombstones(Duration retention, int limit) {
+                    if (outage[0] != null) {
+                        outage[0].run();
+                    }
+                    return super.pruneTombstones(retention, limit);
+                }
+            }, environment);
+            DistributedCache<String, String> second = cache(new InternalCoreTest.DelegatingStore(
+                    database.openStore("second", client)) {
+                private void answer() {
+                    if (down[0]) {
+                        throw new StoreException("no answer", null, true, true);
+                    }
+                }
+
+                @Override
+                public Map<String, Row> read(Collection<String> hashes, Duration maxAge) {
+                    answer();
+                    return super.read(hashes, maxAge);
+                }
+
+                @Override
+                public WriteResult write(Collection<Write> writes) {
+                    answer();
+                    return super.write(writes);
+                }
+
+                @Override
+                public int expire(Duration maxAge, long version, int limit) {
+                    answer();
+                    return super.expire(maxAge, version, limit);
+                }
+
+                @Override
+                public int pruneToSize(long maximumSize, Duration grace, int limit) {
+                    answer();
+                    return super.pruneToSize(maximumSize, grace, limit);
+                }
+
+                @Override
+                public int pruneTombstones(Duration retention, int limit) {
+                    answer();
+                    return super.pruneTombstones(retention, limit);
+                }
+            }, environment);
+            environment.advance(Duration.ofMinutes(5));
+            int[] outages = {0};
+            // in the turn of the first cache, after the round's read and before the second one's turn
+            outage[0] = () -> {
+                outage[0] = null;
+                down[0] = true;
+                for (int i = 0; i < 5; i++) {
+                    second.getIfPresent("k" + i);
+                }
+                outages[0]++;
+            };
+
+            while (outages[0] == 0) {
+                environment.advance(Duration.ofMillis(100));
+            }
+            environment.advance(Duration.ofMillis(100));
+
+            handed += outages[0];
+            assertThat(second.distributedPolicy().synchronizationState()).as("seed %d", seed)
+                    .isEqualTo(SynchronizationState.DEGRADED);
+        }
+        assertThat(handed).isEqualTo(SEEDS);
+    }
 }

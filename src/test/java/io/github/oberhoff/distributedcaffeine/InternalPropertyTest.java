@@ -254,9 +254,10 @@ public class InternalPropertyTest {
     // modeled by what reaches the reader: no write of the own side, only the beats of the instances there: at the very
     // versions of this side's where the store counted them, as both sides count on from the same number (PostgreSQL's
     // sequence, found 2026-12-29), otherwise at larger ones (each beat here seen one version later, another instance's
-    // proposal). Held for three heartbeat intervals, with
-    // jitter longer than two, after the phase's operations, then ended without a gap, as when the old primary steps
-    // down and the reader is moved: the instance must have noticed the silence by then, or what it missed stays
+    // proposal). Held for three heartbeat intervals at their longest after the phase's operations (12 s each: until the
+    // next beat, the look at it and the wait for an own one; with 30 s, a run noticed it a second later, 2026-12-30),
+    // then ended without a gap, as when the old primary steps down and the reader is moved: the instance must have
+    // noticed the silence by then, or what it missed stays
     private volatile boolean split;
     private Random splits = new Random(0);
     // the deterministic mode's failover (VISION.md, "Fault catalog"): the writes of the last milliseconds lost, on a
@@ -287,7 +288,7 @@ public class InternalPropertyTest {
     // row purged as any hidden row, the miss accepted
     private long behindUntil = Long.MIN_VALUE;
     private final Set<String> confirmedWhileBehind = new HashSet<>();
-    private static final Duration SPLIT_HELD = Duration.ofSeconds(30);
+    private static final Duration SPLIT_HELD = Duration.ofSeconds(37);
 
     // a backend's event (PropertyBackend#observe) with the keys' hashes named: "WRITTEN|hash|7" as "WRITTEN k3 @7"
     private String named(String event) {

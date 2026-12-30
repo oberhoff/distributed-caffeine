@@ -15,16 +15,17 @@
  */
 package io.github.oberhoff.distributedcaffeine.adapter.mongodb;
 
+import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.mongodb.MongoCommandException;
 import com.mongodb.ServerAddress;
 import com.mongodb.WriteConcern;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
-import io.github.oberhoff.distributedcaffeine.CaffeineConfigurer;
 import io.github.oberhoff.distributedcaffeine.DistributedAsyncLoadingCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCache;
 import io.github.oberhoff.distributedcaffeine.DistributedCaffeine;
+import io.github.oberhoff.distributedcaffeine.CaffeineConfigurer;
 import io.github.oberhoff.distributedcaffeine.DistributionMode;
 import io.github.oberhoff.distributedcaffeine.SynchronizationState;
 import io.github.oberhoff.distributedcaffeine.catalog.Fault;
@@ -59,10 +60,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.function.IntFunction;
+import java.util.function.UnaryOperator;
 
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.await;
 import static io.github.oberhoff.distributedcaffeine.testing.Awaiting.awaitUpTo;
@@ -915,5 +918,33 @@ abstract class MongoAdapterTest {
                                 : result;
                     }));
         }
+    }
+
+    // an array inside a value kept as native JSON that only got shorter: the server names it apart from the fields
+    // updated and removed, and the change was told as a removal (the review, 2026-12-30)
+    @Test
+    void a_value_whose_list_only_got_shorter_is_a_change_not_a_removal() {
+        List<RemovalCause> causes = new CopyOnWriteArrayList<>();
+        DistributedCache<String, Order> writer = orders(caffeine -> caffeine);
+        DistributedCache<String, Order> holder = orders(caffeine -> caffeine.executor(Runnable::run)
+                .removalListener((key, value, cause) -> causes.add(cause)));
+        writer.put("k", new Order("o", 1, List.of("a", "b", "c")));
+        assertThat(holder.getIfPresent("k")).isNotNull();
+
+        writer.put("k", new Order("o", 1, List.of("a", "b")));
+
+        await(() -> new Order("o", 1, List.of("a", "b")).equals(holder.policy().getIfPresentQuietly("k")));
+        assertThat(causes).containsExactly(RemovalCause.REPLACED);
+    }
+
+    private DistributedCache<String, Order> orders(UnaryOperator<CaffeineConfigurer<String, Order>> configuration) {
+        return track(DistributedCaffeine.newBuilder(
+                        MongoAdapter.newBuilder(database.client, "adapter", collection + "_orders")
+                                .<String, Order>build())
+                .withCaffeine(configuration::apply)
+                .withDistributionMode(DistributionMode.UPDATE)
+                .withSerializers(serializers -> serializers.withKeySerializer(StringSerializer.ofString())
+                        .withValueSerializer(new JacksonSerializer<>(Order.class, true)))
+                .withStore(store -> store.expireEverywhereAfterWrite(LONG).withMaximumSize(100)).build());
     }
 }

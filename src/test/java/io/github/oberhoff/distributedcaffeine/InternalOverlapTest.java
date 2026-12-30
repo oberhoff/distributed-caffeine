@@ -598,9 +598,8 @@ class InternalOverlapTest {
             Future<@Nullable Object> held = threads.submit(() ->
                     overlap.held().real().apply(new Context(one, "a", gate::pass, heldPending, database,
                             refreshing)));
-            if (pending) {
-                ended(held);
-            }
+            // decided and returned, its future pending; not where it is held in a store call it decides by
+            boolean returned = pending && ended(held);
             if (!waiting) {
                 heldPending.complete("a");
                 if (!reached(gate, held, one)) {
@@ -670,7 +669,7 @@ class InternalOverlapTest {
                 Case of = key.equals(KEY) ? overlap : overlap.ofSecond();
                 of = judged.size() > 1 ? of.unanswered() : of;
                 boolean several = judged.size() > 1;
-                String failure = judge(key, of, read, new ArrayList<>(Arrays.asList(
+                String failure = judge(key, of, where, returned, read, new ArrayList<>(Arrays.asList(
                         of(key, of.held(), several, heldAnswer), of(key, of.other(), several, otherAnswer), read ? readValues.get(key) : "-")), one, two);
                 if (failure != null) {
                     return (judged.size() > 1 ? "key " + key + ": " : "") + failure;
@@ -703,11 +702,15 @@ class InternalOverlapTest {
     }
 
     // null: what the two answered for the key, and what is left of it, is as in one of the orders
-    private static @Nullable String judge(String key, Case overlap, boolean read, List<@Nullable Object> answers,
+    private static @Nullable String judge(String key, Case overlap, Where where, boolean returned, boolean read,
+                                          List<@Nullable Object> answers,
                                           DistributedAsyncCache<String, String> one,
                                           DistributedAsyncCache<String, String> two) throws Exception {
         Set<List<@Nullable Object>> allowed = allowed(overlap, read);
         givingWay(overlap, allowed);
+        if (returned) {
+            returnedBefore(overlap, where, allowed);
+        }
         missedByAGap(overlap, allowed);
         handedALoad(overlap, allowed);
         refreshGivingWay(overlap, allowed);
@@ -912,6 +915,10 @@ class InternalOverlapTest {
                 answers[deciding] = model.getIfPresent(KEY);
                 answers[1 - deciding] = operations.get(1 - deciding).model().apply(model, deciding == 0 ? "b" : "a");
                 answers[3] = model.getIfPresent(KEY);
+                if (Objects.equals(answers[3], overlap.present() ? "i" : null)
+                        && !REMOVALS.contains(operations.get(1 - deciding).name())) {
+                    continue; // nothing written or removed, so nothing to give way to: the value was lost
+                }
                 allowed.add(new ArrayList<>(Arrays.asList(answers)));
                 if (overlap.reading()) {
                     // the read follows the other operation
@@ -921,6 +928,31 @@ class InternalOverlapTest {
             }
         }
     }
+
+    // an operation given a future not completed that has returned before the other one began: the other is the later
+    // one in any order, and what it left does not go back to the first one's value. Both orders allowed, this test ran
+    // the case of putIfAbsent and a removal elsewhere, and accepted the value coming back (the review, 2026-12-30). A
+    // put writes once its future completed, in the store's order across instances; here it is superseded, as in
+    // Caffeine
+    private static void returnedBefore(Case overlap, Where where, Set<List<@Nullable Object>> allowed) {
+        String held = overlap.held().name();
+        String other = overlap.other().name();
+        boolean later = (held.equals("async.map.putIfAbsent(pending)") && !overlap.present()
+                && REMOVALS.contains(other))
+                || (where == Where.SAME_INSTANCE && (REMOVALS.contains(other) || PUTS.contains(other))
+                && RETURNING.contains(held));
+        if (later) {
+            allowed.removeIf(outcome -> "a".equals(outcome.get(3)));
+        }
+    }
+
+    private static final Set<String> RETURNING = Set.of("async.put(pending)", "async.map.putIfAbsent(pending)",
+            "async.map.replace(pending)");
+    // those that write whatever is there, a removal a tombstone also where there was nothing
+    private static final Set<String> PUTS = Set.of("put", "putAll", "putAll(keys)", "map.put", "async.put(completed)",
+            "async.put(pending)");
+    private static final Set<String> REMOVALS = Set.of("invalidate", "invalidateAll", "invalidateAll(keys)",
+            "map.remove", "async.put(failed)");
 
     // a gap may have missed an invalidateAll: what a bulk load loaded meanwhile is answered and not kept, as it would
     // be loaded key by key again otherwise (InternalCore#writeAll), and a refresh of a key held keeps the value held,

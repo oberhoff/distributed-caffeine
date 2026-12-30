@@ -55,6 +55,8 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -667,5 +669,33 @@ class DistributedCaffeineCacheManagerTest {
 
         assertThatThrownBy(() -> cache.getIfPresent("k")).isInstanceOf(IllegalStateException.class);
         assertThat(unused.synchronous().getIfPresent("k")).as("a custom cache is the application's").isNull();
+    }
+
+    // a cache asked for while the manager closes, or after: closed too, and not handed out (the review, 2026-12-30)
+    @Test
+    void a_cache_built_while_the_manager_closes_is_closed_as_well() throws Exception {
+        CountDownLatch building = new CountDownLatch(1);
+        CountDownLatch closed = new CountDownLatch(1);
+        DistributedCaffeineCacheManager manager = new DistributedCaffeineCacheManager(name -> {
+            building.countDown();
+            awaitUninterruptibly(closed);
+            return builder(name);
+        });
+        CompletableFuture<Object> getting = CompletableFuture.supplyAsync(() ->
+                String.valueOf(manager.getCache("late")));
+        assertThat(building.await(10, TimeUnit.SECONDS)).isTrue();
+        manager.destroy();
+        closed.countDown();
+
+        assertThatThrownBy(getting::join).hasMessageContaining("The cache manager was closed");
+        assertThatThrownBy(() -> manager.getCache("later")).isInstanceOf(IllegalStateException.class);
+    }
+
+    private static void awaitUninterruptibly(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(10, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 }

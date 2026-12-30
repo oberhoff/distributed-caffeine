@@ -66,7 +66,7 @@ class RedisFeedRaceTest {
         });
         assertThat(RedisFeed.openReaders()).as("readers left").isEqualTo(readers);
         await(() -> fakes.stream().allMatch(fake -> fake.connections.isEmpty()));
-        assertThat(fakes).as("sessions left open, the stores' own two")
+        assertThat(fakes).as("sessions left open, the stores' own two").isNotEmpty()
                 .allMatch(fake -> fake.sessions.get() == Fake.KEYSPACES.size());
     }
 

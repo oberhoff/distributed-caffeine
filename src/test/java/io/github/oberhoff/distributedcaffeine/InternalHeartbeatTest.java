@@ -21,8 +21,12 @@ import io.github.oberhoff.distributedcaffeine.catalog.Operation;
 import io.github.oberhoff.distributedcaffeine.catalog.Seam;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -77,7 +81,7 @@ class InternalHeartbeatTest {
     // joined: the own first beat sent and heard
     private void join(InternalHeartbeat joining) {
         assertThat(waited(joining)).isTrue();
-        joining.received(version.get());
+        joining.received(version.get(), environment.nanoTime());
     }
 
     @Test
@@ -101,7 +105,7 @@ class InternalHeartbeatTest {
         for (int i = 1; i <= 10; i++) {
             environment.advance(Duration.ofSeconds(7));
             assertThat(heartbeat.tick()).as("nothing due").isFalse();
-            heartbeat.received(version.get() + i);
+            heartbeat.received(version.get() + i, environment.nanoTime());
         }
 
         assertThat(sent).as("its first alone").hasValue(1);
@@ -116,13 +120,13 @@ class InternalHeartbeatTest {
     @Covers(operations = Operation.HEARTBEAT)
     void joining_an_instance_beats_itself_first_whatever_it_hears() {
         environment.advance(Duration.ofSeconds(7));
-        heartbeat.received(5);
+        heartbeat.received(5, environment.nanoTime());
         environment.advance(Duration.ofSeconds(5));
 
         assertThat(heartbeat.tick()).isTrue();
         // nor does another's beat stand for the one on its way
         environment.advance(Duration.ofSeconds(7));
-        heartbeat.received(version.get() + 1);
+        heartbeat.received(version.get() + 1, environment.nanoTime());
         environment.advance(Duration.ofSeconds(5));
         assertThat(heartbeat.tick()).isTrue();
         assertThat(silenced).hasValue(1);
@@ -134,7 +138,7 @@ class InternalHeartbeatTest {
         // a store assigning versions of its own (a sequence): the proposal is not what is announced
         InternalHeartbeat assigned = heartbeat(beat -> 7, true);
         waited(assigned);
-        assigned.received(7);
+        assigned.received(7, environment.nanoTime());
         waited(assigned);
 
         assertThat(assigned.isSilent()).isFalse();
@@ -147,7 +151,7 @@ class InternalHeartbeatTest {
     @Covers(operations = Operation.HEARTBEAT, seams = Seam.MESSAGE, faults = Fault.REORDERED)
     void a_later_beat_of_another_instance_proves_nothing_about_the_own_one() {
         waited(heartbeat);
-        heartbeat.received(version.get() + 1);
+        heartbeat.received(version.get() + 1, environment.nanoTime());
 
         waited(heartbeat);
 
@@ -160,7 +164,7 @@ class InternalHeartbeatTest {
     @Covers(operations = Operation.HEARTBEAT, seams = Seam.MESSAGE, faults = Fault.REORDERED)
     void an_echo_arriving_before_the_store_answered_counts() {
         InternalHeartbeat early = heartbeat(beat -> {
-            requireNonNull(echoTo.get()).received(beat);
+            requireNonNull(echoTo.get()).received(beat, environment.nanoTime());
             return beat;
         }, true);
         echoTo.set(early);
@@ -179,7 +183,7 @@ class InternalHeartbeatTest {
     void polled_a_later_beat_of_another_instance_proves_the_own_one_arrived() {
         InternalHeartbeat polled = heartbeat(this::send, false);
         waited(polled);
-        polled.received(version.get() + 1);
+        polled.received(version.get() + 1, environment.nanoTime());
 
         waited(polled);
 
@@ -194,7 +198,7 @@ class InternalHeartbeatTest {
     void polled_a_larger_beat_heard_before_the_own_one_was_sent_proves_nothing() {
         InternalHeartbeat polled = heartbeat(this::send, false);
         waited(polled);
-        polled.received(Long.MAX_VALUE / 2);
+        polled.received(Long.MAX_VALUE / 2, environment.nanoTime());
         waited(polled);
 
         waited(polled);
@@ -212,8 +216,8 @@ class InternalHeartbeatTest {
         long first = version.get();
         waited(heartbeat);
         assertThat(silenced).hasValue(1);
-        heartbeat.received(first); // resumes
-        heartbeat.received(first);
+        heartbeat.received(first, environment.nanoTime()); // resumes
+        heartbeat.received(first, environment.nanoTime());
 
         waited(heartbeat);
 
@@ -233,8 +237,8 @@ class InternalHeartbeatTest {
         assertThat(silenced).hasValue(1);
         assertThat(stillSilent).as("missed again").hasValue(1);
 
-        heartbeat.received(version.get());
-        heartbeat.received(version.get() + 1);
+        heartbeat.received(version.get(), environment.nanoTime());
+        heartbeat.received(version.get() + 1, environment.nanoTime());
 
         assertThat(heartbeat.isSilent()).isFalse();
         assertThat(resumed).hasValue(1);
@@ -248,7 +252,7 @@ class InternalHeartbeatTest {
         waited(heartbeat);
         waited(heartbeat); // the first one missed, the second sent
         heartbeat.reestablished();
-        heartbeat.received(version.get() + 1); // another instance's
+        heartbeat.received(version.get() + 1, environment.nanoTime()); // another instance's
 
         assertThat(waited(heartbeat)).as("the own proof is owed again").isTrue();
 
@@ -264,10 +268,10 @@ class InternalHeartbeatTest {
     @Covers(operations = Operation.HEARTBEAT, seams = Seam.FEED, faults = Fault.GAP)
     void after_the_feed_was_re_established_the_instance_beats_itself_first() {
         join(heartbeat);
-        heartbeat.received(version.get() + 1);
+        heartbeat.received(version.get() + 1, environment.nanoTime());
         heartbeat.reestablished();
         environment.advance(Duration.ofSeconds(7));
-        heartbeat.received(version.get() + 2);
+        heartbeat.received(version.get() + 2, environment.nanoTime());
         environment.advance(Duration.ofSeconds(5));
 
         assertThat(heartbeat.tick()).isTrue();
@@ -294,18 +298,33 @@ class InternalHeartbeatTest {
         assertThat(silenced).hasValue(1);
     }
 
-    // the guard open: no beat is asked for, and the store being down is the guard's business
+    // the guard open: no beat is asked for, and the store being down is the guard's business, so nothing is told or
+    // re-established. But the copies are not trusted once the guard closes, until a beat arrived: the feed may have
+    // died with the store (the review, 2026-12-30)
     @Test
     @Covers(operations = Operation.HEARTBEAT, seams = Seam.STORE_CALL, faults = Fault.FAILS)
-    void no_beat_while_the_guard_is_open_and_so_no_silence() {
-        InternalHeartbeat unasked = heartbeat(beat -> 0, true);
+    void beats_not_sent_as_the_guard_is_open_leave_the_feed_unproven_and_tell_nothing() {
+        AtomicBoolean open = new AtomicBoolean(true);
+        InternalHeartbeat unasked = heartbeat(beat -> open.get() ? 0 : send(beat), true);
 
         waited(unasked);
+        assertThat(unasked.isSilent()).as("once").isFalse();
         waited(unasked);
         waited(unasked);
-
-        assertThat(unasked.isSilent()).isFalse();
+        assertThat(unasked.isSilent()).isTrue();
         assertThat(silenced).hasValue(0);
+        assertThat(stillSilent).hasValue(0);
+
+        open.set(false);
+        waited(unasked);
+        assertThat(unasked.isSilent()).as("the first beat since on its way").isTrue();
+        assertThat(silenced).hasValue(0);
+        waited(unasked);
+        assertThat(silenced).as("missed: the feed died meanwhile").hasValue(1);
+
+        unasked.received(version.get(), environment.nanoTime());
+        assertThat(unasked.isSilent()).isFalse();
+        assertThat(resumed).hasValue(1);
     }
 
     // a beat failing proves nothing: once, it may be a passing failure; twice in a row, the feed's health cannot be
@@ -333,7 +352,7 @@ class InternalHeartbeatTest {
         assertThat(flaky.isSilent()).as("two in a row").isTrue();
         assertThat(silenced).hasValue(1);
 
-        flaky.received(version.get() + 1);
+        flaky.received(version.get() + 1, environment.nanoTime());
         assertThat(flaky.isSilent()).isFalse();
         assertThat(resumed).hasValue(1);
     }
@@ -345,12 +364,12 @@ class InternalHeartbeatTest {
     void only_beats_of_others_are_looked_up() {
         assertThat(heartbeat.asks()).as("nothing heard, the own proof owed").isFalse();
         waited(heartbeat);
-        heartbeat.received(version.get() - 1);
+        heartbeat.received(version.get() - 1, environment.nanoTime());
         assertThat(heartbeat.asks()).as("the own one on its way").isFalse();
-        heartbeat.received(version.get());
+        heartbeat.received(version.get(), environment.nanoTime());
         assertThat(heartbeat.asks()).as("the own one proves the server too").isFalse();
 
-        heartbeat.received(version.get() + 1);
+        heartbeat.received(version.get() + 1, environment.nanoTime());
 
         assertThat(heartbeat.asks()).isTrue();
         heartbeat.stored(version.get() + 1);
@@ -366,23 +385,24 @@ class InternalHeartbeatTest {
         for (long found : stored) {
             join(heartbeat);
             long heard = version.get() + 2;
-            heartbeat.received(heard);
+            heartbeat.received(heard, environment.nanoTime());
             int before = due.get();
             assertThat(heartbeat.asks()).isTrue();
 
             heartbeat.stored(found == 0 ? 0 : version.get() + found);
 
             assertThat(due).as("stored %d", found).hasValue(before + 1);
-            assertThat(heartbeat.untilDue()).isLessThanOrEqualTo(Duration.ZERO);
-            heartbeat.received(heard + 5);
+            assertThat(heartbeat.untilDue()).as("almost at once").isLessThanOrEqualTo(INTERVAL.dividedBy(10));
+            heartbeat.received(heard + 5, environment.nanoTime());
+            environment.advance(INTERVAL.dividedBy(10));
             assertThat(heartbeat.tick()).as("no beat of another puts it off").isTrue();
             assertThat(silenced).hasValue(0);
-            heartbeat.received(version.get());
+            heartbeat.received(version.get(), environment.nanoTime());
         }
         // one heard, but a larger one too, which the store never had: written elsewhere
         join(heartbeat);
-        heartbeat.received(version.get() + 1);
-        heartbeat.received(version.get() + 2);
+        heartbeat.received(version.get() + 1, environment.nanoTime());
+        heartbeat.received(version.get() + 2, environment.nanoTime());
         int before = due.get();
         assertThat(heartbeat.asks()).isTrue();
         heartbeat.stored(version.get() + 1);
@@ -399,14 +419,14 @@ class InternalHeartbeatTest {
     void a_beat_arriving_during_the_look_is_no_mismatch() {
         join(heartbeat);
         long own = version.get();
-        heartbeat.received(own + 1);
+        heartbeat.received(own + 1, environment.nanoTime());
         assertThat(heartbeat.asks()).isTrue();
-        heartbeat.received(own + 2);
+        heartbeat.received(own + 2, environment.nanoTime());
         heartbeat.stored(own + 1); // read before the second was written
         assertThat(due).hasValue(0);
 
         assertThat(heartbeat.asks()).as("the second still to be looked up").isTrue();
-        heartbeat.received(own + 3);
+        heartbeat.received(own + 3, environment.nanoTime());
         heartbeat.stored(own + 3); // read after the third was written
         assertThat(due).hasValue(0);
         assertThat(heartbeat.asks()).isFalse();
@@ -417,13 +437,13 @@ class InternalHeartbeatTest {
     @Covers(operations = Operation.HEARTBEAT, seams = Seam.MESSAGE, faults = Fault.REORDERED)
     void a_look_overtaken_by_an_own_proof_or_a_resume_says_nothing() {
         join(heartbeat);
-        heartbeat.received(version.get() + 1);
+        heartbeat.received(version.get() + 1, environment.nanoTime());
         assertThat(heartbeat.asks()).isTrue();
         join(heartbeat);
         heartbeat.stored(1);
         assertThat(due).hasValue(0);
 
-        heartbeat.received(version.get() + 1);
+        heartbeat.received(version.get() + 1, environment.nanoTime());
         assertThat(heartbeat.asks()).isTrue();
         heartbeat.reestablished();
         heartbeat.notStored();
@@ -434,13 +454,81 @@ class InternalHeartbeatTest {
     @Covers(operations = Operation.HEARTBEAT, seams = Seam.STORE_CALL, faults = Fault.FAILS)
     void a_look_that_fails_makes_the_instance_beat_itself() {
         join(heartbeat);
-        heartbeat.received(version.get() + 1);
+        heartbeat.received(version.get() + 1, environment.nanoTime());
         assertThat(heartbeat.asks()).isTrue();
 
         heartbeat.notStored();
 
         assertThat(due).hasValue(1);
+        environment.advance(INTERVAL.dividedBy(10));
         assertThat(heartbeat.tick()).isTrue();
         assertThat(sent).hasValue(2);
+    }
+
+    // a look that failed did so for every cache of the table: their beats do not all go out in the same moment. One
+    // that found another beat is answered at once, as the feed may be another server's
+    @Test
+    @Covers(operations = Operation.HEARTBEAT, seams = Seam.STORE_CALL, faults = Fault.FAILS)
+    void the_beats_after_a_look_that_failed_are_spread() {
+        Set<Duration> waits = new HashSet<>();
+        for (int i = 0; i < 20; i++) {
+            InternalHeartbeat one = heartbeat(this::send, true);
+            join(one);
+            one.received(version.get() + 1, environment.nanoTime());
+            assertThat(one.asks()).isTrue();
+            one.notStored();
+            assertThat(one.untilDue()).isBetween(Duration.ZERO, INTERVAL.dividedBy(10));
+            waits.add(one.untilDue());
+
+            InternalHeartbeat other = heartbeat(this::send, true);
+            join(other);
+            other.received(version.get() + 1, environment.nanoTime());
+            assertThat(other.asks()).isTrue();
+            other.stored(1);
+            assertThat(other.untilDue()).isEqualTo(Duration.ZERO);
+        }
+        assertThat(waits).hasSizeGreaterThan(10);
+    }
+
+    // the store answering slower than a wait: the echo has its time from when the beat was sent (the review,
+    // 2026-12-30)
+    @Test
+    @Covers(operations = Operation.HEARTBEAT, seams = Seam.STORE_CALL, faults = Fault.SLOWER_THAN_WINDOW)
+    void a_beat_slower_than_the_wait_is_given_its_time_to_arrive() {
+        InternalHeartbeat slow = heartbeat(beat -> {
+            environment.advance(Duration.ofSeconds(13));
+            return send(beat);
+        }, true);
+        assertThat(waited(slow)).isTrue();
+
+        assertThat(slow.tick()).as("the next turn, at once as the core asks for it where no wait is left").isFalse();
+        assertThat(slow.untilDue()).isPositive();
+        slow.received(version.get(), environment.nanoTime());
+        waited(slow);
+        assertThat(silenced).hasValue(0);
+    }
+
+    // a cache far behind in processing what it was delivered, the beats of others among it: they put the own one off no
+    // longer, and its own does not arrive in time either (the review, 2026-12-30)
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @Covers(operations = Operation.HEARTBEAT, seams = Seam.MESSAGE, faults = Fault.SLOWER_THAN_WINDOW)
+    void beats_processed_long_after_they_arrived_do_not_put_the_own_one_off(boolean exact) {
+        InternalHeartbeat behind = heartbeat(this::send, exact);
+        join(behind);
+        long last = version.get();
+
+        for (int i = 1; i <= 4 && !behind.isSilent(); i++) {
+            environment.advance(Duration.ofSeconds(8));
+            // those of others, all older than the own one sent meanwhile
+            behind.received(last + i, environment.nanoTime() - Duration.ofSeconds(60).toNanos());
+            behind.tick();
+        }
+
+        assertThat(behind.isSilent()).as("within four intervals").isTrue();
+        behind.received(version.get(), environment.nanoTime() - Duration.ofSeconds(60).toNanos());
+        assertThat(behind.isSilent()).as("still that far behind").isTrue();
+        behind.received(version.get(), environment.nanoTime());
+        assertThat(behind.isSilent()).as("caught up").isFalse();
     }
 }
