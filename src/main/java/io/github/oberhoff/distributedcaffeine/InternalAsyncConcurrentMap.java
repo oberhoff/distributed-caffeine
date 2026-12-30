@@ -319,6 +319,10 @@ final class InternalAsyncConcurrentMap<K, V> extends AbstractMap<K, CompletableF
         @Nullable V run(K key) {
             long deadline = 0;
             while (true) {
+                // while waiting, nothing is written, and a run on the held copy is confirmed by a read all the same: on
+                // a copy outdated or cleared elsewhere, the function ran on what is gone, and its future was waited for
+                // in vain or its result stored (left out and put back, 2026-12-30: VISION.md, "Reads that only
+                // confirm")
                 V value = core.update(key, this::remap, current -> waiting ? Unchanged.NOTHING : Unchanged.WRITE)
                         .newValue();
                 if (!waiting) {

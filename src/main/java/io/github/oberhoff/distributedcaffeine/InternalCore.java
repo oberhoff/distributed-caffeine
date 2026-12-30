@@ -322,7 +322,7 @@ final class InternalCore<K, V> {
     private final AtomicLong unreadableWarned = new AtomicLong();
     // when a failed write of AsyncCache.put was last logged (asyncWriteLost)
     private final AtomicLong asyncWriteLostWarned = new AtomicLong();
-    // the atomic map operations (compute, replace, merge and their kin) against this instance's own invalidateAll,
+    // the atomic map operations (compute, replace, merge and similar ones) against this instance's own invalidateAll,
     // atomic per key as in Caffeine: they hold the shared side from their decision to their commit, invalidateAll the
     // exclusive side while it writes the control row and clears L1. Otherwise one decided on a value from before the
     // control row and written after it would survive the invalidateAll (VISION.md, "invalidateAll by
@@ -1518,7 +1518,11 @@ final class InternalCore<K, V> {
                     // The same version and content confirm the decision (the remapping, counted as a load, does not
                     // run again; the held instance kept, as Caffeine tells an unchanged value by identity); otherwise
                     // decided again. The version alone does not tell (see stillStored). While the store does not
-                    // answer, a decision to write nothing stands unconfirmed
+                    // answer, a decision to write nothing stands unconfirmed.
+                    // A removal too, although its tombstone is conditional on the version: the version does not tell
+                    // a value hidden by an invalidateAll not heard of, nor another one at the lost one's very version
+                    // after a failover, so that remove(key, value) answered true and deleted the newer value (the read
+                    // left out and put back, 2026-12-30: VISION.md, "Reads that only confirm")
                     Current<V> read;
                     int readClears = clears.get();
                     try {
@@ -1622,7 +1626,8 @@ final class InternalCore<K, V> {
     // the hot path: a trusted held value is decided on as it is, and the write, conditional on its version, is one
     // store operation, refused if a write elsewhere came since. Otherwise from the store. An invalidateAll elsewhere
     // not heard of yet is not seen by the version (it leaves the row as it is): the decision then counts as before it,
-    // the race accepted for loads and updates in flight (VISION.md, "invalidateAll by the store's time")
+    // the race accepted for loads and updates in flight (VISION.md, "invalidateAll by the store's time"). Accepted for
+    // a value written only: a removal, and a decision to write nothing, are confirmed by a read (update)
     // With the maximum age for the store only, always read: most held copies outlive their rows, and a write
     // conditioned on the held version would be refused and decided again, the remapping run twice
     private Current<V> heldOrRead(InternalKey<K> internalKey) {
@@ -2975,7 +2980,10 @@ final class InternalCore<K, V> {
     }
 
     // the write of a put decided before its future completed (putIfAbsentAsync, replaceAsync), or null where what it was
-    // decided on stands no longer: conditional on the version that told so, as the atomic methods write (update)
+    // decided on stands no longer: conditional on the version that told so, as the atomic methods write (update).
+    // Read first, although the write is conditional: the value a replace was decided on may have expired meanwhile, or
+    // been hidden by an invalidateAll not heard of, its version the same, and the new value was written in its place
+    // (the read left out and put back, 2026-12-30: VISION.md, "Reads that only confirm")
     private @Nullable Write writeWhereStanding(InternalKey<K> internalKey, @Nullable V value,
                                                Predicate<Current<V>> stands) {
         while (true) {

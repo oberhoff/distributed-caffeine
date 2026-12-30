@@ -110,7 +110,7 @@ final class InternalClearLock {
     void lockExclusive() {
         if (holders.containsKey(Thread.currentThread())) {
             throw new IllegalStateException("invalidateAll() cannot be called from inside an atomic map operation "
-                    + "(compute, merge, replace and their kin) of the same cache");
+                    + "(compute, merge, replace and similar methods) of the same cache");
         }
         lock.lock();
         try {
