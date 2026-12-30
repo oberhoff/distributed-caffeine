@@ -292,9 +292,24 @@ verification (the catalog, the explorers, the audits, the mutation sweep) and th
 in *Weighed and deferred*; the seeded explorers are exhaustive by their number of seeds only, the larger fault scenarios
 within four deviations unless `-Dmodelchecking=true`.
 
-**Reviews without the context:** the last round covered `a3c4b72..c996e1e` (History, "Where the gate stands"); the next
-one starts at the commit after its fixes. Due since: the maintenance and the heartbeat shared by the instances
-(2026-12-30).
+**Reviews without the context:** the last round, 2026-12-30, covered `c996e1e..76d1146` (three reviewers: the shared
+heartbeat and maintenance; the core's writes with the JDBC, PostgreSQL and MongoDB stores; Redis, the SPI and Spring);
+the next one starts there. 15 findings, ten fixed with a test failing first where one could show it, the rest weighed
+below. **0.11.0 was released without the round due before a release**: about 1,700 changed lines since the last one,
+three of the findings among them.
+
+What let them through, and what changed:
+- *An oracle allowing the wrong answer:* `InternalOverlapTest` ran a pending `putIfAbsent` against a removal elsewhere
+  and accepted both orders, though the first call had returned before the second began. An order allowed must agree
+  with the time of the calls (`returnedBefore`), and "gives way" needs something to give way to;
+- *A dimension nobody varied:* every value in the systematic tests had an `equals`; a store call slower than a wait of
+  the heartbeat was never simulated;
+- *A stand-in as wrong as the assumption:* the fakes of Lettuce and MongoDB did what the code expected of them. What a
+  driver does by itself (sending again after a reconnect) and how a server tells a change are tested on the real ones;
+- *A cost nobody judged:* the first fix of `putIfAbsent` read the store twice where once is enough, with the right
+  answer, so that every test passed. `InternalStoreCallsTest` compares the store calls of every method, for a key held,
+  one only in the store and one in neither, with a table (`store-calls.txt`), in five configurations; a method missing
+  from it fails. All 500 lines are as in 0.11.0 (run on both, 2026-12-30).
 
 **Bug classes** (the checklist of every review; each a way bugs escaped the tests here, with where it was seen first; a
 class that escapes again is added):
@@ -408,6 +423,9 @@ fixing it; taken up again when its reason changes):
 | A loader overriding `asyncReload` or `asyncLoad` beside the synchronous method is not asked for a refresh by it, and `reload` runs on the store executor (the audit, 2026-12-25) | loaders written that way | Caffeine parity | **weighed 2026-12-25, not built**: the synchronous methods, which every `CacheLoader` has, are used throughout | the overriding looked up as for bulk loads |
 | Smaller, read, not run (the audit, 2026-12-25): MySQL Group Replication, a gap's check running before the new primary applied its backlog; JDBC, a reserved word accepted as a table name and failing in SQL; the counter of lost messages going back by one; a key of 2^30 characters overflowing the hasher's buffer size | each narrow or by configuration | mixed | **weighed 2026-12-25, not built** | - |
 | Spring: a `null` cached with the `JacksonSerializer` as the value serializer is read back as an empty object, not as Spring's marker (the audit, 2026-12-25; read, not run) | that serializer and `setAllowNullValues(true)` | integration | **weighed 2026-12-25, not built**: the default serializers keep the marker | a value serializer of the manager's wrapping the user's |
+| Three of the review of 2026-12-30, read, not run: (1) a maintenance run may end with a backlog left, where rows due by both expiries use up a batch (JDBC) or two instances take the same one; (2) an atomic method on an interrupted thread does not wait for a pending put before it, and replaces it; (3) the heartbeat's bounds (a prune grace of four intervals, a maximum age for the store only of six) leave out an operation timeout longer than the interval | (1) a backlog; (2) an interrupted thread; (3) a heartbeat interval far below the timeout, and a network dropping connections silently | (1) a delay of cleaning up, no answer; (2) a lost put; (3) consistency | **weighed 2026-12-30, not built**: (1) the next interval goes on, expired rows read as expired; (2) the thread is being stopped; (3) both are 10 s by default, where it fits | (1) counting the rows seen, not those changed; (3) the timeout added to the bounds |
+| Redis with Lettuce: a command that timed out retires the connection of all caches before there is another, so that where none can be opened (every Sentinel away, `maxclients`) caches whose connection still answered fail too; and the command that connects waits for Lettuce's connect timeout (10 s), not the cache's (the review, 2026-12-30; read, not run) | two faults at once; an outage | availability | **weighed 2026-12-30, not built**: kept, a silent connection would fail every cache's command in turn; the connect timeout is the client's to set | the old connection kept until the new one is open; connecting on a thread of its own |
+| Spring: a cache still being built while `removeCache` drops its name stays open until the manager closes (the review, 2026-12-30; read, not run) | a race of building and removing one name | a cache's connections and beats too long, no answer | **weighed 2026-12-30, not built**: Spring does not tell which cache it dropped, and one built right after must stay open | a lock per name around Spring's own |
 
 | MongoDB: without the retry for a command that cannot be split over shards, a cache whose collection moved to another shard refuses to start; no test notices it taken out (the measurement of 2026-12-27, run on two shards) | a sharded cluster, right after a move | availability, that build | **weighed 2026-12-27, no test**: no wrong value and no call without an end; the move at that moment is the balancer's | a collection moved by the test while a cache is built |
 | A value landed in the store right as its key is looked at locally: without the check for it, one read of the store more; no test notices it taken out (2026-12-27) | rare | a read of the store | **weighed 2026-12-27, no test**: never a wrong value | - |
@@ -1040,6 +1058,24 @@ After the Linux baseline (see "Performance: the baseline"), each only if measure
   background work, at about the refill's own cost: not needed either. Local containers: over a real network 100,000
   values of 1 KB are about 100 MB per instance, a second at 1 Gbit/s, still in the background. Both optimizations
   stay recorded, to revisit only with measurements from a real deployment.
+
+- **Reads that only confirm** (from the table of store calls, 2026-12-30; read in the code, none built). Three places
+  read a row although the conditional write right after it checks the same version, and a refused write reads anyway:
+  - *a removal of a trusted copy* by `asMap().remove`, `compute` and its kin returning nothing, `values().removeIf` and
+    the views' `remove`: a read and a tombstone conditional on the version read; the tombstone conditional on the held
+    version would do, as `replace` and `compute` write a value today. One round trip instead of two, the caller
+    waiting for it;
+  - *a pending `putIfAbsent` or `replace`*, once its future completed: a read and a write conditional on its version;
+    the write conditional on the version decided on would do. One read less, in the background; a row that expired
+    meanwhile then costs a refusal first;
+  - *`compute` of the asynchronous map with a future not completed*: the first run confirms by a read what it does not
+    write yet. One read less.
+
+  The price of each: what only the read tells (a row hidden by an `invalidateAll` not heard of yet, other content at the
+  very version after a failover) is accepted for a removal as it is for a replacement. Not to be saved: the read of a
+  method returning the previous value of a key not held (next entry), the write after a load, and the confirmation of
+  a decision to write nothing (`putIfAbsent` of a held key, `replace` whose value differs), which is what makes these
+  methods answer by the store.
 
 - **The write telling what it replaced** (noted 2026-11-20, from the JCache draft; for every user; checked
   2026-12-01 in the code and against containers): an SPI extension of the write in three parts. (1) The result tells
@@ -2242,7 +2278,8 @@ change. Only a heartbeat notices that, and it sits in the core, so that no adapt
   feed reports forgets it, and the next one counts. A gap that ends a silence does not, or with two writable primaries
   the other side's beats would forget the own one each time. **A beat missed while the feed is silent** asks
   for the resume again: the new connection may have gone silent before anything arrived on it.
-- **No beat while the store guard is open:** the store being down is the guard's business, not the feed's. **Two beats
+- **No beat while the store guard is open:** the store being down is the guard's business, not the feed's, which is
+  neither told silent nor re-established for it (but see "One beat per cache" for the copies after it). **Two beats
   failing in a row** (the guard closed) count as a missed one (decided 2026-12-04, revising "a store that does not
   answer is the guard's business"): a beat bypasses the guard, which so never saw these failures, and a cache whose
   beats fail cannot prove its feed's health. Found while chasing a Redis Sentinel test failure (later explained as the
@@ -2321,10 +2358,16 @@ and instance; the numbers are calculated, those measured below.*
 5. *Whether the beats heard come from the server written to:* one read per instance and interval through the commands,
    of the heartbeat rows of all its caches heard since the last one (one per table or collection, client and, in a Redis
    cluster, keyspace). Fine is a stored version that was heard, with no larger one heard before the read; anything
-   else, a failed read too, makes that cache beat itself at once (rule 2). A beat stored but still on its way counts as
-   a mismatch as well: rare, and one beat more. An own beat needs no such read. On Redis the read brings the server with
-   it, in place of the server check after each beat heard; the check after an own beat stays. On MariaDB and MySQL none
-   is needed, as the poll reads where the commands write.
+   else makes that cache beat itself at once (rule 2), a failed read within a tenth of an interval, as it failed for all
+   caches of the table. A beat stored but still on its way counts as a mismatch as well: rare, and one beat more. An own
+   beat needs no such read. On Redis the read brings the server with it, in place of the server check after each beat
+   heard; the check after an own beat stays. On MariaDB and MySQL none is needed, as the poll reads where the commands
+   write.
+
+**And since the review of 2026-12-30:** the wait for the own beat's echo starts once the beat is sent, however slow the
+store was; a beat heard counts only if it reached the instance less than an interval ago, so that a cache far behind in
+applying its messages does not take old ones for proof; and two beats in a row not sent as the store guard is open leave
+the copies untrusted once it closes, until a beat arrived, without a word in the log.
 
 No instance speaks for another: whoever hears nothing asks for itself, so the sender leaving, or being cut off, costs
 the others a wait and no proof. A lone instance beats every interval, as today.
