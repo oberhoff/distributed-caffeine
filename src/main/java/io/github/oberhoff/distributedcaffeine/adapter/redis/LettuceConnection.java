@@ -127,12 +127,17 @@ final class LettuceConnection implements AutoCloseable {
         try {
             return future.get(bound.toNanos(), TimeUnit.NANOSECONDS);
         } catch (TimeoutException e) {
+            // canceled, or Lettuce sent it once a lost connection is back, for as long as another cache's command keeps
+            // the retired one open: a write told as failed came after a later one, and replaced it (found by the review
+            // of 2026-12-30). What has left for the server may still run there
+            future.cancel(true);
             connections.retire(held);
             throw new RedisCommandException(Kind.TIMEOUT, what + " got no answer within " + bound.toMillis() + " ms",
                     e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            // the command may have been sent and may run: as unknown as a timeout
+            // not sent any more, as after a timeout. It may have been already, and may run: as unknown as a timeout
+            future.cancel(true);
             throw new RedisCommandException(Kind.TIMEOUT, what + " was interrupted waiting for its answer", e);
         } catch (ExecutionException e) {
             throw classified(what, e.getCause() != null ? e.getCause() : e, held);

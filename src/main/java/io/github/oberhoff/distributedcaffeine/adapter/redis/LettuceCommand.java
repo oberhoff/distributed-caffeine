@@ -25,6 +25,8 @@ import io.netty.buffer.ByteBuf;
 import org.jspecify.annotations.Nullable;
 
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -35,6 +37,10 @@ import java.util.function.Supplier;
  * cut off in the middle, the whole second answer is read into the first one's beginning (found 2026-12-26 by a nightly:
  * a script's answer nested in its own first list; a stream's name taken for an entry's id). Here every sending begins
  * an output of its own.
+ * <p>
+ * And a command given up (its answer canceled after a timeout) is not sent again: a write told as failed ran after a
+ * later one and replaced it (found by the review of 2026-12-30). Lettuce leaves out a canceled command by itself, but
+ * not on a cluster connection, whose commands do not know of it.
  *
  * @author Andreas Oberhoff
  */
@@ -51,13 +57,16 @@ final class LettuceCommand {
         Output<T> output = new Output<>(outputs);
         Arguments sent = new Arguments(output::begin);
         arguments.accept(sent);
-        return commands.dispatch(type, output, sent);
+        RedisFuture<T> answer = commands.dispatch(type, output, sent);
+        sent.answer.set(answer);
+        return answer;
     }
 
     // encoded each time the command is sent, and on no other occasion
     private static final class Arguments extends CommandArgs<byte[], byte[]> {
 
         private final Runnable sending;
+        private final AtomicReference<@Nullable Future<?>> answer = new AtomicReference<>();
 
         Arguments(Runnable sending) {
             super(ByteArrayCodec.INSTANCE);
@@ -66,6 +75,15 @@ final class LettuceCommand {
 
         @Override
         public void encode(ByteBuf target) {
+            Future<?> awaited = answer.get();
+            if (awaited != null && awaited.isCancelled()) {
+                // the command's name and their number are written already: sent empty, which a script call is refused
+                // for, an answer nobody waits for. Failing here, Lettuce closes the connection
+                for (int i = 0; i < count(); i++) {
+                    target.writeCharSequence("$0\r\n\r\n", StandardCharsets.US_ASCII);
+                }
+                return;
+            }
             sending.run();
             super.encode(target);
         }

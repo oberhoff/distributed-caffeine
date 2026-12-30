@@ -117,6 +117,7 @@ public class DistributedCaffeineCacheManager extends CaffeineCacheManager implem
     private final Function<String, DistributedCaffeine<Object, Object>> builders;
     // what close the caches built, by name: Spring keeps its caches in a private map and drops them without closing
     private final Map<String, Runnable> built = new ConcurrentHashMap<>();
+    private volatile boolean destroyed;
     private final AtomicReference<@Nullable AsyncCacheLoader<Object, Object>> loader = new AtomicReference<>();
     // the spec every builder gets, if one was set
     private final AtomicReference<@Nullable CaffeineSpec> spec = new AtomicReference<>();
@@ -278,6 +279,11 @@ public class DistributedCaffeineCacheManager extends CaffeineCacheManager implem
         if (previous != null) {
             previous.run();
         }
+        if (destroyed) {
+            // built while the manager closed, which may have missed it (the review, 2026-12-30)
+            closeBuilt(name, closer);
+            throw new IllegalStateException("The cache manager was closed, cache %s was not built".formatted(name));
+        }
         return cache;
     }
 
@@ -339,6 +345,7 @@ public class DistributedCaffeineCacheManager extends CaffeineCacheManager implem
     public void destroy() {
         // every cache is closed, even if one fails to; the first failure is thrown for Spring to report, with the
         // others suppressed in it
+        destroyed = true;
         @Nullable RuntimeException failure = null;
         for (String name : Set.copyOf(built.keySet())) {
             try {

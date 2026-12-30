@@ -426,13 +426,16 @@ final class MongoWatcher {
                     BsonDocument.parse("{operationType: {$in: ['dropDatabase', 'invalidate']}}"))));
             // whether an update wrote a value, kept as a flag before the value is projected out: the field itself, or,
             // for a value kept as native JSON, fields inside it (value.name), as the server reports what differs. Taken
-            // by the field alone, such an update was announced as a removal (the audit's second round, 2026-12-25)
+            // by the field alone, such an update was announced as a removal (the audit's second round, 2026-12-25). An
+            // array inside it that only got shorter is named apart from both, as a truncated one, from MongoDB 5.0 on
+            // (found by the review of 2026-12-30)
             BsonDocument valueWritten = BsonDocument.parse("{$addFields: {updateDescription: {$cond: {"
                     + "if: {$eq: ['$operationType', 'update']}, else: '$$REMOVE', then: {$mergeObjects: ["
                     + "'$updateDescription', {updatedFields: {$mergeObjects: ['$updateDescription.updatedFields', {"
                     + VALUE_WRITTEN + ": {$anyElementTrue: [{$map: {input: {$concatArrays: ["
                     + "{$map: {input: {$objectToArray: {$ifNull: ['$updateDescription.updatedFields', {}]}}, "
-                    + "in: '$$this.k'}}, {$ifNull: ['$updateDescription.removedFields', []]}]}, "
+                    + "in: '$$this.k'}}, {$ifNull: ['$updateDescription.removedFields', []]}, "
+                    + "{$map: {input: {$ifNull: ['$updateDescription.truncatedArrays', []]}, in: '$$this.field'}}]}, "
                     + "in: {$eq: [{$arrayElemAt: [{$split: ['$$this', '.']}, 0]}, 'value']}}}]}"
                     + "}]}}]}}}}}");
             // an update of the expiry time alone is a silent renewal (MongoStore#touch), not a change: passed over in
