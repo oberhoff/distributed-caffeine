@@ -285,8 +285,12 @@ class InternalExtremeSettingsTest {
             wrong = wrong != null ? wrong : unlessOneOf("compute", cache.asMap().compute("k", (k, old) -> old + "c"),
                     "vc", "loadedc", "nullc");
             cache.invalidate("k");
+            // a refresh running meanwhile may find the removal in the store, ask the source after it, and write what
+            // the source has by then (14 times in 1,200,000 with an interval of a nanosecond, 2026-12-31)
+            boolean refreshes = settings.stream().anyMatch(setting -> setting.option().getName()
+                    .equals("refreshAfterWrite"));
             wrong = wrong != null ? wrong : unlessOneOf("getIfPresent once removed", cache.getIfPresent("k"),
-                    (String) null);
+                    null, refreshes ? "loaded" : null);
             cache.putAll(Map.of("m", "v"));
             cache.invalidateAll();
             cache.cleanUp();

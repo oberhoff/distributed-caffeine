@@ -34,6 +34,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -60,7 +61,7 @@ import static org.assertj.core.api.Assertions.catchThrowable;
  *
  * @author Andreas Oberhoff
  */
-@Covers(operations = Operation.ATOMIC, seams = Seam.STORE_CALL)
+@Covers(operations = Operation.ATOMIC)
 @Timeout(30)
 class InternalHeldDecisionTest {
 
@@ -132,8 +133,9 @@ class InternalHeldDecisionTest {
             }
             case WRITTEN -> elsewhere.synchronous().put(KEY, OTHER);
             case WRITTEN_AGAIN -> {
-                // not in the millisecond of the first write: two instances with the same node bits (one pair in 1,024)
-                // would propose the same version for the same content, which is one state, not two (InternalCore#advance)
+                // not in the millisecond of the first write: two instances with the same node bits (one pair in
+                // 1,024) would propose the same version for the same content, which is one state, not two
+                // (InternalCore#advance)
                 pause(2);
                 elsewhere.synchronous().put(KEY, HELD);
             }
@@ -360,6 +362,35 @@ class InternalHeldDecisionTest {
                 "the store's own feed reports the failover's gap");
         assertThat(database.reuseVersion(InternalAsyncTest.core(cache).hashOf(KEY),
                 OTHER.getBytes(StandardCharsets.UTF_8))).isTrue();
+    }
+
+    // messages may have been lost, an invalidateAll among them: no reason to give the value up, the one replaced
+    // staying (found by InternalOverlapTest, 2026-12-31)
+    @ParameterizedTest
+    @ValueSource(strings = {"replace", "putIfAbsent"})
+    @Covers(operations = Operation.ASYNC)
+    void a_put_whose_future_completes_after_a_gap_is_written(String method) {
+        Assumptions.assumeTrue(database.profile().changes() == StoreProfile.Changes.FEED, "a store polled has no gaps");
+        database.resumeDelivery();
+        if (method.equals("putIfAbsent")) {
+            cache.synchronous().invalidate(KEY);
+        }
+        settle();
+        CompletableFuture<String> pending = new CompletableFuture<>();
+        CompletableFuture<String> had = method.equals("replace") ? cache.asMap().replace(KEY, pending)
+                : cache.asMap().putIfAbsent(KEY, pending);
+        assertThat(Method.answer(had)).isEqualTo(method.equals("replace") ? HELD : "null");
+        long gaps = gaps();
+        database.gap();
+        await(() -> gaps() > gaps);
+
+        pending.complete(NEW);
+
+        assertLeft(NEW);
+    }
+
+    private long gaps() {
+        return InternalAsyncTest.core(cache).gapsTold();
     }
 
     // the value a replace was decided on expired before the future completed, its row still there at its version

@@ -512,7 +512,7 @@ class InternalHeartbeatTest {
     // longer, and its own does not arrive in time either (the review, 2026-12-30)
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    @Covers(operations = Operation.HEARTBEAT, seams = Seam.MESSAGE, faults = Fault.SLOWER_THAN_WINDOW)
+    @Covers(operations = Operation.HEARTBEAT, seams = Seam.EXECUTOR_HOP, faults = Fault.SLOWER_THAN_WINDOW)
     void beats_processed_long_after_they_arrived_do_not_put_the_own_one_off(boolean exact) {
         InternalHeartbeat behind = heartbeat(this::send, exact);
         join(behind);
