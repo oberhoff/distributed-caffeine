@@ -304,6 +304,11 @@ final class InternalCore<K, V> {
     // load straddling that would start over in vain, and Caffeine's results and stats would differ (found by the
     // parity tests)
     private final AtomicInteger clears = new AtomicInteger();
+    // those of them that were invalidateAlls for certain, the gaps left out: what a put of an unfinished future was
+    // decided on (putIfAbsentAsync, replaceAsync). A load a gap comes between starts over; such a put has nothing to
+    // start over with, and given up for a gap its value was lost, the one it replaced staying (found by
+    // InternalOverlapTest, 2026-12-31). One the gap has hidden counts as not heard of, as for the atomic methods
+    private final AtomicInteger invalidations = new AtomicInteger();
     // until when (by the environment's nanoTime) the store's clock may stand at or behind the control row, as a read
     // found (aheadOfClock): a failover onto a server whose clock is behind. A write until then may be stamped at or
     // before the cut-off and hidden for good; the epoch moves once it has passed, so that this instance's copies of
@@ -1994,6 +1999,7 @@ final class InternalCore<K, V> {
         // moved unless that write is already on its way when the control row is written. A load that counted after it
         // read the source after it too, so after whatever change the caller made before calling this
         clears.incrementAndGet();
+        invalidations.incrementAndGet();
         try {
             // one row, whatever the size of the cache: every row written at or before it counts as missing from now
             // on, and maintenance deletes those rows (VISION.md, "invalidateAll by the store's time,
@@ -2757,7 +2763,7 @@ final class InternalCore<K, V> {
         if (held != null && (!held.isDone() || completedValue(held) != null)) {
             return new Present<>(null);
         }
-        int decidedClears = clears.get();
+        int decidedInvalidations = invalidations.get();
         Current<V> decidedOn;
         // reserved before the read, as any read whose value is held: a removal told meanwhile keeps it out
         reserve(internalKey);
@@ -2771,7 +2777,7 @@ final class InternalCore<K, V> {
         } finally {
             release(internalKey);
         }
-        boolean put = putAsync(key, valueFuture, true, current -> clears.get() == decidedClears
+        boolean put = putAsync(key, valueFuture, true, current -> invalidations.get() == decidedInvalidations
                 && current.value() == null
                 // a row the store let go of (expired, or cleaned up since) is no removal
                 && (current.version() == decidedOn.version() || current.version() == 0 || current.expired()));
@@ -2786,13 +2792,13 @@ final class InternalCore<K, V> {
         if (pendingPut != null && pendingPut.source.isDone()) {
             landPending(internalKey); // its value is the one to replace
         }
-        int decidedClears = clears.get();
+        int decidedInvalidations = invalidations.get();
         Current<V> decidedOn = heldOrRead(internalKey);
         V replaced = decidedOn.value();
         if (replaced == null || (expected != null && !expected.equals(replaced))) {
             return null;
         }
-        putAsync(key, valueFuture, false, current -> clears.get() == decidedClears
+        putAsync(key, valueFuture, false, current -> invalidations.get() == decidedInvalidations
                 // with the maximum age for the store only, a row the store let go of is no removal (read)
                 && (current.version() == decidedOn.version() ? current.value() != null || maximumAgeForStoreOnly
                 : maximumAgeForStoreOnly && current.version() == 0));
@@ -4123,6 +4129,7 @@ final class InternalCore<K, V> {
         // remove, so a value it read before the cut-off would stay trusted (found by InternalInterleavingTest)
         epoch.incrementAndGet();
         clears.incrementAndGet();
+        invalidations.incrementAndGet();
         // the allowance, as after its own (invalidateAll): a write right after the control row may be stamped at or
         // before it and hidden. A full one's pass drops the copies from before the epoch now, its message's, once a
         // read has told the kind, and checks those installed since
